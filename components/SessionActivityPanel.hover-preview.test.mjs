@@ -88,7 +88,8 @@ test("hover preview keeps its frame and uses accessible question, recap, and tod
   assert.match(previewSource, /minHeight: 28/);
   assert.match(previewSource, /formatUserQuestion\(q, 10\)/);
   assert.match(previewSource, /stripHiddenUserQuestion/);
-  assert.match(previewSource, /WebkitLineClamp: 10/);
+  assert.match(previewSource, /flexDirection: "column-reverse"/);
+  assert.match(previewSource, /maxHeight: "calc\(1\.45em \* 10\)"/);
 });
 
 

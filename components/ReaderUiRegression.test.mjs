@@ -60,12 +60,12 @@ test("generation and activity selectors use one floating checked-menu pattern", 
   assert.match(chatInput, /function ChatInputSelectTrigger/);
   assert.match(chatInput, /aria-label=\{ariaLabel\}[\s\S]*aria-haspopup="listbox"[\s\S]*aria-expanded=\{open\}/);
   assert.match(chatInput, /renderTrigger=\{\(\{ triggerRef, open, disabled, onToggle \}\)/);
-  assert.match(chatInput, /<ChatInputSelectTrigger[\s\S]*announceReaderMenuOpen\("chat-fast-mode"\)/);
-  assert.match(chatInput, /<SelectorRow[\s\S]*disabled=\{mode === "fast" && !fastMode\.supported\}/);
-  assert.match(chatInput, /<span style=\{\{ flex: 1 \}\}>\{mode\}<\/span>/);
+  assert.doesNotMatch(chatInput, /announceReaderMenuOpen\("chat-fast-mode"\)/);
+  assert.match(chatInput, /aria-pressed=\{isActive\}/);
+  assert.match(chatInput, /disabled=\{disabled\}/);
   assert.match(chatInput, /role="listbox"\s+aria-label=\{t\("chat\.changeModel"\)\}/);
   assert.match(chatInput, /role="group"\s+aria-label=\{group\.provider\}/);
-  assert.match(chatInput, /role="listbox"\s+aria-label=\{t\("chat\.changeFastMode"\)\}/);
+  assert.match(chatInput, /role="group"\s+aria-label=\{t\("chat\.responseSpeed"\)\}/);
   assert.match(chatInput, /role="listbox"\s+aria-label=\{t\("chat\.changeReasoningLabel"\)\}/);
   assert.match(chatInput, /role="listbox"\s+aria-label=\{t\("chat\.changeToolPreset"\)\}/);
   assert.match(selectorRow, /role="option"[\s\S]*aria-selected=\{active\}/);
@@ -350,10 +350,10 @@ test("archived sessions resolve and restore like active ones", () => {
   // active scan (two cacheSessionPath call sites, one per list builder), so
   // view/rename/delete/unarchive stop 404ing after a server restart.
   assert.equal((sessionReader.match(/cacheSessionPath\(s\.id, s\.path\);/g) ?? []).length, 2);
-  // Fix B: the ?session= shell restore falls back to the archived list when
-  // the id is not in the active list (archived links/iframe URLs must open).
+  // Fix B: the ?session= shell restore resolves the explicit id directly,
+  // including archived links, without scanning every active/archived session.
   assert.match(appShell, /loadLocalSession\(initialSessionId\)/);
-  assert.match(appShell, /for \(const query of \["", "\?archived=1"\]\)/);
+  assert.match(appShell, /`\/api\/sessions\?sessionId=\$\{encodeURIComponent\(sessionId\)\}`/);
   // Collection links must restore the same active/archived dataset that was
   // visible before refresh, including favorites and hidden sessions.
   assert.match(appShell, /const collectionArchiveQuery = params\.get\("view"\) === "archived"[\s\S]*?"&archived=1"/);
@@ -912,7 +912,8 @@ test("archive mutations cannot wait forever on stale runtime or peer state", () 
   assert.match(archiveRoute, /await controlSiblingSession\(bundleId, "shutdown"\)/);
   assert.match(archiveRoute, /sessionArchiveFiles\(source\)/);
   assert.match(archiveRoute, /acquireStateWriteLock\(file\)/);
-  assert.match(remoteRoute, /AbortSignal\.timeout\(isMcpTest \? 65_000 : 12_000\)/);
+  assert.match(remoteRoute, /isLongRunningRemoteRequest\(path, method\)/);
+  assert.match(remoteRoute, /AbortSignal\.timeout\(REMOTE_LONG_OPERATION_TIMEOUT_MS\)/);
   assert.match(appShell, /createRemoteSessionMutationClient/);
   assert.doesNotMatch(appShell, /proxyController\.abort\(\)/);
 });
@@ -946,7 +947,7 @@ test("archive rows leave only after the move is confirmed", () => {
     const removeStart = row.indexOf("const remove = async", archiveStart);
     const archiveSource = row.slice(archiveStart, removeStart);
     assert.doesNotMatch(archiveSource, /setBusy\(true\);\s*onRemoved\?\.\(item\.session\.id\)/);
-    assert.match(archiveSource, /if \(!ok\) throw new Error[\s\S]*?onRemoved\?\.\(item\.session\.id\)/);
+    assert.match(archiveSource, /if \(ok === false\) throw new Error[\s\S]*?onRemoved\?\.\(item\.session\.id\)/);
   }
 });
 test("archive rejections stay visible and retryable", () => {
@@ -1036,19 +1037,48 @@ test("slash commands and prompt-running re-entry use prompt settlement fallback"
   // 普通 prompt 发送严禁挂 waitForPromptSettlement，由 SSE 事件驱动。
   assert.match(agentSession, /const waitForPromptSettlement = useCallback\(/);
   assert.match(agentSession, /PROMPT_SETTLE_INITIAL_DELAY_MS = 800/);
-  assert.match(agentSession, /if \(isSlashCommandPrompt && sentSessionId\) \{\s+void waitForPromptSettlement\(sentSessionId, promptRunId\);/);
+  assert.match(agentSession, /if \(isCurrentSubmission\(\) && !submission\.stopping\) \{[\s\S]*?if \(isSlashCommandPrompt\) void waitForPromptSettlement\(result\.sessionId, promptRunId\);/);
   assert.match(agentSession, /\n\s*while \(agentRunningRef\.current && Date\.now\(\) - startedAt < PROMPT_SETTLE_MAX_MS\)/);
 });
 
-test("unattended auto-retry countdown exposes a stop control", () => {
-  // 服务端无人值守倒计时期间 isStreaming=false：无人值守按钮与“停止自动继续”
-  // 必须按 continueUi running 状态渲染，不能只依赖流式状态，否则倒计时期间
-  // 没有任何停止入口。停止动作复用 set_unattended(false) 清理服务端调度器。
-  assert.match(chatInput, /\(canStop \|\| \(continueUi && continueUi\.kind === "running"\)\) && onUnattendedChange/);
-  assert.match(chatInput, /onStopContinue\?: \(\) => void/);
-  assert.match(chatInput, /continueUi && continueUi\.kind === "running" && unattended && onStopContinue/);
-  assert.match(chatInput, /\{t\("chat\.stopAutoContinue"\)\}/);
-  assert.match(chatWindow, /onStopContinue=\{stopAutoRetry\}/);
+test("touch tablets wrap the composer controls instead of clipping the right edge", () => {
+  assert.match(chatInput, /className="chat-input-controls"/);
+  assert.match(
+    globalsCss,
+    /@media \(pointer: coarse\) and \(min-width: 641px\) \{\s*\.chat-input-controls \{\s*flex-wrap: wrap;\s*row-gap: 4px;/,
+  );
+});
+
+test("composer labels use unattended mode without conflating it with request retry", () => {
+  assert.match(chatInput, /t\("chat\.autoCompaction"\)/);
+  assert.match(chatInput, /t\(stopping \? "chat\.stoppingAll" : "chat\.stopAll"\)/);
+  assert.match(zhCN, /"chat\.autoCompaction": "自动"/);
+  assert.match(zhCN, /"chat\.unattendedOn": "无人值守 开"/);
+  assert.match(zhCN, /"chat\.unattended": "无人值守 关"/);
+  assert.match(zhCN, /"chat\.stopAll": "停止"/);
+  assert.match(en, /"chat\.autoCompaction": "Auto"/);
+  assert.match(en, /"chat\.stopAll": "Stop"/);
+  assert.match(chatInput, /const runtimeSettingsErrorLabel = runtimeSettingsRead\?\.kind === "session"/);
+  assert.match(chatInput, /aria-label=\{runtimeSettingsRead\?\.status === "error" \? runtimeSettingsErrorLabel : autoCompactionEnabled == null \? t\("chat\.autoCompactionLoading"\) : autoCompactionEnabled \? t\("chat\.autoCompactionEnabled"\) : t\("chat\.autoCompactionDisabled"\)\}/);
+  assert.match(chatInput, /aria-label=\{t\(stopping \? "chat\.stoppingAllLabel" : "chat\.stopAllLabel"\)\}/);
+});
+
+test("mobile recovery actions size to their content instead of filling the control row", () => {
+  const compactActionStyles = chatInput.match(/padding: isMobile \? "8px 10px" : "8px 14px",\s*height: isMobile \? "auto" : controlHeight,/g) ?? [];
+  assert.equal(compactActionStyles.length, 2, "unattended and stop actions should use content height on mobile");
+});
+
+test("unattended mode uses one switch and keeps only actionable recovery feedback", async () => {
+  const recovery = await readFile(new URL("./ChatInputRecovery.tsx", import.meta.url), "utf8");
+  assert.match(chatInput, /showRecoveryControls && onUnattendedChange/);
+  assert.match(chatInput, /showRecoveryControls = Boolean\([\s\S]*continueUi && continueUi\.kind !== "idle"/);
+  assert.doesNotMatch(chatInput, /onStopContinue|stopAutoContinue|autoRetryStopped/);
+  assert.match(recovery, /continueUi\.errorText/);
+  assert.doesNotMatch(recovery, /autoContinueRunning|autoContinueStopped|autoContinueLimit|continueWaiting/);
+  assert.doesNotMatch(chatInput, /ChatInputAutoRetryButton|onAutoRetryChange|autoRetryEnabled/);
+  assert.doesNotMatch(recovery, /ChatInputAutoRetryButton|autoRetryOn|autoRetryOff/);
+  assert.doesNotMatch(chatWindow, /onStopContinue=\{stopAutoRetry\}/);
+  assert.match(agentSession, /const stopAutoRetry = useCallback[\s\S]*?stopAutoRetryLocal\(\)[\s\S]*?flushPendingUnattended\(sid\)/);
   assert.match(useContinueController, /const stopAutoRetry = useCallback/);
   assert.match(useContinueController, /setUnattended\(false\)/);
   assert.doesNotMatch(useContinueController, /stopContinue/);
@@ -1258,8 +1288,8 @@ test("hidden-page sessions can leave inherited project hiding", () => {
   // Hidden project membership is inherited by default, but a child session can
   // opt out through the same hidden-page action in both activity surfaces.
   assert.match(activityPanel, /onHide=\{activityScope !== "hidden"/);
-  assert.match(activityPanel, /onUnhide=\{activityScope === "hidden" \? \(\) => void activity\.setHidden\(\"session\", item\.session\.id, false, item\.device\.id\)/);
-  assert.match(activityPanel, /onUnhide=\{activityScope === "hidden" \? \(\) => void activity\.setHidden\(\"session\", hit\.id, false, hit\.device\?\.id\)/);
+  assert.match(activityPanel, /onUnhide=\{activityScope === "hidden" \? \(\) => activity\.setHidden\("session", item\.session\.id, false, item\.device\.id\)/);
+  assert.match(activityPanel, /onUnhide=\{activityScope === "hidden" \? \(\) => activity\.setHidden\("session", hit\.id, false, hit\.device\?\.id\)/);
   assert.match(activityPanel, /onUnhide=\{onUnhide\}/);
 });
 
@@ -1380,7 +1410,7 @@ test("aggregate remote new sessions stay in the outer ChatWindow", () => {
 
 test("remote ChatWindow keeps extension status shelf visible", () => {
   assert.equal((chatWindow.match(/!remotePeer && <ExtensionStatusBar/g) ?? []).length, 0);
-  assert.equal((chatWindow.match(/<ExtensionStatusBar statuses=\{extensionStatuses\} widgets=\{extensionWidgets\} sessionId=\{session\?\.id\} remotePeer=\{remotePeer\} \/>/g) ?? []).length, 2);
+  assert.equal((chatWindow.match(/<ExtensionStatusBar statuses=\{extensionStatuses\} widgets=\{extensionWidgets\} sessionId=\{session\?\.id\} remotePeer=\{remotePeer\} \/>/g) ?? []).length, 1, "the shared composer renders one shelf for local and remote sessions");
 });
 
 test("reader mode keeps only the target file explorer in aggregate activity mode", () => {
@@ -1897,13 +1927,15 @@ test("in-session search exposes a find overlay with match navigation", async () 
   const highlights = await readFile(new URL("./TranscriptHighlights.tsx", import.meta.url), "utf8");
   assert.match(chatWindow, /role="search"/);
   assert.match(highlights, /data-session-search-match/);
+  assert.match(highlights, /data-session-search-active/);
   assert.match(chatWindow, /sessionSearchMatchIndex/);
+  assert.match(chatWindow, /activeSearchRanges/);
   assert.match(chatWindow, /navigateSessionSearch\(-1\)/);
   assert.match(chatWindow, /navigateSessionSearch\(1\)/);
   assert.match(chatWindow, /chat\.findInSession/);
   assert.match(chatWindow, /chat\.findMatchCount/);
   assert.match(chatWindow, /event\.metaKey \|\| event\.ctrlKey/);
-  assert.match(chatWindow, /m\.role !== "user" && m\.role !== "assistant"/);
+  assert.doesNotMatch(chatWindow, /HistorySearchContent|historySearchSegment|locateSearchMatch/);
   assert.match(chatWindow, /data-session-searchable='true'/);
   assert.match(chatWindow, /querySelectorAll<HTMLElement>\("\[data-session-searchable='true'\]"\)/);
   assert.match(chatWindow, /scrollSessionSearchTarget/);
@@ -1916,11 +1948,13 @@ test("in-session search cancels stale retries and owns one active run", () => {
   assert.match(chatWindow, /const searchEffectRunRef = useRef\(0\)/);
   assert.match(chatWindow, /const pendingTimers = new Set/);
   assert.match(chatWindow, /return cleanup;/);
-  assert.match(chatWindow, /clearHighlights\(\);\s*setSessionSearchMountedMatchCount\(0\);\s*const lowerTerm/);
+  assert.match(chatWindow, /clearHighlights\(\);\s*setSessionSearchMountedMatchCount\(0\);/);
   assert.match(chatWindow, /const isCurrent = \(\) => !disposed && searchEffectRunRef\.current === runId/);
   assert.match(chatWindow, /disposed = true;\s*observer\?\.disconnect\(\);\s*for \(const timer of pendingTimers\) clearTimeout\(timer\);\s*pendingTimers\.clear\(\)/);
-  // Server search owns the cursor; DOM repaint must not reset it to match zero.
-  assert.match(chatWindow, /reader\.searchHistory\(\{ q: query \}\)\.then\(\(page\) => \{\s*if \(!page \|\| page\.query !== query\) return;\s*setSessionSearchSessionTotal\(page\.total\);\s*setSessionSearchMatchIndex\(-1\)/);
+  // Server search owns the cursor; manual typing waits for explicit step while highlightTerm auto-jumps.
+  assert.match(chatWindow, /reader\.searchHistory\(\{ q: query \}\)\.then\(\(page\) => \{\s*if \(!page \|\| page\.query !== query/);
+  assert.match(chatWindow, /setSessionSearchSessionTotal\(page\.total\);/);
+  assert.match(chatWindow, /setSessionSearchMatchIndex\(-1\);/);
 });
 
 test("ChatInput receives remotePeer and routes file-index autocomplete through peer proxy", () => {
@@ -1997,7 +2031,7 @@ test("mobile activity panel shows row metadata on second row and keeps map/actio
   assert.match(globalsCss, /\.talk-map-subproject-sidebar \{[\s\S]*?width: fit-content;[\s\S]*?max-width: min\(320px, 35vw\);/);
   assert.match(globalsCss, /\.talk-map-subproject-sidebar-item \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\) auto auto;/);
   assert.match(globalsCss, /\.talk-map-subproject-sidebar \{[\s\S]*?width: fit-content;[\s\S]*?max-width: min\(320px, calc\(100vw - 44px\)\);/);
-  assert.match(globalsCss, /\.talk-map-toolbar-top-actions button,[\s\S]*?min-height: 44px !important;/);
+  assert.match(globalsCss, /\.talk-map-toolbar-actions button,[\s\S]*?min-height: 0 !important;[\s\S]*?height: auto !important;[\s\S]*?padding-top: 6px !important;[\s\S]*?padding-bottom: 6px !important;/);
 
 });
 

@@ -36,6 +36,9 @@ function actual(name, context) {
   context.unattendedWriteRef ??= { current: null };
   context.isNew ??= false;
   context.newSessionPromotedRef ??= { current: false };
+  context.runtimeInitializationRef ??= { current: null };
+  context.sessionStatePendingRef ??= { current: true };
+  context.setSessionStatePending ??= () => {};
   if (name === "ensureEventsConnected" || name === "toggleUnattended") context.flushPendingUnattended ??= actual("flushPendingUnattended", context);
   return vm.runInNewContext(ts.transpileModule(`(${callback.getText(syntax)})`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
 }
@@ -83,6 +86,27 @@ test("explicit send initialization acquires runtime ownership before connecting 
     eventConnectionRef: { current: { ensureRuntimeConnected: async sid => calls.push([sid, "native-events"]) } } };
   await actual("ensureEventsConnected", context)("s");
   assert.deepEqual(calls, [["s", "initialize_runtime"], ["s", "native-events"]]);
+});
+test("concurrent session opens share one runtime initialization", async () => {
+  let release;
+  let initializeCalls = 0;
+  const context = {
+    sendAgentCommandR: async (_sid, command) => {
+      if (command.type !== "initialize_runtime") return;
+      initializeCalls += 1;
+      await new Promise(resolve => { release = resolve; });
+    },
+    sessionHookMountedRef: { current: true }, sessionIdRef: { current: "s" }, branchScopeRef: { current: "scope" }, remotePeerRef: { current: null }, runtimeAvailableRef: { current: false }, setRuntimeAvailable() {},
+    eventConnectionRef: { current: { ensureRuntimeConnected: async () => {} } },
+  };
+  const ensure = actual("ensureEventsConnected", context);
+  const first = ensure("s");
+  const second = ensure("s");
+  assert.strictEqual(first, second);
+  await Promise.resolve();
+  assert.equal(initializeCalls, 1);
+  release();
+  await Promise.all([first, second]);
 });
 test("ownership rejection does not open a cold SSE retry loop", async () => {
   const context = { sendAgentCommandR: async () => { throw new Error("session_owned_elsewhere"); },

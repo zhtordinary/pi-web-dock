@@ -38,7 +38,7 @@ export function isPromptRejectedError(error: unknown): error is AgentCommandErro
   // Only known pre-admission refusals authorize rolling back a local prompt.
   return error instanceof AgentCommandError
     && error.accepted === false
-    && (["prompt_rejected", "session_runtime_owned", "session_archived", "request_denied"].includes(error.code ?? "")
+    && (["prompt_rejected", "session_runtime_owned", "session_archived", "request_denied", "session_start_timeout", "session_start_cancelled"].includes(error.code ?? "")
       || (error.code?.startsWith("history_edit_") && error.code !== "history_edit_unknown")
       || Boolean(error.missingCwd)
       || isSessionMissingError(error));
@@ -52,11 +52,24 @@ export function isSessionMissingError(error: unknown): error is AgentCommandErro
     && error.accepted === false;
 }
 
-export async function sendAgentCommand<T = unknown>(
+type AgentCommandResponse<T> = {
+  success?: boolean;
+  data?: T;
+  error?: string;
+  code?: string;
+  accepted?: boolean;
+  outcome?: string;
+  replayed?: boolean;
+  receipt?: { outcome?: string };
+  reason?: string;
+  cwd?: string;
+};
+
+async function requestAgentCommand<T>(
   sessionId: string,
   command: Record<string, unknown>,
   remotePeer?: string,
-): Promise<T> {
+): Promise<AgentCommandResponse<T>> {
   const url = apiPathForPeer(remotePeer, `agent/${encodeURIComponent(sessionId)}`);
   const res = await fetch(url, {
     method: "POST",
@@ -64,15 +77,7 @@ export async function sendAgentCommand<T = unknown>(
     body: JSON.stringify(command),
     ...(command.type === "get_state" ? { signal: AbortSignal.timeout(15_000) } : {}),
   });
-  const body = (await res.json().catch(() => ({}))) as {
-    success?: boolean;
-    data?: T;
-    error?: string;
-    code?: string;
-    accepted?: boolean;
-    reason?: string;
-    cwd?: string;
-  };
+  const body = (await res.json().catch(() => ({}))) as AgentCommandResponse<T>;
   if (!res.ok || body.error) {
     throw new AgentCommandError(
       body.error ?? `HTTP ${res.status}`,
@@ -82,7 +87,21 @@ export async function sendAgentCommand<T = unknown>(
       missingCwdFromBody(body) ?? undefined,
     );
   }
-  return body.data as T;
+  return body;
+}
+
+export async function sendAgentCommand<T = unknown>(sessionId: string, command: Record<string, unknown>, remotePeer?: string): Promise<T> {
+  return (await requestAgentCommand<T>(sessionId, command, remotePeer)).data as T;
+}
+
+/** A reservation alone is not an acknowledgement that the runtime admitted the prompt. */
+export async function sendManagedPrompt(sessionId: string, command: Record<string, unknown>, remotePeer?: string): Promise<{ accepted: true }> {
+  const body = await requestAgentCommand(sessionId, command, remotePeer);
+  if (body.success === true && body.accepted === true
+    && ((!body.replayed && body.outcome === "accepted") || (body.replayed && ["running", "completed"].includes(body.receipt?.outcome ?? "")))) {
+    return { accepted: true };
+  }
+  throw new AgentCommandError("Prompt admission has not been confirmed", 202, body.code ?? "control_outcome_unknown");
 }
 
 export interface ReloadAllAgentSessionsResult {

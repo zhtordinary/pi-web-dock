@@ -76,12 +76,13 @@ function fitMessageToByteBudget(
     return serializedBytes(minimal) <= maxBytes ? { value: minimal, truncated: true } : null;
   }
 
+  const codePoints = Array.from(text);
   let low = 0;
-  let high = text.length;
+  let high = codePoints.length;
   let best = base;
   while (low <= high) {
     const length = Math.floor((low + high) / 2);
-    const candidateText = length < text.length ? `${text.slice(0, Math.max(0, length - 1))}…` : text;
+    const candidateText = length < codePoints.length ? `${codePoints.slice(0, Math.max(0, length - 1)).join("")}…` : text;
     const candidate = { ...base, text: candidateText };
     if (serializedBytes(candidate) <= maxBytes) {
       best = candidate;
@@ -140,7 +141,8 @@ export async function readSafeSessionHistory(input: {
   const messages: Record<string, unknown>[] = [];
   let bytesRead = 0;
   let truncated = false;
-  for (let index = Math.max(0, context.messages.length - maxEntries); index < context.messages.length; index += 1) {
+  const start = Math.max(0, context.messages.length - maxEntries);
+  for (let index = context.messages.length - 1; index >= start; index -= 1) {
     const projected = projectMessage(context.messages[index], context.entryIds[index]);
     if (!projected) continue;
     const fitted = fitMessageToByteBudget(projected, maxBytes);
@@ -157,6 +159,7 @@ export async function readSafeSessionHistory(input: {
     bytesRead += bytes;
     truncated ||= fitted.truncated;
   }
+  messages.reverse();
   const latestEntryId = entries.at(-1)?.id ?? null;
   return {
     source: "reader-safe-history",

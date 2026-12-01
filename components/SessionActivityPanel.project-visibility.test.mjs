@@ -102,3 +102,72 @@ test("local and remote new-session flows do not opt out of project hiding", asyn
     assert.doesNotMatch(flow, /setHiddenView\(false\)|restoreSessionForStorage|setHidden\(/);
   }
 });
+
+test("alignHiddenRelationActivityProjects aligns cross-project subagent items onto their parent project", async () => {
+  const start = source.indexOf("function alignHiddenRelationActivityProjects(");
+  const finish = source.indexOf("\ninterface ActivitySessionNode", start);
+  assert.ok(start >= 0 && finish > start);
+  const code = ts.transpileModule(
+    source.slice(start, finish) + "\nglobalThis.align = alignHiddenRelationActivityProjects;",
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+  ).outputText;
+  const sandbox = {
+    itemKey: (item) => `${item.device.id}:${item.session.id}`,
+    isHiddenRelation: (relation) => relation?.kind === "subagent" || relation?.kind === "side",
+    projectKeysMatch: (a, b) => a === b,
+  };
+  vm.runInNewContext(code, sandbox);
+
+  const device = { id: "remote-1", name: "Remote" };
+  const parent = {
+    device,
+    projectKey: "/repo/main",
+    projectLabel: "main",
+    projectHidden: false,
+    session: { id: "p1", cwd: "/repo/main", projectRoot: "/repo/main", projectKey: "/repo/main", isGit: true, branch: "reader" },
+  };
+  const child = {
+    device,
+    projectKey: "/other/pkg",
+    projectLabel: "pkg",
+    projectHidden: false,
+    session: {
+      id: "c1",
+      cwd: "/other/pkg",
+      projectRoot: "/other/pkg",
+      projectKey: "/other/pkg",
+      isGit: false,
+      relation: { kind: "subagent", parentSessionId: "p1", profile: "explore", description: "x", status: "completed" },
+    },
+  };
+  const grandchild = {
+    device,
+    projectKey: "/tmp/scratch",
+    projectLabel: "scratch",
+    projectHidden: false,
+    session: {
+      id: "g1",
+      cwd: "/tmp/scratch",
+      projectRoot: "/tmp/scratch",
+      projectKey: "/tmp/scratch",
+      relation: { kind: "subagent", parentSessionId: "c1", profile: "review", description: "y", status: "completed" },
+    },
+  };
+
+  const aligned = sandbox.align([parent, child, grandchild]);
+  assert.equal(aligned[1].projectKey, "/repo/main");
+  assert.equal(aligned[1].projectLabel, "main");
+  assert.equal(aligned[1].session.cwd, "/other/pkg");
+  assert.equal(aligned[1].session.projectRoot, "/repo/main");
+  assert.equal(aligned[1].session.branch, "reader");
+  assert.equal(aligned[2].projectKey, "/repo/main");
+  assert.equal(aligned[2].session.cwd, "/tmp/scratch");
+});
+
+test("activity panel projects and project groups ignore hidden child sessions so no ownerless project appears", () => {
+  const projectsBlock = source.slice(source.indexOf("  const projects = useMemo("), source.indexOf("  useEffect(() => {", source.indexOf("  const projects = useMemo(")));
+  assert.match(projectsBlock, /for \(const item of alignedSessions\)/);
+  assert.match(projectsBlock, /if \(isHiddenRelation\(item\.session\.relation\)\) continue;/);
+  const groupsBlock = source.slice(source.indexOf("  const groups = useMemo<ActivityGroup[]>("), source.indexOf("  const showProjectDeviceGroups =", source.indexOf("  const groups = useMemo<ActivityGroup[]>(")));
+  assert.match(groupsBlock, /if \(isProjectGroup && isHiddenRelation\(item\.session\.relation\) && !projectKeysInScope\?\.has\(key\)\) continue;/);
+});

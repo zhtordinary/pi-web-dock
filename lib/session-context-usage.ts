@@ -6,7 +6,7 @@ import type { CompactionContextInfo, ContextUsage } from "./pi-types";
 import type { SessionEntry } from "./types";
 import { getModelsConfigPath } from "./models-config-store";
 import { canonicalHistoricalOpenAIProvider } from "./openai-provider-aliases";
-import { getSessionReadAgentContext, getSessionReadBranch, getSessionReadSnapshot } from "./session-read-cache";
+import { getSessionReadAgentContext, getSessionReadBranch, getSessionReadSnapshot, type SessionReadSnapshot } from "./session-read-cache";
 
 let readOnlyModelRuntime: Promise<ModelRuntime> | undefined;
 let readOnlyModelRuntimeLoadedAt = 0;
@@ -106,11 +106,16 @@ export function getCompactionContextInfo(
 }
 
 /** Read a persisted session's selected branch context without creating an AgentSession. */
-export async function readSessionContextUsageFromFile(filePath: string, leafId?: string | null): Promise<ContextUsage | null> {
+export async function readSessionContextUsageFromFile(
+  filePath: string,
+  leafId?: string | null,
+  providedSnapshot?: SessionReadSnapshot,
+): Promise<ContextUsage | null> {
   try {
-    const snapshot = getSessionReadSnapshot(filePath);
+    const snapshot = providedSnapshot ?? getSessionReadSnapshot(filePath);
     const selectedLeaf = leafId === undefined ? snapshot.leafId : leafId;
-    const context = leafId === undefined
+    const useActiveSnapshot = selectedLeaf === snapshot.leafId;
+    const context = useActiveSnapshot
       ? getSessionReadAgentContext(snapshot)
       : piBuildSessionContext(snapshot.entries as never, selectedLeaf);
     if (!context.model) return null;
@@ -118,7 +123,7 @@ export async function readSessionContextUsageFromFile(filePath: string, leafId?:
       canonicalHistoricalOpenAIProvider(context.model.provider)!, context.model.modelId,
     );
     if (!model) return null;
-    const branch = leafId === undefined
+    const branch = useActiveSnapshot
       ? getSessionReadBranch(snapshot)
       : selectedLeaf === null ? [] : snapshot.manager.getBranch(selectedLeaf);
     return estimateSessionContextUsage(

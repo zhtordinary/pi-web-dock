@@ -7,7 +7,8 @@ import { resolveSessionPath } from "@/lib/session-reader";
 import {
   getSessionReadAgentContext,
   getSessionReadBranch,
-  getSessionReadSnapshot,
+  getSessionReadSnapshotAsync,
+  type SessionReadSnapshot,
 } from "@/lib/session-read-cache";
 import {
   estimateSessionContextUsage,
@@ -27,7 +28,10 @@ import {
 
 // Share computations only while both session and pricing revisions match.
 const costInFlight = new Map<string, Promise<SessionCostResult>>();
-async function readSessionContextUsage(id: string, filePath: string): Promise<ContextUsage | null> {
+async function readSessionContextUsage(
+  id: string,
+  getSnapshot: () => Promise<SessionReadSnapshot>,
+): Promise<ContextUsage | null> {
   const liveRpc = getRpcSession(id);
   if (liveRpc?.isAlive()) {
     const liveUsage = liveRpc.getContextUsage();
@@ -35,11 +39,12 @@ async function readSessionContextUsage(id: string, filePath: string): Promise<Co
   }
 
   try {
-    const snapshot = getSessionReadSnapshot(filePath);
+    const snapshot = await getSnapshot();
     const context = getSessionReadAgentContext(snapshot);
     if (!context.model) return null;
     const model = (await getReadOnlyModelRuntime()).getModel(context.model.provider, context.model.modelId);
     if (!model) return null;
+    // SAFETY: SessionReadSnapshot context messages and branch entries come directly from the SDK JSONL parser and match the read-only estimator inputs.
     return estimateSessionContextUsage(
       context.messages as unknown as import("@earendil-works/pi-agent-core").AgentMessage[],
       getSessionReadBranch(snapshot) as unknown as import("@/lib/types").SessionEntry[],
@@ -50,12 +55,16 @@ async function readSessionContextUsage(id: string, filePath: string): Promise<Co
   }
 }
 
-async function readSessionCompactionContexts(id: string, filePath: string): Promise<Record<string, CompactionContextInfo>> {
+async function readSessionCompactionContexts(
+  id: string,
+  getSnapshot: () => Promise<SessionReadSnapshot>,
+): Promise<Record<string, CompactionContextInfo>> {
   try {
     const liveRpc = getRpcSession(id);
     const branchEntries = liveRpc?.isAlive()
       ? liveRpc.inner.sessionManager.getBranch()
-      : getSessionReadBranch(getSessionReadSnapshot(filePath));
+      : getSessionReadBranch(await getSnapshot());
+    // SAFETY: SDK SessionManager branch entries and Reader SessionEntry share the persisted JSONL wire shape for compaction metadata.
     return getCompactionContextInfo(
       branchEntries as unknown as import("@/lib/types").SessionEntry[],
       await getReadOnlyModelRuntime(),
@@ -161,8 +170,10 @@ export async function GET(
   const filePath = await resolveSessionPath(id);
   if (!filePath) return NextResponse.json({ error: "Session not found" }, { status: 404 });
   const summary = new URL(req.url).searchParams.get("view") === "summary";
-  const contextUsage = summary ? undefined : await readSessionContextUsage(id, filePath);
-  const compactionContexts = summary ? undefined : await readSessionCompactionContexts(id, filePath);
+  let sharedSnapshot: Promise<SessionReadSnapshot> | undefined;
+  const getSnapshot = () => (sharedSnapshot ??= getSessionReadSnapshotAsync(filePath));
+  const contextUsage = summary ? undefined : await readSessionContextUsage(id, getSnapshot);
+  const compactionContexts = summary ? undefined : await readSessionCompactionContexts(id, getSnapshot);
 
   const scriptPath = findBillingScript();
 

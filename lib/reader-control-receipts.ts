@@ -40,6 +40,8 @@ export type ReaderControlReceipt = {
   response?: unknown;
   error?: { code: string; message: string; diagnostic?: ReaderCreateFailureDiagnostic };
   nextAction?: string;
+  /** A failed operation may use a fresh identity only after cleanup was confirmed. */
+  safeToRetry?: boolean;
   targetStopped?: boolean;
   mutationCommand?: { operationId: string; deviceId: string; sessionId: string; op: "rename" | "archive" | "unarchive" | "delete"; name?: string; force: boolean };
   recoveryReviewedAt?: string;
@@ -117,6 +119,9 @@ function normalizeStore(value: unknown): ReceiptStore {
         throw new Error(`Reader control receipt store entry ${key} has an invalid ${field}`);
       }
     }
+    if (receipt.safeToRetry !== undefined && typeof receipt.safeToRetry !== "boolean") {
+      throw new Error(`Reader control receipt store entry ${key} has an invalid safeToRetry`);
+    }
     if (receipt.mutationCommand !== undefined) {
       const command = validateSessionMutationCommand(receipt.mutationCommand);
       if (operation !== "session_mutation" || command.operationId !== idempotencyKey || command.deviceId !== deviceId || command.sessionId !== sessionId
@@ -158,6 +163,7 @@ function normalizeStore(value: unknown): ReceiptStore {
     if (key !== expectedKey || typeof receiptId !== "string" || typeof cwd !== "string" || typeof requestFingerprint !== "string") {
       throw new Error(`Reader control receipt store entry ${key} has an invalid identity`);
     }
+    // SAFETY: every persisted receipt field is validated above before rehydrating the domain object.
     receipts[key] = valueForKey as unknown as ReaderControlReceipt;
   }
   return { schemaVersion: 1, receipts };
@@ -301,10 +307,16 @@ export function validateControlFingerprint(value: unknown): string | undefined {
   return value;
 }
 
-function stableValue(value: unknown): unknown {
+interface StableValueObject { [key: string]: StableValue; }
+type StableValue = null | boolean | number | string | undefined | StableValue[] | StableValueObject;
+
+function stableValue(value: unknown): StableValue {
+  if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number" || typeof value === "string") return value;
   if (Array.isArray(value)) return value.map(stableValue);
-  if (!isRecord(value)) return value;
-  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, stableValue(value[key])]));
+  if (!isRecord(value)) return undefined;
+  const sorted: Record<string, StableValue> = {};
+  for (const key of Object.keys(value).sort()) sorted[key] = stableValue(value[key]);
+  return sorted;
 }
 
 export function controlRequestFingerprint(value: unknown): string {
@@ -400,7 +412,7 @@ export async function reserveControlReceipt(input: {
 
 export async function updateControlReceipt(
   receiptId: string,
-  update: Partial<Pick<ReaderControlReceipt, "outcome" | "startedAt" | "completedAt" | "updatedAt" | "runId" | "bootId" | "revision" | "response" | "error" | "nextAction" | "targetStopped" | "createdSessionId" | "createdSessionBinding" | "recoveryReviewedAt">>,
+  update: Partial<Pick<ReaderControlReceipt, "outcome" | "startedAt" | "completedAt" | "updatedAt" | "runId" | "bootId" | "revision" | "response" | "error" | "nextAction" | "safeToRetry" | "targetStopped" | "createdSessionId" | "createdSessionBinding" | "recoveryReviewedAt">>,
 ): Promise<ReaderControlReceipt | null> {
   return withStore((db) => {
     const receipt = decodeRow(db.prepare("SELECT key,json FROM receipts WHERE receipt_id=?").get(receiptId));

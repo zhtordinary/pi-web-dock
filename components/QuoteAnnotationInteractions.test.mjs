@@ -44,6 +44,7 @@ test("body quote preview stays open while entering its controls and removes only
   [...timers.values()][0]();
   assert.equal(preview, null);
   const popover = source.slice(source.indexOf('{hoveredBadgeInfo && typeof document'), source.indexOf('{!embeddedInParent && annotationModal?.isOpen'));
+  assert.match(popover, /className=\{isMobile \? "quote-preview-surface quote-preview-surface--compact" : "quote-preview-surface"\}/, "body previews use the shared width surface");
   assert.match(popover, /onMouseEnter=\{keepBadgePreviewOpen\}/);
   assert.match(popover, /onMouseLeave=\{scheduleBadgePreviewClose\}/);
   assert.match(popover, /onClick=\{\(\) => handleRemoveQuote\(hoveredBadgeInfo\.quote\.id\)\}/);
@@ -51,9 +52,10 @@ test("body quote preview stays open while entering its controls and removes only
   assert.match(popover, /<section className="quote-preview-source" aria-label=\{t\("quote\.selectedText"\)\}[\s\S]*?\{hoveredBadgeInfo\.quote\.text\}[\s\S]*?<\/section>/);
   assert.match(popover, /<section className="quote-preview-comment" aria-label=\{t\("quote\.userComment"\)\}[\s\S]*?className="quote-preview-comment-text"[\s\S]*?\{hoveredBadgeInfo\.quote\.reply \|\| t\("quote\.noComment"\)\}/);
   assert.doesNotMatch(popover, /hoveredBadgeInfo\.quote\.reply \|\| hoveredBadgeInfo\.quote\.text/, "a comment must not hide the original quote");
-  assert.match(popover, /className="quote-preview-actions"[\s\S]*?<\/div>\s*<div className="quote-preview-content">/, "body previews keep actions outside the scrollable content too");
+  assert.match(popover, /className="quote-preview-content"[\s\S]*?<\/div>\s*<div className="quote-preview-actions">/, "body previews keep the labeled actions in a bottom footer outside the scrollable content");
   assert.match(popover, /<span className="quote-preview-comment-label">Reply:<\/span>/);
-  assert.match(popover, /overflowY: "auto"[\s\S]*?overflowX: "hidden"[\s\S]*?flexDirection: "column"/);
+  assert.match(popover, /overflow: "hidden"[\s\S]*?overflowX: "hidden"[\s\S]*?flexDirection: "column"/);
+  assert.match(popover, /<span>\{t\("i18n\.delete"\)\}<\/span>/, "delete action keeps its visible text label");
 });
 
 test("embedded annotation deletion requires the current parent, request and an existing quote", async () => {

@@ -3,7 +3,8 @@ import { readQueueRecallResult, replayQueueRecall, acknowledgeQueueRecall, type 
 import { resolveSessionPath } from "@/lib/session-reader";
 import { forkPersistedSessionFromFile, startRpcSession, getRpcSession, setRpcSessionTools, assertRpcSessionRuntimeBinding } from "@/lib/rpc-manager";
 import { validateSessionToolSelection } from "@/lib/session-tool-selection";
-import { matchesExpectedLeaf } from "@/lib/branch-navigation";
+import { validateAgentImages } from "@/lib/image-attachments";
+import { isBranchPositionError, matchesExpectedLeaf } from "@/lib/branch-navigation";
 import { localDeviceIdentity, readActivityConfig } from "@/lib/activity-peers";
 import { samePath } from "@/lib/paths";
 import { redactLiveValue } from "@/lib/live-agent-events";
@@ -35,6 +36,7 @@ export async function POST(
   const { id } = await params;
   let commandType: string | undefined;
   let promptAccepted = false;
+  let promptDispatchStarted = false;
   let expectedRetryRun = false;
 
   try {
@@ -148,9 +150,17 @@ export async function POST(
     if (existing?.isAlive()) {
       await assertRpcSessionRuntimeBinding(existing);
       if (body.type === "initialize_runtime") await existing.waitUntilReady?.();
+      promptDispatchStarted = body.type === "prompt" || body.type === "edit_history";
       const result = await existing.send(command);
       promptAccepted = body.type === "prompt" || body.type === "edit_history";
-      return NextResponse.json({ success: true, data: result });
+      return NextResponse.json({
+        success: true,
+        data: promptAccepted && (result === null || typeof result !== "object")
+          ? { accepted: true, result }
+          : promptAccepted && result && typeof result === "object"
+            ? { ...result, accepted: true }
+            : result,
+      });
     }
 
     const filePath = await resolveSessionPath(id);
@@ -172,10 +182,18 @@ export async function POST(
       ...(selectedModel ? { initialModel: selectedModel } : {}),
     });
     if (body.type === "initialize_runtime") await session.waitUntilReady?.();
+    promptDispatchStarted = body.type === "prompt" || body.type === "edit_history";
     const result = await session.send(command);
     promptAccepted = body.type === "prompt" || body.type === "edit_history";
 
-    return NextResponse.json({ success: true, data: result });
+    return NextResponse.json({
+      success: true,
+      data: promptAccepted && (result === null || typeof result !== "object")
+        ? { accepted: true, result }
+        : promptAccepted && result && typeof result === "object"
+          ? { ...result, accepted: true }
+          : result,
+    });
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && ["session_runtime_owned", "session_archived"].includes(String(error.code))) {
       return NextResponse.json({
@@ -185,6 +203,9 @@ export async function POST(
       }, { status: 409 });
     }
     const missingCwd = missingCwdFromError(error);
+    const errorCode = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+    const definitePromptRejection = !promptDispatchStarted || isBranchPositionError(error)
+      || (errorCode.startsWith("history_edit_") && errorCode !== "history_edit_unknown");
     return NextResponse.json({
       ...(missingCwd ? cwdMissingBody(missingCwd) : { error: redactLiveValue(error instanceof Error ? error.message : String(error)) }),
       ...(commandType === "extension_ui_response" && error && typeof error === "object" && "code" in error ? { code: String(error.code), accepted: false } : {}),
@@ -193,10 +214,14 @@ export async function POST(
         ...(["queue_revision_conflict", "queue_admission_pending", "queue_identity_unavailable", "invalid_queue_recall_operation", "queue_contains_non_user_messages", "queue_recall_store_full"].includes(String(error.code)) ? { accepted: false } : {}),
       } : {}),
       ...(commandType === "prompt" && !promptAccepted
-        ? { code: "prompt_rejected", accepted: false }
+        ? definitePromptRejection
+          ? { code: ["session_start_timeout", "session_start_cancelled"].includes(errorCode) ? errorCode : "prompt_rejected", accepted: false }
+          : { code: "prompt_outcome_unknown" }
         : {}),
       ...(commandType === "edit_history" && !promptAccepted
-        ? { code: error && typeof error === "object" && "code" in error ? String(error.code) : "prompt_rejected", accepted: false }
+        ? definitePromptRejection
+          ? { code: errorCode || "prompt_rejected", accepted: false }
+          : { code: "history_edit_unknown" }
         : {}),
       ...(commandType === "retry_continue_only"
         ? { code: error && typeof error === "object" && "code" in error ? String(error.code) : "retry_rejected", accepted: false }
@@ -232,8 +257,8 @@ async function handleManagedControl(
     return NextResponse.json({ error: "Unsupported managed control operation", code: "unsupported_operation" }, { status: 400 });
   }
   if (["prompt", "continue", "steer", "follow_up"].includes(requestedType)
-    && (typeof body.message !== "string" || !body.message.trim())) {
-    return NextResponse.json({ error: `${requestedType} requires a non-empty message`, code: "message_required" }, { status: 400 });
+    && (typeof body.message !== "string" || (!body.message.trim() && !(Array.isArray(body.images) && body.images.length > 0)))) {
+    return NextResponse.json({ error: `${requestedType} requires a message or image`, code: "message_required" }, { status: 400 });
   }
   if (requestedType === "answer_question") {
     if (typeof body.questionId !== "string" || !body.questionId.trim()) {
@@ -247,27 +272,15 @@ async function handleManagedControl(
     if (!["prompt", "continue", "steer", "follow_up"].includes(requestedType)) {
       return NextResponse.json({ error: "images is only supported for prompt, continue, steer, or follow_up", code: "images_not_supported" }, { status: 400 });
     }
-    if (!Array.isArray(body.images) || body.images.length > 5) {
-      return NextResponse.json({ error: "images must be an array of at most 5 items", code: "invalid_images" }, { status: 400 });
+    if (!Array.isArray(body.images)) {
+      return NextResponse.json({ error: "images must be an array", code: "invalid_images", accepted: false }, { status: 400 });
     }
-    const ALLOWED_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-    for (const img of body.images) {
-      if (!img || typeof img !== "object" || typeof (img as Record<string, unknown>).data !== "string" || !(img as Record<string, unknown>).data) {
-        return NextResponse.json({ error: "each image must have non-empty data", code: "invalid_images" }, { status: 400 });
-      }
-      const mime = (img as Record<string, unknown>).mimeType;
-      if (typeof mime !== "string" || !ALLOWED_MIME_TYPES.has(mime)) {
-        return NextResponse.json({ error: "each image must have a valid mimeType (png, jpeg, webp, gif)", code: "invalid_images" }, { status: 400 });
-      }
-      if (((img as Record<string, unknown>).data as string).length > 8 * 1024 * 1024) {
-        return NextResponse.json({ error: "single image size must not exceed 8MB", code: "image_too_large" }, { status: 400 });
-      }
-    }
-    validatedImages = (body.images as Array<Record<string, unknown>>).map((img) => ({
-      type: "image" as const,
-      data: img.data as string,
-      mimeType: img.mimeType as string,
-    }));
+    const images = body.images.map((image) => image && typeof image === "object"
+      ? { type: "image" as const, data: (image as Record<string, unknown>).data, mimeType: (image as Record<string, unknown>).mimeType }
+      : image);
+    const imageError = validateAgentImages(images);
+    if (imageError) return NextResponse.json({ error: imageError, code: "invalid_images", accepted: false }, { status: 400 });
+    validatedImages = images as Array<{ type: "image"; data: string; mimeType: string }>;
   }
   const live = liveRuntime?.isAlive() === true;
   if (!live && !MANAGED_RUNTIME_START_TYPES.has(requestedType)) {
@@ -339,7 +352,7 @@ async function handleManagedControl(
     const identity = existing.getLiveRuntimeIdentity();
     const expectedBootId = optionalBoundedControlText(body.expectedBootId, "expectedBootId", 128);
     const expectedRevision = optionalBoundedControlText(body.expectedRevision, "expectedRevision", 256);
-    const expectedLeafId = optionalBoundedControlText(body.expectedLeafId, "expectedLeafId", 256);
+    const expectedLeafId = body.expectedLeafId === null ? null : optionalBoundedControlText(body.expectedLeafId, "expectedLeafId", 256);
     const expectedQueueRevision = optionalBoundedControlText(body.expectedQueueRevision, "expectedQueueRevision", 256);
     const setting = requestedType === "set_model" || requestedType === "set_tools";
     if (setting && (body.deviceId !== localDeviceId || typeof body.cwd !== "string")) return NextResponse.json({ code: "setting_binding_required", accepted: false }, { status: 400 });

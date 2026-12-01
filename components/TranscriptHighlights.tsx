@@ -11,7 +11,7 @@ export interface QuoteHighlight {
 }
 
 type Rectangle = { left: number; top: number; width: number; height: number };
-type HighlightRectangle = Rectangle & { key: string; color: string; kind: "quote" | "search" };
+type HighlightRectangle = Rectangle & { key: string; color: string; kind: "quote" | "search"; active?: boolean };
 type Badge = { quote: QuoteContextItem; quoteIndex: number; left: number; top: number };
 
 function rangeRectangles(range: Range, host: HTMLElement, hostRect: DOMRect, clips: Map<Element, { x: boolean; y: boolean; rect: DOMRect }>): Rectangle[] {
@@ -38,11 +38,12 @@ function rangeRectangles(range: Range, host: HTMLElement, hostRect: DOMRect, cli
   });
 }
 
-export function TranscriptHighlights({ hostRef, contentRef, quotes, searchRanges, flashingQuoteId, onBadgeClick, onBadgeHover, onBadgeLeave }: {
+export function TranscriptHighlights({ hostRef, contentRef, quotes, searchRanges, activeSearchRanges = [], flashingQuoteId, onBadgeClick, onBadgeHover, onBadgeLeave }: {
   hostRef: RefObject<HTMLDivElement | null>;
   contentRef: RefObject<HTMLDivElement | null>;
   quotes: QuoteHighlight[];
   searchRanges: Range[];
+  activeSearchRanges?: readonly Range[];
   flashingQuoteId: string | null;
   onBadgeClick: (quote: QuoteContextItem) => void;
   onBadgeHover: (quote: QuoteContextItem, badge: HTMLElement) => void;
@@ -60,9 +61,13 @@ export function TranscriptHighlights({ hostRef, contentRef, quotes, searchRanges
       const hostRect = host.getBoundingClientRect();
       const clips = new Map<Element, { x: boolean; y: boolean; rect: DOMRect }>();
       const rectangles: HighlightRectangle[] = [], badges: Badge[] = [];
+      const activeSet = activeSearchRanges.length > 0 ? new Set(activeSearchRanges) : null;
       searchRanges.forEach((range, index) => {
+        const active = activeSet?.has(range) ?? false;
         rangeRectangles(range, host, hostRect, clips).forEach((rect, part) => rectangles.push({
-          ...rect, key: `search-${index}-${part}`, color: "rgba(250, 204, 21, 0.5)", kind: "search",
+          ...rect, key: `search-${index}-${part}`,
+          color: active ? "rgba(34, 197, 94, 0.55)" : "rgba(250, 204, 21, 0.5)",
+          kind: "search", active,
         }));
       });
       quotes.forEach(({ quote, quoteIndex, ranges }) => {
@@ -97,7 +102,7 @@ export function TranscriptHighlights({ hostRef, contentRef, quotes, searchRanges
       host.removeEventListener("scroll", schedule, true);
       window.removeEventListener("resize", schedule);
     };
-  }, [contentRef, flashingQuoteId, hostRef, quotes, searchRanges]);
+  }, [activeSearchRanges, contentRef, flashingQuoteId, hostRef, quotes, searchRanges]);
 
   return (
     <div style={{ position: "absolute", inset: 0, pointerEvents: "none", zIndex: 1 }}>
@@ -105,7 +110,8 @@ export function TranscriptHighlights({ hostRef, contentRef, quotes, searchRanges
         {geometry.rectangles.map((rect) => (
           <rect key={rect.key} x={rect.left} y={rect.top} width={rect.width} height={rect.height} rx={2} fill={rect.color}
             data-reader-quote-mark={rect.kind === "quote" ? "true" : undefined}
-            data-session-search-match={rect.kind === "search" ? "true" : undefined} />
+            data-session-search-match={rect.kind === "search" ? "true" : undefined}
+            data-session-search-active={rect.kind === "search" ? (rect.active ? "true" : "false") : undefined} />
         ))}
       </svg>
       {geometry.badges.map(({ quote, quoteIndex, left, top }) => (

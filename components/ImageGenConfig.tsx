@@ -85,6 +85,7 @@ export function ImageGenSections({
   const [editingProvider, setEditingProvider] = useState<string | null>(null); // provider name being edited, or "__new__"
   const [collapsedProviders, setCollapsedProviders] = useState<Record<string, boolean>>({});
   const [showApiKey, setShowApiKey] = useState(false);
+  const [writeError, setWriteError] = useState<string | null>(null);
   const [provDraft, setProvDraft] = useState<{ name: string; baseUrl: string; apiKey: string; models: string }>({ name: "", baseUrl: "", apiKey: "", models: "" });
   const providerDialogId = useId();
 
@@ -107,19 +108,28 @@ export function ImageGenSections({
 
   const post = useCallback((body: Record<string, unknown>) => {
     const run = writeQueue.current.then(async () => {
+      setWriteError(null);
       try {
         const r = await fetch(apiFor(remotePeer, "image-gen"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(sessionFile ? { ...body, sessionFile } : body),
         });
-        const d = await r.json();
-        if (!r.ok || !d.ok) return null;
+        const d = await r.json() as { ok?: boolean; error?: string };
+        if (!r.ok || !d.ok) {
+          setWriteError(d.error ?? `HTTP ${r.status}`);
+          await refresh();
+          return null;
+        }
         await refresh();
         onChanged?.();
         window.dispatchEvent(new Event(GEN_CONFIG_CHANGED_EVENT));
         return d;
-      } catch { return null; }
+      } catch (error) {
+        setWriteError(error instanceof Error ? error.message : String(error));
+        await refresh();
+        return null;
+      }
     });
     writeQueue.current = run.then(() => undefined, () => undefined);
     return run;
@@ -209,6 +219,11 @@ export function ImageGenSections({
         <div style={{ padding: "14px 18px", fontSize: 12, color: "var(--text-muted)" }}>{t("i18n.loading")}</div>
       ) : (
         <>
+          {writeError && (
+            <div role="alert" style={{ margin: "8px 18px 0", padding: "7px 9px", border: "1px solid rgba(239,68,68,0.3)", borderRadius: 5, color: "#ef4444", fontSize: 11, lineHeight: 1.4, overflowWrap: "anywhere" }}>
+              {writeError}
+            </div>
+          )}
           {gen.enabled && gen.genInvalid && (
             <div style={{ padding: "4px 18px 0", fontSize: 11, lineHeight: 1.4, color: "#f87171" }}>
               {t("chat.genNoValidModelTitle")}

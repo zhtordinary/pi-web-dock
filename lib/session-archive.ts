@@ -2,13 +2,17 @@ import { cpSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openS
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from "path";
 import { homedir } from "os";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { withStateFileTransaction } from "./state-file-transaction";
+import { writePrivateFileAtomicSync } from "./atomic-file";
+
+const SESSION_HEADER_MAX_BYTES = 64 * 1024;
 
 function readFirstLine(filePath: string): string | undefined {
   let fd: number | undefined;
   try {
     fd = openSync(filePath, "r");
-    const buf = Buffer.allocUnsafe(2048);
-    const bytes = readSync(fd, buf, 0, 2048, 0);
+    const buf = Buffer.allocUnsafe(SESSION_HEADER_MAX_BYTES);
+    const bytes = readSync(fd, buf, 0, SESSION_HEADER_MAX_BYTES, 0);
     if (bytes === 0) return undefined;
     return buf.toString("utf8", 0, bytes).split("\n", 1)[0];
   } catch {
@@ -85,8 +89,93 @@ function listSessionFiles(root: string): string[] {
   return files;
 }
 
+const SIDE_SESSION_META_TYPE = "pi-web:side";
+const SIDE_SESSION_HEAD_BYTES = 64 * 1024;
+
+interface SessionParentLinkRewrite {
+  sourceParentPath: string;
+  targetParentPath: string;
+}
+
+interface SideSessionMove {
+  sourcePath: string;
+  targetPath: string;
+}
+
+function readSideParentSessionId(filePath: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+    const buffer = Buffer.allocUnsafe(SIDE_SESSION_HEAD_BYTES);
+    const bytes = readSync(fd, buffer, 0, buffer.length, 0);
+    for (const line of buffer.toString("utf8", 0, bytes).split("\n").slice(0, 4)) {
+      if (!line.trim()) continue;
+      let entry: { type?: unknown; customType?: unknown; data?: unknown };
+      try { entry = JSON.parse(line.replace(/\r$/, "")) as typeof entry; } catch { continue; }
+      if (entry.type !== "custom" || entry.customType !== SIDE_SESSION_META_TYPE
+        || !entry.data || typeof entry.data !== "object" || Array.isArray(entry.data)) continue;
+      const data = entry.data as { version?: unknown; parentSessionId?: unknown };
+      if (data.version === 1 && typeof data.parentSessionId === "string" && data.parentSessionId) return data.parentSessionId;
+    }
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+  return undefined;
+}
+
+export function listSideSessionFiles(parentPath: string, parentSessionId = readSessionId(parentPath)): string[] {
+  if (!parentSessionId) return [];
+  let entries;
+  try {
+    entries = readdirSync(dirname(parentPath), { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  return entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
+    .map((entry) => join(dirname(parentPath), entry.name))
+    .filter((path) => resolvePath(path) !== resolvePath(parentPath) && readSideParentSessionId(path) === parentSessionId)
+    .sort();
+}
+
+function sideSessionMovePlan(sourceParentPath: string, targetParentPath: string, parentSessionId: string): SideSessionMove[] {
+  return listSideSessionFiles(sourceParentPath, parentSessionId).map((sourcePath) => ({
+    sourcePath,
+    targetPath: join(dirname(targetParentPath), basename(sourcePath)),
+  }));
+}
+
+function moveSideSessionFiles(
+  sourceParentPath: string,
+  targetParentPath: string,
+  destination: boolean | "deleted",
+): void {
+  const parentSessionId = readSessionId(targetParentPath) ?? readSessionId(sourceParentPath);
+  if (!parentSessionId) return;
+  for (const { sourcePath, targetPath } of sideSessionMovePlan(sourceParentPath, targetParentPath, parentSessionId)) {
+    if (!existsSync(sourcePath)) {
+      if (existsSync(targetPath)) continue;
+      throw new Error(`Side session file not found: ${sourcePath}`);
+    }
+    movePiSessionFile(sourcePath, destination, [], false, {
+      sourceParentPath,
+      targetParentPath,
+    });
+  }
+}
+
 export function sessionArchiveFiles(filePath: string): string[] {
-  return [filePath, ...listSessionFiles(filePath.replace(/\.jsonl$/, ""))];
+  const sideFiles = listSideSessionFiles(filePath);
+  return [
+    filePath,
+    ...listSessionFiles(filePath.replace(/\.jsonl$/, "")),
+    ...sideFiles.flatMap((sidePath) => [sidePath, ...listSessionFiles(sidePath.replace(/\.jsonl$/, ""))]),
+  ];
 }
 
 const RECENT_SESSION_WRITE_GUARD_MS = 60_000;
@@ -192,6 +281,35 @@ function movedParentPath(
   return undefined;
 }
 
+function collectSessionHeaderPatch(
+  sourcePath: string,
+  targetPath: string,
+  sourceParentPath: string,
+  targetParentPath: string,
+): SessionHeaderPatch | undefined {
+  let content: string;
+  try {
+    content = readFileSync(sourcePath, "utf8");
+  } catch {
+    return undefined;
+  }
+  const newline = content.indexOf("\n");
+  const firstLine = (newline === -1 ? content : content.slice(0, newline)).replace(/\r$/, "");
+  let header: { type?: string; parentSession?: string };
+  try {
+    header = JSON.parse(firstLine) as { type?: string; parentSession?: string };
+  } catch {
+    return undefined;
+  }
+  if (header.type !== "session" || header.parentSession !== sourceParentPath) return undefined;
+  const rest = newline === -1 ? "\n" : content.slice(newline);
+  return {
+    targetPath,
+    content: `${JSON.stringify({ ...header, parentSession: targetParentPath })}${rest}`,
+    previousContent: content,
+  };
+}
+
 function collectSessionHeaderPatches(
   sourceChildRoot: string,
   targetChildRoot: string,
@@ -203,16 +321,16 @@ function collectSessionHeaderPatches(
     let content: string;
     try {
       content = readFileSync(sourcePath, "utf8");
-    } catch {
-      continue;
+    } catch (error) {
+      throw new SessionArchiveConflictError(`Cannot read child session header: ${sourcePath}: ${String(error)}`);
     }
     const newline = content.indexOf("\n");
     const firstLine = (newline === -1 ? content : content.slice(0, newline)).replace(/\r$/, "");
     let header: { type?: string; parentSession?: string };
     try {
       header = JSON.parse(firstLine) as { type?: string; parentSession?: string };
-    } catch {
-      continue;
+    } catch (error) {
+      throw new SessionArchiveConflictError(`Cannot parse child session header: ${sourcePath}: ${String(error)}`);
     }
     if (header.type !== "session" || typeof header.parentSession !== "string") continue;
     const nextParent = movedParentPath(
@@ -278,7 +396,7 @@ function isHeaderlessEntryFragment(filePath: string): boolean {
   });
 }
 
-function readSessionId(filePath: string): string | undefined {
+export function readSessionId(filePath: string): string | undefined {
   try {
     const firstLine = readFirstLine(filePath);
     if (!firstLine) return undefined;
@@ -385,16 +503,27 @@ export function deletePiSessionTree(
   let sourceStage: string | undefined;
   let detached: string;
   const siblingBackup = join(backup, "siblings");
+  const sideSessionBackup = join(backup, "side-sessions");
   const copyOptions = { recursive: true, dereference: false, verbatimSymlinks: true, errorOnExist: true, force: false };
   mkdirSync(backup, { mode: 0o700 });
 
+  const sideSessionPaths = listSideSessionFiles(filePath);
   const siblingManifest: Array<{ path: string; slot: string }> = [];
+  const sideSessionManifest: Array<{ path: string; slot: string }> = [];
   const restoreSiblings = () => {
     for (const { path, slot } of siblingManifest) {
       if (existsSync(path) && !lstatSync(path).isFile()) {
         throw new Error(`Sibling path is not a regular file: ${path}`);
       }
       writeFileSync(path, readFileSync(join(siblingBackup, slot), "utf8"));
+    }
+  };
+  const restoreSideSessions = () => {
+    for (const { path, slot } of sideSessionManifest) {
+      if (existsSync(path) && !lstatSync(path).isFile()) {
+        throw new Error(`Side session path is not a regular file: ${path}`);
+      }
+      if (!existsSync(path)) cpSync(join(sideSessionBackup, slot), path, copyOptions);
     }
   };
 
@@ -418,6 +547,21 @@ export function deletePiSessionTree(
     }
     if (siblingManifest.length > 0) {
       writeFileSync(join(siblingBackup, "manifest.json"), JSON.stringify(siblingManifest), { mode: 0o600 });
+    }
+    for (const [index, sidePath] of sideSessionPaths.entries()) {
+      if (dirname(sidePath) !== dirname(filePath)) {
+        throw new Error(`Side session path is outside the parent session directory: ${sidePath}`);
+      }
+      if (!lstatSync(sidePath).isFile()) {
+        throw new Error(`Side session path is not a regular file: ${sidePath}`);
+      }
+      mkdirSync(sideSessionBackup, { recursive: true, mode: 0o700 });
+      const slot = `${index}.jsonl`;
+      cpSync(sidePath, join(sideSessionBackup, slot), copyOptions);
+      sideSessionManifest.push({ path: sidePath, slot });
+    }
+    if (sideSessionManifest.length > 0) {
+      writeFileSync(join(sideSessionBackup, "manifest.json"), JSON.stringify(sideSessionManifest), { mode: 0o600 });
     }
   } catch (error) {
     throw new Error(`Delete backup failed; original unchanged; recovery=${recovery}: ${String(error)}`);
@@ -443,6 +587,11 @@ export function deletePiSessionTree(
       renameSync(childRoot, join(detached, "children"));
       childrenMoved = true;
     }
+    if (sideSessionManifest.length > 0) {
+      const detachedSideSessions = join(detached, "side-sessions");
+      mkdirSync(detachedSideSessions, { recursive: true, mode: 0o700 });
+      for (const { path, slot } of sideSessionManifest) renameSync(path, join(detachedSideSessions, slot));
+    }
     rmSync(detached, { recursive: true, force: false });
   } catch (error) {
     const restoreErrors: string[] = [];
@@ -450,6 +599,11 @@ export function deletePiSessionTree(
       restoreSiblings();
     } catch (restoreError) {
       restoreErrors.push(`siblings: ${String(restoreError)}`);
+    }
+    try {
+      restoreSideSessions();
+    } catch (restoreError) {
+      restoreErrors.push(`side-sessions: ${String(restoreError)}`);
     }
     try {
       // Never restore a possibly partially removed detached tree. Keep complete backup on every failure.
@@ -534,19 +688,23 @@ interface MovedChildEntry {
  * child run that exists on both sides is ambiguous and remains fail-closed;
  * writer sidecars alone are ignored because they are not session history.
  */
-function mergeExistingChildRoot(sourceRoot: string, targetRoot: string, targetLabel: string): MovedChildEntry[] {
+function mergeExistingChildRoot(
+  sourceRoot: string,
+  targetRoot: string,
+  targetLabel: string,
+  moved: MovedChildEntry[],
+): void {
   if (!isRealDirectory(sourceRoot) || !isRealDirectory(targetRoot)) {
     throw new SessionArchiveConflictError(`Session child ${targetLabel} target is not a directory: ${targetRoot}`);
   }
   if (!hasPersistentSessionFiles(sourceRoot)) {
     assertMergeableChildRoot(sourceRoot, "source");
     assertMergeableChildRoot(targetRoot, targetLabel, true);
-    return [];
+    return;
   }
   assertMergeableChildRoot(sourceRoot, "source");
   assertMergeableChildRoot(targetRoot, targetLabel, true);
-  const moved: MovedChildEntry[] = [];
-  for (const entry of readdirSync(sourceRoot, { withFileTypes: true })) {
+  for (const entry of readdirSync(sourceRoot, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
     const sourcePath = join(sourceRoot, entry.name);
     if (!entry.isDirectory() || !hasPersistentSessionFiles(sourcePath)) continue;
     const targetPath = join(targetRoot, entry.name);
@@ -554,13 +712,13 @@ function mergeExistingChildRoot(sourceRoot: string, targetRoot: string, targetLa
       if (!isRealDirectory(targetPath)) {
         throw new SessionArchiveConflictError(`Session child ${targetLabel} target already exists: ${targetPath}`);
       }
-      moved.push(...mergeExistingChildRoot(sourcePath, targetPath, targetLabel));
+      mergeExistingChildRoot(sourcePath, targetPath, targetLabel, moved);
       continue;
     }
     renameSync(sourcePath, targetPath);
+    // Record each rename immediately so a later conflict can roll it back.
     moved.push({ sourcePath, targetPath });
   }
-  return moved;
 }
 
 /** Move a Pi session jsonl and its parent-owned persistent child session tree. */
@@ -568,6 +726,8 @@ export function movePiSessionFile(
   filePath: string,
   destination: boolean | "deleted",
   siblingChanges: readonly SessionReparentChange[] = [],
+  includeSideSessions = true,
+  parentLink?: SessionParentLinkRewrite,
 ): string {
   const { sessionsDir, archivedSessionsDir, deletedSessionsDir } = getPiSessionRoots();
   let targetRoot = sessionsDir;
@@ -577,11 +737,22 @@ export function movePiSessionFile(
   const roots = [
     { dirPath: sessionsDir, isTarget: destination === false },
     { dirPath: archivedSessionsDir, isTarget: destination === true },
+    { dirPath: deletedSessionsDir, isTarget: destination === "deleted" },
   ];
   for (const root of roots) {
     const rel = getRelativePathIfInside(filePath, root.dirPath);
     if (rel == null) continue;
-    if (root.isTarget) return filePath;
+    if (root.isTarget) {
+      if (includeSideSessions) {
+        const sourceRoots = root.dirPath === deletedSessionsDir
+          ? [sessionsDir, archivedSessionsDir]
+          : [root.dirPath === sessionsDir ? archivedSessionsDir : sessionsDir];
+        for (const sourceRoot of sourceRoots) {
+          moveSideSessionFiles(join(sourceRoot, rel), filePath, destination);
+        }
+      }
+      return filePath;
+    }
     const targetPath = join(targetRoot, rel);
     const sourceChildRoot = join(dirname(filePath), basename(filePath, ".jsonl"));
     const sourceChildRootExists = existsSync(sourceChildRoot);
@@ -596,10 +767,19 @@ export function movePiSessionFile(
     const sourceChildHasPersistentFiles = hasPersistentSessionFiles(sourceChildRoot);
     const targetChildHasPersistentFiles = hasPersistentSessionFiles(targetChildRoot);
     if (!existsSync(filePath)) {
-      if (existsSync(targetPath)) return targetPath;
+      if (existsSync(targetPath)) {
+        if (includeSideSessions) moveSideSessionFiles(filePath, targetPath, destination);
+        return targetPath;
+      }
       throw new Error(`Session file not found: ${filePath}`);
     }
     const sessionId = readSessionId(filePath);
+    const sideMoves = includeSideSessions && sessionId
+      ? sideSessionMovePlan(filePath, targetPath, sessionId)
+      : [];
+    const sourceLocation: boolean | "deleted" = root.dirPath === deletedSessionsDir
+      ? "deleted"
+      : root.dirPath === archivedSessionsDir;
     if (sessionId) {
       const otherTargetPaths = findSessionFilesById(targetRoot, sessionId)
         .filter((candidate) => candidate !== targetPath);
@@ -630,6 +810,7 @@ export function movePiSessionFile(
           // target proves the bundle move completed; writer sidecars alone do
           // not make the move ambiguous.
           quarantineArchiveCollision(filePath, "stale-fragment");
+          if (includeSideSessions) moveSideSessionFiles(filePath, targetPath, destination);
           return targetPath;
         } else {
           throw new SessionArchiveConflictError(`Session child ${targetLabel} target already exists: ${targetChildRoot}`);
@@ -640,7 +821,9 @@ export function movePiSessionFile(
       } else if (sourceChildHasPersistentFiles || targetChildHasPersistentFiles) {
         throw new SessionArchiveConflictError(`Session child ${targetLabel} target already exists: ${targetChildRoot}`);
       } else {
-        return reconcileDuplicateSessionFile(filePath, targetPath);
+        const reconciled = reconcileDuplicateSessionFile(filePath, targetPath);
+        if (includeSideSessions) moveSideSessionFiles(filePath, targetPath, destination);
+        return reconciled;
       }
     }
 
@@ -652,10 +835,14 @@ export function movePiSessionFile(
         throw new Error(`Sibling path is not a regular file: ${change.path}`);
       }
       if (readFileSync(change.path, "utf8") !== change.originalContent) {
-        throw new Error(`Sibling changed during session move preparation: ${change.path}`);
+        throw new SessionArchiveConflictError(`Sibling changed during session move preparation: ${change.path}`);
       }
     }
+    const parentLinkPatch = parentLink
+      ? collectSessionHeaderPatch(filePath, targetPath, parentLink.sourceParentPath, parentLink.targetParentPath)
+      : undefined;
     const patches = [
+      ...(parentLinkPatch ? [parentLinkPatch] : []),
       ...(sourceChildHasPersistentFiles
         ? collectSessionHeaderPatches(sourceChildRoot, targetChildRoot, filePath, targetPath)
         : []),
@@ -665,13 +852,22 @@ export function movePiSessionFile(
     ];
     const appliedPatches: SessionHeaderPatch[] = [];
     const movedChildEntries: MovedChildEntry[] = [];
+    const movedSideSessions: SideSessionMove[] = [];
     let parentMoved = false;
     let childMoved = false;
     try {
-      for (const change of siblingChanges) writeFileSync(change.path, change.nextContent);
+      for (const change of siblingChanges) {
+        let currentContent: string;
+        try { currentContent = readFileSync(change.path, "utf8"); }
+        catch (error) { throw new SessionArchiveConflictError(`Sibling disappeared during session move: ${change.path}: ${String(error)}`); }
+        if (currentContent !== change.originalContent) {
+          throw new SessionArchiveConflictError(`Sibling changed during session move: ${change.path}`);
+        }
+        writeFileSync(change.path, change.nextContent);
+      }
       mkdirSync(dirname(targetPath), { recursive: true });
       if (sourceChildHasPersistentFiles && targetChildRootExists) {
-        movedChildEntries.push(...mergeExistingChildRoot(sourceChildRoot, targetChildRoot, targetLabel));
+        mergeExistingChildRoot(sourceChildRoot, targetChildRoot, targetLabel, movedChildEntries);
       } else if (sourceChildHasPersistentFiles) {
         renameSync(sourceChildRoot, targetChildRoot);
         childMoved = true;
@@ -679,10 +875,38 @@ export function movePiSessionFile(
       renameSync(filePath, targetPath);
       parentMoved = true;
       for (const patch of patches) {
+        let currentContent: string;
+        try { currentContent = readFileSync(patch.targetPath, "utf8"); }
+        catch (error) { throw new SessionArchiveConflictError(`Session changed during parent-link rewrite: ${patch.targetPath}: ${String(error)}`); }
+        if (currentContent !== patch.previousContent) {
+          throw new SessionArchiveConflictError(`Session changed during parent-link rewrite: ${patch.targetPath}`);
+        }
         writeFileSync(patch.targetPath, patch.content);
         appliedPatches.push(patch);
       }
+      for (const sideMove of sideMoves) {
+        if (!existsSync(sideMove.sourcePath)) {
+          if (existsSync(sideMove.targetPath)) continue;
+          throw new Error(`Side session file not found: ${sideMove.sourcePath}`);
+        }
+        const moved = movePiSessionFile(sideMove.sourcePath, destination, [], false, {
+          sourceParentPath: filePath,
+          targetParentPath: targetPath,
+        });
+        if (moved === sideMove.targetPath && !existsSync(sideMove.sourcePath)) movedSideSessions.push(sideMove);
+      }
     } catch (error) {
+      const sideRestoreErrors: string[] = [];
+      for (const sideMove of [...movedSideSessions].reverse()) {
+        try {
+          movePiSessionFile(sideMove.targetPath, sourceLocation, [], false, {
+            sourceParentPath: targetPath,
+            targetParentPath: filePath,
+          });
+        } catch (restoreError) {
+          sideRestoreErrors.push(String(restoreError));
+        }
+      }
       for (const change of siblingChanges) {
         try { writeFileSync(change.path, change.originalContent); } catch { /* best effort rollback */ }
       }
@@ -698,13 +922,16 @@ export function movePiSessionFile(
       if (parentMoved) {
         try { renameSync(targetPath, filePath); } catch { /* preserve original error */ }
       }
+      if (sideRestoreErrors.length > 0) {
+        throw new Error(`Session move failed and side-session restore failed: ${String(error)}; ${sideRestoreErrors.join("; ")}`);
+      }
       throw error;
     }
     forgetSessionArchiveMove(filePath);
     rememberSessionArchiveMove(targetPath);
     return targetPath;
   }
-  throw new Error(`Session file is not under sessions or archived_sessions: ${filePath}`);
+  throw new Error(`Session file is not under sessions, archived_sessions, or deleted_sessions: ${filePath}`);
 }
 
 /** Move a session bundle into TokenMonitor's recoverable deleted_sessions root. */
@@ -725,6 +952,10 @@ function tokenMonitorStorageDir(): string {
   return join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "CodexTokenMonitor");
 }
 
+function tokenMonitorSessionId(filePath: string): string | undefined {
+  return readSessionId(filePath) ?? basename(filePath, ".jsonl").match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i)?.[1];
+}
+
 function setTokenMonitorLifecycleFlag(
   filePath: string,
   filename: string,
@@ -732,15 +963,22 @@ function setTokenMonitorLifecycleFlag(
   storageDir: string,
 ): void {
   const stem = basename(filePath, ".jsonl");
+  const sessionId = tokenMonitorSessionId(filePath);
+  if (!sessionId) return;
   const metaPath = join(storageDir, filename);
   try {
     // Reader must work without TokenMonitor. Missing metadata means the
     // optional integration is absent, so do not create its storage here.
     if (!existsSync(metaPath)) return;
-    const map = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, boolean>;
-    if (enabled) map[stem] = true;
-    else delete map[stem];
-    writeFileSync(metaPath, `${JSON.stringify(map, null, 2)}\n`);
+    withStateFileTransaction(metaPath, () => {
+      if (!existsSync(metaPath)) return;
+      const map = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, boolean>;
+      if (!map || Array.isArray(map) || typeof map !== "object") return;
+      if (stem !== sessionId) delete map[stem];
+      if (enabled) Object.defineProperty(map, sessionId, { value: true, enumerable: true, writable: true, configurable: true });
+      else delete map[sessionId];
+      writePrivateFileAtomicSync(metaPath, `${JSON.stringify(map, null, 2)}\n`);
+    });
   } catch {
     // ignore metadata failures
   }
@@ -759,14 +997,21 @@ export function setTokenMonitorDeletedFlag(filePath: string, deleted: boolean, s
 /** Clear stale optional lifecycle flags after a permanent session removal. */
 export function clearTokenMonitorLifecycleFlags(filePath: string, storageDir = tokenMonitorStorageDir()): void {
   const stem = basename(filePath, ".jsonl");
+  const sessionId = tokenMonitorSessionId(filePath);
+  if (!sessionId) return;
   for (const filename of ["pi-token-window-monitor.archived.json", "pi-token-window-monitor.deleted.json"]) {
     const metaPath = join(storageDir, filename);
     try {
       if (!existsSync(metaPath)) continue;
-      const map = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, boolean>;
-      if (!map || Array.isArray(map) || typeof map !== "object" || !Object.prototype.hasOwnProperty.call(map, stem)) continue;
-      delete map[stem];
-      writeFileSync(metaPath, `${JSON.stringify(map, null, 2)}\n`);
+      withStateFileTransaction(metaPath, () => {
+        if (!existsSync(metaPath)) return;
+        const map = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, boolean>;
+        if (!map || Array.isArray(map) || typeof map !== "object") return;
+        if (!Object.prototype.hasOwnProperty.call(map, stem) && !Object.prototype.hasOwnProperty.call(map, sessionId)) return;
+        delete map[stem];
+        delete map[sessionId];
+        writePrivateFileAtomicSync(metaPath, `${JSON.stringify(map, null, 2)}\n`);
+      });
     } catch {
       // Optional integration failure must never turn Reader deletion into an error.
     }

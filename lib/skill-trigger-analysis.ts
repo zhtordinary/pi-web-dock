@@ -21,6 +21,8 @@ import { orderModelScope, resolveVisibleModels, selectInitialModelScope } from "
 import { projectTrustReloadOptions } from "@/lib/project-trust";
 import { createReaderAgentSessionServices } from "@/lib/model-runtime";
 import { readModelsConfig } from "@/lib/models-config-store";
+import { getGlobalSettingsPath, readGlobalSettings, updateGlobalSettings } from "@/lib/global-settings-file";
+import { ResourceSettingsError } from "@/lib/resource-config-file";
 
 const STORE_VERSION = 2;
 const STORE_FILE_NAME = "skill-trigger-modes.json";
@@ -76,6 +78,61 @@ export interface SkillTriggerAnalysisStats {
   skipped: number;
   failed: number;
   failures?: SkillAnalysisFailure[];
+}
+
+export const SKILL_TRIGGER_ANALYSIS_MODEL_SETTING = "piWebSkillTriggerAnalysisModel";
+export type SkillTriggerAnalysisModelSelection = { provider: string; modelId: string };
+
+export interface SkillTriggerAnalysisModelSetting {
+  model: SkillTriggerAnalysisModelSelection | null;
+  revision: string;
+}
+
+function validAnalysisModelPart(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= 300 && !/[\0\r\n]/.test(value);
+}
+
+export function parseSkillTriggerAnalysisModel(value: unknown): SkillTriggerAnalysisModelSelection | null {
+  if (value === undefined || value === null) return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)
+    || !validAnalysisModelPart((value as { provider?: unknown }).provider)
+    || !validAnalysisModelPart((value as { modelId?: unknown }).modelId)) {
+    throw new ResourceSettingsError("invalid_configuration", "Invalid skill analysis model setting", 409);
+  }
+  return {
+    provider: ((value as { provider: string }).provider).trim(),
+    modelId: ((value as { modelId: string }).modelId).trim(),
+  };
+}
+
+function analysisSettingsRevision(settings: Record<string, unknown>): string {
+  return createHash("sha256").update(JSON.stringify(settings)).digest("hex");
+}
+
+export async function readSkillTriggerAnalysisModelSetting(
+  agentDir = getAgentDir(),
+): Promise<SkillTriggerAnalysisModelSetting> {
+  return readGlobalSettings(getGlobalSettingsPath(agentDir), (settings) => ({
+    model: parseSkillTriggerAnalysisModel(settings[SKILL_TRIGGER_ANALYSIS_MODEL_SETTING]),
+    revision: analysisSettingsRevision(settings),
+  }));
+}
+
+export async function writeSkillTriggerAnalysisModelSetting(
+  agentDir: string,
+  expectedRevision: string,
+  model: SkillTriggerAnalysisModelSelection | null,
+): Promise<SkillTriggerAnalysisModelSetting> {
+  const nextModel = parseSkillTriggerAnalysisModel(model);
+  return updateGlobalSettings(getGlobalSettingsPath(agentDir), (settings) => {
+    const revision = analysisSettingsRevision(settings);
+    if (revision !== expectedRevision) {
+      throw new ResourceSettingsError("revision_conflict", "Configuration revision changed", 409, revision);
+    }
+    if (nextModel) settings[SKILL_TRIGGER_ANALYSIS_MODEL_SETTING] = nextModel;
+    else delete settings[SKILL_TRIGGER_ANALYSIS_MODEL_SETTING];
+    return { model: nextModel, revision: analysisSettingsRevision(settings) };
+  });
 }
 
 /** Blocking sleep without burning CPU; the store work is synchronous. */
@@ -425,11 +482,14 @@ async function resolveAnalysisModelUnbounded(cwd: string, agentDir: string): Pro
     await resolveVisibleModels(services.modelRuntime, services.settingsManager.getEnabledModels()),
     readModelsConfig(),
   );
+  const configured = await readSkillTriggerAnalysisModelSetting(agentDir);
   const defaultProvider = services.settingsManager.getDefaultProvider();
   const defaultModel = services.settingsManager.getDefaultModel();
-  const selected = selectInitialModelScope(scope, {
-    ...(defaultProvider ? { defaultModel: { provider: defaultProvider, modelId: defaultModel ?? "" } } : {}),
-  });
+  const selected = selectInitialModelScope(scope, configured.model
+    ? { requestedModel: configured.model }
+    : {
+      ...(defaultProvider ? { defaultModel: { provider: defaultProvider, modelId: defaultModel ?? "" } } : {}),
+    });
   if (selected.requiresModelSelection) throw new Error("The saved OpenAI provider is retired. Select a new default model before analyzing a skill.");
   if (!selected.model) throw new Error("No model is configured for skill trigger analysis");
   // SAFETY: ModelRuntime implements completeSimple and conforms to CompletionRuntime at runtime.

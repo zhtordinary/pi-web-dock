@@ -165,6 +165,33 @@ test("scrolls mark directly into view when available without duplicate scrollBy 
   assert.equal(transcriptCalls.length, 0);
 });
 
+test("scrollSessionSearchTarget centers an exact Range line inside a tall paragraph and nested scrollport", () => {
+  const calls = [];
+  const transcript = { parentElement: null, clientHeight: 400 };
+  const row = { parentElement: transcript, getBoundingClientRect: () => ({ top: 0, bottom: 300, height: 300 }) };
+  const scrollport = {
+    parentElement: row,
+    style: { overflowY: "auto" },
+    scrollTop: 0,
+    scrollHeight: 600,
+    clientHeight: 120,
+    getBoundingClientRect: () => ({ top: 0, bottom: 120 }),
+  };
+  const paragraph = {
+    parentElement: scrollport,
+    getBoundingClientRect: () => ({ top: 20, bottom: 260, height: 240 }),
+  };
+  const range = {
+    startContainer: { nodeType: 3, parentElement: paragraph },
+    getClientRects: () => [{ top: 180, bottom: 200, width: 40, height: 20 }],
+    getBoundingClientRect: () => ({ top: 180, bottom: 200, width: 40, height: 20 }),
+  };
+  scrollSessionSearchTarget(range, transcript, (element, offset) => calls.push({ element, offset }));
+  assert.equal(scrollport.scrollTop, 88);
+  // dy = 180 - 20 = 160; centerOffset = (400 - 20) / 2 = 190; 190 - 160 = 30
+  assert.deepEqual(calls, [{ element: paragraph, offset: 30 }]);
+});
+
 test("shows context size and ratio on compaction markers", () => {
   const html = renderMessage({
     role: "custom",
@@ -373,6 +400,13 @@ test("resource details render transcript counts, paths, nested omissions, plugin
   assert.match(html, /data-session-search-exclude="true"/);
   const empty = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(TurnResourcesPanel, { resources: { tools: [], nestedTools: [], omittedNestedCalls: 0, skills: [], plugins: [] } })));
   assert.match(empty, /No tool calls recorded/);
+  const loading = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(TurnResourcesPanel, { loading: true, resources: { tools: [], toolCallCount: 7, nestedTools: [], omittedNestedCalls: 0, skills: [], plugins: [] } })));
+  assert.match(loading, /Tool calls: 7/);
+  assert.match(loading, /Loading tool names/);
+  assert.doesNotMatch(loading, /No tool calls recorded/);
+  const unavailable = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(TurnResourcesPanel, { resources: { tools: [], toolCallCount: 7, nestedTools: [], omittedNestedCalls: 0, skills: [], plugins: [] } })));
+  assert.match(unavailable, /Tool name details are unavailable/);
+  assert.doesNotMatch(unavailable, /No tool calls recorded/);
   assert.doesNotMatch(empty, /No Skill loads recorded/);
   assert.doesNotMatch(empty, /No plugin calls recorded/);
 });

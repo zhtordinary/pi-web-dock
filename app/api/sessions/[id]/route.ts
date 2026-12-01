@@ -2,13 +2,15 @@ import type { SessionEntry } from "@/lib/types";
 import { computeSessionStats } from "@/lib/session-stats";
 import { NextResponse } from "next/server";
 import { existsSync, readdirSync, readFileSync, statSync } from "fs";
-import { dirname, join, resolve } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { SessionHeader as ReaderSessionHeader } from "@/lib/types";
 import {
   resolveSessionPath,
   resolveSessionPathReadOnly,
   resolveSessionIdByPath,
+  resolveParentSessionIdReadOnly,
+  resolveEffectiveParentSessionPath,
   invalidateSessionPathCache,
   invalidateSessionListCache,
   buildSessionContext,
@@ -19,12 +21,15 @@ import {
   getQuestionDraftViewsForBranch,
   readSessionHeader,
   attachSessionProjectInfo,
+  readSubagentRun,
+  detectPiSubagentRelation,
   readSideRelation,
   sideFirstMessageEntryId,
   sideUserMessageCount,
 } from "@/lib/session-reader";
 import {
-  getSessionReadSnapshot,
+  getSessionReadBranch,
+  getSessionReadSnapshotAsync,
   getSessionReadTree,
   invalidateSessionReadCache,
 } from "@/lib/session-read-cache";
@@ -40,11 +45,15 @@ import { clearSessionCaches } from "@/lib/session-caches";
 import { clearSessionHidden } from "@/lib/hidden-state";
 import { setFavorite } from "@/lib/favorite-state";
 import { setSessionCategory } from "@/lib/session-category-state";
-import { getPiSessionRoots, movePiSessionToDeleted, setTokenMonitorArchivedFlag, setTokenMonitorDeletedFlag } from "@/lib/session-archive";
+import { getPiSessionRoots, isSessionFileRecentlyChanged, listSideSessionFiles, movePiSessionToDeleted, readSessionId, sessionArchiveFiles, SessionArchiveConflictError, setTokenMonitorArchivedFlag, setTokenMonitorDeletedFlag } from "@/lib/session-archive";
+import { acquireSessionLifecycleLease } from "@/bin/session-lifecycle-lease.cjs";
+import { acquireStateWriteLock } from "@/lib/state-file-transaction";
+import { closeIdleSession } from "@/lib/session-close";
+import { controlSiblingSession } from "@/lib/session-channel-control";
 import { resolvePiSubagentBundleRoot } from "@/lib/session-child-tree";
 import { assignmentForSession, applySubprojectAssignments, assignSession, unassignSession } from "@/lib/subproject-state";
 import { readSessionFastMode } from "@/lib/fast-mode";
-import { readSafeSessionHistory, boundedSafeHistoryInteger } from "@/lib/reader-safe-history";
+import { safeHistoryResponse } from "@/lib/safe-history-http";
 import { firstSessionControlDisplayText } from "@/lib/session-control-display";
 
 async function mutateSessionAssignment(
@@ -66,18 +75,13 @@ export async function GET(
   try {
     const requestedUrl = new URL(req.url);
     if (requestedUrl.searchParams.get("safeRead") === "1") {
-      return NextResponse.json(await readSafeSessionHistory({
-        sessionId: id,
-        tail: boundedSafeHistoryInteger(requestedUrl.searchParams.get("tail"), 20, 1, 100, "tail"),
-        maxEntries: boundedSafeHistoryInteger(requestedUrl.searchParams.get("maxEntries"), 20, 1, 100, "maxEntries"),
-        maxBytes: boundedSafeHistoryInteger(requestedUrl.searchParams.get("maxBytes"), 128 * 1024, 4096, 128 * 1024, "maxBytes"),
-      }), { headers: { "Cache-Control": "no-store" } });
+      return safeHistoryResponse(req, id);
     }
     const resolvedPath = await resolveSessionPathReadOnly(id);
     if (!resolvedPath) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
-    const readSnapshot = getSessionReadSnapshot(resolvedPath);
+    const readSnapshot = await getSessionReadSnapshotAsync(resolvedPath);
     const filePath = readSnapshot.path;
     const searchParams = new URL(req.url).searchParams;
     const hasLeafIdParam = searchParams.has("leafId");
@@ -87,10 +91,14 @@ export async function GET(
     const entries = readSnapshot.entries;
     const leafId = hasLeafIdParam ? leafIdParam : readSnapshot.leafId;
     const tree = projectTreeForResponse(getSessionReadTree(readSnapshot));
+    // SAFETY: SDK and Reader share the persisted SessionEntry wire shape; read-only branch projection only inspects standard entry fields.
+    const branchEntries = leafId === readSnapshot.leafId
+      ? (getSessionReadBranch(readSnapshot) as unknown as SessionEntry[])
+      : getSessionBranchEntries(entries as never, leafId);
     if (metadataOnly) {
       // SAFETY: SDK and Reader use the same persisted SessionEntry wire shape; this endpoint only computes read-only stats.
       const stats = computeSessionStats(entries as unknown as SessionEntry[]);
-      const settings = getSessionBranchSettings(entries as never, leafId);
+      const settings = getSessionBranchSettings(entries as never, leafId, branchEntries);
       return NextResponse.json({
         sessionId: id,
         filePath,
@@ -111,9 +119,9 @@ export async function GET(
           statsSource: "reader-file",
           statsScope: "Reader persisted session file; excludes child sessions and Reader-priced total",
         },
-        contextUsage: await readSessionContextUsageFromFile(filePath, leafId),
-        questionAnalysisJobs: getQuestionAnalysisJobsForBranch(entries as never, leafId),
-        questionDraftViews: getQuestionDraftViewsForBranch(entries as never, leafId),
+        contextUsage: await readSessionContextUsageFromFile(filePath, leafId, readSnapshot),
+        questionAnalysisJobs: getQuestionAnalysisJobsForBranch(entries as never, leafId, branchEntries),
+        questionDraftViews: getQuestionDraftViewsForBranch(entries as never, leafId, branchEntries),
         metadataOnly: true,
         snapshotRevision: computeSessionRevision({
           filePath,
@@ -127,7 +135,7 @@ export async function GET(
         timing: await loadSessionTiming({
           filePath,
           header: readSnapshot.header,
-          branch: getSessionBranchEntries(entries as never, leafId) as never,
+          branch: branchEntries as never,
           entries: entries as never,
         }),
       });
@@ -148,21 +156,43 @@ export async function GET(
     // SAFETY: session entries match SessionEntry schema
     const stats = computeSessionStats(entries as unknown as SessionEntry[]);
     const history = buildSessionHistoryInfo(entries as never, leafId, context);
-    const questionAnalysisJobs = getQuestionAnalysisJobsForBranch(entries as never, leafId);
-    const questionDraftViews = getQuestionDraftViewsForBranch(entries as never, leafId);
+    const questionAnalysisJobs = getQuestionAnalysisJobsForBranch(entries as never, leafId, branchEntries);
+    const questionDraftViews = getQuestionDraftViewsForBranch(entries as never, leafId, branchEntries);
     const header = readSnapshot.header;
     const timing = await loadSessionTiming({
       filePath,
       header,
-      branch: getSessionBranchEntries(entries as never, leafId) as never,
+      branch: branchEntries as never,
       entries: entries as never,
     });
     let modified = header?.timestamp ?? new Date().toISOString();
     try { modified = statSync(filePath).mtime.toISOString(); } catch { /* use header timestamp */ }
-    const parentSessionId = header?.parentSession
-      ? await resolveSessionIdByPath(header.parentSession)
+    const effectiveParentPath = resolveEffectiveParentSessionPath(filePath, header?.parentSession);
+    const parentSessionId = effectiveParentPath
+      ? (resolveParentSessionIdReadOnly(effectiveParentPath) ?? await resolveSessionIdByPath(effectiveParentPath))
       : undefined;
-    const sideRelation = readSideRelation(entries as never);
+    const firstMessage = context.messages.find((m) => m.role === "user")
+      ? (() => {
+          const msg = context.messages.find((m) => m.role === "user")!;
+          const c = (msg as { content: unknown }).content;
+          return typeof c === "string" ? c : (Array.isArray(c) ? (c.find((b: { type: string }) => b.type === "text") as { text: string } | undefined)?.text ?? "" : "") || "(no messages)";
+        })()
+      : firstSessionControlDisplayText(branchEntries) ?? "(no messages)";
+    const subagentRun = readSubagentRun(entries as never, id, filePath);
+    const sideRelation = subagentRun ? null : readSideRelation(entries as never);
+    const piSubagentRelation = (!subagentRun && !sideRelation)
+      ? detectPiSubagentRelation(filePath, firstMessage, effectiveParentPath, parentSessionId, entries as never)
+      : undefined;
+    const subagentRelation = subagentRun
+      ? {
+          kind: "subagent" as const,
+          parentSessionId: subagentRun.parentSessionId,
+          profile: subagentRun.profile,
+          description: subagentRun.description,
+          ...(subagentRun.model ? { model: subagentRun.model } : {}),
+          status: subagentRun.status,
+        }
+      : piSubagentRelation;
     const info = header ? {
       path: filePath,
       id: header.id,
@@ -171,15 +201,11 @@ export async function GET(
       created: header.timestamp,
       modified,
       messageCount: stats.totalMessages,
-      firstMessage: context.messages.find((m) => m.role === "user")
-        ? (() => {
-            const msg = context.messages.find((m) => m.role === "user")!;
-            const c = (msg as { content: unknown }).content;
-            return typeof c === "string" ? c : (Array.isArray(c) ? (c.find((b: { type: string }) => b.type === "text") as { text: string } | undefined)?.text ?? "" : "") || "(no messages)";
-          })()
-        : firstSessionControlDisplayText(getSessionBranchEntries(entries as never, leafId)) ?? "(no messages)",
+      firstMessage,
       parentSessionId,
-      ...(sideRelation ? {
+      ...(subagentRelation ? {
+        relation: subagentRelation,
+      } : sideRelation ? {
         relation: { kind: "side" as const, parentSessionId: sideRelation.parentSessionId },
         sideFirstEntryId: sideFirstMessageEntryId(entries as never),
         sideMessageCount: sideUserMessageCount(entries as never),
@@ -297,6 +323,14 @@ export async function DELETE(
   try {
     const rpc = getRpcSession(id);
     const live = rpc?.isAlive() ? rpc : undefined;
+    try {
+      await controlSiblingSession(id, "shutdown");
+    } catch (error) {
+      return NextResponse.json({
+        error: `The paired Reader could not confirm shutdown before deletion: ${String(error)}`,
+        code: "session_cross_process_control_unconfirmed",
+      }, { status: 409 });
+    }
     const resolvedPath = live ? null : await resolveSessionPath(id);
     const filePath = live?.sessionFile
       || live?.inner.sessionManager?.getSessionFile?.()
@@ -325,7 +359,7 @@ export async function DELETE(
     }
 
     if (!hasPersistedFile) {
-      await live?.shutdown();
+      await closeIdleSession(id, filePath);
       if (!existsSync(filePath)) {
         const previousAssignment = assignmentForSession(id);
         if (previousAssignment) {
@@ -357,6 +391,8 @@ export async function DELETE(
     // Re-attach all direct children to this session's parent (cascade re-parent).
     // Keep exact originals so delete failure cannot strand a half-reparented tree.
     const targetPathKey = sessionPathKey(filePath);
+    const sideSessionPaths = listSideSessionFiles(filePath);
+    const sideSessionPathKeys = new Set(sideSessionPaths.map((path) => sessionPathKey(path)));
     const dir = dirname(filePath);
     const reparentedChildren: Array<{ path: string; originalContent: string; nextContent: string }> = [];
     try {
@@ -365,6 +401,7 @@ export async function DELETE(
       );
       for (const file of files) {
         const childPath = join(dir, file);
+        if (sideSessionPathKeys.has(sessionPathKey(childPath))) continue;
         let content: string;
         try {
           content = readFileSync(childPath, "utf8");
@@ -400,18 +437,63 @@ export async function DELETE(
     const previousAssignment = assignmentForSession(id);
     let assignmentCleared = false;
     let deletion: { deleted: true; path?: string };
+    const deletedFamilyIds = new Set([id]);
     try {
-      if (live) {
-        await live.shutdown();
-      } else {
-        await getRpcSession(id)?.shutdown();
+      for (const sidePath of sideSessionPaths) {
+        const sideId = await resolveSessionIdByPath(sidePath);
+        if (sideId && sideId !== id) {
+          await closeIdleSession(sideId, sidePath);
+          try {
+            await controlSiblingSession(sideId, "shutdown");
+          } catch (error) {
+            throw new SessionArchiveConflictError(`The paired Reader could not confirm Side shutdown: ${String(error)}`);
+          }
+        }
       }
+      await closeIdleSession(id, filePath);
       const persistedPath = existsSync(filePath) ? filePath : null;
       if (persistedPath) {
-        const deletedPath = movePiSessionToDeleted(persistedPath, reparentedChildren);
-        setTokenMonitorArchivedFlag(deletedPath, true);
-        setTokenMonitorDeletedFlag(deletedPath, true);
-        deletion = { deleted: true, path: deletedPath };
+        // A live runtime may create its first transcript during the shutdown
+        // above; that write is ours, not an external writer to reject.
+        if (hasPersistedFile) {
+          const archiveFiles = [
+            ...sessionArchiveFiles(persistedPath).filter((path) => path !== persistedPath),
+            ...reparentedChildren.map((child) => child.path),
+          ];
+          const recentFile = [...new Set(archiveFiles)].find((path) => isSessionFileRecentlyChanged(path));
+          if (recentFile) throw new SessionArchiveConflictError(`Session file changed recently; retry after the writer is idle: ${recentFile}`);
+        }
+        const releases: Array<() => void> = [];
+        try {
+          const roots = getPiSessionRoots();
+          releases.push(acquireSessionLifecycleLease(roots.agentDir, id, "exclusive"));
+          if (JSON.stringify(listSideSessionFiles(persistedPath).sort()) !== JSON.stringify([...sideSessionPaths].sort())) {
+            throw new SessionArchiveConflictError("Side session family changed; retry the operation");
+          }
+          const lockFiles = [...new Set([...sessionArchiveFiles(persistedPath), ...reparentedChildren.map((child) => child.path)])];
+          const sessionIds = [...new Set(lockFiles.map((file) => {
+            const sessionId = readSessionId(file);
+            if (!sessionId) throw new SessionArchiveConflictError(`Session identity is unavailable: ${file}`);
+            return sessionId;
+          }))].filter((sessionId) => sessionId !== id).sort();
+          for (const sessionId of sessionIds) {
+            releases.push(acquireSessionLifecycleLease(roots.agentDir, sessionId, "exclusive"));
+            deletedFamilyIds.add(sessionId);
+          }
+          for (const file of lockFiles.sort()) releases.push(acquireStateWriteLock(file));
+          if (reparentedChildren.some((child) => readFileSync(child.path, "utf8") !== child.originalContent)) {
+            throw new SessionArchiveConflictError("A child session changed; retry the operation");
+          }
+          const deletedPath = movePiSessionToDeleted(persistedPath, reparentedChildren);
+          setTokenMonitorArchivedFlag(deletedPath, true);
+          setTokenMonitorDeletedFlag(deletedPath, true);
+          for (const sidePath of sideSessionPaths) {
+            const deletedSidePath = join(dirname(deletedPath), basename(sidePath));
+            setTokenMonitorArchivedFlag(deletedSidePath, true);
+            setTokenMonitorDeletedFlag(deletedSidePath, true);
+          }
+          deletion = { deleted: true, path: deletedPath };
+        } finally { for (const release of releases.reverse()) release(); }
       } else {
         if (previousAssignment) {
           const assignmentError = await mutateSessionAssignment(req, id, previousAssignment.projectKey, null);
@@ -443,10 +525,13 @@ export async function DELETE(
     invalidateSessionListCache();
     // Deleted session: drop cached metadata/cost so the id does not linger in
     // the unbounded maps after it leaves the visible session roots.
-    clearSessionCaches(id);
+    for (const sessionId of deletedFamilyIds) clearSessionCaches(sessionId);
     emitActivityEvent({ kind: "session", sessionId: id });
     return NextResponse.json({ ok: true, ...deletion });
   } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (error instanceof SessionArchiveConflictError) return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+    if (code === "ELOCKED" || code === "session_busy") return NextResponse.json({ error: String(error), code }, { status: 409 });
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
 }

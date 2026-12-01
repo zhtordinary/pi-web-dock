@@ -88,16 +88,22 @@ test("mainline nodes center on the spine while worktree status markers stay insi
   assert.doesNotMatch(source, /position: "absolute",\s*left: -26,\s*top: "50%"/);
 });
 
-test("graph removal never requests force and is disabled when safety cannot be established", () => {
+test("graph removal never requests force, requires explicit confirmation for ignored files, and keeps live/unmerged/dirty protection", () => {
   assert.match(source, /apiPathForPeer\(remotePeer, "worktrees"\)/);
   assert.match(source, /method: "DELETE"/);
-  assert.match(source, /JSON\.stringify\(\{ cwd: projectRoot, path: targetPath \}\)/);
-  assert.match(source, /selectedWorktreeSessions\.length > 0/);
-  assert.match(source, /selectedWorktree\.dirtySummary\.ignoredCount > 0/);
+  assert.doesNotMatch(source.slice(source.indexOf("handleDeleteWorktree"), source.indexOf("toggleNodeSection")), /\bforce\s*:\s*true/);
+  assert.match(source, /allowIgnored: true/);
+  assert.match(source, /selectedWorktree\.status === "active"/);
+  assert.match(source, /hasLiveAssociatedSession/);
+  assert.match(source, /selectedWorktree\.dirtySummary\?\.state !== "clean"/);
+  assert.doesNotMatch(source, /disabled=\{[^}]*ignoredCount/);
+  assert.doesNotMatch(source, /disabled=\{[^}]*associatedSessionsIncomplete/);
   assert.match(source, /res\.status === 502 \|\| res\.status === 504/);
   assert.match(source, /worktreeGraph\.cleanupResultUnknown/);
-  assert.match(source, /window\.confirm\(t\("worktreeGraph\.removeConfirm"\)\)/);
+  assert.match(source, /worktreeGraph\.removeConfirmIgnored/);
+  assert.match(source, /window\.confirm\(promptText\)/);
   assert.match(testTranslator("en")("worktreeGraph.removeConfirm"), /branch is kept/i);
+  assert.match(testTranslator("en")("worktreeGraph.removeConfirmIgnored"), /ignored files/i);
 });
 
 test("mainline checkout renders directly under the main head node with one dirty status badge", () => {

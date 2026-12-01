@@ -63,6 +63,11 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   const available = await (await fetch(`${base}/api/plugin-models`)).json();
+  const skillAnalysis = available.rows.find((item) => item.id === "pi-web:skill-trigger-analysis");
+  if (!skillAnalysis || skillAnalysis.model !== null) throw new Error(`Built-in skill analysis row was not discovered: ${JSON.stringify(available)}`);
+  const skillAnalysisResponse = await fetch(`${base}/api/plugin-models`, { method: "PUT", headers: { "content-type": "application/json", origin: base },
+    body: JSON.stringify({ id: skillAnalysis.id, revision: skillAnalysis.revision, model: { provider: "fixture-provider", modelId: "fixture-model" } }) });
+  if (!skillAnalysisResponse.ok) throw new Error(`Could not save skill analysis model: ${await skillAnalysisResponse.text()}`);
   for (const [id, label] of [["session-recap-title", "Recap"], ["pi-prompt-suggester", "Suggester"]]) {
     const row = available.rows.find(item => item.id === id);
     if (row?.label !== label) throw new Error(`Installed plugin was not discovered: ${JSON.stringify(available)}`);
@@ -70,6 +75,8 @@ try {
       body: JSON.stringify({ id, revision: row.revision, model: { provider: "fixture-provider", modelId: "fixture-model" }, thinking: "high" }) });
     if (!response.ok) throw new Error(`Could not save ${label}: ${await response.text()}`);
   }
+  const savedSettings = JSON.parse(await readFile(join(agent, "settings.json"), "utf8"));
+  if (savedSettings.piWebSkillTriggerAnalysisModel?.provider !== "fixture-provider" || savedSettings.piWebSkillTriggerAnalysisModel?.modelId !== "fixture-model") throw new Error("Skill analysis model setting was not persisted safely");
   const recapConfig = JSON.parse(await readFile(join(agent, "session-recap-title", "config.json"), "utf8"));
   const suggesterConfig = JSON.parse(await readFile(join(agent, "prompt-suggester", "config.json"), "utf8"));
   if (recapConfig.unrelated !== "preserved" || recapConfig.provider !== "fixture-provider" || recapConfig.model !== "fixture-model" || recapConfig.thinkingLevel !== "high") throw new Error("Recap settings were not persisted safely");

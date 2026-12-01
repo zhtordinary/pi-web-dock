@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
-import { clearProjectHidden, HIDDEN_KINDS, setHidden, type HiddenKind } from "@/lib/hidden-state";
-import { setFavorite } from "@/lib/favorite-state";
-import { setSessionCategory } from "@/lib/session-category-state";
+import { clearProjectHidden, HIDDEN_KINDS, readHiddenState, setHidden, type HiddenKind } from "@/lib/hidden-state";
+import { clearSessionStorage } from "@/lib/session-storage-state";
 import { attachSessionProjectInfo, listAllSessions, listArchivedSessions } from "@/lib/session-reader";
 import { getRpcSessionInfos } from "@/lib/rpc-manager";
 import { projectIdentityKey } from "@/lib/project-identity";
+import { localDeviceId, readActivityConfig } from "@/lib/activity-peers";
 
 export const dynamic = "force-dynamic";
 
@@ -22,10 +22,7 @@ async function clearDeviceStorage(): Promise<void> {
     ...await listAllSessions({ force: true }),
     ...await listArchivedSessions({ force: true }),
   ];
-  for (const session of sessions) {
-    setFavorite(session.id, false);
-    setSessionCategory(session.id, null);
-  }
+  clearSessionStorage(sessions.map((session) => session.id));
 }
 
 export async function POST(req: Request) {
@@ -35,12 +32,27 @@ export async function POST(req: Request) {
     if (!kind || typeof body?.id !== "string" || !body.id.trim()) {
       return NextResponse.json({ error: "kind (session|project|device) and id are required" }, { status: 400 });
     }
+    if (kind === "device" && body.id !== localDeviceId(readActivityConfig())) {
+      return NextResponse.json({ error: "The device id does not match this peer", code: "peer_identity_mismatch" }, { status: 409 });
+    }
+    const before = readHiddenState();
+    const wasHidden = kind === "session"
+      ? before.sessions.includes(body.id)
+      : kind === "device"
+        ? before.devices.includes(body.id)
+        : before.projects.includes(body.id);
     const hidden = setHidden(kind, body.id, true);
-    if (kind === "session") {
-      setFavorite(body.id, false);
-      setSessionCategory(body.id, null);
-    } else if (kind === "device") {
-      await clearDeviceStorage();
+    try {
+      if (kind === "session") {
+        clearSessionStorage([body.id]);
+      } else if (kind === "device") {
+        await clearDeviceStorage();
+      }
+    } catch (error) {
+      if (!wasHidden) {
+        try { setHidden(kind, body.id, false); } catch { /* preserve the original failure */ }
+      }
+      throw error;
     }
     return NextResponse.json({ ok: true, hidden });
   } catch (error) {
@@ -55,6 +67,9 @@ export async function DELETE(req: Request) {
     const id = params.get("id");
     if (!kind || !id?.trim()) {
       return NextResponse.json({ error: "kind (session|project|device) and id are required" }, { status: 400 });
+    }
+    if (kind === "device" && id !== localDeviceId(readActivityConfig())) {
+      return NextResponse.json({ error: "The device id does not match this peer", code: "peer_identity_mismatch" }, { status: 409 });
     }
     const hidden = kind === "project"
       ? clearProjectHidden(id, [

@@ -4,6 +4,12 @@ import { ResourceSettingsError } from "@/lib/resource-config-file";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { SKILL_TRIGGER_ANALYSIS_PLUGIN_ID } from "@/lib/api-types";
+import {
+  parseSkillTriggerAnalysisModel,
+  readSkillTriggerAnalysisModelSetting,
+  writeSkillTriggerAnalysisModelSetting,
+} from "@/lib/skill-trigger-analysis";
 
 export const dynamic = "force-dynamic";
 
@@ -12,13 +18,26 @@ function errorResponse(error: unknown): Response {
   return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status });
 }
 
-export function GET() {
+function skillAnalysisRow(setting: Awaited<ReturnType<typeof readSkillTriggerAnalysisModelSetting>>) {
+  return {
+    id: SKILL_TRIGGER_ANALYSIS_PLUGIN_ID,
+    label: "Skill trigger analysis",
+    revision: setting.revision,
+    model: setting.model,
+    thinking: "auto",
+    thinkingOptions: [],
+    thinkingAutoBehavior: "model" as const,
+  };
+}
+
+export async function GET() {
   try {
     const agentDir = getAgentDir();
-    const rows = discoverPluginModelSettings(agentDir).map((descriptor) => {
+    const setting = await readSkillTriggerAnalysisModelSetting(agentDir);
+    const rows = [skillAnalysisRow(setting), ...discoverPluginModelSettings(agentDir).map((descriptor) => {
       try { return readPluginModelSettings(descriptor, agentDir); }
       catch (error) { return { id: descriptor.id, label: descriptor.label, error: error instanceof Error ? error.message : String(error) }; }
-    });
+    })];
     return Response.json({ rows }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) { return errorResponse(error); }
 }
@@ -37,6 +56,23 @@ export async function PUT(req: Request) {
       throw new ResourceSettingsError("invalid_request", "Invalid settings request");
     }
     const agentDir = getAgentDir();
+    if (input.id === SKILL_TRIGGER_ANALYSIS_PLUGIN_ID) {
+      if (input.thinking !== undefined) {
+        throw new ResourceSettingsError("invalid_request", "Skill analysis supports model selection only");
+      }
+      const previous = await readSkillTriggerAnalysisModelSetting(agentDir);
+      const selected = input.model === undefined ? previous.model : parseSkillTriggerAnalysisModel(input.model);
+      if (selected) {
+        const runtime = await createModelRuntimeWithExtensions();
+        try {
+          const model = (await runtime.getAvailable()).find((item) => item.api !== "pi-virtual"
+            && item.provider === selected.provider && item.id === selected.modelId);
+          if (!model) throw new ResourceSettingsError("model_unavailable", `Model not available: ${selected.provider}/${selected.modelId}`);
+        } finally { disposeModelRuntime(runtime); }
+      }
+      const setting = await writeSkillTriggerAnalysisModelSetting(agentDir, input.revision, selected);
+      return Response.json({ row: skillAnalysisRow(setting) }, { headers: { "Cache-Control": "no-store" } });
+    }
     const descriptor = discoverPluginModelSettings(agentDir).find((item) => item.id === input.id);
     if (!descriptor) throw new ResourceSettingsError("plugin_not_found", "Plugin model settings are unavailable", 404);
     const previous = readPluginModelSettings(descriptor, agentDir);

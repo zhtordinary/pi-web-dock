@@ -45,12 +45,13 @@ test('initial zero and owner reload synchronize epoch without broadcasting stora
 const shell=fs.readFileSync(new URL('./AppShell.tsx',import.meta.url),'utf8');
 function callbackSource(name,end){const start=shell.indexOf(`    const ${name} =`,shell.indexOf('const filterLinkModeRef'));return ts.transpileModule(shell.slice(start,shell.indexOf(end,start))+`; globalThis.extracted = ${name};`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;}
 function link(embedded,filters){
- const sent=[],peer={postMessage:data=>sent.push(data)},linkMode={current:'pending'},pending={current:{}};
- const context={...filters,embeddedReaderMode:embedded,embeddedReaderUrl:'http://fixture.invalid',embeddedIframeRef:{current:{contentWindow:peer}},window:{parent:peer,location:{search:''}},router:{replace:()=>{}},URLSearchParams,filterLinkModeRef:linkMode,pendingFilterIntentRef:pending,EMBEDDED_FILTERS_CHANGED_EVENT:'pi-web:filters-changed',EMBEDDED_REQUEST_FILTERS_EVENT:'pi-web:request-filters'};
+ const sent=[],replaced=[],routerCalls=[],peer={postMessage:data=>sent.push(data)},linkMode={current:'pending'},pending={current:{}};
+ const loc={pathname:'/',search:''};
+ const context={...filters,embeddedReaderMode:embedded,embeddedReaderUrl:'http://fixture.invalid',embeddedIframeRef:{current:{contentWindow:peer}},window:{parent:peer,location:loc,history:{state:{},replaceState:(_s,_t,url)=>{replaced.push(url);const q=String(url).indexOf('?');loc.search=q>=0?String(url).slice(q):'';}}},router:{replace:(url)=>routerCalls.push(url)},URLSearchParams,filterLinkModeRef:linkMode,pendingFilterIntentRef:pending,EMBEDDED_FILTERS_CHANGED_EVENT:'pi-web:filters-changed',EMBEDDED_REQUEST_FILTERS_EVENT:'pi-web:request-filters'};
  vm.createContext(context);
  vm.runInContext(callbackSource('syncArchiveViewToUrl','    if (!embeddedReaderMode) syncArchiveViewToUrl();'),context);const broadcast=context.extracted;
  vm.runInContext(callbackSource('handleFiltersMessage','    window.addEventListener("message", handleFiltersMessage);'),context);const receive=data=>context.extracted({source:peer,data});
- filters.subscribeSharedFiltersBroadcast(broadcast);return {sent,linkMode,pending,receive};
+ filters.subscribeSharedFiltersBroadcast(broadcast);return {sent,replaced,routerCalls,linkMode,pending,receive};
 }
 test('actual shell handlers flush pre-ready partial edits after protocol handshake',()=>{
  const owner=store(),child=store(),outer=link(false,owner),inner=link(true,child);
@@ -74,4 +75,14 @@ test('actual mixed-version handlers retain local filters and stop snapshots in b
 test('filter sync fallback stays silent in the shell',()=>{
  assert.doesNotMatch(shell,/filterSyncLocalOnly|setFilterSyncLocalOnly|activity\.filtersLocalOnly/);
  assert.match(shell,/filterLinkModeRef\.current = "local"/);
+});
+
+test('archiveView URL sync uses history.replaceState without router.replace or trailing ?',()=>{
+ const owner=store(),outer=link(false,owner);
+ owner.updateSharedFilters({archiveView:'archived'});
+ assert.deepEqual(outer.replaced,['/?view=archived']);
+ assert.deepEqual(outer.routerCalls,[]);
+ owner.updateSharedFilters({archiveView:'active'});
+ assert.deepEqual(outer.replaced,['/?view=archived','/']);
+ assert.deepEqual(outer.routerCalls,[]);
 });

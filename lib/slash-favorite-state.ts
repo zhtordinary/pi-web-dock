@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { withStateFileTransaction } from "./state-file-transaction.ts";
 import { dirname, join } from "node:path";
 import { writePrivateFileAtomicSync } from "./atomic-file.ts";
 import { DEFAULT_SLASH_FAVORITE_CATEGORY_ID, DEFAULT_SLASH_FAVORITE_CATEGORY_NAME } from "./slash-display.ts";
@@ -20,6 +22,64 @@ export const SLASH_FAVORITES_FILE = process.env.PI_WEB_SLASH_FAVORITES_FILE
 
 export const DEFAULT_CATEGORY_ID = DEFAULT_SLASH_FAVORITE_CATEGORY_ID;
 export const DEFAULT_CATEGORY_NAME = DEFAULT_SLASH_FAVORITE_CATEGORY_NAME;
+
+export class SlashFavoriteRevisionConflictError extends Error {
+  readonly code = "slash_favorites_revision_conflict";
+  readonly revision: string;
+
+  constructor(revision: string) {
+    super("Slash favorites changed; reload before saving");
+    this.name = "SlashFavoriteRevisionConflictError";
+    this.revision = revision;
+  }
+}
+
+function revisionForContents(contents: string | Buffer): string {
+  return `"${createHash("sha256").update(contents).digest("hex")}"`;
+}
+
+export function slashFavoriteRevision(): string {
+  if (!existsSync(SLASH_FAVORITES_FILE)) return '"missing"';
+  return revisionForContents(readFileSync(SLASH_FAVORITES_FILE));
+}
+
+/** Return the normalized state and its exact file revision from one read. */
+export function readSlashFavoriteSnapshot(): { state: SlashFavoriteState; revision: string } {
+  if (!existsSync(SLASH_FAVORITES_FILE)) {
+    return {
+      state: {
+        schemaVersion: 2,
+        categories: [{ id: DEFAULT_CATEGORY_ID, name: DEFAULT_CATEGORY_NAME, keys: [] }],
+        keys: [],
+      },
+      revision: '"missing"',
+    };
+  }
+  let contents: Buffer;
+  try {
+    contents = readFileSync(SLASH_FAVORITES_FILE);
+  } catch (error) {
+    throw new Error(`Failed to read slash favorites state: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contents.toString("utf8")) as unknown;
+  } catch {
+    throw new Error("Failed to read slash favorites state: invalid JSON");
+  }
+  return { state: normalize(parsed), revision: revisionForContents(contents) };
+}
+
+export function slashFavoriteRevisionForState(state: SlashFavoriteState): string {
+  const contents = `${JSON.stringify({ schemaVersion: 2, categories: state.categories }, null, 2)}\n`;
+  return revisionForContents(contents);
+}
+
+function assertRevision(expectedRevision: string | undefined): void {
+  if (expectedRevision !== undefined && expectedRevision !== slashFavoriteRevision()) {
+    throw new SlashFavoriteRevisionConflictError(slashFavoriteRevision());
+  }
+}
 
 const EMPTY: SlashFavoriteState = {
   schemaVersion: 2,
@@ -120,20 +180,7 @@ function normalize(value: unknown): SlashFavoriteState {
 }
 
 export function readSlashFavoriteState(): SlashFavoriteState {
-  if (!existsSync(SLASH_FAVORITES_FILE)) {
-    return {
-      schemaVersion: 2,
-      categories: [{ id: DEFAULT_CATEGORY_ID, name: DEFAULT_CATEGORY_NAME, keys: [] }],
-      keys: [],
-    };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(SLASH_FAVORITES_FILE, "utf8")) as unknown;
-  } catch (error) {
-    throw new Error(`Failed to read slash favorites state: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  return normalize(parsed);
+  return readSlashFavoriteSnapshot().state;
 }
 
 function persistCategories(categories: SlashFavoriteCategory[]): SlashFavoriteState {
@@ -162,12 +209,11 @@ function persistCategories(categories: SlashFavoriteCategory[]): SlashFavoriteSt
   return state;
 }
 
-export function setSlashFavoriteKeys(value: unknown): SlashFavoriteState {
-  const current = existsSync(SLASH_FAVORITES_FILE)
-    ? (() => { try { return readSlashFavoriteState(); } catch { return null; } })()
-    : null;
-
-  const targetKeys = normalizeSlashFavoriteKeys(value);
+export function setSlashFavoriteKeys(value: unknown, expectedRevision?: string): SlashFavoriteState {
+  return withStateFileTransaction(SLASH_FAVORITES_FILE, () => {
+    assertRevision(expectedRevision);
+    const current = existsSync(SLASH_FAVORITES_FILE) ? readSlashFavoriteState() : null;
+    const targetKeys = normalizeSlashFavoriteKeys(value);
   const targetSet = new Set(targetKeys);
 
   let categories: SlashFavoriteCategory[];
@@ -195,10 +241,15 @@ export function setSlashFavoriteKeys(value: unknown): SlashFavoriteState {
     categories = [{ id: DEFAULT_CATEGORY_ID, name: DEFAULT_CATEGORY_NAME, keys: targetKeys }];
   }
 
-  return persistCategories(categories);
+    return persistCategories(categories);
+  });
 }
 
-export function setSlashFavoriteCategories(value: unknown): SlashFavoriteState {
-  const categories = normalizeSlashFavoriteCategories(value);
-  return persistCategories(categories);
+export function setSlashFavoriteCategories(value: unknown, expectedRevision?: string): SlashFavoriteState {
+  return withStateFileTransaction(SLASH_FAVORITES_FILE, () => {
+    assertRevision(expectedRevision);
+    if (existsSync(SLASH_FAVORITES_FILE)) readSlashFavoriteState();
+    const categories = normalizeSlashFavoriteCategories(value);
+    return persistCategories(categories);
+  });
 }

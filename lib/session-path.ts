@@ -7,5 +7,5 @@ export function sessionPathKey(
   const normalized = platform === "win32"
     ? path.win32.normalize(filePath)
     : path.posix.normalize(filePath);
-  return platform === "win32" ? normalized.toLowerCase() : normalized;
+  return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
 }

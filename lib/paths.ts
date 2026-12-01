@@ -1,5 +1,5 @@
 import { homedir } from "os";
-import { normalize, parse, sep } from "path";
+import path, { normalize } from "path";
 
 // ============================================================================
 // Path primitives.
@@ -57,27 +57,31 @@ export function toSlashPath(p: string): string {
   return p.replace(/\\/g, "/");
 }
 
-function normalizeForComparison(p: string): string {
-  const normalized = normalize(toNativePath(p));
-  const rootLength = parse(normalized).root.length;
+function normalizeForComparison(p: string, platform: NodeJS.Platform): string {
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const normalized = pathApi.normalize(p);
+  const rootLength = pathApi.parse(normalized).root.length;
   let end = normalized.length;
-  while (end > rootLength && normalized[end - 1] === sep) end--;
+  while (end > rootLength && normalized[end - 1] === pathApi.sep) end--;
   return normalized.slice(0, end);
 }
 
 /**
- * Whether two paths denote the same location, tolerating separator style and —
- * on Windows, where the filesystem is case-insensitive — case, including the
- * drive letter (`d:\repo` vs `D:\repo`).
+ * Whether two paths denote the same location, tolerating separator style on
+ * Windows and case differences on Windows and macOS default filesystems.
  *
  * Compares lexically: callers wanting symlinks resolved should realpath first.
  */
-export function samePath(a: string, b: string): boolean {
+export function samePath(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
-  const normalizedA = normalizeForComparison(a);
-  const normalizedB = normalizeForComparison(b);
-  if (process.platform === "win32") {
+  const normalizedA = normalizeForComparison(a, platform);
+  const normalizedB = normalizeForComparison(b, platform);
+  if (platform === "win32" || platform === "darwin") {
     return normalizedA.toLowerCase() === normalizedB.toLowerCase();
   }
   return normalizedA === normalizedB;

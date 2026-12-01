@@ -2488,6 +2488,7 @@ export function SkillsConfig({
   const SLASH_FAVORITES_STORAGE_KEY = "pi-web:slash-command-favorites:v1";
   const SLASH_FAVORITE_CATEGORIES_STORAGE_KEY = "pi-web:slash-command-favorite-categories:v1";
   const [slashFavoriteCategories, setSlashFavoriteCategories] = useState<SlashFavoriteCategory[]>([]);
+  const slashFavoriteRevisionRef = useRef<string | null>(null);
   const [slashFavoriteKeys, setSlashFavoriteKeys] = useState<string[]>(() => {
     if (typeof window === "undefined") return [];
     try {
@@ -2506,7 +2507,11 @@ export function SkillsConfig({
         : `/api/slash-command-favorites`,
       { cache: "no-store" },
     )
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => {
+        const revision = res.headers.get("etag");
+        if (revision) slashFavoriteRevisionRef.current = revision;
+        return res.ok ? res.json() : null;
+      })
       .then((data: { favorites?: { keys?: unknown; categories?: unknown } } | null) => {
         if (!data?.favorites) return;
         if (Array.isArray(data.favorites.categories)) {
@@ -2590,11 +2595,18 @@ export function SkillsConfig({
           : `/api/slash-command-favorites`,
         {
           method: "PUT",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(slashFavoriteRevisionRef.current ? { "If-Match": slashFavoriteRevisionRef.current } : {}),
+          },
           body: JSON.stringify({ categories: nextCategories }),
         },
       ).then(async (res) => {
         const data = (await res.json().catch(() => ({}))) as { favorites?: unknown };
+        const revision = res.headers.get("etag");
+        if (revision) slashFavoriteRevisionRef.current = revision;
+        if (res.status === 409 || res.status === 428) { loadFavoritesState(); return; }
+        if (!res.ok) throw new Error(`slash favorites save failed: ${res.status}`);
         if (data.favorites) {
           window.dispatchEvent(new CustomEvent("pi-web:slash-command-favorites-changed", { detail: data.favorites }));
         }
@@ -2602,7 +2614,7 @@ export function SkillsConfig({
 
       return nextCategories;
     });
-  }, [remotePeer]);
+  }, [loadFavoritesState, remotePeer]);
 
   const toggleSkillFavorite = useCallback((skillName: string) => {
     const key = `skill:skill:${skillName}`;
@@ -2654,11 +2666,18 @@ export function SkillsConfig({
           : `/api/slash-command-favorites`,
         {
           method: "PUT",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(slashFavoriteRevisionRef.current ? { "If-Match": slashFavoriteRevisionRef.current } : {}),
+          },
           body: JSON.stringify({ categories: nextCategories }),
         },
       ).then(async (res) => {
         const data = (await res.json().catch(() => ({}))) as { favorites?: unknown };
+        const revision = res.headers.get("etag");
+        if (revision) slashFavoriteRevisionRef.current = revision;
+        if (res.status === 409 || res.status === 428) { loadFavoritesState(); return; }
+        if (!res.ok) throw new Error(`slash favorites save failed: ${res.status}`);
         if (data.favorites) {
           window.dispatchEvent(new CustomEvent("pi-web:slash-command-favorites-changed", { detail: data.favorites }));
         }
@@ -2666,7 +2685,7 @@ export function SkillsConfig({
 
       return nextCategories;
     });
-  }, [remotePeer, slashFavoriteKeys]);
+  }, [loadFavoritesState, remotePeer, slashFavoriteKeys]);
 
   const applySkillsResponse = useCallback((response: SkillsResponse) => {
     const list = response.skills ?? [];

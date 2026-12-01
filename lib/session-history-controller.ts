@@ -24,12 +24,37 @@ function buildHistoryPath(scope: HistoryControllerScope, request: HistoryRequest
   return apiPathForPeer(scope.peer ?? undefined, `sessions/${encodeURIComponent(scope.sessionId)}/history?${params.toString()}`);
 }
 
-export async function fetchSessionHistory(
-  scope: HistoryControllerScope,
-  request: HistoryRequest,
-  signal: AbortSignal,
-): Promise<HistoryPage> {
-  const response = await fetch(buildHistoryPath(scope, request), { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]), cache: "no-store", headers: { Accept: "application/json" } });
+type InFlightHistoryRequest = {
+  controller: AbortController;
+  promise: Promise<HistoryPage>;
+  waiters: number;
+};
+const inFlightHistoryRequests = new Map<string, InFlightHistoryRequest>();
+const PREFETCH_TTL_MS = 5_000;
+const MAX_PREFETCHED_HISTORY_ENTRIES = 4;
+const prefetchedHistoryRequests = new Map<string, { page: HistoryPage; expiresAt: number }>();
+
+function consumePrefetchedHistory(path: string): HistoryPage | null {
+  const now = Date.now();
+  for (const [key, entry] of prefetchedHistoryRequests) {
+    if (entry.expiresAt <= now) prefetchedHistoryRequests.delete(key);
+  }
+  const hit = prefetchedHistoryRequests.get(path);
+  if (!hit) return null;
+  prefetchedHistoryRequests.delete(path);
+  return hit.page;
+}
+
+function storePrefetchedHistory(path: string, page: HistoryPage): void {
+  prefetchedHistoryRequests.delete(path);
+  prefetchedHistoryRequests.set(path, { page, expiresAt: Date.now() + PREFETCH_TTL_MS });
+  while (prefetchedHistoryRequests.size > MAX_PREFETCHED_HISTORY_ENTRIES) {
+    prefetchedHistoryRequests.delete(prefetchedHistoryRequests.keys().next().value!);
+  }
+}
+
+async function fetchSessionHistoryOnce(scope: HistoryControllerScope, path: string, signal: AbortSignal): Promise<HistoryPage> {
+  const response = await fetch(path, { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]), cache: "no-store", headers: { Accept: "application/json" } });
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) throw failureFromResponse(response.status, body);
   if (!body || typeof body !== "object" || typeof (body as { kind?: unknown }).kind !== "string") {
@@ -58,4 +83,85 @@ export async function fetchSessionHistory(
     return { ...item, message: { ...message, content } as typeof message };
   });
   return items === page.items ? page : { ...page, items };
+}
+
+function joinInFlightHistoryRequest(entry: InFlightHistoryRequest, signal: AbortSignal): Promise<HistoryPage> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (callback: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      entry.waiters -= 1;
+      callback();
+    };
+    const onAbort = () => {
+      finish(() => reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError")));
+      if (entry.waiters === 0) entry.controller.abort(signal.reason);
+    };
+    if (signal.aborted) return onAbort();
+    entry.waiters += 1;
+    signal.addEventListener("abort", onAbort, { once: true });
+    entry.promise.then(
+      page => finish(() => resolve(page)),
+      error => finish(() => reject(error)),
+    );
+  });
+}
+
+export function fetchSessionHistory(
+  scope: HistoryControllerScope,
+  request: HistoryRequest,
+  signal: AbortSignal,
+): Promise<HistoryPage> {
+  const path = buildHistoryPath(scope, request);
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError"));
+  const prefetched = consumePrefetchedHistory(path);
+  if (prefetched) return Promise.resolve(prefetched);
+  let entry = inFlightHistoryRequests.get(path);
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = fetchSessionHistoryOnce(scope, path, AbortSignal.any([controller.signal, signal])).finally(() => {
+      if (inFlightHistoryRequests.get(path)?.promise === promise) inFlightHistoryRequests.delete(path);
+    });
+    entry = { controller, promise, waiters: 0 };
+    inFlightHistoryRequests.set(path, entry);
+  }
+  return joinInFlightHistoryRequest(entry, signal);
+}
+
+/**
+ * Start a single-use read-only history prefetch in parallel with session lookup
+ * on initial ?session= URL restore. If ChatWindow mounts before completion it
+ * joins the in-flight request; if it mounts right after completion it consumes
+ * the result once without issuing a duplicate roundtrip.
+ */
+export function prefetchSessionHistory(
+  scope: HistoryControllerScope,
+  request: HistoryRequest,
+  signal: AbortSignal,
+): void {
+  const path = buildHistoryPath(scope, request);
+  if (signal.aborted || inFlightHistoryRequests.has(path) || prefetchedHistoryRequests.has(path)) return;
+  void fetchSessionHistory(scope, request, signal)
+    .then((page) => {
+      if (!signal.aborted) storePrefetchedHistory(path, page);
+    })
+    .catch(() => {});
+}
+
+let activeInitialPrefetch: { sessionId: string; controller: AbortController } | null = null;
+
+export function prefetchLocalInitialSessionHistory(sessionId: string): () => void {
+  if (activeInitialPrefetch && activeInitialPrefetch.sessionId !== sessionId) {
+    activeInitialPrefetch.controller.abort();
+    activeInitialPrefetch = null;
+  }
+  const controller = new AbortController();
+  activeInitialPrefetch = { sessionId, controller };
+  prefetchSessionHistory({ sessionId, peer: null }, { mode: "window" }, controller.signal);
+  return () => {
+    controller.abort();
+    if (activeInitialPrefetch?.controller === controller) activeInitialPrefetch = null;
+  };
 }

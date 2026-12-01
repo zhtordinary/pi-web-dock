@@ -114,6 +114,7 @@ export function FavoritesConfig({
   const [dragOverCategoryPillId, setDragOverCategoryPillId] = useState<string | null>(null);
   const dragHappenedRef = useRef(false);
   const favoritesLoadRevisionRef = useRef(0);
+  const favoritesRevisionRef = useRef<string | null>(null);
 
   // Command details modal state
   const detailRequestRef = useRef(0);
@@ -144,6 +145,8 @@ export function FavoritesConfig({
       setLoading(true);
       const res = await fetch(apiPath("slash-command-favorites"), { cache: "no-store" });
       const data = await res.json().catch(() => ({}));
+      const revision = res.headers.get("etag");
+      if (revision) favoritesRevisionRef.current = revision;
       if (revisionAtStart !== favoritesLoadRevisionRef.current) return;
       if (typeof data.filePath === "string") setFilePath(data.filePath);
       if (data.favorites && Array.isArray(data.favorites.categories)) {
@@ -430,11 +433,19 @@ export function FavoritesConfig({
         setSaving(true);
         const res = await fetch(apiPath("slash-command-favorites"), {
           method: "PUT",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(favoritesRevisionRef.current ? { "If-Match": favoritesRevisionRef.current } : {}),
+          },
           body: JSON.stringify({ categories: nextCategories }),
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || "Failed to save favorites");
+        const revision = res.headers.get("etag");
+        if (revision) favoritesRevisionRef.current = revision;
+        if (!res.ok) {
+          if (res.status === 409) void loadFavorites();
+          throw new Error(data.error || "Failed to save favorites");
+        }
         const finalCats = data.favorites && Array.isArray(data.favorites.categories)
           ? data.favorites.categories
           : nextCategories;
@@ -468,7 +479,7 @@ export function FavoritesConfig({
         setSaving(false);
       }
     },
-    [apiPath],
+    [apiPath, loadFavorites],
   );
 
   // Category operations

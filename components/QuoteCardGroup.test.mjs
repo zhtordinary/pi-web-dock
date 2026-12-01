@@ -28,15 +28,19 @@ test("QuoteCardGroup implements numbered badges [1], [2] and click-to-edit inter
     assert.doesNotMatch(rule[1], /color:|font-size:|font-weight:|display:\s*block/, "reply label and text inherit the same typography and stay inline");
   }
 
-  assert.match(css, /\.quote-preview-actions\s*\{[^}]*justify-content: flex-start;[^}]*padding: 4px 8px;[^}]*flex-shrink: 0/s, "actions stay in a compact left-aligned header row");
+  assert.match(css, /\.quote-preview-surface\s*\{[^}]*width: min\(400px, calc\(100vw - 24px\)\);[^}]*max-width: calc\(100vw - 24px\)/s, "preview width stays consistent on desktop");
+  assert.match(css, /\.quote-preview-surface--compact\s*\{[^}]*width: min\(300px, calc\(100vw - 24px\)\)/s, "compact previews keep the same responsive width rule");
+  assert.match(css, /\.quote-preview-actions\s*\{[^}]*justify-content: flex-end;[^}]*padding: 8px 12px 10px;[^}]*border-top: 1px solid var\(--border\);[^}]*flex-shrink: 0/s, "actions stay in a single bottom-right footer row");
   assert.match(css, /\.quote-preview-content\s*\{[^}]*min-height: 0;[^}]*overflow-y: auto/s, "only preview content scrolls");
   assert.match(css, /\.quote-number-button:focus-visible\s*\{[^}]*outline: 2px solid var\(--accent\)/s);
   assert.match(source, /getQuotePreviewMaxHeight/);
   assert.match(source, /--quote-preview-max-height/);
   assert.match(source, /maxHeight: "var\(--quote-preview-max-height, calc\(100dvh - 24px\)\)"/);
   assert.match(source, /bottom: "calc\(100% \+ 6px\)"/);
-  assert.match(source, /className="quote-preview-actions" style=\{\{ width: "max-content", gap: 2 \}\}/);
-  assert.match(source, /className="quote-delete-button"[\s\S]*?boxSizing: "border-box"[\s\S]*?width: 28/);
+  assert.match(source, /className=\{compact \? "quote-preview-surface quote-preview-surface--compact" : "quote-preview-surface"\}/, "preview uses the shared width surface");
+  assert.match(source, /className="quote-preview-content"[\s\S]*?className="quote-preview-actions"/, "content comes before the bottom action row");
+  assert.match(source, /className="quote-edit-button"[\s\S]*?<span>\{t\("quote\.reEdit"\)\}<\/span>/, "edit action has a visible text label");
+  assert.match(source, /className="quote-delete-button"[\s\S]*?<span>\{t\("i18n\.delete"\)\}<\/span>/, "delete action has a visible text label");
 
   // Asserts click-to-edit support
   assert.match(source, /startEdit/, "must support opening edit mode on click");
@@ -142,6 +146,21 @@ test("Sidekick message actions share press and reduced-motion feedback", async (
   assert.match(css, /\.sidekick-message-action:active:not\(:focus-visible\)\s*\{[^}]*transform:\s*scale\(0\.95\)/);
   assert.match(css, /\.sidekick-message-action:focus-visible\s*\{[^}]*outline:/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.sidekick-stream-label[^}]*\}[^}]*\.sidekick-message-action\s*\{[^}]*transition:\s*none/s);
+});
+
+test("Sidekick creates and sends a draft through one atomic side route", async () => {
+  const source = await readFile(new URL("./SidekickDrawer.tsx", import.meta.url), "utf8");
+  assert.match(source, /sideSessionCreateUrl\(sessionId, remotePeer\)/, "drafts must use the atomic Side route");
+  assert.match(source, /message: submittedMessage/, "the original draft text must be sent");
+  assert.match(source, /submittedImages\.map\(\(\{ data, mimeType \}\) => \(\{ type: "image"/, "images must be sent with the first prompt");
+  assert.match(source, /provider: selectedModel\.provider, modelId: selectedModel\.modelId/, "the selected model must be sent together");
+  assert.match(source, /thinkingLevel: selectedThinkingLevel/, "the selected thinking level must be sent");
+  assert.doesNotMatch(source, /sideSessionForkUrl\(sessionId, remotePeer\)/, "draft creation must not use the fork route");
+  const threadSource = source.slice(source.indexOf("function SideSessionThread"), source.indexOf("function HowItWorks"));
+  assert.doesNotMatch(threadSource, /initialPrompt|initialImages|initialPromptKeyRef/, "Sidekick must not replay a first prompt from React memory");
+  assert.match(source, /if \(!response\.ok \|\| !data\.sessionId \|\| !info/, "failed atomic creation must stay in the draft state");
+  assert.match(source, /setActiveId\(info\.id\)/, "success must bind the real session id to the active thread");
+  assert.match(source, /role=\"alert\"/, "the composer must expose failures as an alert");
 });
 
 test("Sidekick promotes a persisted side session through the official fork route", async () => {

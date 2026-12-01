@@ -8,6 +8,7 @@ import {
   listProjectSessions,
   listSessionSummaries,
   mergeSessionLists,
+  readSessionInfoReadOnly,
 } from "@/lib/session-reader";
 import {
   getCompletionNotificationSuppressedRpcSessionIds,
@@ -46,14 +47,12 @@ export async function GET(req: Request) {
     const requestedSessionId = searchParams.get("sessionId");
 
     if (requestedSessionId) {
-      const [persisted, archived, runtime] = await Promise.all([
-        listAllSessions({ readOnly: true }),
-        listArchivedSessions({ readOnly: true }),
-        attachSessionProjectInfo(getRpcSessionInfos()),
-      ]);
-      const match = filterHiddenSessions([...mergeSessionLists(persisted, runtime), ...archived])
-        .find((session) => session.id === requestedSessionId);
-      return NextResponse.json({ sessions: applySubprojectAssignments(match ? [match] : []) }, { headers: { "Cache-Control": "no-store" } });
+      // An explicit deep link already identifies the session. Resolve only that
+      // file's bounded header/leading bytes instead of scanning every active and
+      // archived session before ChatWindow can mount its history window.
+      const match = await readSessionInfoReadOnly(requestedSessionId);
+      const visible = filterHiddenSessions(match ? [match] : []);
+      return NextResponse.json({ sessions: applySubprojectAssignments(visible) }, { headers: { "Cache-Control": "no-store" } });
     }
 
     if (archivedOnly) {

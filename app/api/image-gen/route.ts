@@ -8,18 +8,161 @@
 //   POST { action: "clearGenOptions", fields: ["size"|"resolution"|"quality"] } → follow request/tool values for this session (or clear the global default)
 //   GET also returns genSize/genResolution/genQuality (effective values) and capabilities
 //   (the installed pi-image-generation package owns parameter rules and capabilities).
-import { mkdirSync, readFileSync, rmSync } from "fs";
-import { stat } from "fs/promises";
+import { mkdirSync, readFileSync, rmSync, type Stats } from "fs";
+import { open, stat } from "fs/promises";
 import { dirname, join, resolve } from "path";
 import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { writePrivateFileAtomicSync } from "@/lib/atomic-file";
 import { getRpcSessionByFile } from "@/lib/rpc-manager";
+import { acquireSessionRuntimeOwnership } from "@/lib/session-runtime-ownership";
 import { loadImageGenerationPackage } from "@/lib/image-generation-package";
 import { imageGenerationQuote } from "@/lib/image-generation-pricing";
 
 export const dynamic = "force-dynamic";
 
 const CUSTOM_TYPE_CONFIG = "vision-proxy-config";
+const SESSION_CONFIG_CUSTOM_TYPES = ["vision-proxy-config", "image-generation-config", "image-gen-config"] as const;
+const SESSION_CONFIG_NEEDLES = SESSION_CONFIG_CUSTOM_TYPES.map((name) => Buffer.from(name, "utf8"));
+const IMAGE_GEN_SCAN_CHUNK_BYTES = 1024 * 1024;
+const IMAGE_GEN_SCAN_OVERLAP_BYTES = 32;
+const IMAGE_GEN_FIND_LINE_STEP_BYTES = 64 * 1024;
+const MAX_IMAGE_GEN_SESSION_CONFIG_CACHE = 32;
+
+interface CachedImageGenSessionConfig {
+  readonly fileMtimeMs: number;
+  readonly fileCtimeMs: number;
+  readonly fileSize: number;
+  readonly fileDev: number;
+  readonly fileIno: number;
+  readonly config: Record<string, unknown>;
+}
+
+declare global {
+  var __piImageGenSessionConfigCache: Map<string, CachedImageGenSessionConfig> | undefined;
+  var __piImageGenSessionConfigInFlight: Map<string, Promise<Record<string, unknown>>> | undefined;
+}
+
+function imageGenSessionConfigCache(): Map<string, CachedImageGenSessionConfig> {
+  globalThis.__piImageGenSessionConfigCache ??= new Map();
+  return globalThis.__piImageGenSessionConfigCache;
+}
+
+function sameImageGenFileVersion(left: Stats, right: Stats): boolean {
+  return left.size === right.size
+    && left.mtimeMs === right.mtimeMs
+    && left.ctimeMs === right.ctimeMs
+    && left.dev === right.dev
+    && left.ino === right.ino;
+}
+
+async function readRangeAsync(file: Awaited<ReturnType<typeof open>>, length: number, position: number): Promise<Buffer> {
+  const buf = Buffer.allocUnsafe(length);
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await file.read(buf, offset, length - offset, position + offset);
+    if (!bytesRead) break;
+    offset += bytesRead;
+  }
+  return offset === length ? buf : buf.subarray(0, offset);
+}
+
+async function findLineBoundsAsync(file: Awaited<ReturnType<typeof open>>, fileSize: number, hitOffset: number): Promise<[number, number]> {
+  let start = 0;
+  let cursor = hitOffset;
+  while (cursor > 0) {
+    const step = Math.min(IMAGE_GEN_FIND_LINE_STEP_BYTES, cursor);
+    const pos = cursor - step;
+    const slice = await readRangeAsync(file, step, pos);
+    const nl = slice.lastIndexOf(0x0a);
+    if (nl >= 0) {
+      start = pos + nl + 1;
+      break;
+    }
+    cursor = pos;
+  }
+  let end = fileSize;
+  cursor = hitOffset;
+  while (cursor < fileSize) {
+    const step = Math.min(IMAGE_GEN_FIND_LINE_STEP_BYTES, fileSize - cursor);
+    const slice = await readRangeAsync(file, step, cursor);
+    if (!slice.length) break;
+    const nl = slice.indexOf(0x0a);
+    if (nl >= 0) {
+      end = cursor + nl;
+      break;
+    }
+    cursor += slice.length;
+  }
+  return [start, end];
+}
+
+async function scanPersistedSessionConfigOnce(filePath: string): Promise<{ stats: Stats; config: Record<string, unknown> }> {
+  const file = await open(filePath, "r");
+  try {
+    const before = await file.stat();
+    const matchedEntries: unknown[] = [];
+    const buf = Buffer.allocUnsafe(IMAGE_GEN_SCAN_OVERLAP_BYTES + IMAGE_GEN_SCAN_CHUNK_BYTES);
+    let overlapLen = 0;
+    let offset = 0;
+    let coveredUntil = 0;
+
+    while (offset < before.size) {
+      const toRead = Math.min(IMAGE_GEN_SCAN_CHUNK_BYTES, before.size - offset);
+      const { bytesRead } = await file.read(buf, overlapLen, toRead, offset);
+      if (!bytesRead) throw new Error("Session file truncated while scanning image-gen config");
+      const searchEnd = overlapLen + bytesRead;
+      const searchBuf = buf.subarray(0, searchEnd);
+      const baseOffset = offset - overlapLen;
+
+      if (SESSION_CONFIG_NEEDLES.some((needle) => searchBuf.includes(needle))) {
+        const hitOffsets: number[] = [];
+        for (const needle of SESSION_CONFIG_NEEDLES) {
+          let from = 0;
+          while (from < searchEnd) {
+            const idx = searchBuf.indexOf(needle, from);
+            if (idx < 0) break;
+            hitOffsets.push(baseOffset + idx);
+            from = idx + needle.length;
+          }
+        }
+        hitOffsets.sort((a, b) => a - b);
+        for (const hitOffset of hitOffsets) {
+          if (hitOffset < coveredUntil) continue;
+          const [lineStart, lineEnd] = await findLineBoundsAsync(file, before.size, hitOffset);
+          coveredUntil = lineEnd + 1;
+          if (lineEnd <= lineStart) continue;
+          const lineBytes = await readRangeAsync(file, lineEnd - lineStart, lineStart);
+          const line = lineBytes.toString("utf8").replace(/\r$/, "").trim();
+          if (!line) continue;
+          try {
+            const parsed = JSON.parse(line) as { type?: unknown; customType?: unknown; data?: unknown } | null;
+            if (parsed?.type === "custom"
+              && typeof parsed.customType === "string"
+              && (SESSION_CONFIG_CUSTOM_TYPES as readonly string[]).includes(parsed.customType)
+              && parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data)) {
+              matchedEntries.push(parsed);
+            }
+          } catch {
+            // Ignore malformed JSONL lines, matching SessionManager.
+          }
+        }
+      }
+
+      overlapLen = Math.min(IMAGE_GEN_SCAN_OVERLAP_BYTES, searchEnd);
+      if (overlapLen > 0) buf.copy(buf, 0, searchEnd - overlapLen, searchEnd);
+      offset += bytesRead;
+    }
+
+    const after = await file.stat();
+    const named = await stat(filePath);
+    if (!sameImageGenFileVersion(before, after) || !sameImageGenFileVersion(before, named)) {
+      throw new Error("Session file changed while scanning image-gen config");
+    }
+    return { stats: before, config: lastSessionConfig(matchedEntries) };
+  } finally {
+    await file.close();
+  }
+}
 const VISION_CONFIG_FILE = "multimodal-proxy.json";
 const SHARED_VISION_CONFIG_FILE = "multimodal-proxy.shared.json";
 const GEN_CONFIG_FILE = "image-generation.json";
@@ -74,11 +217,23 @@ interface GenProviderConfig {
 }
 
 function readJsonFile(path: string): Record<string, unknown> {
+  let raw: string;
   try {
-    return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-  } catch {
-    return {};
+    raw = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new Error(`Failed to read image-generation configuration: ${path}`);
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error(`Invalid image-generation configuration: ${path}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid image-generation configuration: ${path}`);
+  }
+  return parsed as Record<string, unknown>;
 }
 
 function readGenConfig(agentDir: string): { outputDir: string; providers: Record<string, GenProviderConfig> } {
@@ -161,6 +316,7 @@ function readMultimodalConfigLayers(agentDir: string): {
  * when the session is not currently running.
  */
 function appendSessionConfig(sessionFile: string, data: Record<string, unknown>): void {
+  globalThis.__piImageGenSessionConfigCache?.delete(resolve(sessionFile));
   const live = getRpcSessionByFile(sessionFile);
   if (live) {
     // Archive shutdown closes RPC write admission before moving the file.
@@ -168,8 +324,13 @@ function appendSessionConfig(sessionFile: string, data: Record<string, unknown>)
     live.inner.sessionManager.appendCustomEntry(CUSTOM_TYPE_CONFIG, data);
     return;
   }
-  const sm = SessionManager.open(sessionFile, undefined);
-  sm.appendCustomEntry(CUSTOM_TYPE_CONFIG, data);
+  const ownership = acquireSessionRuntimeOwnership(sessionFile);
+  try {
+    const sm = SessionManager.open(sessionFile, undefined);
+    sm.appendCustomEntry(CUSTOM_TYPE_CONFIG, data);
+  } finally {
+    ownership.release();
+  }
 }
 
 async function readSessionConfig(sessionFile: string): Promise<Record<string, unknown>> {
@@ -177,8 +338,64 @@ async function readSessionConfig(sessionFile: string): Promise<Record<string, un
   if (live) {
     return lastSessionConfig(await live.inner.sessionManager.getEntries());
   }
-  const sm = SessionManager.open(sessionFile, undefined);
-  return lastSessionConfig(await sm.getEntries());
+  const resolved = resolve(sessionFile);
+  let fileStat: Stats | undefined;
+  try {
+    fileStat = await stat(resolved);
+  } catch {
+    fileStat = undefined;
+  }
+  if (!fileStat || typeof fileStat.size !== "number" || typeof open !== "function") {
+    const sm = SessionManager.open(sessionFile, undefined);
+    return lastSessionConfig(await sm.getEntries());
+  }
+
+  const cache = imageGenSessionConfigCache();
+  const cached = cache.get(resolved);
+  if (cached && cached.fileSize === fileStat.size && cached.fileMtimeMs === fileStat.mtimeMs
+    && cached.fileCtimeMs === fileStat.ctimeMs && cached.fileDev === fileStat.dev && cached.fileIno === fileStat.ino) {
+    cache.delete(resolved);
+    cache.set(resolved, cached);
+    return cached.config;
+  }
+
+  globalThis.__piImageGenSessionConfigInFlight ??= new Map();
+  const pending = globalThis.__piImageGenSessionConfigInFlight.get(resolved);
+  if (pending) return pending;
+
+  const promise = (async () => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const { stats, config } = await scanPersistedSessionConfigOnce(resolved);
+        cache.delete(resolved);
+        cache.set(resolved, {
+          fileMtimeMs: stats.mtimeMs,
+          fileCtimeMs: stats.ctimeMs,
+          fileSize: stats.size,
+          fileDev: stats.dev,
+          fileIno: stats.ino,
+          config,
+        });
+        while (cache.size > MAX_IMAGE_GEN_SESSION_CONFIG_CACHE) {
+          cache.delete(cache.keys().next().value!);
+        }
+        return config;
+      } catch {
+        // Retry concurrent append/replacement before falling back.
+      }
+    }
+    const sm = SessionManager.open(sessionFile, undefined);
+    return lastSessionConfig(await sm.getEntries());
+  })();
+
+  globalThis.__piImageGenSessionConfigInFlight.set(resolved, promise);
+  try {
+    return await promise;
+  } finally {
+    if (globalThis.__piImageGenSessionConfigInFlight.get(resolved) === promise) {
+      globalThis.__piImageGenSessionConfigInFlight.delete(resolved);
+    }
+  }
 }
 
 export async function GET(req: Request) {

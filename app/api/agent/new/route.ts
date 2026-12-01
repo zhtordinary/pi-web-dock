@@ -13,7 +13,7 @@ import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security"
 import type { ReaderControlReceipt } from "@/lib/reader-control-receipts";
 import { validateSessionToolSelection } from "@/lib/session-tool-selection";
 import { readerCreateFailureDiagnostic } from "@/lib/reader-create-diagnostics";
-import { cwdMissingBody } from "@/lib/missing-cwd";
+import { cwdMissingBody, missingCwdFromError } from "@/lib/missing-cwd";
 import { appendWorktreeBinding, type WorktreeBindingDraft } from "@/lib/worktree-bindings";
 import { listWorktrees, resolveProject } from "@/lib/worktree";
 
@@ -207,7 +207,11 @@ async function createSession(
     return NextResponse.json({
       success: true,
       sessionId: realSessionId,
-      data: result,
+      data: promptAccepted && (result === null || typeof result !== "object")
+        ? { accepted: true, result }
+        : promptAccepted && result && typeof result === "object"
+          ? { ...result, accepted: true }
+          : result,
       model: state.model
         ? { provider: state.model.provider, modelId: state.model.id }
         : null,
@@ -218,7 +222,10 @@ async function createSession(
     });
   } catch (error) {
     const failureCode = commandType === "prompt" && !promptAccepted
-      ? "prompt_rejected"
+      ? error && typeof error === "object" && "code" in error
+        && ["session_start_timeout", "session_start_cancelled"].includes(String(error.code))
+        ? String(error.code)
+        : "prompt_rejected"
       : ({
           request_revalidation: "create_request_revalidation_failed",
           runtime_start: "create_runtime_start_failed",
@@ -230,8 +237,9 @@ async function createSession(
     const failureDiagnostic = correlationId
       ? readerCreateFailureDiagnostic(correlationId, failureStage, error)
       : undefined;
+    const missingCwd = missingCwdFromError(error);
     return NextResponse.json({
-      error: error instanceof Error ? error.message : String(error),
+      ...(missingCwd ? cwdMissingBody(missingCwd) : { error: error instanceof Error ? error.message : String(error) }),
       code: failureCode,
       ...(failureDiagnostic ? { failureDiagnostic } : {}),
       ...(commandType === "prompt" && !promptAccepted ? { accepted: false } : {}),

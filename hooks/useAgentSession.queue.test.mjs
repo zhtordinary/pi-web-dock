@@ -7,6 +7,7 @@ import { QueuedDraftProjection, readQueuedDraftState, recalledQueuedDrafts, getP
 import { isSessionPeerAgentMessage } from "../lib/session-peer-message.ts";
 import { AgentCommandError, isPromptRejectedError, isSessionMissingError, sendAgentCommand } from "../lib/agent-client.ts";
 import { appendPersisted, emptyTranscript, upsertMessage, removeMessage, occurrenceId, withOccurrence } from "../lib/transcript-store.ts";
+import { promptWritePosition } from "../lib/branch-navigation.ts";
 
 const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
 
@@ -95,6 +96,35 @@ function createQueueHarness({ hookSource = source, command, fresh = false } = {}
       return null;
     },
   };
+  const outbox = new Map();
+  Object.assign(ctx, {
+    promptWritePosition, reader: { ...ctx.reader, getState: () => undefined },
+    sessionViewValidationPendingRef: { current: false }, newSessionPositionsRef: { current: new Map() },
+    activeOutboxRef: { current: null }, refreshPromptRecoveriesRef: { current() {} },
+    newSessionModelOverrideRef: { current: null }, thinkingLevelOverrideRef: { current: null },
+    fastModeOverrideRef: { current: null }, autoCompactionOverrideRef: { current: null },
+    toolPreset: "configured", getToolNamesForPreset: () => undefined,
+    newSessionContextSourceId: null, newSessionWorktreeBinding: null, newSessionSubprojectId: null,
+    promptIntentKey: async value => JSON.stringify(value),
+    reservePendingPrompt: async entry => { outbox.set(entry.id, entry); return entry; },
+    updatePendingPrompt: async (id, update) => { outbox.set(id, update(outbox.get(id))); },
+    removePendingPrompt: async id => outbox.delete(id),
+    submitSavedPrompt: async (id, options) => {
+      const entry = outbox.get(id);
+      if (!entry.sessionId) return { status: "rejected", reason: "fixture creation unavailable" };
+      options.onDispatch?.();
+      try {
+        await ctx.sendAgentCommandR(entry.sessionId, { ...entry.command, expectedLeafId: entry.expectedLeafId });
+        entry.phase = "admitted";
+        return { status: "confirmed", sessionId: entry.sessionId };
+      } catch (error) {
+        entry.phase = error?.accepted === false ? "rejected" : "unknown";
+        return error?.accepted === false
+          ? { status: "rejected", sessionId: entry.sessionId, reason: error.message }
+          : { status: "pending", sessionId: entry.sessionId, reason: "transport" };
+      }
+    },
+  });
   const eventSource = source.slice(source.indexOf("  const handleAgentEvent = useCallback"), source.indexOf("  handleAgentEventRef.current = handleAgentEvent"));
   const sendSource = hookSource.slice(hookSource.indexOf("  const sendStreamingPrompt"), hookSource.indexOf("  const handleSteer"));
   const recallSource = source.slice(source.indexOf("  const handleRecallQueue"), source.indexOf("  // Continue button"));
@@ -112,7 +142,12 @@ function createQueueHarness({ hookSource = source, command, fresh = false } = {}
   }
   vm.createContext(ctx);
   vm.runInContext(stripTypeScriptTypes(code + "\nglobalThis.handleAgentEvent = handleAgentEvent; globalThis.send = sendStreamingPrompt; globalThis.recall = handleRecallQueue; globalThis.sendDirect = handleSend; globalThis.settleUiStage = settleUiStage;"), ctx);
-  return { ctx, calls, restored, invalidations, get messages() { return runtime.messages; }, get entryIds() { return runtime.entryIds; }, get queue() { return queue; }, get server() { return server; } };
+  const direct = ctx.sendDirect;
+  ctx.sendDirect = (...args) => {
+    ctx.branchRef.current.state = { ...ctx.branchRef.current.state, phase: "current", viewedLeafId: "runtime" };
+    return direct(...args);
+  };
+  return { ctx, calls, restored, invalidations, outbox, get messages() { return runtime.messages; }, get entryIds() { return runtime.entryIds; }, get queue() { return queue; }, get server() { return server; } };
 }
 
 async function checkQueueLifecycle(hookSource = source, behavior = "steer") {
@@ -176,13 +211,13 @@ test("queue recall restores images without modifying transcript", async () => {
 });
 
 for (const rejected of [true, false]) {
-  test("streaming failure restores only definitive rejection: " + rejected, async () => {
+  test("streaming failure preserves the submission: " + rejected, async () => {
     const h = createQueueHarness({ command: async () => {
       throw rejected ? new AgentCommandError("failed", 500, "prompt_rejected", false) : new TypeError("connection reset");
     } });
     await h.ctx.send("queued next", "steer");
     assert.equal(h.messages.length, 0);
-    assert.equal(h.restored.length, rejected ? 1 : 0);
+    assert.equal(h.restored.length, 1);
   });
 }
 
@@ -236,13 +271,14 @@ for (const [code, status] of [["session_runtime_owned", 409], ["session_archived
   });
 }
 
-test("an ambiguous prompt transport failure retains its row until matching delivery", async () => {
+test("an ambiguous prompt keeps its saved intent until a single matching delivery", async () => {
   const h = createQueueHarness({ command: async () => { throw new TypeError("connection reset"); } });
-  await h.ctx.sendDirect("possibly accepted");
-  assert.equal(h.messages.length, 1);
-  assert.deepEqual(h.entryIds, [""]);
-  assert.equal(h.restored.length, 0);
+  assert.equal((await h.ctx.sendDirect("possibly accepted")).status, "unknown");
   const clientMessageId = h.calls[0].clientMessageId;
+  assert.equal(h.outbox.get(clientMessageId).phase, "unknown");
+  assert.equal(h.outbox.get(clientMessageId).command.message, "possibly accepted");
+  assert.deepEqual(h.entryIds, []);
+  assert.equal(h.restored.length, 0);
   h.ctx.handleAgentEvent({ type: "message_end", runId: "accepted-run", message: { role: "user", content: "possibly accepted", timestamp: 2 }, entryId: "accepted-user", orderKey: [1, 1, 1], clientMessageId });
   assert.equal(h.messages.length, 1);
   assert.deepEqual(h.entryIds, ["accepted-user"]);
@@ -304,16 +340,15 @@ test("a rejected submission preserves a different run reported by the server", (
 
 for (const endBeforeRejection of [false, true]) {
   test(`another run's same-text SSE occurrence survives local rejection: persisted=${endBeforeRejection}`, async () => {
-    let localOccurrence;
     const message = { role: "user", content: "same", timestamp: 2 };
-    const h = createQueueHarness({ command: async (_request, { ctx }) => {
-      localOccurrence = occurrenceId(h.messages[0]);
+    const h = createQueueHarness({ command: async (request, { ctx }) => {
+      assert.equal(h.outbox.get(request.clientMessageId).command.message, "same");
+      assert.equal(h.messages.length, 0, "a pending local prompt is not an authoritative transcript entry");
       ctx.sdkAgentActiveRef = { current: false };
       ctx.setSessionStatePending = () => {};
       ctx.handleAgentEvent({ type: "agent_start", runId: "remote-run-B" });
       ctx.handleAgentEvent({ type: "message_start", message });
-      assert.equal(h.messages.length, 1);
-      assert.equal(occurrenceId(h.messages[0]), localOccurrence, "message_start cannot replace the local pending identity");
+      assert.equal(h.messages.length, 0, "a non-persisted start does not create a durable row");
       if (endBeforeRejection) ctx.handleAgentEvent({ type: "message_end", message, entryId: "persisted-B", orderKey: [1,1,1] });
       throw new AgentCommandError("busy rejection for local A", 500, "prompt_rejected", false);
     } });
@@ -344,10 +379,11 @@ test("same-text completions use entry identity and orderKey regardless of arriva
 });
 
 test("an end-only persisted SSE message never acquires a rejected local prompt's rollback identity", async () => {
-  const h = createQueueHarness({ command: async (_request, { ctx }) => {
-    const localId = occurrenceId(h.messages[0]);
+  const h = createQueueHarness({ command: async (request, { ctx }) => {
+    assert.equal(h.outbox.get(request.clientMessageId).command.message, "same");
+    assert.equal(h.messages.length, 0);
     ctx.handleAgentEvent({ type: "message_end", message: { role: "user", content: "same", timestamp: 2 }, entryId: "remote-entry", orderKey: [1,1,1] });
-    assert.notEqual(occurrenceId(h.messages[0]), localId);
+    assert.equal(h.entryIds[0], "remote-entry");
     throw new AgentCommandError("rejected", 500, "prompt_rejected", false);
   } });
   await h.ctx.sendDirect("same");

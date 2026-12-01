@@ -12,7 +12,7 @@ import {
   SESSION_OPEN_SCROLL_CHANGED_EVENT,
   type SessionOpenScroll,
 } from "@/lib/session-open-scroll-preference";
-import { removeMessage, withOccurrence, type TranscriptMessages, type TranscriptDelivery } from "@/lib/transcript-store";
+import { clientMessageId, type TranscriptDelivery } from "@/lib/transcript-store";
 import type { HistoryOrderKey } from "@/lib/session-history-types";
 import { TranscriptReader } from "@/lib/transcript-reader";
 import { TranscriptViewport } from "@/lib/transcript-viewport";
@@ -34,12 +34,15 @@ import { isBlockingExtensionUiRequest } from "@/lib/browser-notifications";
 import { normalizeToolCalls } from "@/lib/normalize";
 import { useContinueController, CONTINUE_TEXT } from "@/hooks/useContinueController";
 import type { SchedulerState } from "@/lib/continue-logic";
-import { AgentCommandError, isPromptRejectedError, isSessionMissingError, sendAgentCommand, SESSION_RESOURCES_RELOADED_EVENT } from "@/lib/agent-client";
+import { AgentCommandError, isPromptRejectedError, sendAgentCommand, SESSION_RESOURCES_RELOADED_EVENT } from "@/lib/agent-client";
 import { missingCwdFromBody } from "@/lib/missing-cwd";
-import { BranchNavigation, canWriteBranch, isBranchPositionError } from "@/lib/branch-navigation";
+import { BranchNavigation, canWriteBranch, isBranchPositionError, promptWritePosition } from "@/lib/branch-navigation";
+import { listPendingPromptSummaries, pendingPromptDraft, promptIntentKey, readPendingPrompt, reservePendingPrompt, removePendingPrompt, updatePendingPrompt, type PendingPrompt, type PendingPromptSummary } from "@/lib/prompt-outbox";
+import { submitSavedPrompt } from "@/lib/prompt-submission";
+import { apiPathForPeer } from "@/lib/file-api";
 import type { QuestionAnalysisPromptMetadata } from "@/lib/question-analysis";
 import { markSessionDialogInteracted } from "@/hooks/useAudio";
-import { draftKeyIdentity, getDraft, setDraft, rekeyDraft, restoreDraftSubmission, historyDraftKey, sessionDraftKey, type DraftKey, type ChatDraftImage, type HistoryEditDraft } from "@/lib/draft-store";
+import { draftKeyIdentity, getDraft, setDraft, rekeyDraft, restoreDraftSubmission, historyDraftKey, sessionDraftKey, type DraftKey, type ChatDraft, type ChatDraftImage, type HistoryEditDraft } from "@/lib/draft-store";
 import { getPreferredToolPreset, setPreferredToolPreset } from "@/lib/tool-preset-preference";
 import { CONFIGURED_TOOL_PRESET, getPresetFromToolNames, getToolNamesForPreset, type ToolEntry, type ToolPreset } from "@/lib/tool-presets";
 import type { ModelErrorInfo } from "@/lib/models-cache";
@@ -198,6 +201,19 @@ type PromptDelivery = {
   historyEditEntryId?: string;
 };
 
+type PromptImage = { data: string; mimeType: string };
+
+function optimisticUserMessage(message: string, images?: readonly PromptImage[]): UserMessage {
+  const blocks = [
+    ...(message ? [{ type: "text" as const, text: message }] : []),
+    ...(images ?? []).map(({ data, mimeType }) => ({
+      type: "image" as const,
+      source: { type: "base64" as const, media_type: mimeType, data },
+    })),
+  ];
+  return { role: "user", content: blocks.length === 1 && blocks[0].type === "text" ? message : blocks };
+}
+
 export interface QueuedMessages {
   recallPending?: boolean;
   recallState?: "idle" | "recalling" | "confirming" | "confirm_retry" | "server_copy";
@@ -243,6 +259,7 @@ type NoticeAction =
   | { type: "remove"; id: string };
 
 export type AgentPhase =
+  | { kind: "starting_session" }
   | { kind: "waiting_model" }
   | { kind: "running_command" }
   | { kind: "running_tools"; tools: { id: string; name: string; progress?: string }[] }
@@ -314,6 +331,12 @@ function isSubprojectAssignmentError(error: unknown): error is Error {
   return error instanceof Error && error.name === SUBPROJECT_ASSIGNMENT_ERROR_NAME;
 }
 
+function assertPromptAccepted(result: unknown): void {
+  const accepted = result && typeof result === "object" ? (result as { accepted?: unknown }).accepted : undefined;
+  if (accepted === false) throw new AgentCommandError("The prompt was rejected before admission", 409, "prompt_rejected", false);
+  if (accepted !== true) throw new Error("The prompt admission acknowledgement is unavailable");
+}
+
 function asConcreteThinkingLevel(value?: string | null): ConcreteThinkingLevel | null {
   if (!value || value === "auto") return null;
   return value as ConcreteThinkingLevel;
@@ -329,6 +352,8 @@ const EVENT_STREAM_RECONNECT_DELAY_MS = 1_000;
 /** The server sends a heartbeat data event every 30 s; three missed beats means the path is dead. */
 const EVENT_STREAM_SILENCE_TIMEOUT_MS = 90_000;
 const SESSION_LEASE_RENEW_INTERVAL_MS = 30_000;
+// Retry short-lived runtime/session state races before surfacing an unavailable setting.
+const RUNTIME_SETTINGS_RETRY_DELAYS_MS = [500, 1_500];
 // Retry temporary model-list failures without requiring a page refresh.
 const MODELS_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
 // 发送 prompt 后的快速结算恢复：当 per-session SSE 丢失/中断（Monitor 全部设备
@@ -428,6 +453,8 @@ export interface ChatInputHandle {
   addImages: (files: File[]) => void;
   rekeyDraft: (previousKey: DraftKey, nextKey: DraftKey) => void;
   restoreSubmission: (text: string, images?: Array<{ data: string; mimeType: string }>, targetDraftKey?: DraftKey) => void;
+  restorePendingDraft?: (draft: ChatDraft) => boolean;
+  confirmPendingDraft?: (draft: ChatDraft) => boolean;
 }
 
 export interface AttachedImage {
@@ -435,6 +462,12 @@ export interface AttachedImage {
   mimeType: string;
   previewUrl: string;
 }
+
+export type PromptSendResult =
+  | { status: "confirmed"; sessionId?: string; clientMessageId?: string }
+  | { status: "rejected"; reason?: string }
+  | { status: "unknown"; reason?: string }
+  | { status: "early-return"; reason: string };
 
 type SelectedModel = { provider: string; modelId: string };
 type ModelEntry = {
@@ -536,12 +569,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const activeStreamingPrompt = cmd.type === "prompt"
         && (cmd.streamingBehavior === "steer" || cmd.streamingBehavior === "followUp")
         && agentRunningRef.current;
-      if (writesContext && !isNewSession && (sessionViewValidationPendingRef.current || !canWriteBranch(position)) && !activeStreamingPrompt) {
+      const promptPosition = cmd.type === "prompt" && !cmd.streamingBehavior
+        ? promptWritePosition(position, readerRef.current?.getState(), sid, remotePeerRef.current ?? null, sessionViewValidationPendingRef.current)
+        : null;
+      if (writesContext && !isNewSession && (sessionViewValidationPendingRef.current || !canWriteBranch(position)) && !activeStreamingPrompt && !promptPosition) {
         return Promise.reject(new AgentCommandError("Return to the current conversation or confirm where to continue", 409, "prompt_rejected", false));
       }
       const guarded = ["prompt", "edit_history", "retry_continue", "retry_continue_only", "bash", "compact"].includes(String(cmd.type)) && !cmd.streamingBehavior;
       if (cmd.type === "initialize_runtime") eventConnectionRef.current?.maintain(sid);
-      return sendAgentCommand<T>(sid, guarded ? { ...cmd, expectedLeafId: position.runtimeLeafId } : cmd, remotePeerRef.current).catch((error) => {
+      const expectedLeafId = promptPosition ? promptPosition.leafId : position.runtimeLeafId;
+      return sendAgentCommand<T>(sid, guarded ? { ...cmd, expectedLeafId } : cmd, remotePeerRef.current).catch((error) => {
         if (branchScope === branchScopeRef.current && sessionHookMountedRef.current && isBranchPositionError(error)) {
           branchRef.current!.markUnconfirmed(error);
         }
@@ -552,13 +589,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   );
 
   const sessionDetailsVersion = session?.modified ?? "";
+  // The transcript owns first paint. Cost is a secondary projection and starts
+  // only after the first durable history window has settled.
+  const [historyReady, setHistoryReady] = useState(false);
   const sessionDetails = useSessionDetails({
     sessionId: session?.id ?? null,
     version: sessionDetailsVersion,
     modelConfigRevision: modelsRefreshKey,
     peer: remotePeer,
-    loadCost: Boolean(session?.id),
-    loadPreview: Boolean(session?.id),
+    loadCost: Boolean(session?.id) && historyReady,
+    loadPreview: false,
   });
   const costDetails = sessionDetails.cost;
   const costState = sessionDetails.costState ?? (costDetails === undefined ? "loading" : costDetails === null ? "error" : "ready");
@@ -593,7 +633,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [questionAnalysisJobs, setQuestionAnalysisJobs] = useState<QuestionAnalysisJobView[]>([]);
   const [questionDraftViews, setQuestionDraftViews] = useState<Record<string, QuestionDraftView>>({});
   const readerRef = useRef<TranscriptReader | null>(null);
-  if (!readerRef.current) readerRef.current = new TranscriptReader(session ? { sessionId: session.id, peer: remotePeer ?? null } : null);
+  if (!readerRef.current) readerRef.current = new TranscriptReader(
+    session ? { sessionId: session.id, peer: remotePeer ?? null } : null,
+    undefined,
+    session ? { modified: session.modified, running: Boolean(sessionRunning) } : undefined,
+  );
   const reader = readerRef.current;
   const history = useSyncExternalStore(reader.subscribe, reader.getState, reader.getState);
   const messages = history.transcript.messages;
@@ -607,10 +651,24 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     messagesRef.current = reader.getState().transcript.messages;
     entryIdsRef.current = reader.getState().transcript.entryIds;
   }, [reader]);
-  const updateMessages = useCallback((update: (current: TranscriptMessages) => TranscriptMessages) => {
-    reader.updateMessages(update);
-    messagesRef.current = reader.getState().transcript.messages;
-    entryIdsRef.current = reader.getState().transcript.entryIds;
+  const appendOptimisticPrompt = useCallback((id: string, message: string, images?: readonly PromptImage[]) => {
+    appendMessage(optimisticUserMessage(message, images), "", { clientMessageId: id });
+  }, [appendMessage]);
+  const removeOptimisticPrompt = useCallback((id: string) => {
+    reader.updateMessages(({ messages, entryIds }) => {
+      let removed = false;
+      const nextMessages: AgentMessage[] = [];
+      const nextEntryIds: string[] = [];
+      messages.forEach((message, index) => {
+        if (!entryIds[index] && clientMessageId(message) === id) {
+          removed = true;
+          return;
+        }
+        nextMessages.push(message);
+        nextEntryIds.push(entryIds[index]);
+      });
+      return removed ? { messages: nextMessages, entryIds: nextEntryIds } : { messages, entryIds };
+    });
   }, [reader]);
   const cacheKeyForSession = useCallback((sid: string, peer = remotePeerRef.current) => draftKeyIdentity(sessionDraftKey(sid, peer)), []);
   // AppShell keys ChatWindow by conversation; leaf acknowledgements and draft
@@ -657,7 +715,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [retryInfo, setRetryInfo] = useState<{ attempt: number; maxAttempts: number; errorMessage?: string } | null>(null);
   const [contextUsage, setContextUsage] = useState<{ percent: number | null; contextWindow: number; tokens: number | null } | null>(null);
   const [autoCompactionEnabled, setAutoCompactionValue] = useState<boolean | null>(null);
-  const [runtimeSettingsRead, setRuntimeSettingsRead] = useState<{ status: "loading" | "ready" | "error"; error?: string }>({ status: "loading" });
+  const [runtimeSettingsRead, setRuntimeSettingsRead] = useState<{ status: "loading" | "ready" | "error"; error?: string; kind?: "settings" | "session" }>({ status: "loading" });
   const [settingsRetryRevision, setSettingsRetryRevision] = useState(0);
   const runtimeSettingsReadGenerationRef = useRef(0);
   const setAutoCompactionEnabled = useCallback((value: boolean | null) => {
@@ -671,19 +729,27 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     autoCompactionOverrideRef.current = typeof saved === "boolean" ? saved : null;
     setAutoCompactionEnabled(typeof saved === "boolean" ? saved : null);
     const controller = new AbortController();
-    void fetch(apiPath("settings/compaction"), { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const body = await response.json() as { enabled?: boolean };
-        if (!controller.signal.aborted && !sessionIdRef.current && autoCompactionOverrideRef.current === null) {
+    const load = async () => {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          const response = await fetch(apiPath("settings/compaction"), { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const body = await response.json() as { enabled?: boolean };
+          if (controller.signal.aborted || sessionIdRef.current || autoCompactionOverrideRef.current !== null) return;
           if (typeof body.enabled !== "boolean") throw new Error("Automatic compaction preference is unavailable");
           setAutoCompactionEnabled(body.enabled);
+          return;
+        } catch (error: unknown) {
+          if (controller.signal.aborted || sessionIdRef.current || autoCompactionOverrideRef.current !== null) return;
+          if (attempt >= RUNTIME_SETTINGS_RETRY_DELAYS_MS.length) {
+            setRuntimeSettingsRead({ status: "error", kind: "settings", error: error instanceof Error ? error.message : String(error) });
+            return;
+          }
+          await delay(RUNTIME_SETTINGS_RETRY_DELAYS_MS[attempt]);
         }
-      }).catch((error: unknown) => {
-        if (!controller.signal.aborted && !sessionIdRef.current && autoCompactionOverrideRef.current === null) {
-          setRuntimeSettingsRead({ status: "error", error: error instanceof Error ? error.message : String(error) });
-        }
-      });
+      }
+    };
+    void load();
     return () => controller.abort();
   }, [apiPath, isNew, newSessionDraftKey, remotePeer, settingsRetryRevision, setAutoCompactionEnabled]);
 
@@ -757,6 +823,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [cacheKeyForSession, syncQueuedDrafts]);
 
   const eventConnectionRef = useRef<AgentEventConnection | null>(null);
+  const runtimeInitializationRef = useRef<{
+    sessionId: string;
+    scope: string;
+    peer: string | undefined;
+    waitForEvents: boolean;
+    promise: Promise<void>;
+  } | null>(null);
+  const ensureRuntimeRef = useRef<(sid: string) => Promise<void>>(() => Promise.resolve());
+  const openingBootstrapRef = useRef<{ sessionId: string; lifecycleGeneration: number } | null>(null);
   const eventStreamGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const eventStreamGraceGenerationRef = useRef(0);
   const eventStreamGraceActiveRef = useRef(false);
@@ -768,9 +843,29 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const agentRunningRef = useRef(false);
   const sdkAgentActiveRef = useRef(false);
   // Local submission owns settlement until its POST is accepted or fails.
-  const rpcPromptPendingRef = useRef<boolean | { runId: number; requestStarted: boolean; stopping: boolean; cancel?: () => void }>(false);
+  const rpcPromptPendingRef = useRef<boolean | { runId: number; requestStarted: boolean; stopping: boolean; outboxId?: string; cancel?: () => void }>(false);
+  const activeOutboxRef = useRef<{ id: string; runId: number; scope: string; peer: string | null } | null>(null);
   const promptDeliveriesRef = useRef(new Map<string, PromptDelivery>());
-  const [unconfirmedPrompts, setUnconfirmedPrompts] = useState<PromptDelivery[]>([]);
+  const [promptRecoveries, setPromptRecoveries] = useState<Array<{ id: string; phase: PendingPrompt["phase"]; preview: string; foreign: boolean; needsAssignment: boolean; error?: string }>>([]);
+  const [promptRecoveryErrors, setPromptRecoveryErrors] = useState<Record<string, string>>({});
+  const setPromptRecoveryError = useCallback((message: string | null, owner = "storage") => {
+    setPromptRecoveryErrors((previous) => {
+      if (message === null && !(owner in previous)) return previous;
+      if (message === previous[owner]) return previous;
+      const next = { ...previous };
+      if (message === null) delete next[owner]; else next[owner] = message;
+      return next;
+    });
+  }, []);
+  const promptRecoveryError = Object.values(promptRecoveryErrors).join(" · ") || null;
+  const refreshPromptRecoveriesRef = useRef<() => void>(() => {});
+  const recoveringPromptsRef = useRef(new Set<string>());
+  const nextPromptRecoveryAtRef = useRef(new Map<string, number>());
+  useEffect(() => {
+    setPromptRecoveries([]);
+    setPromptRecoveryErrors({});
+    nextPromptRecoveryAtRef.current.clear();
+  }, [branchScope]);
   const promptCompletionDeduperRef = useRef(createPromptCompletionDeduper());
   const currentAgentRunIdRef = useRef<string | null>(null);
   const bashRunningRef = useRef(false);
@@ -786,7 +881,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const sessionOpenScrollRef = useRef<SessionOpenScroll>(loadSessionOpenScroll());
   const lastUserMsgRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollToUserRef = useRef(false);
-  const executeBashRef = useRef<(command: string, excludeFromContext: boolean) => Promise<void> | undefined>(undefined);
+  const executeBashRef = useRef<((command: string, excludeFromContext: boolean) => Promise<boolean>) | undefined>(undefined);
   const handleNavigateRef = useRef<((entryId: string | null) => Promise<boolean>) | undefined>(undefined);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<TranscriptViewport | null>(null);
@@ -794,6 +889,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const viewport = viewportRef.current;
   const setFollow = useCallback((value: boolean) => viewport.setFollow(value), [viewport]);
   const ensuringNewSessionRef = useRef<Promise<string | null> | null>(null);
+  const newSessionPositionsRef = useRef(new Map<string, { leafId: string | null; pending: boolean }>());
   // The command list as last loaded, and the get_commands request under way, if
   // any. A bare /mcp reads them to tell whose /mcp it is (handleBuiltinSlashCommand).
   // The generation moves on with every request and every clear, and only a request
@@ -1271,11 +1367,22 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       && branchScopeRef.current === ownerScope && remotePeerRef.current === ownerPeer;
     const isCurrent = () => ownsQueue() && generation === stateLoadGenerationRef.current;
     const request = (async () => {
-      setRuntimeSettingsRead({ status: "loading" });
       try {
-        const readState = async () => {
-          const response = await fetch(apiPath(`sessions/${encodeURIComponent(sid)}/state`), { cache: "no-store", signal: AbortSignal.timeout(15_000) });
+        const readOnce = async () => {
+          const response = await fetch(apiPath(`sessions/${encodeURIComponent(sid)}/state?systemPrompt=0`), { cache: "no-store", signal: AbortSignal.timeout(15_000) });
           return { response, value: await response.json() as { running: boolean; state?: AgentStateResponse; code?: string } };
+        };
+        const readState = async () => {
+          let result = await readOnce();
+          for (let attempt = 0; attempt < RUNTIME_SETTINGS_RETRY_DELAYS_MS.length; attempt += 1) {
+            const status = result.response.status;
+            const retryable = status === 408 || status === 409 || status === 429 || status >= 500;
+            if (!retryable) break;
+            await delay(RUNTIME_SETTINGS_RETRY_DELAYS_MS[attempt]);
+            if (!ownsQueue()) return result;
+            result = await readOnce();
+          }
+          return result;
         };
         let toolRevision = toolEventRevisionRef.current;
         let { response: stateRes, value: agentState } = await readState();
@@ -1292,7 +1399,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (!isCurrent() || stateRunRevisionRef.current !== runRevision) return null;
         const unavailablePreference = agentState.running === false && agentState.code === "session_state_unavailable";
         if (!stateRes.ok && !unavailablePreference) throw new Error(`HTTP ${stateRes.status}`);
-        if (typeof agentState.running !== "boolean" || (agentState.running && !agentState.state)) throw new Error("Session runtime state is unavailable");
+        if (typeof agentState.running !== "boolean") throw new Error("Session runtime state is unavailable");
+        if (agentState.running && !agentState.state) {
+          if (settingsGeneration === runtimeSettingsReadGenerationRef.current) {
+            setRuntimeSettingsRead({ status: "error", kind: "session", error: "Session runtime state is unavailable" });
+          }
+          throw new Error("Session runtime state is unavailable");
+        }
         if (toolRevision !== toolEventRevisionRef.current) throw new Error("Session state changed while reading tool activity");
         const promptRunning = agentState.running && (agentState.state?.isStreaming || agentState.state?.isPromptRunning);
         if (!promptRunning && activeToolIdsRef.current.size > 0) {
@@ -1304,7 +1417,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const liveState = agentState.state;
         if (settingsGeneration === runtimeSettingsReadGenerationRef.current) {
           if (typeof liveState?.autoCompactionEnabled === "boolean") setAutoCompactionEnabled(liveState.autoCompactionEnabled);
-          else setRuntimeSettingsRead({ status: "error", error: "Automatic compaction preference is unavailable" });
+          else setRuntimeSettingsRead({ status: "error", kind: "session", error: "Automatic compaction preference is unavailable" });
         }
         if (agentState.running && liveState?.branchPosition) {
           if (liveState.branchPosition.pending) branchRef.current?.markUnconfirmed(new Error("Branch navigation is pending"));
@@ -1333,9 +1446,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return agentState;
       } catch (e) {
         if (isCurrent() && stateRunRevisionRef.current === runRevision) {
-          if (settingsGeneration === runtimeSettingsReadGenerationRef.current) {
-            setRuntimeSettingsRead({ status: "error", error: e instanceof Error ? e.message : String(e) });
-          }
+          // A transport/runtime read failure is not proof that the compaction setting is unavailable.
+          // Keep the last known value and let the state-recovery poll try again.
           console.error("Failed to load agent state:", e);
         }
         return null;
@@ -1445,7 +1557,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setError(null);
       if (d.context.thinkingLevel && d.context.thinkingLevel !== "off") setThinkingLevel(d.context.thinkingLevel as ThinkingLevelOption);
       metadataLoaded = true;
-      finishLoading();
+      if (showLoading) finishLoading();
 
       return d;
     } catch (e) {
@@ -1530,23 +1642,29 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [onSystemToolsChange, sendAgentCommandR, setToolPresetState]);
 
-  const promoteNewSession = useCallback(async (messageCount = 0, firstMessage = "(no messages)") => {
+  const promoteNewSession = useCallback(async (messageCount = 0, firstMessage = "(no messages)", owner?: { sessionId: string; peer: string | null }) => {
     const promotionGeneration = newSessionLifecycleGenerationRef.current;
-    const sid = sessionIdRef.current;
-    if (!sessionHookMountedRef.current || !isNew || !newSessionCwd || !sid || newSessionPromotedRef.current) return;
-    newSessionPromotedRef.current = true;
+    const sid = owner?.sessionId ?? sessionIdRef.current;
+    const promotionPeer = owner ? owner.peer : remotePeer ?? null;
+    if (!isNew || !newSessionCwd || !sid) return false;
     const provisionalDraftKey = newSessionDraftKey;
-    if (!provisionalDraftKey) return;
-    const ownedDraftKey = sessionDraftKey(sid, remotePeer);
-    draftKeyAliasesRef.current.set(provisionalDraftKey, ownedDraftKey);
-    const input = opts.chatInputRef?.current;
-    if (input) input.rekeyDraft(provisionalDraftKey, ownedDraftKey);
-    else rekeyDraft(provisionalDraftKey, ownedDraftKey);
+    if (!provisionalDraftKey) return false;
+    const isCurrent = () => sessionHookMountedRef.current && promotionGeneration === newSessionLifecycleGenerationRef.current
+      && sessionIdRef.current === sid && (remotePeerRef.current ?? null) === promotionPeer && newSessionDraftKey === provisionalDraftKey;
+    if (isCurrent()) {
+      if (newSessionPromotedRef.current) return false;
+      newSessionPromotedRef.current = true;
+      const ownedDraftKey = sessionDraftKey(sid, promotionPeer);
+      draftKeyAliasesRef.current.set(provisionalDraftKey, ownedDraftKey);
+      const input = opts.chatInputRef?.current;
+      if (input) input.rekeyDraft(provisionalDraftKey, ownedDraftKey);
+      else rekeyDraft(provisionalDraftKey, ownedDraftKey);
+    }
     let assignmentError: Error | null = null;
     if (newSessionSubprojectId) {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
-          const response = await fetch(apiPath(`sessions/${encodeURIComponent(sid)}/subproject`), {
+          const response = await fetch(apiPathForPeer(promotionPeer ?? undefined, `sessions/${encodeURIComponent(sid)}/subproject`), {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ subprojectId: newSessionSubprojectId }),
@@ -1578,12 +1696,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     // The session may have been replaced while the optional promotion write was
     // in flight. Never publish a late result into a different draft.
-    if (
-      !sessionHookMountedRef.current
-      || promotionGeneration !== newSessionLifecycleGenerationRef.current
-      || sessionIdRef.current !== sid
-      || newSessionDraftKey !== provisionalDraftKey
-    ) return;
+    if (!isCurrent()) {
+      if (assignmentError) throw assignmentError;
+      return true;
+    }
     onSessionCreated?.({
       id: sid,
       path: "",
@@ -1599,7 +1715,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       transient: true,
     }, provisionalDraftKey);
     if (assignmentError) throw assignmentError;
-  }, [apiPath, isNew, newSessionCwd, newSessionDraftKey, newSessionSubprojectId, newSessionContextSourceId, onSessionCreated, opts.chatInputRef, remotePeer]);
+    return true;
+  }, [isNew, newSessionCwd, newSessionDraftKey, newSessionSubprojectId, newSessionContextSourceId, onSessionCreated, opts.chatInputRef, remotePeer]);
 
   const applyNewSessionResponse = useCallback((
     result: NewSessionResponse,
@@ -1675,28 +1792,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         missingCwdFromBody(result) ?? undefined,
       );
     }
-    if (!isCurrent()) return null;
-    const realId = applyNewSessionResponse(result, selectedModel, selectedThinkingLevel, selectedFastMode);
-    const generation = ++runtimeSettingsReadGenerationRef.current;
-    try {
-      const state = await sendAgentCommandR<AgentStateResponse>(realId, { type: "get_state" });
-      if (!isCurrent() || sessionIdRef.current !== realId) return null;
-      if (state.branchPosition && !state.branchPosition.pending) branchRef.current?.observeRuntime(state.branchPosition.leafId);
-      if (generation === runtimeSettingsReadGenerationRef.current) {
-        if (typeof state.autoCompactionEnabled === "boolean") setAutoCompactionEnabled(state.autoCompactionEnabled);
-        else setRuntimeSettingsRead({ status: "error", error: "Automatic compaction preference is unavailable" });
-      }
-    } catch (error) {
-      if (isCurrent() && sessionIdRef.current === realId && generation === runtimeSettingsReadGenerationRef.current) {
-        setRuntimeSettingsRead({ status: "error", error: error instanceof Error ? error.message : String(error) });
-      }
+    const realId = result.sessionId;
+    if (!realId) throw new Error("New session response did not include a session id");
+    if (result.branchPosition) newSessionPositionsRef.current.set(realId, result.branchPosition);
+    if (!isCurrent()) return realId;
+    applyNewSessionResponse(result, selectedModel, selectedThinkingLevel, selectedFastMode);
+    runtimeSettingsReadGenerationRef.current += 1;
+    if (typeof result.autoCompactionEnabled !== "boolean") {
+      setRuntimeSettingsRead({ status: "error", kind: "session", error: "Automatic compaction preference is unavailable" });
     }
     return realId;
-  }, [apiPath, applyNewSessionResponse, isNew, newSessionCwd, newSessionWorktreeBinding, sendAgentCommandR, toolPreset]);
+  }, [apiPath, applyNewSessionResponse, isNew, newSessionCwd, newSessionWorktreeBinding, toolPreset]);
 
-  const ensureNewSession = useCallback(async () => {
-    if (sessionIdRef.current) return sessionIdRef.current;
-    if (!isNew || !newSessionCwd) return sessionIdRef.current;
+  const startNewSession = useCallback((): Promise<string | null> => {
+    if (sessionIdRef.current) return Promise.resolve(sessionIdRef.current);
+    if (!isNew || !newSessionCwd) return Promise.resolve(null);
     if (ensuringNewSessionRef.current) return ensuringNewSessionRef.current;
 
     const promise = requestNewSession({
@@ -1704,12 +1814,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       ...(newSessionContextSourceId ? { contextSourceSessionId: newSessionContextSourceId } : {}),
     });
     ensuringNewSessionRef.current = promise;
-    try {
-      return await promise;
-    } finally {
-      ensuringNewSessionRef.current = null;
-    }
+    void promise.finally(() => {
+      if (ensuringNewSessionRef.current === promise) ensuringNewSessionRef.current = null;
+    }).catch(() => {});
+    return promise;
   }, [isNew, newSessionCwd, newSessionContextSourceId, requestNewSession]);
+
+  const ensureNewSession = useCallback(async () => {
+    const sid = await startNewSession();
+    if (sid) await ensureRuntimeRef.current(sid);
+    return sessionHookMountedRef.current && sid === sessionIdRef.current ? sid : null;
+  }, [startNewSession]);
 
   // Opening the System panel is also allowed to initialize an otherwise dormant
   // session. This is deliberately a non-prompt command: it creates no message
@@ -1727,7 +1842,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     ])).catch((error: unknown) => {
       if (sessionHookMountedRef.current && sessionIdRef.current === sid && generation === runtimeSettingsReadGenerationRef.current
         && scope === branchScopeRef.current && peer === remotePeerRef.current) {
-        setRuntimeSettingsRead({ status: "error", error: error instanceof Error ? error.message : String(error) });
+        setRuntimeSettingsRead({ status: "error", kind: "session", error: error instanceof Error ? error.message : String(error) });
       }
       throw error;
     });
@@ -1736,7 +1851,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setSystemPrompt(state.systemPrompt ?? "");
     if (generation === runtimeSettingsReadGenerationRef.current) {
       if (typeof state.autoCompactionEnabled === "boolean") setAutoCompactionEnabled(state.autoCompactionEnabled);
-      else setRuntimeSettingsRead({ status: "error", error: "Automatic compaction preference is unavailable" });
+      else setRuntimeSettingsRead({ status: "error", kind: "session", error: "Automatic compaction preference is unavailable" });
     }
     setRuntimeInspection(state.runtimeInspection ?? null);
   }, [ensureNewSession, loadTools, sendAgentCommandR]);
@@ -1883,25 +1998,56 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     finally { if (unattendedWriteRef.current === write) unattendedWriteRef.current = null; }
   }, [sendAgentCommandR]);
 
-  const ensureEventsConnected = useCallback(async (sid: string) => {
+  const ensureEventsConnected = useCallback((sid: string, waitForEvents = true): Promise<void> => {
     const scope = branchScopeRef.current, peer = remotePeerRef.current;
+    const pending = runtimeInitializationRef.current;
+    if (pending && pending.sessionId === sid && pending.scope === scope && pending.peer === peer) {
+      if (!waitForEvents || pending.waitForEvents) return pending.promise;
+      return pending.promise.then(() => eventConnectionRef.current!.ensureRuntimeConnected(sid));
+    }
     const isCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid
       && branchScopeRef.current === scope && remotePeerRef.current === peer;
-    const state = await sendAgentCommandR<AgentStateResponse>(sid, { type: "initialize_runtime" });
-    if (!isCurrent()) throw new Error("The conversation changed");
-    if (state?.branchPosition) {
-      if (state.branchPosition.pending) branchRef.current?.markUnconfirmed(new Error("Branch navigation is pending"));
-      else {
-        branchRef.current?.observeRuntime(state.branchPosition.leafId);
-        if (branchRef.current && canWriteBranch(branchRef.current.state)) sessionViewValidationPendingRef.current = false;
+    const promise = (async () => {
+      const state = await sendAgentCommandR<AgentStateResponse>(sid, { type: "initialize_runtime" });
+      if (!isCurrent()) throw new Error("The conversation changed");
+      if (state?.branchPosition) {
+        if (state.branchPosition.pending) branchRef.current?.markUnconfirmed(new Error("Branch navigation is pending"));
+        else {
+          branchRef.current?.observeRuntime(state.branchPosition.leafId);
+          if (branchRef.current && canWriteBranch(branchRef.current.state)) sessionViewValidationPendingRef.current = false;
+        }
       }
-    }
-    await flushPendingUnattended(sid);
-    if (!isCurrent()) throw new Error("The conversation changed");
-    runtimeAvailableRef.current = true;
-    setRuntimeAvailable(true);
-    await eventConnectionRef.current!.ensureRuntimeConnected(sid);
+      await flushPendingUnattended(sid);
+      if (!isCurrent()) throw new Error("The conversation changed");
+      runtimeAvailableRef.current = true;
+      setRuntimeAvailable(true);
+      if (!waitForEvents && state) {
+        const promptRunning = Boolean(state.isStreaming || state.isPromptRunning);
+        const bashActive = Boolean(state.isBashRunning);
+        const compacting = Boolean(state.isCompacting);
+        const serverBusy = promptRunning || bashActive || compacting;
+        sessionRunningRef.current = serverBusy;
+        agentRunningRef.current = promptRunning;
+        bashRunningRef.current = bashActive;
+        setAgentRunning(promptRunning);
+        setBashRunning(bashActive);
+        setIsCompacting(compacting);
+        if (!promptRunning) {
+          setAgentPhase(null);
+          dispatch({ type: "end" });
+        }
+      }
+      sessionStatePendingRef.current = false;
+      setSessionStatePending(false);
+      if (waitForEvents) await eventConnectionRef.current!.ensureRuntimeConnected(sid);
+    })();
+    runtimeInitializationRef.current = { sessionId: sid, scope, peer, waitForEvents, promise };
+    void promise.finally(() => {
+      if (runtimeInitializationRef.current?.promise === promise) runtimeInitializationRef.current = null;
+    }).catch(() => {});
+    return promise;
   }, [flushPendingUnattended, sendAgentCommandR]);
+  ensureRuntimeRef.current = (sid) => ensureEventsConnected(sid, false);
 
   const maintainEventsConnected = useCallback((sid: string) => {
     eventConnectionRef.current!.maintain(sid);
@@ -2153,7 +2299,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (!delivery || delivery.sessionId !== sessionIdRef.current || delivery.peer !== (remotePeerRef.current ?? null)) return null;
     delivery.confirmed = true;
     promptDeliveriesRef.current.delete(clientMessageId);
-    setUnconfirmedPrompts((previous) => previous.some((item) => item === delivery) ? previous.filter((item) => item !== delivery) : previous);
     if (delivery.historyEditEntryId) {
       const key = cacheKeyForSession(delivery.sessionId, delivery.peer ?? undefined);
       if (pendingHistoryEdits.get(key)?.clientMessageId === clientMessageId) setEditRef.current(null);
@@ -2404,6 +2549,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentRunningRef.current = agentRunning;
   }, [agentRunning]);
 
+  useEffect(() => {
+    reader.setSnapshotMeta(session ? { modified: session.modified, running: Boolean(sessionRunning || agentRunning || bashRunning) } : undefined);
+  }, [agentRunning, bashRunning, reader, session, sessionRunning]);
+
   const handleAgentEvent = useCallback((event: AgentEvent) => {
     switch (event.type) {
       case "history_changed": {
@@ -2417,15 +2566,20 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         toolEventRevisionRef.current += 1;
         setActiveToolResults(new Map());
         setAgentPhase((previous) => previous?.kind === "running_tools" ? null : previous);
-        if (sid) {
-          void loadAgentState(sid).then((state) => restoreLoadedRunState(sid, state, undefined, revision));
+        if (sid && openingBootstrapRef.current?.sessionId !== sid) {
+          const loadStateAfterHistory = () => {
+            if (sessionIdRef.current !== sid || !sessionHookMountedRef.current) return;
+            void loadAgentState(sid).then((state) => restoreLoadedRunState(sid, state, undefined, revision));
+          };
+          if (reader.getState().transcript.loaded !== false) loadStateAfterHistory();
+          else void reader.reconcileTail({ reuseInitial: true }).then(loadStateAfterHistory);
           void syncServerUnattendedRef.current?.(sid);
         }
         // A reconnect snapshot has no agent_start event. Clear the previous
         // server run identity so the first terminal event can seed this stream;
         // a later agent_start will replace it and reject stale buffered events.
         currentAgentRunIdRef.current = null;
-        if (sid) void reader.reconcileTail();
+        if (sid) void reader.reconcileTail({ reuseInitial: true });
         if (typeof rpcPromptPendingRef.current !== "object") dispatch({ type: "end" });
         if (Array.isArray(event.pendingExtensionUiIds)) {
           // The server replays what it still holds right after this event.
@@ -2853,15 +3007,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setExtensionDialogs((queue) => removeExtensionUiRequest(queue, event.id as string));
         break;
     }
-  }, [addNotice, appendMessage, apiPath, cancelEventStreamGrace, confirmPromptDelivery, dispatch, handleExtensionUiRequest, invalidateSessionDetailsForSession, reader, loadAgentState, loadSession, notifyPromptStage, onAgentError, refreshSessionCost, restoreLoadedRunState, scrollToBottom, settleUiStage, syncQueuedDrafts, syncQueuedDraftResponse, t, updateMessages]);
+  }, [addNotice, appendMessage, apiPath, cancelEventStreamGrace, confirmPromptDelivery, dispatch, handleExtensionUiRequest, invalidateSessionDetailsForSession, reader, loadAgentState, loadSession, notifyPromptStage, onAgentError, refreshSessionCost, restoreLoadedRunState, scrollToBottom, settleUiStage, syncQueuedDrafts, syncQueuedDraftResponse, t]);
   handleAgentEventRef.current = handleAgentEvent;
 
-  const handleSend = useCallback(async (message: string, images?: AttachedImage[], questionAnalysis?: QuestionAnalysisPromptMetadata) => {
+  const handleSend = useCallback(async (message: string, images?: AttachedImage[], questionAnalysis?: QuestionAnalysisPromptMetadata, draft?: ChatDraft): Promise<PromptSendResult> => {
     const trimmedMessage = message.trim();
-    if (!trimmedMessage && !images?.length) return;
+    if (!trimmedMessage && !images?.length) return { status: "early-return", reason: "empty" };
     if (sessionStatePendingRef.current || agentRunningRef.current || bashRunningRef.current) {
       restoreSubmission(message, images, composerDraftKey);
-      return;
+      return { status: "early-return", reason: "busy" };
     }
     const historyEditKey = session?.id ? cacheKeyForSession(session.id) : null;
     const storedHistoryEdit = session?.id ? getDraft(historyDraftKey(session.id, remotePeerRef.current))?.historyEdit : undefined;
@@ -2874,7 +3028,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (historyEditEntryId && !pendingHistoryEdit) {
       restoreSubmission(message, images, composerDraftKey);
       addNotice({ type: "error", message: "The historical edit draft is unavailable; restore it before retrying." });
-      return;
+      return { status: "rejected", reason: "historical-edit-unavailable" };
     }
     const isHistoricalEdit = Boolean(historyEditEntryId && pendingHistoryEdit);
     const isSlashCommandPrompt = !isHistoricalEdit && !images?.length && trimmedMessage.startsWith("/");
@@ -2885,42 +3039,36 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const bashCmd = (isExcluded ? trimmedMessage.slice(2) : trimmedMessage.slice(1)).trim();
       if (!bashCmd) {
         restoreSubmission(message, images, composerDraftKey);
-        return;
+        return { status: "early-return", reason: "empty-bash-command" };
       }
-      await executeBashRef.current?.(bashCmd, isExcluded);
-      return;
+      const accepted = await executeBashRef.current?.(bashCmd, isExcluded);
+      return accepted ? { status: "confirmed" } : { status: "rejected", reason: "bash-command" };
     }
 
     const promptRunId = promptRunIdRef.current + 1;
     stateRunRevisionRef.current += 1;
     cancelEventStreamGrace();
 
-    const clientId = pendingHistoryEdit?.clientMessageId ?? crypto.randomUUID();
+    let clientId = pendingHistoryEdit?.clientMessageId ?? crypto.randomUUID();
     if (isHistoricalEdit && historyEditEntryId && historyEditKey && pendingHistoryEdit && pendingHistoryEdit.clientMessageId !== clientId) {
       setEdit(historyEditEntryId, pendingHistoryEdit.targetLeafId, clientId);
     }
-    const imageBlocks = images?.map((img) => ({ type: "image" as const, source: { type: "base64" as const, media_type: img.mimeType, data: img.data } }));
-    const userMsg: AgentMessage = withOccurrence({
-      role: "user",
-      content: imageBlocks?.length
-        ? [...(message.trim() ? [{ type: "text" as const, text: message }] : []), ...imageBlocks]
-        : message,
-      timestamp: Date.now(),
-    }, clientId, clientId);
     const scope = branchScopeRef.current, peer = remotePeerRef.current;
-    const submission = { runId: promptRunId, requestStarted: false, stopping: false, cancel: () => {
-      if (!isHistoricalEdit) updateMessages((current) => removeMessage(current, userMsg));
-      restoreSubmission(message, images, composerDraftKey);
+    const submission: { runId: number; requestStarted: boolean; stopping: boolean; restored: boolean; outboxId?: string; cancel: () => void } = { runId: promptRunId, requestStarted: false, stopping: false, restored: false, cancel: () => {
+      if (!submission.restored) {
+        submission.restored = true;
+        if (!isHistoricalEdit) removeOptimisticPrompt(clientId);
+        restoreSubmission(message, images, composerDraftKey);
+      }
     } };
     const isCurrentSubmission = () => sessionHookMountedRef.current && branchScopeRef.current === scope
       && remotePeerRef.current === peer && promptRunIdRef.current === promptRunId;
     const ownsSubmission = () => isCurrentSubmission() && rpcPromptPendingRef.current === submission && !submission.stopping;
     rpcPromptPendingRef.current = submission;
-    if (!isHistoricalEdit) appendMessage(userMsg, "", { clientMessageId: clientId });
     promptRunIdRef.current = promptRunId;
     agentRunningRef.current = true;
     setAgentRunning(true);
-    setAgentPhase(isSlashCommandPrompt ? { kind: "running_command" } : { kind: "waiting_model" });
+    setAgentPhase({ kind: "starting_session" });
     dispatch({ type: "start" });
     pendingScrollToUserRef.current = true;
     setPromptAnchorActive(true);
@@ -2928,8 +3076,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
     let sentSessionId: string | null = null;
     let delivery: PromptDelivery | null = null;
-    const beginDelivery = (sid: string): PromptDelivery => {
-      submission.requestStarted = true;
+    const restoreIfUnconfirmed = () => {
+      if (!delivery?.confirmed && !submission.restored) {
+        submission.restored = true;
+        if (!isHistoricalEdit) removeOptimisticPrompt(clientId);
+        restoreSubmission(message, images, composerDraftKey);
+      }
+    };
+    const beginDelivery = (sid: string, stage: "pending" | "dispatched" = "dispatched"): PromptDelivery => {
+      if (stage === "dispatched") submission.requestStarted = true;
       const current = {
         clientMessageId: clientId,
         sessionId: sid,
@@ -2948,186 +3103,202 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     };
 
     try {
-      if (isNew && newSessionCwd) {
-        const selectedModel = newSessionModel;
-        const existingSid = sessionIdRef.current ?? await ensuringNewSessionRef.current;
-        const sid = existingSid ?? await ensureNewSession();
-
-        if (!ownsSubmission()) return;
-        if (!sid) throw new Error("Unable to create a session for the prompt");
-        sentSessionId = sid;
-        if (selectedModel) {
-          setPendingModel(selectedModel);
-          if (existingSid) {
-            await sendAgentCommandR(sid, { type: "set_model", provider: selectedModel.provider, modelId: selectedModel.modelId });
-          }
-        }
-        if (!ownsSubmission()) return;
-        try {
-          await ensureEventsConnected(sid);
-        } catch (streamError) {
-          if (!isSessionMissingError(streamError)) throw streamError;
-          console.error("Failed to connect new session events before prompt:", streamError);
-        }
-        const promptCommand = {
-          type: "prompt",
-          message,
-          clientMessageId: clientId,
+      if (!isHistoricalEdit) {
+        const initialSid = isNew ? sessionIdRef.current : session?.id ?? null;
+        const branch = branchRef.current?.state;
+        const newPosition = initialSid && isNew ? newSessionPositionsRef.current.get(initialSid) : undefined;
+        const position = initialSid && branch
+          ? newPosition && !newPosition.pending ? { leafId: newPosition.leafId }
+            : promptWritePosition(branch, reader.getState(), initialSid, peer ?? null, sessionViewValidationPendingRef.current)
+          : null;
+        if (initialSid && !position) throw new AgentCommandError("Return to the current conversation or confirm where to continue", 409, "prompt_rejected", false);
+        if (!initialSid && (!isNew || !newSessionCwd)) throw new Error("No active session for the prompt");
+        const selectedModel = newSessionModelOverrideRef.current;
+        const selectedThinking = thinkingLevelOverrideRef.current;
+        const selectedFastMode = fastModeOverrideRef.current;
+        const toolNames = getToolNamesForPreset(toolPreset);
+        const create = !initialSid ? {
+          type: "ensure_session", cwd: newSessionCwd,
+          ...(newSessionContextSourceId ? { contextSourceSessionId: newSessionContextSourceId } : {}),
+          ...(toolNames !== undefined ? { toolNames } : {}),
+          ...(selectedModel ? { provider: selectedModel.provider, modelId: selectedModel.modelId } : {}),
+          ...(selectedThinking ? { thinkingLevel: selectedThinking } : {}),
+          ...(selectedFastMode ? { fastMode: selectedFastMode } : {}),
+          ...(newSessionWorktreeBinding ? { worktreeBinding: newSessionWorktreeBinding } : {}),
+          ...(autoCompactionOverrideRef.current !== null ? { autoCompactionEnabled: autoCompactionOverrideRef.current } : {}),
+        } : undefined;
+        const command = { type: "prompt", message, clientMessageId: clientId,
           ...(piImages?.length ? { images: piImages } : {}),
-          ...(questionAnalysis ? { questionAnalysis: [questionAnalysis] } : {}),
-        };
+          ...(questionAnalysis ? { questionAnalysis: [questionAnalysis] } : {}) };
+        const intentKey = await promptIntentKey([peer ?? null, draft?.intentId ?? clientId, message, piImages, questionAnalysis]);
+        const candidate: PendingPrompt = { id: clientId, intentKey, peer: peer ?? null,
+          ...(initialSid && position ? { sessionId: initialSid, expectedLeafId: position.leafId } : { create }),
+          command, ...(composerDraftKey ? { draftKey: composerDraftKey } : {}),
+          ...(isNew && newSessionSubprojectId ? { subprojectId: newSessionSubprojectId } : {}),
+          ...(draft ? { draft: { value: draft.value, ...(draft.quotes ? { quotes: draft.quotes } : {}), ...(draft.intentId ? { intentId: draft.intentId } : {}) } } : {}),
+          phase: "saved", createdAt: Date.now() };
+        const saved = await reservePendingPrompt(candidate);
+        clientId = saved.id;
+        submission.outboxId = clientId;
+        if (!isHistoricalEdit) appendOptimisticPrompt(clientId, message, images);
+        if (isCurrentSubmission()) activeOutboxRef.current = { id: clientId, runId: promptRunId, scope, peer: peer ?? null };
+        if (submission.stopping) await updatePendingPrompt(clientId, (entry) => ({ ...entry, cancelRequested: true }));
+        if (saved.sessionId) {
+          sentSessionId = saved.sessionId;
+          delivery = beginDelivery(saved.sessionId, "pending");
+          if (isCurrentSubmission()) maintainEventsConnected(saved.sessionId);
+        }
+        const previousCreation = !saved.sessionId ? ensuringNewSessionRef.current : null;
+        let completeCreation: ((sid: string | null) => void) | undefined;
+        const ownedCreation = !saved.sessionId && !previousCreation ? new Promise<string | null>((resolve) => { completeCreation = resolve; }) : null;
+        if (ownedCreation) ensuringNewSessionRef.current = ownedCreation;
+        let result;
         try {
-          // The draft may have been reclaimed between the last preflight call
-          // and this send. Post first so the server can distinguish a
-          // definitive session-missing rejection from an SSE/transport fault.
-          if (!ownsSubmission() || sessionIdRef.current !== sid) return;
-          delivery = beginDelivery(sid);
-          await sendAgentCommandR(sid, promptCommand);
-          acceptDelivery(delivery);
-          if (rpcPromptPendingRef.current === submission) {
-            rpcPromptPendingRef.current = true;
-            stateRunRevisionRef.current += 1;
-          }
-        } catch (error) {
-          if (!ownsSubmission()) {
-            if (!delivery?.confirmed) throw error;
-            return;
-          }
-          if (!isSessionMissingError(error) || newSessionPromotedRef.current) throw error;
-
-          // The old id was never accepted. Create exactly one replacement
-          // draft, atomically move the client ref, then submit once to the new
-          // runtime. Generic 4xx/5xx and transport failures never enter this
-          // branch and therefore are not replayed.
-          sessionIdRef.current = null;
-          sentSessionId = null;
-          promptDeliveriesRef.current.delete(clientId);
-          delivery = null;
-          submission.requestStarted = false;
-          const recoveredSid = await ensureNewSession();
-          if (!ownsSubmission()) return;
-          if (!recoveredSid) throw error;
-          sentSessionId = recoveredSid;
-          try {
-            await ensureEventsConnected(recoveredSid);
-          } catch (streamError) {
-            throw streamError;
-          }
-          if (!ownsSubmission() || sessionIdRef.current !== recoveredSid) return;
-          delivery = beginDelivery(recoveredSid);
-          await sendAgentCommandR(recoveredSid, promptCommand);
-          acceptDelivery(delivery);
-          if (rpcPromptPendingRef.current === submission) {
-            rpcPromptPendingRef.current = true;
-            stateRunRevisionRef.current += 1;
-          }
-        }
-        if (!isCurrentSubmission()) return;
-        if (sentSessionId) {
-          try {
-            await ensureEventsConnected(sentSessionId);
-          } catch (streamError) {
-            // SSE is the primary completion path, but a missing/late stream
-            // must not strand the accepted prompt; reconcile from server state.
-            console.error("Failed to connect new session events:", streamError);
-            void reconcileAgentState(sentSessionId);
-          }
-        }
-        if (!isCurrentSubmission()) return;
-        await promoteNewSession(1, message);
-      } else if (session) {
-        sentSessionId = session.id;
-        await ensureEventsConnected(session.id);
-        if (!ownsSubmission() || sessionIdRef.current !== session.id) return;
-        delivery = beginDelivery(session.id);
-        const result = await sendAgentCommandR<{ accepted?: boolean; duplicate?: boolean; parentId?: string | null; leafId?: string | null }>(session.id,
-          isHistoricalEdit
-            ? {
-                type: "edit_history",
-                targetEntryId: historyEditEntryId,
-                expectedLeafId: branchRef.current?.state.runtimeLeafId ?? null,
-                message,
-                clientMessageId: clientId,
-                ...(piImages?.length ? { images: piImages } : {}),
+          result = await submitSavedPrompt(clientId, {
+            startSaved: true,
+            retryMissing: saved.id !== candidate.id,
+            isCancelled: () => submission.stopping,
+            onDispatch: () => { submission.requestStarted = true; },
+            ...(previousCreation ? { resolveExisting: async () => {
+              const sid = await previousCreation;
+              const found = sid ? newSessionPositionsRef.current.get(sid) : null;
+              return sid && found ? { sessionId: sid, branchPosition: found } : null;
+            } } : {}),
+            onSession: (created) => {
+              const sid = created.sessionId;
+              if (!sid) return;
+              completeCreation?.(sid);
+              sentSessionId = sid;
+              delivery = beginDelivery(sid, "pending");
+              if (!isCurrentSubmission()) return;
+              applyNewSessionResponse(created as NewSessionResponse, selectedModel, selectedThinking, selectedFastMode);
+              sessionToolsPinnedRef.current = toolNames !== undefined;
+              runtimeSettingsReadGenerationRef.current += 1;
+              if (typeof created.autoCompactionEnabled !== "boolean") {
+                setRuntimeSettingsRead({ status: "error", kind: "session", error: "Automatic compaction preference is unavailable" });
               }
-            : {
-                type: "prompt",
-                message,
-                clientMessageId: clientId,
-                ...(piImages?.length ? { images: piImages } : {}),
-                ...(questionAnalysis ? { questionAnalysis: [questionAnalysis] } : {}),
-              });
-        const submissionStillCurrent = isCurrentSubmission();
-        acceptDelivery(delivery);
-        // Clear the submitted edit even if the view changed while its admission was pending.
-        if (isHistoricalEdit && historyEditKey && pendingHistoryEdits.get(historyEditKey)?.clientMessageId === clientId) {
-          setEdit(null);
+              if (created.branchPosition) newSessionPositionsRef.current.set(sid, created.branchPosition);
+              maintainEventsConnected(sid);
+            },
+          });
+        } finally {
+          completeCreation?.(null);
+          if (ownedCreation && ensuringNewSessionRef.current === ownedCreation) ensuringNewSessionRef.current = null;
         }
-        if (isHistoricalEdit && submissionStillCurrent) {
-          const acknowledgedLeafId = result?.leafId !== undefined ? result.leafId : result?.parentId;
-          if (acknowledgedLeafId !== undefined) {
-            branchRef.current?.observeRuntime(acknowledgedLeafId);
-            setActiveLeafId(acknowledgedLeafId);
-            reader.followPersistedTail();
+        refreshPromptRecoveriesRef.current();
+        if (result.status === "confirmed") {
+          sentSessionId = result.sessionId;
+          const deliveryWasConfirmed = delivery?.confirmed === true;
+          acceptDelivery(delivery);
+          if (isCurrentSubmission() && !submission.stopping) {
+            if (!deliveryWasConfirmed) {
+              rpcPromptPendingRef.current = true;
+              stateRunRevisionRef.current += 1;
+            }
+            setPromptMissingCwd(null);
+            if (isSlashCommandPrompt) void waitForPromptSettlement(result.sessionId, promptRunId);
           }
+          if (isNew && await promoteNewSession(1, message, { sessionId: result.sessionId, peer: peer ?? null }) && newSessionSubprojectId) {
+            await updatePendingPrompt(clientId, (entry) => ({ ...entry, subprojectAssigned: true }));
+          }
+          return { status: "confirmed", sessionId: result.sessionId, clientMessageId: clientId };
         }
-        if (submissionStillCurrent && rpcPromptPendingRef.current === submission) {
-          rpcPromptPendingRef.current = true;
-          stateRunRevisionRef.current += 1;
+        if (result.status === "pending") {
+          if (isCurrentSubmission()) rpcPromptPendingRef.current = true;
+          return { status: "unknown", reason: result.reason };
         }
-      } else {
-        throw new Error("No active session for the prompt");
+        if (delivery && promptDeliveriesRef.current.get(clientId) === delivery) promptDeliveriesRef.current.delete(clientId);
+        if (activeOutboxRef.current?.id === clientId) activeOutboxRef.current = null;
+        restoreIfUnconfirmed();
+        if (ownsSubmission()) {
+          rpcPromptPendingRef.current = false;
+          addNotice({ type: "error", message: result.reason });
+          settleUiStage();
+        }
+        return { status: "rejected", reason: result.reason };
+      }
+      if (!session) throw new Error("No active session for the historical edit");
+      sentSessionId = session.id;
+      maintainEventsConnected(session.id);
+      if (!ownsSubmission() || sessionIdRef.current !== session.id) {
+        restoreIfUnconfirmed();
+        return { status: "early-return", reason: "stale-before-existing-dispatch" };
+      }
+      delivery = beginDelivery(session.id);
+      const result = await sendAgentCommandR<{ accepted?: boolean; parentId?: string | null; leafId?: string | null }>(session.id, {
+        type: "edit_history", targetEntryId: historyEditEntryId,
+        expectedLeafId: branchRef.current?.state.runtimeLeafId ?? null,
+        message, clientMessageId: clientId,
+        ...(piImages?.length ? { images: piImages } : {}),
+      });
+      assertPromptAccepted(result);
+      const submissionStillCurrent = isCurrentSubmission();
+      const deliveryWasConfirmed = delivery?.confirmed === true;
+      acceptDelivery(delivery);
+      if (historyEditKey && pendingHistoryEdits.get(historyEditKey)?.clientMessageId === clientId) setEdit(null);
+      if (submissionStillCurrent) {
+        const acknowledgedLeafId = result?.leafId !== undefined ? result.leafId : result?.parentId;
+        if (acknowledgedLeafId !== undefined) {
+          branchRef.current?.observeRuntime(acknowledgedLeafId);
+          setActiveLeafId(acknowledgedLeafId);
+          reader.followPersistedTail();
+        }
+      }
+      if (submissionStillCurrent && !submission.stopping && !deliveryWasConfirmed) {
+        rpcPromptPendingRef.current = true;
+        stateRunRevisionRef.current += 1;
       }
       setPromptMissingCwd(null);
-      if (isSlashCommandPrompt && sentSessionId) {
-        void waitForPromptSettlement(sentSessionId, promptRunId);
-      }
+      return { status: "confirmed", sessionId: sentSessionId, clientMessageId: clientId };
     } catch (e) {
-      const definitivelyRejected = !submission.requestStarted || isPromptRejectedError(e) || isSubprojectAssignmentError(e);
+      if (isSubprojectAssignmentError(e) && submission.outboxId) {
+        await updatePendingPrompt(submission.outboxId, (entry) => ({ ...entry, error: e.message }));
+      }
+      const definitivelyRejected = !submission.requestStarted || isPromptRejectedError(e);
       if (delivery && definitivelyRejected) {
         if (promptDeliveriesRef.current.get(clientId) === delivery) promptDeliveriesRef.current.delete(clientId);
-      } else if (delivery && !delivery.confirmed && sessionHookMountedRef.current) {
-        const uncertain = delivery;
-        setUnconfirmedPrompts((previous) => previous.includes(uncertain) ? previous : [...previous, uncertain]);
       }
-      if (!isCurrentSubmission() || (!submission.requestStarted && !ownsSubmission())) return;
+      if (!isCurrentSubmission() || submission.stopping || rpcPromptPendingRef.current !== submission) {
+        if (definitivelyRejected) restoreIfUnconfirmed();
+        if (delivery?.confirmed) return { status: "confirmed", sessionId: sentSessionId ?? undefined, clientMessageId: clientId };
+        if (definitivelyRejected) return { status: "rejected", reason: "server-rejected" };
+        return submission.requestStarted
+          ? { status: "unknown", reason: "stale-after-dispatch" }
+          : { status: "early-return", reason: "stale-before-dispatch" };
+      }
       console.error("Failed to send message:", e);
       if (isSubprojectAssignmentError(e)) {
-        rpcPromptPendingRef.current = false;
         addNotice({ type: "error", message: e.message });
-        if (sentSessionId) {
-          void reconcileAgentState(sentSessionId);
-          return;
-        }
+        if (sentSessionId) void reconcileAgentState(sentSessionId);
       }
+      if (delivery?.confirmed) return { status: "confirmed", sessionId: sentSessionId ?? undefined, clientMessageId: clientId };
       // A transport/proxy failure after dispatch is ambiguous: the server may
       // have accepted the prompt before the response was lost. Keep SSE alive
       // as the sole completion path.
       if (!definitivelyRejected && sentSessionId) {
         if (isHistoricalEdit) {
-          restoreSubmission(message, images, composerDraftKey);
+          restoreIfUnconfirmed();
           addNotice({ type: "error", message: "Historical edit outcome is unconfirmed; the draft was kept and the request was not retried." });
         }
         if (rpcPromptPendingRef.current === submission) {
           rpcPromptPendingRef.current = true;
           stateRunRevisionRef.current += 1;
         }
-        return;
+        return { status: "unknown", reason: "transport" };
       }
       rpcPromptPendingRef.current = false;
-      if (!isHistoricalEdit) updateMessages((current) => removeMessage(current, userMsg));
       if (isPromptRejectedError(e) && e.missingCwd) {
         setPromptMissingCwd(e.missingCwd);
       } else {
         addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
       }
-      restoreSubmission(message, images, composerDraftKey);
+      restoreIfUnconfirmed();
       // A rejected prompt is never replayed. Recover the confirmed cursor and
       // reconcile idle/busy truth so an optimistic waiting indicator can settle.
       if (sentSessionId) {
         if (isBranchPositionError(e)) await recoverBranchPosition(sentSessionId);
         await reconcileAgentState(sentSessionId);
-        return;
+        return { status: "rejected", reason: "server-rejected" };
       }
       agentRunningRef.current = false;
       sessionRunningRef.current = false;
@@ -3135,8 +3306,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setAgentRunning(false);
       setAgentPhase(null);
       dispatch({ type: "end" });
+      return { status: "rejected", reason: "server-rejected" };
     }
-  }, [appendMessage, dispatch, isNew, newSessionCwd, newSessionModel, session, remotePeer, ensureNewSession, ensureEventsConnected, promoteNewSession, sendAgentCommandR, waitForPromptSettlement, addNotice, cancelEventStreamGrace, closeEvents, composerDraftKey, reconcileAgentState, recoverBranchPosition, restoreSubmission, cacheKeyForSession, editEntryId, reader, setEdit, updateMessages]);
+  }, [appendOptimisticPrompt, dispatch, isNew, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, toolPreset, session, maintainEventsConnected, promoteNewSession, applyNewSessionResponse, sendAgentCommandR, waitForPromptSettlement, addNotice, cancelEventStreamGrace, closeEvents, composerDraftKey, reconcileAgentState, recoverBranchPosition, removeOptimisticPrompt, restoreSubmission, cacheKeyForSession, editEntryId, reader, setEdit, settleUiStage]);
 
   const handleRetryContinue = useCallback(async () => {
     const sid = sessionIdRef.current ?? session?.id ?? null;
@@ -3197,34 +3369,38 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [cancelEventStreamGrace, closeEvents, dispatch, ensureEventsConnected, sendAgentCommandR, session]);
 
-  const executeBash = useCallback(async (command: string, excludeFromContext: boolean) => {
-    if (agentRunningRef.current || bashRunningRef.current) return;
+  const executeBash = useCallback(async (command: string, excludeFromContext: boolean): Promise<boolean> => {
+    if (agentRunningRef.current || bashRunningRef.current) return false;
     const generation = newSessionLifecycleGenerationRef.current;
     const peer = remotePeerRef.current;
     const owns = () => sessionHookMountedRef.current && newSessionLifecycleGenerationRef.current === generation
       && remotePeerRef.current === peer;
     const inputText = `${excludeFromContext ? "!!" : "!"}${command}`;
+    let accepted = false;
     bashRunningRef.current = true;
     setPendingBash({ command, excludeFromContext });
     setBashRunning(true);
     try {
       const sid = sessionIdRef.current ?? session?.id ?? await ensureNewSession();
-      if (!owns()) return;
+      if (!owns()) return false;
       if (!sid) throw new Error("Unable to create a session for the shell command");
       await sendAgentCommandR(sid, {
         type: "bash",
         command,
         excludeFromContext,
       });
-      if (!owns() || sessionIdRef.current !== sid) return;
+      accepted = true;
+      if (!owns() || sessionIdRef.current !== sid) return true;
       await loadSession(sid);
-      if (!owns() || sessionIdRef.current !== sid) return;
+      if (!owns() || sessionIdRef.current !== sid) return true;
       await promoteNewSession(1, inputText);
+      return true;
     } catch (e) {
-      if (!owns()) return;
+      if (!owns()) return accepted;
       console.error("Failed to execute shell command:", e);
       addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
-      if (!isSubprojectAssignmentError(e)) restoreSubmission(inputText, undefined, composerDraftKey);
+      if (!accepted && !isSubprojectAssignmentError(e)) restoreSubmission(inputText, undefined, composerDraftKey);
+      return accepted;
     } finally {
       if (owns()) {
         bashRunningRef.current = false;
@@ -3240,12 +3416,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const pending = rpcPromptPendingRef.current;
     if (typeof pending === "object" && pending.stopping) return;
     const preparing = typeof pending === "object" && !pending.requestStarted;
-    if (preparing) {
+    const active = activeOutboxRef.current;
+    const outboxId = typeof pending === "object" ? pending.outboxId
+      : active && active.runId === runId && active.scope === scope && active.peer === (peer ?? null) ? active.id : undefined;
+    if (outboxId) void updatePendingPrompt(outboxId, (entry) => ({ ...entry, cancelRequested: true }))
+      .catch((error) => { if (sessionHookMountedRef.current && branchScopeRef.current === scope) addNotice({ type: "error", message: error instanceof Error ? error.message : String(error) }); });
+    if (typeof pending === "object") {
       pending.stopping = true;
-      pending.cancel?.();
+      if (preparing) pending.cancel?.();
     }
+    if (preparing) { settleUiStage(); return; }
     const sid = sessionIdRef.current;
-    if (!sid) { if (preparing) settleUiStage(); return; }
+    if (!sid) return;
     const serverRunId = currentAgentRunIdRef.current;
     const ownsStop = () => sessionHookMountedRef.current && sessionIdRef.current === sid && branchScopeRef.current === scope
       && remotePeerRef.current === peer && promptRunIdRef.current === runId && currentAgentRunIdRef.current === serverRunId;
@@ -3261,10 +3443,137 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setIsCompacting(false);
       settleUiStage();
     } catch (e) {
-      if (preparing && ownsStop()) settleUiStage();
+      if (ownsStop()) addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
       console.error(abortingBash ? "Failed to abort bash:" : "Failed to abort:", e);
     }
-  }, [sendAgentCommandR, settleUiStage]);
+  }, [addNotice, sendAgentCommandR, settleUiStage]);
+
+  const recoverSavedPrompt = useCallback(async (id: string, retryMissing = false) => {
+    if (recoveringPromptsRef.current.has(id)) return;
+    recoveringPromptsRef.current.add(id);
+    const scope = branchScopeRef.current, peer = remotePeerRef.current ?? null;
+    const isCurrent = () => sessionHookMountedRef.current && scope === branchScopeRef.current && peer === (remotePeerRef.current ?? null);
+    try {
+      const entry = await readPendingPrompt(id);
+      if (!entry || entry.peer !== peer || !isCurrent()) return;
+      const active = rpcPromptPendingRef.current;
+      if (typeof active === "object" && active.outboxId === id) return;
+      const savedDraft = pendingPromptDraft(entry);
+      const promptMessage = typeof entry.command.message === "string" ? entry.command.message : "";
+      const promptImages = savedDraft?.images ?? (Array.isArray(entry.command.images) ? entry.command.images as PromptImage[] : []);
+      if (entry.phase !== "admitted" && entry.phase !== "rejected" && (promptMessage.trim() || promptImages.length > 0)) {
+        appendOptimisticPrompt(id, promptMessage, promptImages);
+      }
+      const attach = (created: { sessionId?: string; branchPosition?: { leafId: string | null; pending: boolean }; [key: string]: unknown }) => {
+        if (!isCurrent() || !created.sessionId) return;
+        if (isNew && !sessionIdRef.current) {
+          applyNewSessionResponse(created as NewSessionResponse, newSessionModelOverrideRef.current, thinkingLevelOverrideRef.current, fastModeOverrideRef.current);
+          if (created.branchPosition) newSessionPositionsRef.current.set(created.sessionId, created.branchPosition);
+        }
+        if (sessionIdRef.current === created.sessionId) maintainEventsConnected(created.sessionId);
+      };
+      if (entry.sessionId && entry.expectedLeafId !== undefined) {
+        attach({ sessionId: entry.sessionId, branchPosition: { leafId: entry.expectedLeafId, pending: false } });
+      }
+      let assignmentNeedsReview = false;
+      const finishPersisted = async (sid: string) => {
+        if (!isCurrent() || reader.getState().requestedScope?.sessionId !== sid) return false;
+        await reader.reconcileTail({ reconcileLoaded: true });
+        if (!isCurrent()) return false;
+        const persisted = [...reader.getState().transcript.items.values()].some((item) => item.clientMessageId === id);
+        if (!persisted) return false;
+        confirmPromptDelivery(id);
+        if (savedDraft) opts.chatInputRef?.current?.confirmPendingDraft?.(savedDraft);
+        if (entry.subprojectId && !entry.subprojectAssigned) {
+          const response = await fetch(apiPathForPeer(peer ?? undefined, `sessions?sessionId=${encodeURIComponent(sid)}`), { cache: "no-store" });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const body = await response.json() as { sessions?: Array<{ id: string; subprojectId?: string }> };
+          if (body.sessions?.find((item) => item.id === sid)?.subprojectId !== entry.subprojectId) {
+            assignmentNeedsReview = true;
+            setPromptRecoveryError(t("chat.promptSubprojectNeedsReview"), id);
+            return true;
+          }
+        }
+        await removePendingPrompt(id);
+        if (activeOutboxRef.current?.id === id) activeOutboxRef.current = null;
+        setPromptRecoveryError(null, id);
+        return true;
+      };
+      if (entry.sessionId && await finishPersisted(entry.sessionId)) return;
+      const result = await submitSavedPrompt(id, { retryMissing, onSession: attach });
+      if (!isCurrent()) return;
+      if (result.status === "rejected") {
+        removeOptimisticPrompt(id);
+        const restored = savedDraft && opts.chatInputRef?.current?.restorePendingDraft?.(savedDraft);
+        if (restored) {
+          await removePendingPrompt(id);
+          setPromptRecoveryError(result.reason, id);
+        } else {
+          setPromptRecoveryError(t("chat.promptRestoreNeedsSpace"), id);
+        }
+        return;
+      } else if (result.status === "confirmed") {
+        confirmPromptDelivery(id);
+        if (isNew) await promoteNewSession(1, String(entry.command.message ?? ""), { sessionId: result.sessionId, peer });
+        if (!isCurrent() || sessionIdRef.current !== result.sessionId) return;
+        await finishPersisted(result.sessionId);
+      }
+      if (!assignmentNeedsReview) setPromptRecoveryError(null, id);
+    } catch (error) {
+      if (isCurrent()) setPromptRecoveryError(error instanceof Error ? error.message : String(error), id);
+    } finally {
+      recoveringPromptsRef.current.delete(id);
+    }
+  }, [appendOptimisticPrompt, applyNewSessionResponse, confirmPromptDelivery, isNew, maintainEventsConnected, opts.chatInputRef, promoteNewSession, reader, removeOptimisticPrompt, setPromptRecoveryError, t]);
+  const recoverSavedPromptRef = useRef(recoverSavedPrompt);
+  recoverSavedPromptRef.current = recoverSavedPrompt;
+
+  useEffect(() => {
+    let active = true, refreshing = false;
+    const scope = branchScopeRef.current, peer = remotePeerRef.current ?? null;
+    const refresh = async () => {
+      if (refreshing) return;
+      refreshing = true;
+      try {
+        const all = await listPendingPromptSummaries();
+        if (!active || !sessionHookMountedRef.current || scope !== branchScopeRef.current || peer !== (remotePeerRef.current ?? null)) return;
+        setPromptRecoveryError(null);
+        const sid = sessionIdRef.current;
+        const belongs = (entry: PendingPromptSummary) => Boolean((sid && entry.sessionId === sid)
+          || (composerDraftKey && entry.draftKey && draftKeyIdentity(composerDraftKey) === draftKeyIdentity(entry.draftKey)));
+        const entries = all.filter((entry) => entry.peer === peer && (belongs(entry)
+          || (isNew && !sid && newSessionCwd && entry.createCwd === newSessionCwd)));
+        const next = entries.filter((entry) => entry.phase !== "admitted" || !belongs(entry)
+          || Boolean(entry.subprojectId && !entry.subprojectAssigned) || Boolean(entry.error))
+          .map((entry) => ({ id: entry.id, phase: entry.phase, foreign: !belongs(entry),
+            needsAssignment: entry.phase === "admitted" && Boolean(entry.subprojectId && !entry.subprojectAssigned),
+            preview: entry.preview, ...(entry.error ? { error: entry.error } : {}) }));
+        setPromptRecoveries((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+        const now = Date.now();
+        for (const entry of entries) {
+          const pending = rpcPromptPendingRef.current;
+          if (!belongs(entry) || (typeof pending === "object" && pending.outboxId === entry.id)) continue;
+          if ((nextPromptRecoveryAtRef.current.get(entry.id) ?? 0) > now) continue;
+          nextPromptRecoveryAtRef.current.set(entry.id, now + (entry.phase === "admitted" ? 5_000 : 15_000));
+          await recoverSavedPromptRef.current(entry.id);
+        }
+        const ids = new Set(entries.map((entry) => entry.id));
+        for (const id of nextPromptRecoveryAtRef.current.keys()) if (!ids.has(id)) nextPromptRecoveryAtRef.current.delete(id);
+      } catch (error) {
+        if (active && scope === branchScopeRef.current) setPromptRecoveryError(error instanceof Error ? error.message : String(error));
+      } finally { refreshing = false; }
+    };
+    refreshPromptRecoveriesRef.current = () => { void refresh(); };
+    void refresh();
+    const timer = window.setInterval(() => { void refresh(); }, 2000);
+    return () => { active = false; window.clearInterval(timer); refreshPromptRecoveriesRef.current = () => {}; };
+  }, [branchScope, composerDraftKey, isNew, newSessionCwd, setPromptRecoveryError]);
+
+  const retryPromptRecovery = useCallback(async (id: string) => {
+    await recoverSavedPrompt(id, true);
+    refreshPromptRecoveriesRef.current();
+  }, [recoverSavedPrompt]);
+  const dismissPromptRecoveryErrors = useCallback(() => setPromptRecoveryErrors({}), []);
 
   const handleFork = useCallback(async (entryId: string) => {
     if (bashRunningRef.current) return;
@@ -3779,17 +4088,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     message: string,
     behavior: "steer" | "followUp",
     images?: AttachedImage[],
-  ) => {
+  ): Promise<boolean> => {
     const sid = sessionIdRef.current;
     const restore = () => restoreSubmission(message, images, composerDraftKey);
     if (sessionStatePendingRef.current || editEntryId) {
       restore();
-      return;
+      return false;
     }
     if (!sid) {
       restore();
       addNotice({ type: "error", message: "No active session for the queued message" });
-      return;
+      return false;
     }
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
     try {
@@ -3801,34 +4110,32 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         requireQueueIdentity: true,
         ...(piImages?.length ? { images: piImages } : {}),
       });
+      return true;
     } catch (e) {
       console.error("Failed to submit streaming prompt:", e);
-      // A transport failure after dispatch is ambiguous: the server may have
-      // accepted the queued prompt before the response was lost. Restoring in
-      // that case would invite a duplicate turn.
-      if (isPromptRejectedError(e)) restore();
+      // Keep an ambiguous request locally for inspection; never replay it.
+      restore();
       addNotice({
         type: "error",
         message: e instanceof Error ? e.message : String(e),
       });
+      return false;
     }
   }, [addNotice, composerDraftKey, restoreSubmission, sendAgentCommandR, editEntryId]);
 
-  const handleSteer = useCallback(async (message: string, images?: AttachedImage[]) => {
-    await sendStreamingPrompt(message, "steer", images);
-  }, [sendStreamingPrompt]);
+  const handleSteer = useCallback((message: string, images?: AttachedImage[]) => (
+    sendStreamingPrompt(message, "steer", images)
+  ), [sendStreamingPrompt]);
 
-  const handlePromptWithStreamingBehavior = useCallback(async (
+  const handlePromptWithStreamingBehavior = useCallback((
     message: string,
     behavior: "steer" | "followUp",
     images?: AttachedImage[],
-  ) => {
-    await sendStreamingPrompt(message, behavior, images);
-  }, [sendStreamingPrompt]);
+  ) => sendStreamingPrompt(message, behavior, images), [sendStreamingPrompt]);
 
-  const handleFollowUp = useCallback(async (message: string, images?: AttachedImage[]) => {
-    await sendStreamingPrompt(message, "followUp", images);
-  }, [sendStreamingPrompt]);
+  const handleFollowUp = useCallback((message: string, images?: AttachedImage[]) => (
+    sendStreamingPrompt(message, "followUp", images)
+  ), [sendStreamingPrompt]);
 
   const handleAbortCompaction = useCallback(async () => {
     const sid = sessionIdRef.current;
@@ -3873,7 +4180,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (isCurrent()) setAutoCompactionEnabled(enabled);
     } catch (error) {
       if (!isCurrent()) return;
-      setRuntimeSettingsRead({ status: "error", error: error instanceof Error ? error.message : String(error) });
+      setRuntimeSettingsRead({ status: "error", kind: "settings", error: error instanceof Error ? error.message : String(error) });
       addNotice({
         type: "error",
         message: error instanceof Error ? error.message : String(error),
@@ -4043,7 +4350,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     unattended,
     toggleUnattended: toggleUnattendedLocal,
     triggerContinue,
-    stopAutoRetry,
+    stopAutoRetry: stopAutoRetryLocal,
     syncUnattendedState,
     syncUnattendedEnabled,
   } = useContinueController({
@@ -4099,6 +4406,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     void flushPendingUnattended(sid)
       .catch((error: unknown) => addNotice({ type: "error", message: error instanceof Error ? error.message : String(error) }));
   }, [toggleUnattendedLocal, unattended, isNew, flushPendingUnattended, addNotice]);
+
+  const stopAutoRetry = useCallback(() => {
+    stopAutoRetryLocal();
+    if (isNew && !newSessionPromotedRef.current) unattendedOverrideRef.current = false;
+    pendingUnattendedRef.current = false;
+    const sid = sessionIdRef.current;
+    if (!sid || (!unattended && !runtimeAvailableRef.current)) return;
+    void flushPendingUnattended(sid)
+      .catch((error: unknown) => addNotice({ type: "error", message: error instanceof Error ? error.message : String(error) }));
+  }, [stopAutoRetryLocal, isNew, unattended, flushPendingUnattended, addNotice]);
 
   const handleThinkingLevelChange = useCallback(async (level: ThinkingLevelOption) => {
     if (isNew && !sessionIdRef.current && !ensuringNewSessionRef.current) {
@@ -4260,6 +4577,28 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     };
   }, [error, history.error, retrySessionRead]);
 
+  // Start the latest transcript window before metadata and state bootstrap so
+  // the newest messages take first priority; keep follow separate from opening
+  // landing so last-question opens never jump to the physical bottom first.
+  useEffect(() => {
+    const sid = session?.id;
+    if (sid) {
+      reader.setScope({ sessionId: sid, peer: remotePeer ?? null }, true);
+      const owner = reader.getState().requestedScope;
+      const previousTailId = reader.getState().transcript.entryIds.at(-1) ?? null;
+      void reader.reconcileTail().then(result => {
+        if (!result || reader.getState().requestedScope !== owner || viewport.userScrolled) return;
+        const nextTailId = reader.getState().transcript.entryIds.at(-1) ?? null;
+        if (viewport.initialized && nextTailId === previousTailId) return;
+        if (sessionOpenScrollRef.current !== "last-question" || !scrollUserMsgToTop({ follow: false })) scrollToBottom("auto");
+      });
+    }
+    const refresh = () => { if (document.visibilityState === "visible") void reader.reconcileTail(); };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => { window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", refresh); reader.dispose(); };
+  }, [reader, session?.id, remotePeer, viewport, scrollUserMsgToTop, scrollToBottom]);
+
   // Load session on mount
   useEffect(() => {
     const lifecycleGeneration = ++newSessionLifecycleGenerationRef.current;
@@ -4277,7 +4616,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setBashRunning(false);
       setIsCompacting(false);
       dispatch({ type: "end" });
-        setAutoCompactionEnabled(null);
+      setAutoCompactionEnabled(null);
 // History remains owned by the history controller; queue identity is producer-owned.
       queuedDraftProjectionRef.current.reset(cacheKeyForSession(session.id));
       setQueueRecallState("idle");
@@ -4286,18 +4625,56 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setSessionStatePending(true);
       const loadSettlementGeneration = sessionSettlementGenerationRef.current;
       const loadRunRevision = stateRunRevisionRef.current;
-      void Promise.all([loadSession(session.id, true), loadAgentState(session.id)])
-        .then(([, agentState]) => {
-          // Unattended scheduling lives in the runtime; a cold session has none to read.
-          if (agentState?.running) void syncServerUnattendedState(session.id);
-          return restoreLoadedRunState(session.id, agentState, loadSettlementGeneration, loadRunRevision);
-        });
+      // Opening a foreground session starts its runtime immediately. The history
+      // tail still gets first paint; metadata and live state wait for that first
+      // window so the transcript remains the primary opening path.
+      const openingBootstrap = { sessionId: session.id, lifecycleGeneration };
+      openingBootstrapRef.current = openingBootstrap;
+      const openingScope = reader.getState().requestedScope;
+      const previousTailId = reader.getState().transcript.entryIds.at(-1) ?? null;
+      const historyReadyPromise = reader.reconcileTail({ reuseInitial: true });
+      const runtimeReady = opts.background
+        ? Promise.resolve()
+        : ensureEventsConnected(session.id, false).catch((error: unknown) => {
+            if (sessionHookMountedRef.current && sessionIdRef.current === session.id) {
+              addNotice({
+                type: "error",
+                message: `Failed to start session: ${error instanceof Error ? error.message : String(error)}`,
+              });
+            }
+          });
+      void historyReadyPromise.then((result) => {
+        if (!sessionHookMountedRef.current || sessionIdRef.current !== session.id) return null;
+        if (result && reader.getState().requestedScope === openingScope && !viewport.userScrolled) {
+          const nextTailId = reader.getState().transcript.entryIds.at(-1) ?? null;
+          if (!viewport.initialized || nextTailId !== previousTailId) {
+            if (sessionOpenScrollRef.current !== "last-question" || !scrollUserMsgToTop({ follow: false })) scrollToBottom("auto");
+          }
+        }
+        setLoading(false);
+        setHistoryReady(true);
+        return Promise.all([
+          loadSession(session.id, false),
+          runtimeReady.then(() => {
+            if (!sessionHookMountedRef.current || sessionIdRef.current !== session.id) return null;
+            return loadAgentState(session.id);
+          }),
+        ]);
+      }).then((result) => {
+        if (!result) return;
+        const [, agentState] = result;
+        if (agentState?.running) void syncServerUnattendedState(session.id);
+        return restoreLoadedRunState(session.id, agentState, loadSettlementGeneration, loadRunRevision);
+      }).finally(() => {
+        if (openingBootstrapRef.current === openingBootstrap) openingBootstrapRef.current = null;
+      });
     }
     return () => {
       if (newSessionLifecycleGenerationRef.current === lifecycleGeneration) {
         newSessionLifecycleGenerationRef.current += 1;
       }
       sessionHookMountedRef.current = false;
+      if (openingBootstrapRef.current?.lifecycleGeneration === lifecycleGeneration) openingBootstrapRef.current = null;
       pendingUnattendedRef.current = null;
       blockingLoadOwnerRef.current = null;
       pendingSessionLoadRef.current = null;
@@ -4340,25 +4717,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (container.firstElementChild) observer?.observe(container.firstElementChild);
     return () => { reader.setCommit(publish => publish()); container.removeEventListener("scroll", onScroll); observer?.disconnect(); };
   }, [reader, viewport]);
-
-  useEffect(() => {
-    const sid = session?.id;
-    if (sid) {
-      reader.setScope({ sessionId: sid, peer: remotePeer ?? null }, true);
-      const owner = reader.getState().requestedScope;
-      // A cached first frame opens at its latest row; the same follow flag owns
-      // the background catch-up and yields immediately to native scrolling.
-      if (reader.getState().transcript.loaded) viewport.setFollow(true);
-      void reader.reconcileTail().then(result => {
-        if (!result || reader.getState().requestedScope !== owner || !viewport.follow) return;
-        if (sessionOpenScrollRef.current !== "last-question" || !scrollUserMsgToTop({ follow: false })) scrollToBottom("auto");
-      });
-    }
-    const refresh = () => { if (document.visibilityState === "visible") void reader.reconcileTail(); };
-    window.addEventListener("focus", refresh);
-    document.addEventListener("visibilitychange", refresh);
-    return () => { window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", refresh); reader.dispose(); };
-  }, [reader, session?.id, remotePeer, viewport, scrollUserMsgToTop, scrollToBottom]);
 
   // Read the open-position preference once mounted and follow live changes from
   // the settings panel. A ref keeps it out of the landing effect's dependencies,
@@ -4501,7 +4859,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         : !queuedMessages.recallPending && queuedDraftProjectionRef.current.snapshot && queuedImageCount(queuedDraftProjectionRef.current.snapshot) > 10 ? "too_many_images" as const : undefined,
       recovery: queueRecoveryView },
     notices: noticeState.visible, addNotice, setNoticesHovered, dismissNotices,
-    hasUnconfirmedPrompt: unconfirmedPrompts.some((delivery) => delivery.sessionId === sessionIdRef.current && delivery.peer === (remotePeerRef.current ?? null)),
+    promptRecoveries, promptRecoveryError, retryPromptRecovery, dismissPromptRecoveryErrors,
     extensionDialog, waitingExtensionDialogCount, extensionCustomUi, waitingExtensionCustomUiCount, extensionStatuses, extensionUsages, extensionWidgets, editorSuggestion, respondToExtensionUi, sendExtensionCustomInput, closeExtensionCustomUi,
     isAutoModelSelection: isNew && newSessionModel === null,
     isAutoThinkingSelection: isNew && newSessionThinkingLevel === null,

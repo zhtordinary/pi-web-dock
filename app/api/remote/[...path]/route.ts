@@ -8,10 +8,18 @@ import { isCrossOriginPdfNavigation } from "@/lib/request-security";
 export const dynamic = "force-dynamic";
 
 const MODEL_CONFIG_LONG_TIMEOUT_MS = 30_000;
+const REMOTE_LONG_OPERATION_TIMEOUT_MS = 120_000;
 const MODEL_CONFIG_LONG_PATHS = new Set(["catalog", "discover", "discover-managed", "test"]);
+const SKILL_LONG_PATHS = new Set(["analyze", "check", "install", "update"]);
 
 function isLongModelConfigRequest(path: readonly string[]): boolean {
   return path[0] === "models-config" && MODEL_CONFIG_LONG_PATHS.has(path[1] ?? "");
+}
+
+function isLongRunningRemoteRequest(path: readonly string[], method: string): boolean {
+  if (path[0] === "git" && ["github", "write"].includes(path[1] ?? "")) return true;
+  if (path[0] === "skills" && SKILL_LONG_PATHS.has(path[1] ?? "")) return true;
+  return path[0] === "sessions" && path.length === 3 && path[2] === "question-analysis" && method === "POST";
 }
 
 async function forward(req: Request, path: string[], peerId: string, method: string) {
@@ -39,6 +47,7 @@ async function forward(req: Request, path: string[], peerId: string, method: str
   const isMcpTest = method === "POST" && path.length === 2 && path[0] === "mcp" && path[1] === "test";
   const isSessionClose = method === "POST" && path.length === 3 && path[0] === "sessions"
     && ["stop", "shutdown", "archive"].includes(path[2]);
+  const isAtomicSideCreation = method === "POST" && path.length === 3 && path[0] === "sessions" && path[2] === "side";
   const isWorktreeRemoval = method === "DELETE" && path.length === 1 && path[0] === "worktrees";
   // File/media transfers can legitimately exceed the short API timeout. Let
   // the streaming body drain; ordinary JSON APIs retain a bounded timeout.
@@ -46,17 +55,19 @@ async function forward(req: Request, path: string[], peerId: string, method: str
     ? method === "GET" ? req.signal : undefined
     : isWorktreeRemoval
       ? AbortSignal.timeout(60_000)
-      : isSessionClose
+      : isSessionClose || isAtomicSideCreation
       ? AbortSignal.timeout(40_000)
       : isLongModelConfigRequest(path)
       ? AbortSignal.timeout(MODEL_CONFIG_LONG_TIMEOUT_MS)
-      : AbortSignal.timeout(isMcpTest ? 65_000 : 12_000);
+      : isLongRunningRemoteRequest(path, method)
+        ? AbortSignal.timeout(REMOTE_LONG_OPERATION_TIMEOUT_MS)
+        : AbortSignal.timeout(isMcpTest ? 65_000 : 12_000);
   const targetHeaders = new Headers({
     accept: req.headers.get("accept") ?? "application/json",
   });
   const requestContentType = req.headers.get("content-type");
   if (requestContentType) targetHeaders.set("content-type", requestContentType);
-  for (const header of ["range", "if-range"]) {
+  for (const header of ["range", "if-range", "if-match", "last-event-id", "x-reader-side-recovery-key"]) {
     const value = req.headers.get(header);
     if (value) targetHeaders.set(header, value);
   }
@@ -95,6 +106,8 @@ async function forward(req: Request, path: string[], peerId: string, method: str
     "content-length",
     "content-range",
     "accept-ranges",
+    "etag",
+    "content-disposition",
   ]) {
     const value = upstream.headers.get(header);
     if (value) responseHeaders.set(header, value);

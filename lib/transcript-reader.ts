@@ -1,9 +1,9 @@
 import type { AgentMessage } from "./types";
-import type { HistoryContentOptions, HistoryContentPage, HistoryIndexPage, HistoryPage, HistoryProcessRange, HistoryRequest, HistoryScope, HistorySearchMatch, HistorySearchOptions, HistorySearchPage, HistoryWindowPage } from "./session-history-types";
+import type { HistoryContentOptions, HistoryContentPage, HistoryIndexPage, HistoryPage, HistoryProcessRange, HistoryRequest, HistoryScope, HistorySearchOptions, HistorySearchPage, HistoryWindowPage } from "./session-history-types";
 import { fetchSessionHistory, HistoryTransportError, type HistoryFetcher } from "./session-history-controller";
 import { emptyTranscript, mergeTranscriptPage, appendPersisted, newestPersistedEntryId, type Transcript, type TranscriptMessages, type TranscriptDelivery } from "./transcript-store";
 import { compareOrderKeys } from "./transcript-order";
-import { getSessionViewSnapshot, setSessionViewSnapshot, type TranscriptScope } from "./session-view-cache";
+import { getSessionViewSnapshot, setSessionViewSnapshot, type SessionViewSnapshotMeta, type TranscriptScope } from "./session-view-cache";
 import { apiPathForPeer } from "./file-api";
 
 export interface TranscriptReaderState {
@@ -24,14 +24,17 @@ export class TranscriptReader {
   private requests = new Map<string, AbortController>();
   private reads = new Map<string, Promise<unknown>>();
   private tailAfterRead: Promise<unknown> | null = null;
+  private snapshotMeta?: SessionViewSnapshotMeta;
   private commit: (publish: () => void) => void = publish => publish();
-  constructor(scope: TranscriptScope | null, private fetcher: HistoryFetcher = fetchSessionHistory) {
-    this.state = { unseenEntryIds: new Set(), transcript: scope ? getSessionViewSnapshot(scope) ?? emptyTranscript() : emptyTranscript(), requestedScope: scope, physicalScope: null,
+  constructor(scope: TranscriptScope | null, private fetcher: HistoryFetcher = fetchSessionHistory, snapshotMeta?: SessionViewSnapshotMeta) {
+    this.snapshotMeta = snapshotMeta;
+    this.state = { unseenEntryIds: new Set(), transcript: scope ? getSessionViewSnapshot(scope, snapshotMeta) ?? emptyTranscript() : emptyTranscript(), requestedScope: scope, physicalScope: null,
       phase: "idle", error: null, index: { pages: [], current: null }, search: { current: null }, content: { page: null } };
   }
   getState = () => this.state;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   setCommit(commit: (publish: () => void) => void): void { this.commit = commit; }
+  setSnapshotMeta(meta?: SessionViewSnapshotMeta): void { this.snapshotMeta = meta; }
   private patch(patch: Partial<TranscriptReaderState>, layout = true): void {
     const publish = () => { this.state = { ...this.state, ...patch }; for (const listener of this.listeners) listener(); };
     if (patch.transcript && patch.transcript !== this.state.transcript && layout) this.commit(publish); else publish();
@@ -67,7 +70,11 @@ export class TranscriptReader {
   cancel(): void { this.generation++; for (const controller of this.requests.values()) controller.abort(); this.requests.clear(); this.reads.clear(); this.tailAfterRead = null; }
   dispose(): void {
     const scope = this.state.requestedScope;
-    if (scope) setSessionViewSnapshot(scope, this.state.transcript);
+    // Never cache a transcript that still contains an optimistic row without a
+    // persisted entry id. A remount must not resurrect a prompt the server never accepted.
+    if (scope && this.state.transcript.entryIds.every(Boolean)) {
+      setSessionViewSnapshot(scope, this.state.transcript, this.snapshotMeta);
+    }
     this.cancel(); this.commit = publish => publish();
   }
   private async read(request: HistoryRequest, signal: AbortSignal, generation: number): Promise<HistoryPage> {
@@ -100,9 +107,14 @@ export class TranscriptReader {
     return promise;
   }
   private async completeMessage(page: HistoryWindowPage, signal: AbortSignal, generation: number): Promise<HistoryWindowPage> {
-    const items = [];
-    for (const item of page.items) {
-      if (!item.deferred.length) { items.push(item); continue; }
+    const deferredIndices: number[] = [];
+    for (let index = 0; index < page.items.length; index++) {
+      if (page.items[index].deferred.length) deferredIndices.push(index);
+    }
+    if (deferredIndices.length === 0) return page;
+    const items = page.items.slice();
+    const resolveItem = async (itemIndex: number): Promise<void> => {
+      const item = page.items[itemIndex];
       const surface = item.deferred[0].surface ?? "message";
       let offset = 0, total: number | undefined;
       const parts: string[] = [];
@@ -122,8 +134,16 @@ export class TranscriptReader {
       if ("content" in message && Array.isArray(message.content)) for (const block of message.content) {
         if (block.type === "image" && block.source.type === "url" && typeof block.source.url === "string" && block.source.url.startsWith("/api/sessions/")) block.source.url = apiPathForPeer(this.state.requestedScope?.peer ?? undefined, block.source.url.slice(5));
       }
-      items.push({ ...item, message, deferred: [] });
-    }
+      items[itemIndex] = { ...item, message, deferred: [] };
+    };
+    const concurrency = Math.min(4, deferredIndices.length);
+    let cursor = 0;
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+      while (cursor < deferredIndices.length) {
+        const target = deferredIndices[cursor++];
+        await resolveItem(target);
+      }
+    }));
     return { ...page, items };
   }
   private async window(request: HistoryRequest, operation: "reset" | "prepend" | "append" | "expand" | "reconcile", signal: AbortSignal, generation: number): Promise<HistoryWindowPage> {
@@ -149,11 +169,12 @@ export class TranscriptReader {
   }
   previousPage = () => this.state.transcript.before ? this.task("window", (signal, generation) => this.window({ mode: "window", before: this.state.transcript.before! }, "prepend", signal, generation)) : Promise.resolve(null);
   nextPage = () => this.state.transcript.after ? this.task("window", (signal, generation) => this.window({ mode: "window", after: this.state.transcript.after! }, "append", signal, generation)) : Promise.resolve(null);
-  reconcileTail = (options: { reconcileLoaded?: boolean } = {}): Promise<unknown> => {
+  reconcileTail = (options: { reconcileLoaded?: boolean; reuseInitial?: boolean } = {}): Promise<unknown> => {
     if (options.reconcileLoaded) return this.reconcileLoadedWindow();
     if (this.state.transcript.after !== null) return Promise.resolve(null);
     const pending = this.reads.get("window");
     if (pending) {
+      if (options.reuseInitial && this.state.physicalScope === null) return pending;
       if (this.tailAfterRead) return this.tailAfterRead;
       const generation = this.generation;
       const next = pending.then(() => {
@@ -282,6 +303,5 @@ export class TranscriptReader {
   previousSearchPage = () => { const page = this.state.search.current; return page?.before ? this.searchHistory({ q: page.query, cursor: page.before }) : Promise.resolve(null); };
   nextSearchPage = () => { const page = this.state.search.current; return page?.after ? this.searchHistory({ q: page.query, cursor: page.after }) : Promise.resolve(null); };
   loadContent = (options: HistoryContentOptions): Promise<HistoryContentPage | null> => this.task("content", async (signal, generation) => { const page = await this.read({ mode: "content", ...options }, signal, generation) as HistoryContentPage; this.patch({ content: { page } }); return page; });
-  locateSearchMatch = async (match: HistorySearchMatch) => { const pending = this.goToEntry(match.entryId); const generation = this.generation; await pending; if (generation !== this.generation) return null; return this.loadContent({ entryId: match.entryId, surface: "visible", blockIndex: match.blockIndex, offset: match.offset }); };
   retry = () => Promise.all([this.state.transcript.after !== null ? this.nextPage() : this.reconcileTail(), this.loadFullIndex()]);
 }

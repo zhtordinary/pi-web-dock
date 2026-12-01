@@ -11,4 +11,6 @@ test("expanded tool results render image blocks lazily", () => {
   assert.match(source, /apiPathForPeer\(remotePeer, url\.slice\("\/api\/"\.length\)\)/);
   assert.match(source, /fileApiPath\(localPath, "read", sessionId, remotePeer\)/);
   assert.match(source, /images=\{resultImages\}[\s\S]*sessionId=\{sessionId\}/);
+  assert.match(source, /apiPathForPeer\(remotePeer, `agent\/\$\{encodeURIComponent\(sessionId\)\}\/bash-output/);
+  assert.match(source, /BashExecutionView message=\{message as BashExecutionMessage\} sessionId=\{sessionId\} remotePeer=\{remotePeer\}/);
 });

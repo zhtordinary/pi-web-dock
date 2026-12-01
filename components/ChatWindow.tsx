@@ -18,7 +18,7 @@ import { MessageView } from "./MessageView";
 import { ProcessDetailsGroup } from "./ProcessDetailsGroup";
 import { isSubagentWakeMessage } from "@/lib/session-hover-preview";
 import { summarizeTurnResources, type TurnResources } from "@/lib/turn-resources";
-import { buildActivePath, findLatestLeafId, formatSideBranchTitle } from "./BranchNavigator";
+import { buildActivePath, findLatestLeafId, formatSideBranchTitle, type BranchLeafChangeHandler } from "./BranchNavigator";
 import { isHiddenRelation } from "@/lib/session-family";
 import { SIDEKICK_RIGHT_PANEL_TARGET_ID, SidekickDrawer } from "./SidekickDrawer";
 import { ChatInput, type ChatInputHandle } from "./ChatInput";
@@ -39,13 +39,12 @@ import { selectHasStreamingContent, selectIsStreaming, selectStreamingMessage, u
 import type { StreamingStore } from "@/lib/streaming-message";
 import { fetchSessionHistory } from "@/lib/session-history-controller";
 import { readHistoryEditMessage, type HistoryEditIntent } from "@/lib/history-edit-message";
-import { historySearchSegment, type LocatedHistoryMatch } from "@/lib/history-search-segment";
 import { hideRetriedErrors, readHiddenRetryErrors, rememberHiddenRetryError, retryDisplayScope } from "@/lib/retry-display-state";
 import { occurrenceId, transcriptView, isTranscriptPlaceholder } from "@/lib/transcript-store";
 import { compareOrderKeys } from "@/lib/transcript-order";
 import type { TranscriptReader } from "@/lib/transcript-reader";
 import { scrollSessionSearchTarget } from "@/lib/session-search-dom";
-import type { HistoryContentPage, HistoryNode, HistoryProcessRange } from "@/lib/session-history-types";
+import type { HistoryNode, HistoryProcessRange, HistorySearchMatch } from "@/lib/session-history-types";
 import { shouldShowContinueForActivityStatus } from "@/lib/session-activity-status";
 import type { SessionExecutionState } from "@/lib/session-execution";
 import { markSessionDialogInteracted, statusSoundRequestId, tryPlaySoundRequest, useAudio, type SoundKey, waitSoundRequestId, wasSessionDialogRecentlyInteracted } from "@/hooks/useAudio";
@@ -61,7 +60,7 @@ import { getFileName } from "@/lib/file-paths";
 import { clearSessionActivityCache, fetchSessionActivity } from "@/lib/session-activity-fetch";
 import { apiPathForPeer } from "@/lib/file-api";
 import { isSessionControlDisplayMessage, splitProcessRenderSegments } from "@/lib/process-render-segments";
-import { visibleMarkdownText } from "@/lib/session-search-text";
+import { escapeSearchRegex, parseSessionSearchTerms } from "@/lib/session-search-text";
 import {
   getExtensionDialogInputCompositionEndAtOnBlur,
   handleExtensionDialogEscape,
@@ -103,7 +102,7 @@ interface Props {
   modelsRefreshKey?: number;
   chatInputRef?: React.RefObject<ChatInputHandle | null>;
   onChatInputReady?: () => void;
-  onBranchDataChange?: (tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked: boolean) => void;
+  onBranchDataChange?: (tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: BranchLeafChangeHandler, locked: boolean) => void;
   onOpenSettings?: (section: SettingsSection) => void;
   onSystemPromptChange?: (prompt: string | null) => void;
   /** The live tool declarations owned by this session. */
@@ -589,20 +588,6 @@ function findQuoteHighlights(container: HTMLElement, quotes: QuoteContextItem[])
   return highlights;
 }
 
-function HistorySearchContent({ content, match, label }: { content: HistoryContentPage | null; match: LocatedHistoryMatch | null; label: string }) {
-  const segment = historySearchSegment(content, match);
-  if (!segment || !content) return null;
-  return (
-    <section data-history-search-segment="true" data-session-search-exclude="true" data-history-entry-id={match?.entryId}
-      aria-label={label} style={{ margin: "8px 0", padding: "8px 10px", border: "1px solid var(--border)", borderRadius: 6 }}>
-      <div style={{ color: "var(--text-muted)", fontSize: 11 }}>{label}: {content.offset}–{content.offset + content.text.length} / {content.totalChars}</div>
-      <pre style={{ margin: "4px 0 0", whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontFamily: "inherit" }}>
-        {segment.before}<mark data-history-search-target={segment.key}>{segment.hit}</mark>{segment.after}
-      </pre>
-    </section>
-  );
-}
-
 export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, newSessionPrefill, newSessionDraftKey, onAgentEnd, onAgentError, onAttentionNeeded, onSessionCreated, onSessionForked, restoreMessage, onRestoreMessageApplied, modelsRefreshKey, chatInputRef, onChatInputReady, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onRuntimeInspectionChange, onSystemPromptLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, sessionStatsRefreshRef, onOpenSettings, onContextUsageChange, onOpenFile, renderProbe, background = false, panel = false, initialPrompt, onInitialPromptConsumed, onSessionReady, highlightTerm = null, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, canPlaySound: canPlaySoundProp = () => false, unlockAudio, remotePeer, deviceName, statusSoundOwner = "chat", suppressStatusSounds = false, sidekickOpen, sidekickRightPanelOpen = false, onToggleSidekick, onCloseSidekickRightPanel, onSidekickCountChange, quoteSelectionEnabled: quoteSelectionEnabledProp, onSelectionToolbarChange }: Props) {
   renderProbe?.("ChatWindow");
   const { t } = useI18n();
@@ -694,7 +679,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     imageGenerationCosts,
     compactionCosts, compactionContexts,
     slashCommands, slashCommandsLoading, slashCommandsReloadKey, queuedMessages,
-    notices, addNotice, setNoticesHovered, dismissNotices, hasUnconfirmedPrompt, extensionDialog, waitingExtensionDialogCount, extensionCustomUi, waitingExtensionCustomUiCount, extensionStatuses, extensionWidgets, editorSuggestion, respondToExtensionUi, sendExtensionCustomInput, closeExtensionCustomUi,
+    notices, addNotice, setNoticesHovered, dismissNotices, promptRecoveries, promptRecoveryError, retryPromptRecovery, dismissPromptRecoveryErrors, extensionDialog, waitingExtensionDialogCount, extensionCustomUi, waitingExtensionCustomUiCount, extensionStatuses, extensionWidgets, editorSuggestion, respondToExtensionUi, sendExtensionCustomInput, closeExtensionCustomUi,
     isAutoModelSelection,
     defaultModel, savedDefaultThinkingLevel, editEntryId, cancelEdit,
     activeToolResults,
@@ -760,14 +745,14 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   }, [history.index.pages]);
   const historyNodeCount = Math.max(transcript.nodeCount, history.index.current?.total ?? 0);
   useEffect(() => {
-    if (!transcript.loaded) return;
+    if (!transcript.loaded || !history.physicalScope) return;
     const last = historyNodes.at(-1);
     const hasNewQuestion = messages.some((message, index) => {
       const key = transcript.items.get(entryIds[index])?.orderKey;
       return message.role === "user" && key && (!last || compareOrderKeys(key, last.orderKey) > 0);
     });
     if (historyNodes.length < transcript.nodeCount || hasNewQuestion) void reader.loadFullIndex();
-  }, [reader, transcript.loaded, transcript.nodeCount, transcript.items, historyNodes, messages, entryIds]);
+  }, [reader, history.physicalScope, transcript.loaded, transcript.nodeCount, transcript.items, historyNodes, messages, entryIds]);
   useEffect(() => () => { historyEditAbortRef.current?.abort(); }, [reader, remotePeer, session?.id, history.requestedScope?.leafId]);
   const beginHistoryReading = useCallback(() => { setFollow(false); }, [setFollow]);
   const revealLatestHistory = useCallback(async () => {
@@ -783,9 +768,9 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     return true;
   }, [handleSessionLeafChange, scrollToBottom]);
   const handleSend = useCallback(async (...args: Parameters<typeof handleSessionSend>) => {
-    if (reader.getState().transcript.after !== null && !await reader.reset()) return;
+    if (reader.getState().transcript.after !== null && !await reader.reset()) return false;
     setFollow(true);
-    await handleSessionSend(...args);
+    return handleSessionSend(...args);
   }, [handleSessionSend, reader, setFollow]);
 
   unattendedRef.current = unattended;
@@ -837,6 +822,16 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   const hasStoreStreamingContent = useStreamingSelector(streamingStore, selectHasStreamingContent);
   const sessionBusy = Boolean(
     sessionRunning
+      || agentRunning
+      || bashRunning
+      || isStreaming
+      || isCompacting
+  );
+  // The shell's sessionRunning flag is an activity snapshot and can lag after
+  // an aborted request. Branch navigation is protected by the runtime itself,
+  // so use the hook-owned execution state once bootstrap has settled.
+  const branchSwitchBusy = Boolean(
+    sessionStatePending
       || agentRunning
       || bashRunning
       || isStreaming
@@ -1016,35 +1011,35 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     }
   }, [addNotice, handleSessionEditContent]);
 
-  const handleBranchLeafChange = useCallback((leafId: string | null) => {
-    if (sessionBusy || !session?.id || !leafId) return;
+  const handleBranchLeafChange = useCallback(async (leafId: string | null): Promise<boolean> => {
+    if (branchSwitchBusy || !session?.id || !leafId) return false;
 
     const existing = sideTabs.find((tab) => tab.tabId === leafId || tab.currentLeafId === leafId || tab.anchorLeafId === leafId);
     const beforeEntryId = existing?.currentLeafId === leafId ? existing.beforeEntryId : undefined;
+    if (!await handleLeafChange(leafId, beforeEntryId)) return false;
+
     const latestPath = latestLeafId ? buildActivePath(data?.tree ?? [], latestLeafId) : new Set<string>();
     if (leafId === latestLeafId || latestPath.has(leafId)) {
       setActiveSideTabId("main");
+    } else if (existing) {
+      setActiveSideTabId(existing.tabId);
     } else {
-      if (existing) {
-        setActiveSideTabId(existing.tabId);
-      } else {
-        const newTab: SideBranchTab = {
-          tabId: leafId,
-          title: t("chat.sideTabTitleNumbered", { index: sideTabs.length + 1 }),
-          anchorLeafId: leafId,
-          currentLeafId: leafId,
-          createdAt: Date.now(),
-        };
-        const next = [...sideTabs, newTab];
-        setSideTabs(next);
-        try {
-          localStorage.setItem(`pi-web:side-tabs:${session.id}`, JSON.stringify(next));
-        } catch (error) { void error; }
-        setActiveSideTabId(newTab.tabId);
-      }
+      const newTab: SideBranchTab = {
+        tabId: leafId,
+        title: t("chat.sideTabTitleNumbered", { index: sideTabs.length + 1 }),
+        anchorLeafId: leafId,
+        currentLeafId: leafId,
+        createdAt: Date.now(),
+      };
+      const next = [...sideTabs, newTab];
+      setSideTabs(next);
+      try {
+        localStorage.setItem(`pi-web:side-tabs:${session.id}`, JSON.stringify(next));
+      } catch (error) { void error; }
+      setActiveSideTabId(newTab.tabId);
     }
-    void handleLeafChange(leafId, beforeEntryId);
-  }, [data?.tree, handleLeafChange, latestLeafId, session?.id, sessionBusy, sideTabs, t]);
+    return true;
+  }, [branchSwitchBusy, data?.tree, handleLeafChange, latestLeafId, session?.id, sideTabs, t]);
 
   useEffect(() => {
     if (
@@ -1070,8 +1065,8 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   }, [activeLeafId, activeSideTabId, latestLeafId, session?.id, sideTabs]);
 
   useEffect(() => {
-    onBranchDataChange?.(data?.tree ?? [], activeLeafId, handleBranchLeafChange, sessionBusy);
-  }, [activeLeafId, data?.tree, handleBranchLeafChange, onBranchDataChange, sessionBusy]);
+    onBranchDataChange?.(data?.tree ?? [], activeLeafId, handleBranchLeafChange, branchSwitchBusy);
+  }, [activeLeafId, branchSwitchBusy, data?.tree, handleBranchLeafChange, onBranchDataChange]);
 
   useEffect(() => {
     return () => onBranchDataChange?.([], null, () => {}, false);
@@ -1132,7 +1127,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     stopAutoRetry();
     setStoppingExecution(true);
     try {
-      const response = await fetch(apiPathForPeer(remotePeer, `sessions/${encodeURIComponent(sessionIdForAbnormal)}/stop`), {
+      const response = await globalThis.fetch(apiPathForPeer(remotePeer, `sessions/${encodeURIComponent(sessionIdForAbnormal)}/stop`), {
         method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
       });
       const result = await response.json() as { stopped?: boolean; queuedCount?: number; errors?: string[]; error?: string };
@@ -1153,7 +1148,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
 
   const prevSessionBusyRef = useRef(sessionBusy);
   useEffect(() => {
-    if (prevSessionBusyRef.current && !sessionBusy && !background && sessionIdForAbnormal) {
+    if (prevSessionBusyRef.current && !sessionBusy && !background && sessionIdForAbnormal && history.transcript.loaded) {
       const requestId = ++activityStatusRequestRef.current;
       clearSessionActivityCache(activityUrl);
       void fetchSessionActivity<{ sessions?: Array<{ session: { id: string }; status: string; execution?: SessionExecutionState }> }>(activityUrl, { force: true })
@@ -1167,11 +1162,11 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
         });
     }
     prevSessionBusyRef.current = sessionBusy;
-  }, [activityUrl, applyActivityStatus, background, sessionIdForAbnormal, sessionBusy]);
+  }, [activityUrl, applyActivityStatus, background, history.transcript.loaded, sessionIdForAbnormal, sessionBusy]);
 
   useEffect(() => {
     ++activityStatusRequestRef.current;
-    if (background || !sessionIdForAbnormal) return;
+    if (background || !sessionIdForAbnormal || !history.transcript.loaded) return;
     let cancelled = false;
     const check = () => {
       const requestId = ++activityStatusRequestRef.current;
@@ -1192,7 +1187,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       activityStatusRequestRef.current += 1;
       window.clearInterval(timer);
     };
-  }, [activityUrl, applyActivityStatus, background, remotePeer, sessionIdForAbnormal, sessionRunning]);
+  }, [activityUrl, applyActivityStatus, background, history.transcript.loaded, remotePeer, sessionIdForAbnormal, sessionRunning]);
 
   useEffect(() => {
     if (!abnormalRun) return;
@@ -1300,18 +1295,36 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     setProcessReadStates(current => ({ ...current, [key]: { loading: false, error } }));
   };
 
+  type MountedSearchMatch = {
+    id: number;
+    entryId: string | null;
+    blockIndex: number;
+    offset: number;
+    ranges: Range[];
+  };
   const [sessionSearchQuery, setSessionSearchQuery] = useState("");
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
   const [composerMenuOpen, setComposerMenuOpen] = useState(false);
   const [sessionSearchMountedMatchCount, setSessionSearchMountedMatchCount] = useState(0);
   const [sessionSearchRanges, setSessionSearchRanges] = useState<Range[]>([]);
+  const [activeSearchRanges, setActiveSearchRanges] = useState<Range[]>([]);
+  const [sessionSearchHighlightVersion, setSessionSearchHighlightVersion] = useState(0);
   const messageContentRef = useRef<HTMLDivElement | null>(null);
   const highlightHostRef = useRef<HTMLDivElement | null>(null);
+  const mountedSearchMatchesRef = useRef<MountedSearchMatch[]>([]);
+  const mountedSearchKeyRef = useRef("");
   const [sessionSearchMatchIndex, setSessionSearchMatchIndex] = useState(-1);
-  const [locatedSearchMatch, setLocatedSearchMatch] = useState<LocatedHistoryMatch | null>(null);
+  const [activeSearchMatch, setActiveSearchMatch] = useState<HistorySearchMatch | null>(null);
+  const pendingScrollMatchRef = useRef<HistorySearchMatch | null>(null);
+  const pendingAutoJumpQueryRef = useRef<string | null>(null);
+  const searchNavGenerationRef = useRef(0);
   const sessionSearchQueryRef = useRef(sessionSearchQuery);
   sessionSearchQueryRef.current = sessionSearchQuery;
-  useEffect(() => { setLocatedSearchMatch(null); }, [activeLeafId, remotePeer, session?.id, sessionSearchQuery]);
+  useEffect(() => {
+    setActiveSearchMatch(null);
+    setActiveSearchRanges([]);
+    pendingScrollMatchRef.current = null;
+  }, [activeLeafId, remotePeer, session?.id, sessionSearchQuery]);
   // Occurrences across the whole session file. The highlighted count only
   // covers mounted messages now that the panel loads a bounded page, so the
   // find bar must state the session-wide total instead of implying the loaded
@@ -1330,9 +1343,13 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   useEffect(() => {
     const term = highlightTerm?.trim() ?? "";
     if (!term || term.length < 2) return;
+    pendingAutoJumpQueryRef.current = term;
+    pendingScrollMatchRef.current = null;
     setSessionSearchQuery(term);
     setSessionSearchMountedMatchCount(0);
     setSessionSearchMatchIndex(-1);
+    setActiveSearchMatch(null);
+    setActiveSearchRanges([]);
     setSessionSearchOpen(true);
     focusSessionSearchInput();
   }, [focusSessionSearchInput, highlightTerm, session?.id]);
@@ -1349,12 +1366,25 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [background, focusSessionSearchInput]);
 
-  const scrollSessionSearchMatch = useCallback((mark: HTMLElement) => {
+  const scrollSessionSearchMatch = useCallback((target: HTMLElement | Range) => {
     const container = scrollContainerRef.current;
-    if (container) scrollSessionSearchTarget(mark, container, scrollToMessage);
+    if (container) scrollSessionSearchTarget(target, container, scrollToMessage);
   }, [scrollToMessage, scrollContainerRef]);
 
-  // Search is produced by the same branch projection as navigation. DOM marks
+  const jumpToSearchMatch = useCallback(async (match: HistorySearchMatch, index: number, query: string) => {
+    const navId = ++searchNavGenerationRef.current;
+    setSessionSearchMatchIndex(index);
+    setFollow(false);
+    const scope = JSON.stringify(reader.getState().requestedScope);
+    await reader.goToEntry(match.entryId);
+    if (searchNavGenerationRef.current !== navId
+      || sessionSearchQueryRef.current.trim() !== query
+      || JSON.stringify(reader.getState().requestedScope) !== scope) return;
+    pendingScrollMatchRef.current = match;
+    setActiveSearchMatch(match);
+  }, [reader, setFollow]);
+
+  // Search is produced by the same branch projection as navigation. DOM ranges
   // are only a highlight surface for the bounded window currently mounted.
   useEffect(() => {
     const query = sessionSearchQuery.trim();
@@ -1362,16 +1392,30 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       setSessionSearchSessionTotal(null);
       return;
     }
-    const timer = setTimeout(() => {
+    const immediate = pendingAutoJumpQueryRef.current === query;
+    const runSearch = () => {
       void reader.searchHistory({ q: query }).then((page) => {
-        if (!page || page.query !== query) return;
+        if (!page || page.query !== query || sessionSearchQueryRef.current.trim() !== query) return;
         setSessionSearchSessionTotal(page.total);
+        if (pendingAutoJumpQueryRef.current === query) {
+          pendingAutoJumpQueryRef.current = null;
+          if (page.matches.length > 0) {
+            void jumpToSearchMatch(page.matches[0], 0, query);
+            return;
+          }
+        }
         setSessionSearchMatchIndex(-1);
       });
-    }, 250);
+    };
+    if (immediate) {
+      runSearch();
+      return;
+    }
+    const timer = setTimeout(runSearch, 250);
     return () => clearTimeout(timer);
-  }, [reader.searchHistory, historyScopeReady, sessionSearchOpen, sessionSearchQuery]);
+  }, [reader, historyScopeReady, jumpToSearchMatch, sessionSearchOpen, sessionSearchQuery]);
 
+  const sessionSearchSessionTotalZero = sessionSearchSessionTotal === 0;
   useEffect(() => {
     const runId = searchEffectRunRef.current + 1;
     searchEffectRunRef.current = runId;
@@ -1395,51 +1439,40 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     const term = sessionSearchQuery.trim();
     const container = scrollContainerRef.current;
     if (!container || background) return cleanup;
-    const clearHighlights = () => setSessionSearchRanges((current) => current.length ? [] : current);
-    if (!term || term.length < 2) {
+    const clearHighlights = () => {
+      mountedSearchMatchesRef.current = [];
+      setSessionSearchRanges((current) => current.length ? [] : current);
+      setActiveSearchRanges((current) => current.length ? [] : current);
+    };
+    const currentKey = `${session?.id ?? ""}|${term}|${entryIds.join(",")}`;
+    if (!term || term.length < 2 || sessionSearchSessionTotalZero) {
+      mountedSearchKeyRef.current = currentKey;
       clearHighlights();
       setSessionSearchMountedMatchCount(0);
+      setSessionSearchHighlightVersion((value) => value + 1);
       return cleanup;
     }
     clearHighlights();
     setSessionSearchMountedMatchCount(0);
-    const lowerTerm = term.toLowerCase();
+    const parsedTerms = parseSessionSearchTerms(term);
+    const effectiveTerms = (parsedTerms.length > 0 ? parsedTerms : [term])
+      .map((item) => item.toLowerCase())
+      .filter(Boolean);
+    const sortedTerms = [...effectiveTerms].sort((a, b) => b.length - a.length);
+    const matchPattern = new RegExp(sortedTerms.map(escapeSearchRegex).join("|"), "giu");
     let attempts = 0;
     const applyHighlight = () => {
       if (!isCurrent()) return;
       attempts += 1;
-      // Data layer: lazy rendering only mounts the last N messages; make sure
-      // the first match is rendered before touching the DOM.
-      const textOf = (m: AgentMessage): string[] => {
-        if (m.role !== "user" && m.role !== "assistant") return [];
-        let content = (m as { content?: unknown }).content;
-        if (m.role === "assistant" && Array.isArray(content)) {
-          content = splitFinalAssistantBlocks(m as AssistantMessage).answerBlocks;
-        }
-        const rawTexts = typeof content === "string"
-          ? [content]
-          : Array.isArray(content)
-            ? content
-              .filter((part): part is { type: "text"; text: string } => Boolean(part && typeof part === "object" && part.type === "text" && typeof part.text === "string"))
-              .map((part) => part.text)
-            : [];
-        if (m.role === "user") {
-          const visible = visibleMarkdownText(rawTexts.join("\n"), { collapseSkill: true });
-          return visible ? [visible] : [];
-        }
-        return rawTexts.map((text) => visibleMarkdownText(text)).filter(Boolean);
-      };
-      const matchIdx = messages.findIndex((m) => textOf(m).some((text) => text.toLowerCase().includes(lowerTerm)));
-      if (matchIdx === -1 && attempts < 15) {
-        schedule(applyHighlight);
-      }
       type SearchNode = { node: Text; start: number; end: number };
       type SearchRange = { start: number; end: number; id: number };
       const rangesByNode = new Map<Text, SearchRange[]>();
-      const matches: number[] = [];
+      const matches: { id: number; entryId: string | null; blockIndex: number; offset: number }[] = [];
+      const blockIndexByEntry = new Map<string, number>();
       let nextMatchId = 0;
       const blockOf = (element: HTMLElement | null) => element?.closest("p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote") ?? null;
       for (const root of container.querySelectorAll<HTMLElement>("[data-session-searchable='true']")) {
+        if (root.closest?.("[data-session-search-exclude='true']")) continue;
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
         const nodes: SearchNode[] = [];
         let combined = "";
@@ -1457,13 +1490,23 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
           nodes.push({ node: t, start, end: combined.length });
           previousBlock = block;
         }
-        const lowerCombined = combined.toLowerCase();
-        let idx = lowerCombined.indexOf(lowerTerm);
+        if (!combined) continue;
+        const row = root.closest?.("[data-chat-message-row][data-entry-id]") ?? null;
+        const entryId = row?.getAttribute?.("data-entry-id") ?? null;
+        const blockIndex = entryId ? (blockIndexByEntry.get(entryId) ?? 0) : 0;
+        if (entryId) blockIndexByEntry.set(entryId, blockIndex + 1);
+        matchPattern.lastIndex = 0;
+        let match: RegExpExecArray | null;
         let count = 0;
-        while (idx !== -1 && count < 200) {
+        while ((match = matchPattern.exec(combined)) !== null && count < 1000) {
+          const idx = match.index;
+          const end = idx + match[0].length;
+          if (end === idx) {
+            matchPattern.lastIndex += 1;
+            continue;
+          }
           const id = nextMatchId++;
-          matches.push(id);
-          const end = idx + term.length;
+          matches.push({ id, entryId, blockIndex, offset: idx });
           for (const item of nodes) {
             const start = Math.max(idx, item.start);
             const finish = Math.min(end, item.end);
@@ -1472,17 +1515,18 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
             ranges.push({ start: start - item.start, end: finish - item.start, id });
             rangesByNode.set(item.node, ranges);
           }
-          idx = lowerCombined.indexOf(lowerTerm, end);
           count += 1;
         }
       }
       if (matches.length === 0) {
+        mountedSearchKeyRef.current = currentKey;
         clearHighlights();
         setSessionSearchMountedMatchCount(0);
+        setSessionSearchHighlightVersion((value) => value + 1);
         if (attempts < 15) schedule(applyHighlight);
         return;
       }
-      const matchedIds = new Set<number>();
+      const rangesById = new Map<number, Range[]>();
       const nextRanges: Range[] = [];
       for (const [node, ranges] of rangesByNode) {
         const parent = node.parentElement;
@@ -1492,17 +1536,26 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
           range.setStart(node, item.start);
           range.setEnd(node, item.end);
           nextRanges.push(range);
-          matchedIds.add(item.id);
+          const bucket = rangesById.get(item.id) ?? [];
+          bucket.push(range);
+          rangesById.set(item.id, bucket);
         }
       }
-      const orderedIds = matches.filter((id) => matchedIds.has(id));
-      if (orderedIds.length === 0) {
+      const mounted = matches
+        .map((item) => ({ ...item, ranges: rangesById.get(item.id) ?? [] }))
+        .filter((item) => item.ranges.length > 0);
+      if (mounted.length === 0) {
+        mountedSearchKeyRef.current = currentKey;
         clearHighlights();
+        setSessionSearchHighlightVersion((value) => value + 1);
         if (attempts < 15) schedule(applyHighlight);
         return;
       }
+      mountedSearchMatchesRef.current = mounted;
+      mountedSearchKeyRef.current = currentKey;
       setSessionSearchRanges(nextRanges);
-      setSessionSearchMountedMatchCount(orderedIds.length);
+      setSessionSearchMountedMatchCount(mounted.length);
+      setSessionSearchHighlightVersion((value) => value + 1);
     };
     if (messageContentRef.current) {
       observer = new MutationObserver(() => {
@@ -1512,11 +1565,12 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     }
     applyHighlight();
     return cleanup;
-  }, [sessionSearchQuery, session?.id, background, messages, scrollContainerRef, scrollSessionSearchMatch, hasEarlierMessages, historyLoading, highlightTerm, locatedSearchMatch]);
+  }, [sessionSearchQuery, session?.id, background, messages, entryIds, scrollContainerRef, sessionSearchSessionTotalZero, highlightTerm]);
 
   const navigateSessionSearch = useCallback(async (direction: -1 | 1) => {
     const query = sessionSearchQuery.trim();
-    if (query.length < 2 || !historyScopeReady || historyLoading) return;
+    if (query.length < 2 || !historyScopeReady) return;
+    pendingAutoJumpQueryRef.current = null;
     let page = history.search.current;
     if (!page || page.query !== query) page = await reader.searchHistory({ q: query });
     if (!page || page.matches.length === 0) return;
@@ -1530,22 +1584,57 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     }
     const match = page?.matches[next];
     if (!match) return;
+    const navId = ++searchNavGenerationRef.current;
     setSessionSearchMatchIndex(next);
     setFollow(false);
     const scope = JSON.stringify(reader.getState().requestedScope);
-    const content = await reader.locateSearchMatch(match);
-    if (!content || sessionSearchQueryRef.current.trim() !== query
+    await reader.goToEntry(match.entryId);
+    if (searchNavGenerationRef.current !== navId
+      || sessionSearchQueryRef.current.trim() !== query
       || JSON.stringify(reader.getState().requestedScope) !== scope) return;
-    setLocatedSearchMatch({ ...match, revision: content.revision });
-  }, [reader, history.search, reader.searchHistory, reader.locateSearchMatch, reader.nextSearchPage, reader.previousSearchPage, historyLoading, historyScopeReady, sessionSearchMatchIndex, sessionSearchQuery, setFollow]);
+    pendingScrollMatchRef.current = match;
+    setActiveSearchMatch(match);
+  }, [reader, history.search, historyScopeReady, sessionSearchMatchIndex, sessionSearchQuery, setFollow]);
 
   useLayoutEffect(() => {
-    const segment = historySearchSegment(history.content.page, locatedSearchMatch);
-    if (!segment) return;
-    const mark = Array.from(scrollContainerRef.current?.querySelectorAll<HTMLElement>("mark[data-history-search-target]") ?? [])
-      .find((element) => element.dataset.historySearchTarget === segment.key);
-    if (mark) scrollSessionSearchMatch(mark);
-  }, [history.content.page, locatedSearchMatch, scrollContainerRef, scrollSessionSearchMatch]);
+    if (!activeSearchMatch) {
+      setActiveSearchRanges((current) => current.length ? [] : current);
+      return;
+    }
+    const mounted = mountedSearchMatchesRef.current;
+    const sameEntry = mounted.filter((item) => item.entryId === activeSearchMatch.entryId);
+    const sameBlock = sameEntry.filter((item) => item.blockIndex === activeSearchMatch.blockIndex);
+    const pool = sameBlock.length > 0 ? sameBlock : sameEntry;
+    const best = pool.reduce<MountedSearchMatch | null>((closest, item) => {
+      if (!closest) return item;
+      return Math.abs(item.offset - activeSearchMatch.offset) < Math.abs(closest.offset - activeSearchMatch.offset)
+        ? item
+        : closest;
+    }, null);
+    const nextActive = best?.ranges ?? [];
+    setActiveSearchRanges((current) => (
+      current.length === nextActive.length && current.every((range, idx) => range === nextActive[idx])
+        ? current
+        : nextActive
+    ));
+
+    if (pendingScrollMatchRef.current !== activeSearchMatch) return;
+    if (best?.ranges[0]) {
+      pendingScrollMatchRef.current = null;
+      scrollSessionSearchMatch(best.ranges[0]);
+      return;
+    }
+    const currentKey = `${session?.id ?? ""}|${sessionSearchQuery.trim()}|${entryIds.join(",")}`;
+    if (mountedSearchKeyRef.current !== currentKey) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const row = Array.from(container.querySelectorAll<HTMLElement>("[data-chat-message-row][data-entry-id]"))
+      .find((element) => element.dataset.entryId === activeSearchMatch.entryId);
+    if (row) {
+      pendingScrollMatchRef.current = null;
+      scrollSessionSearchMatch(row);
+    }
+  }, [activeSearchMatch, entryIds, scrollContainerRef, scrollSessionSearchMatch, session?.id, sessionSearchHighlightVersion, sessionSearchQuery]);
 
   // Publish every visible metric whenever any part of the stats snapshot changes.
   const statsKey = sessionStats ? JSON.stringify(sessionStats) : null;
@@ -1621,6 +1710,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   const { turnUsageByAssistantIndex, turnResourcesByAssistantIndex } = useMemo(() => {
     const result = new Map<number, TurnUsage>();
     const resources = new Map<number, TurnResources>();
+    const persistedToolCallCounts = messages.map((_, index) => transcript.items.get(entryIds[index])?.toolCallCount);
     for (let anchorIndex = 0; anchorIndex < messages.length;) {
       if (!isResponseTurnAnchor(messages[anchorIndex])) {
         anchorIndex += 1;
@@ -1633,12 +1723,12 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
         const usage = summarizeTurnUsage(messages, entryIds, messageCosts, anchorIndex, endIndex);
         if (usage) result.set(finalAssistantIndex, usage);
         const activeTail = endIndex === messages.length && sessionBusy;
-        if (!activeTail) resources.set(finalAssistantIndex, summarizeTurnResources(messages, anchorIndex, endIndex, systemTools ?? []));
+        if (!activeTail) resources.set(finalAssistantIndex, summarizeTurnResources(messages, anchorIndex, endIndex, systemTools ?? [], persistedToolCallCounts));
       }
       anchorIndex = endIndex;
     }
     return { turnUsageByAssistantIndex: result, turnResourcesByAssistantIndex: resources };
-  }, [messages, entryIds, messageCosts, sessionBusy, systemTools]);
+  }, [messages, entryIds, messageCosts, sessionBusy, systemTools, transcript.items]);
 
   const isEmptyNew = isNew && messages.length === 0 && !isStreaming && !sessionBusy;
   useScrollbarVisibility(scrollContainerRef, Boolean(session?.id) || !isEmptyNew);
@@ -1960,8 +2050,10 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     if (!sidekickIsOpen && onToggleSidekick) {
       onToggleSidekick();
     }
-    window.dispatchEvent(new CustomEvent("pi-sidekick-quote", { detail: { text: quoteText } }));
-  }, [clearSelectionTooltip, onSelectionToolbarChange, onToggleSidekick, selectionTooltip, sidekickIsOpen, t]);
+    window.dispatchEvent(new CustomEvent("pi-sidekick-quote", {
+      detail: { text: quoteText, sessionId: session?.id ?? null, remotePeer: remotePeer ?? null },
+    }));
+  }, [clearSelectionTooltip, onSelectionToolbarChange, onToggleSidekick, remotePeer, selectionTooltip, session?.id, sidekickIsOpen, t]);
 
   const handleEditQuote = useCallback((quote: QuoteContextItem) => {
     setHoveredBadgeInfo(null);
@@ -2154,6 +2246,29 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     return () => onSelectionToolbarChange(null);
   }, [onSelectionToolbarChange]);
 
+  const latestRecoveryError = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message.role !== "assistant") continue;
+      if (message.stopReason === "error" || message.errorMessage) return message.errorMessage ?? t("chat.continueFailed");
+      return null;
+    }
+    return null;
+  }, [messages, t]);
+  const recoveryContinueUi = useMemo(() => {
+    if ((abnormalRun || isTailAborted) && continueUi.kind === "idle") {
+      return { kind: "awaiting" as const, errorText: latestRecoveryError };
+    }
+    if (continueUi.kind !== "idle" && !continueUi.errorText && latestRecoveryError) {
+      return { ...continueUi, errorText: latestRecoveryError };
+    }
+    return continueUi;
+  }, [abnormalRun, continueUi, isTailAborted, latestRecoveryError]);
+  const actionablePromptRecoveries = useMemo(
+    () => promptRecoveries.filter((entry) => entry.error || entry.foreign || entry.needsAssignment || entry.phase === "rejected"),
+    [promptRecoveries],
+  );
+
   const chatInputElement = (
     <ChatInput
       ref={chatInputRef}
@@ -2211,11 +2326,10 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       savedDefaultThinkingLevel={savedDefaultThinkingLevel}
       onSetDefaultThinkingLevel={session || isNew ? handleSetDefaultThinkingLevel : undefined}
       retryInfo={retryInfo}
-      continueUi={(abnormalRun || isTailAborted) && continueUi.kind === "idle" ? { kind: "awaiting" as const, errorText: null } : continueUi}
+      continueUi={recoveryContinueUi}
       unattended={unattended}
       onContinue={triggerContinue}
       onUnattendedChange={toggleUnattended}
-      onStopContinue={stopAutoRetry}
       queuedMessages={queuedMessages}
       inputHistory={inputHistory}
       onRecallQueue={handleRecallQueue}
@@ -2303,14 +2417,25 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
             ref={sessionSearchInputRef}
             value={sessionSearchQuery}
             onChange={(event) => {
+              pendingAutoJumpQueryRef.current = null;
+              pendingScrollMatchRef.current = null;
+              searchNavGenerationRef.current += 1;
               setSessionSearchQuery(event.currentTarget.value);
               setSessionSearchMatchIndex(-1);
+              setActiveSearchMatch(null);
+              setActiveSearchRanges([]);
             }}
             onKeyDown={(event) => {
               if (event.key === "Enter") { event.preventDefault(); navigateSessionSearch(event.shiftKey ? -1 : 1); }
               if (event.key === "Escape") {
+                pendingAutoJumpQueryRef.current = null;
+                pendingScrollMatchRef.current = null;
+                searchNavGenerationRef.current += 1;
                 setSessionSearchOpen(false);
                 setSessionSearchQuery("");
+                setSessionSearchMatchIndex(-1);
+                setActiveSearchMatch(null);
+                setActiveSearchRanges([]);
               }
             }}
             placeholder={t("chat.findInSession")}
@@ -2324,71 +2449,22 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
                 ? t("chat.expandingHistory")
                 : t("chat.findNoMatches")}
           </span>
-          <button type="button" onClick={() => navigateSessionSearch(-1)} disabled={sessionSearchMatchCount === 0 && (!sessionSearchSessionTotal || sessionSearchSessionTotal <= 0) && !historyLoading} title={t("chat.findPrevious")} aria-label={t("chat.findPrevious")} style={{ display: "grid", placeItems: "center", width: 26, height: 26, border: 0, borderRadius: 4, background: "transparent", color: "var(--text)", cursor: "pointer" }}><ChevronUp size={16} aria-hidden="true" /></button>
-          <button type="button" onClick={() => navigateSessionSearch(1)} disabled={sessionSearchMatchCount === 0 && (!sessionSearchSessionTotal || sessionSearchSessionTotal <= 0) && !historyLoading} title={t("chat.findNext")} aria-label={t("chat.findNext")} style={{ display: "grid", placeItems: "center", width: 26, height: 26, border: 0, borderRadius: 4, background: "transparent", color: "var(--text)", cursor: "pointer" }}><ChevronDown size={16} aria-hidden="true" /></button>
+          <button type="button" onClick={() => navigateSessionSearch(-1)} disabled={sessionSearchMatchCount === 0 && (!sessionSearchSessionTotal || sessionSearchSessionTotal <= 0)} title={t("chat.findPrevious")} aria-label={t("chat.findPrevious")} style={{ display: "grid", placeItems: "center", width: 26, height: 26, border: 0, borderRadius: 4, background: "transparent", color: "var(--text)", cursor: "pointer" }}><ChevronUp size={16} aria-hidden="true" /></button>
+          <button type="button" onClick={() => navigateSessionSearch(1)} disabled={sessionSearchMatchCount === 0 && (!sessionSearchSessionTotal || sessionSearchSessionTotal <= 0)} title={t("chat.findNext")} aria-label={t("chat.findNext")} style={{ display: "grid", placeItems: "center", width: 26, height: 26, border: 0, borderRadius: 4, background: "transparent", color: "var(--text)", cursor: "pointer" }}><ChevronDown size={16} aria-hidden="true" /></button>
           <button type="button" onClick={() => {
+            pendingAutoJumpQueryRef.current = null;
+            pendingScrollMatchRef.current = null;
+            searchNavGenerationRef.current += 1;
             setSessionSearchOpen(false);
             setSessionSearchQuery("");
+            setSessionSearchMatchIndex(-1);
+            setActiveSearchMatch(null);
+            setActiveSearchRanges([]);
           }} title={t("chat.findClose")} aria-label={t("chat.findClose")} style={{ display: "grid", placeItems: "center", width: 26, height: 26, border: 0, borderRadius: 4, background: "transparent", color: "var(--text)", cursor: "pointer" }}><X size={16} aria-hidden="true" /></button>
         </div>
       )}
 
-      {isEmptyNew ? (
-        <div
-          className={`new-session-container flex flex-1 flex-col items-center overflow-y-auto px-4 ${composerMenuOpen ? "justify-end pb-4 pt-2" : "justify-center py-8"}`}
-        >
-          <div style={{ width: "100%", maxWidth: "var(--chat-content-max-width, 90%)" }}>
-            <div
-              className="new-session-brand mb-3"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 12,
-                marginLeft: 16,
-                marginRight: isMobile ? 16 : 52,
-                fontFamily: "var(--font-mono)",
-              }}
-            >
-              {/* Reader keeps the brand row from shrinking (flexShrink 0) and
-                  compensates the 28px pi glyph baseline; upstream gap shrinks on mobile. */}
-              <div style={{ display: "flex", alignItems: "baseline", gap: isMobile ? 7 : 10, minWidth: 0, flexShrink: 0, maxWidth: "35%", lineHeight: 1.4, paddingBottom: 7, overflow: "hidden" }}>
-                <span style={{ fontSize: 28, fontWeight: 700, letterSpacing: 0, color: "var(--text)", flexShrink: 0, whiteSpace: "nowrap" }}>π</span>
-                <span style={{ fontSize: 22, color: "var(--text)", fontWeight: 700, letterSpacing: 0, flexShrink: 0, whiteSpace: "nowrap" }}>Pi Web</span>
-              </div>
-              <div
-                aria-live="polite"
-                aria-label={[projectName, deviceName].filter(Boolean).join(" · ") || undefined}
-                style={{ display: "flex", alignItems: "center", justifyContent: "flex-start", gap: 8, minWidth: 0, flex: 1, overflow: "hidden", fontSize: 12, lineHeight: 1.4, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}
-              >
-                <NewSessionUpdateLink
-                  label={(version) => t("appUpdate.releaseNotes", { version })}
-                  text={(version) => t("appUpdate.upstreamVersion", { version })}
-                />
-                {(projectName || deviceName) && (
-                  <>
-                    <span style={{ flexShrink: 0, color: "var(--text-dim)" }}>·</span>
-                    <span title={projectPath ?? undefined} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {[projectName, deviceName].filter(Boolean).join(" · ")}
-                    </span>
-                  </>
-                )}
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2, flexShrink: 0 }}>
-                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  web <span style={{ color: "var(--text)" }}>v{process.env.NEXT_PUBLIC_APP_VERSION ?? "0.0.0"}</span>
-                </span>
-                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  pi <span style={{ color: "var(--text)" }}>v{process.env.NEXT_PUBLIC_PI_VERSION ?? "0.0.0"}</span>
-                </span>
-              </div>
-            </div>
-
-            {chatInputElement}
-            <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} sessionId={session?.id} remotePeer={remotePeer} />
-          </div>
-        </div>
-      ) : (
+      {!isEmptyNew && (
       <>
       {activeSideTabId !== "main" && (() => {
         const currentSideTab = sideTabs.find((t) => t.tabId === activeSideTabId);
@@ -2422,13 +2498,8 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
           <span>{[error, history.error?.message].filter(Boolean).join(" · ")}</span>
           <button type="button" onClick={() => void retrySessionRead()} style={{ marginLeft: 8, border: 0, background: "transparent", color: "inherit", textDecoration: "underline", cursor: "pointer" }}>{t("chat.sessionLoadRetry")}</button>
         </div>
-      ) : (loading || (!history.physicalScope && historyLoading)) && (
+      ) : (!history.physicalScope && historyLoading) && (
         <div role="status" style={{ padding: "4px 16px", color: "var(--text-muted)", fontSize: 12, flexShrink: 0 }}>{t("chat.sessionLoading")}</div>
-      )}
-      {hasUnconfirmedPrompt && (
-        <div role="alert" style={{ padding: "8px 16px", borderBottom: "1px solid var(--border)", color: "var(--error)", fontSize: 12, flexShrink: 0 }}>
-          {t("chat.promptDeliveryUnconfirmed")}
-        </div>
       )}
       <div className="relative flex min-w-0 flex-1 overflow-hidden">
         <div
@@ -2449,7 +2520,6 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
         <div ref={scrollContainerRef} tabIndex={0} aria-busy={historyLoading} style={{ overflowAnchor: "none" }} className="chat-transcript min-w-0 flex-1 scrollbar-subtle overflow-x-hidden overflow-y-auto pt-4 [scrollbar-gutter:stable]">
           <div ref={highlightHostRef} style={{ position: "relative", minWidth: 0, padding: `0 ${CHAT_COLUMN_PADDING}px` }}>
             <div ref={messageContentRef} style={{ width: "100%", minWidth: 0, maxWidth: "var(--chat-content-max-width, 90%)", margin: "0 auto" }}>
-            <HistorySearchContent content={history.content.page} match={locatedSearchMatch} label={t("chat.findInSession")} />
             {(() => {
               const firstUserEntryId = session?.id
                 ? transcript.firstUserEntryId
@@ -2488,7 +2558,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
                 if (idx === lastUserIdx) { (lastUserMsgRef as { current: HTMLDivElement | null }).current = el; }
               };
 
-              const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; omitTurnUsage?: boolean; responseDurationMs?: number; modelWaitPercent?: number | null; writtenFiles?: WrittenFile[]; recoverTruncation?: boolean } = {}): ReactNode => {
+              const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; omitTurnUsage?: boolean; responseDurationMs?: number; modelWaitPercent?: number | null; writtenFiles?: WrittenFile[]; recoverTruncation?: boolean; onTurnResourcesExpand?: () => void | Promise<void> } = {}): ReactNode => {
                 const msg = options.messageOverride ?? messages[idx];
                 if (isTranscriptPlaceholder(msg)) return <div key={`placeholder-${entryIds[idx]}`} data-chat-message-row="true" data-entry-id={entryIds[idx]} data-message-role={msg.role} aria-hidden="true" />;
                 if (msg.role === "user" && isSubagentWakeMessage(msg)) {
@@ -2555,6 +2625,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
                     questionDraftView={entryIds[idx] ? questionDraftViewByEntry.get(entryIds[idx]) : undefined}
                     turnUsage={turnUsage}
                     turnResources={options.omitTurnUsage ? undefined : turnResourcesByAssistantIndex.get(idx)}
+                    onTurnResourcesExpand={options.onTurnResourcesExpand}
                     responseDurationMs={options.responseDurationMs}
                     modelWaitPercent={options.modelWaitPercent}
                     writtenFiles={options.writtenFiles}
@@ -2715,6 +2786,22 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
                   finalProcessMessage,
                   finalAnswerMessage,
                 );
+                const resourceProcessRanges = processSegments
+                  .filter((segment): segment is Extract<typeof segment, { kind: "details" }> => segment.kind === "details")
+                  .map((segment) => {
+                    const first = segment.items[0].index;
+                    const last = segment.items.at(-1)!.index;
+                    return {
+                      indices: segment.items.map((item) => item.index),
+                      range: { firstEntryId: entryIds[first], lastEntryId: entryIds[last] },
+                    };
+                  });
+                const loadTurnResourceDetails = async () => {
+                  const pending = resourceProcessRanges
+                    .filter(({ indices }) => indices.some((index) => transcript.items.get(entryIds[index])?.contentState !== "full"))
+                    .map(({ range }) => range);
+                  for (const range of pending) await readHistoryProcess(range, false);
+                };
                 if (processSegments.length > 0) {
                   let processRefAssigned = false;
                   for (const [segmentIndex, segment] of processSegments.entries()) {
@@ -2741,6 +2828,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
                         recoverTruncation: endIdx === messages.length && !sessionBusy && !isStreaming && !hasAssistantAnswer(segment.message),
                         responseDurationMs,
                         modelWaitPercent: responseDurationMs === undefined ? undefined : (modelWaitPercent ?? null),
+                        onTurnResourcesExpand: loadTurnResourceDetails,
                       }));
                       continue;
                     }
@@ -2889,7 +2977,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
             </div>
             {(quoteHighlights.length > 0 || sessionSearchRanges.length > 0) && (
               <TranscriptHighlights hostRef={highlightHostRef} contentRef={messageContentRef} quotes={quoteHighlights}
-                searchRanges={sessionSearchRanges} flashingQuoteId={flashingQuoteId} onBadgeClick={handleEditQuote}
+                searchRanges={sessionSearchRanges} activeSearchRanges={activeSearchRanges} flashingQuoteId={flashingQuoteId} onBadgeClick={handleEditQuote}
                 onBadgeHover={handleQuoteBadgeHover} onBadgeLeave={scheduleBadgePreviewClose} />
             )}
           </div>
@@ -2915,7 +3003,69 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
         )}
       </div>
 
-      <div className="relative">
+      </>
+      )}
+      {(promptRecoveryError || actionablePromptRecoveries.length > 0) && (
+        <div className="chat-content" style={{ padding: "6px 16px", color: "var(--text-muted)", fontSize: 12 }}>
+          {promptRecoveryError && <div role="alert">{promptRecoveryError} <button type="button" onClick={dismissPromptRecoveryErrors}>{t("chat.close")}</button></div>}
+          {actionablePromptRecoveries.map((entry) => (
+            <div key={entry.id} role="status" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              {entry.phase === "rejected" && <span>{t("chat.promptRejectedSaved")}</span>}
+              {entry.preview && <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 280 }}>{entry.preview}</span>}
+              {entry.error && <span role="alert">{entry.error}</span>}
+              {entry.needsAssignment && <span>{t("chat.promptSubprojectNeedsReview")}</span>}
+              {(entry.phase === "rejected" || entry.foreign || entry.needsAssignment) && <button type="button" onClick={() => void retryPromptRecovery(entry.id)}>{t(entry.foreign ? "chat.promptOpenSaved" : entry.needsAssignment ? "chat.promptCheckAssignment" : "chat.promptRestoreSaved")}</button>}
+            </div>
+          ))}
+        </div>
+      )}
+      <div className={isEmptyNew ? `new-session-container flex flex-1 flex-col items-center overflow-y-auto px-4 ${composerMenuOpen ? "justify-end pb-4 pt-2" : "justify-center py-8"}` : "relative"}>
+        <div style={isEmptyNew ? { width: "100%", maxWidth: "var(--chat-content-max-width, 90%)" } : undefined}>
+          {isEmptyNew && (
+            <div
+              className="new-session-brand mb-3"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                marginLeft: 16,
+                marginRight: isMobile ? 16 : 52,
+                fontFamily: "var(--font-mono)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "baseline", gap: isMobile ? 7 : 10, minWidth: 0, flexShrink: 0, maxWidth: "35%", lineHeight: 1.4, paddingBottom: 7, overflow: "hidden" }}>
+                <span style={{ fontSize: 28, fontWeight: 700, letterSpacing: 0, color: "var(--text)", flexShrink: 0, whiteSpace: "nowrap" }}>π</span>
+                <span style={{ fontSize: 22, color: "var(--text)", fontWeight: 700, letterSpacing: 0, flexShrink: 0, whiteSpace: "nowrap" }}>Pi Web</span>
+              </div>
+              <div
+                aria-live="polite"
+                aria-label={[projectName, deviceName].filter(Boolean).join(" · ") || undefined}
+                style={{ display: "flex", alignItems: "center", justifyContent: "flex-start", gap: 8, minWidth: 0, flex: 1, overflow: "hidden", fontSize: 12, lineHeight: 1.4, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}
+              >
+                <NewSessionUpdateLink
+                  label={(version) => t("appUpdate.releaseNotes", { version })}
+                  text={(version) => t("appUpdate.upstreamVersion", { version })}
+                />
+                {(projectName || deviceName) && (
+                  <>
+                    <span style={{ flexShrink: 0, color: "var(--text-dim)" }}>·</span>
+                    <span title={projectPath ?? undefined} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {[projectName, deviceName].filter(Boolean).join(" · ")}
+                    </span>
+                  </>
+                )}
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2, flexShrink: 0 }}>
+                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  web <span style={{ color: "var(--text)" }}>v{process.env.NEXT_PUBLIC_APP_VERSION ?? "0.0.0"}</span>
+                </span>
+                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  pi <span style={{ color: "var(--text)" }}>v{process.env.NEXT_PUBLIC_PI_VERSION ?? "0.0.0"}</span>
+                </span>
+              </div>
+            </div>
+          )}
         {!isEmptyNew && (
           <div
             style={{
@@ -2961,9 +3111,8 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
             onSelect={(path) => void selectForkDirectory(path)}
           />
         )}
+        </div>
       </div>
-      </>
-      )}
       {session && !panel && !isHiddenRelation(session.relation) && (
         <SidekickDrawer
           sessionId={session.id}
@@ -3021,6 +3170,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       )}
       {hoveredBadgeInfo && typeof document !== "undefined" && createPortal(
         <div
+          className={isMobile ? "quote-preview-surface quote-preview-surface--compact" : "quote-preview-surface"}
           onMouseEnter={keepBadgePreviewOpen}
           onMouseLeave={scheduleBadgePreviewClose}
           style={{
@@ -3036,29 +3186,15 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
             fontSize: 12,
             lineHeight: 1.5,
             color: "var(--text, #111827)",
-            maxWidth: 380,
-            minWidth: 100,
             wordBreak: "break-word",
             whiteSpace: "pre-wrap",
             maxHeight: "calc(100dvh - 24px)",
-            overflowY: "auto",
+            overflow: "hidden",
             overflowX: "hidden",
             display: "flex",
             flexDirection: "column",
           }}
         >
-          <div className="quote-preview-actions">
-            <button
-              type="button"
-              onClick={() => handleRemoveQuote(hoveredBadgeInfo.quote.id)}
-              className="quote-delete-button"
-              aria-label={t("quote.delete")}
-              title={t("quote.delete")}
-            >
-              <Trash2 size={13} />
-              {t("i18n.delete")}
-            </button>
-          </div>
           <div className="quote-preview-content">
             <section className="quote-preview-source" aria-label={t("quote.selectedText")} style={{ cursor: "default" }}>
               {hoveredBadgeInfo.quote.text}
@@ -3069,6 +3205,18 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
                 {hoveredBadgeInfo.quote.reply || t("quote.noComment")}
               </span>
             </section>
+          </div>
+          <div className="quote-preview-actions">
+            <button
+              type="button"
+              onClick={() => handleRemoveQuote(hoveredBadgeInfo.quote.id)}
+              className="quote-delete-button"
+              aria-label={t("quote.delete")}
+              title={t("quote.delete")}
+            >
+              <Trash2 size={13} />
+              <span>{t("i18n.delete")}</span>
+            </button>
           </div>
         </div>,
         document.body

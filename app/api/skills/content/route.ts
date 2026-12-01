@@ -1,8 +1,9 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
 import type { SkillViewScope } from "@/lib/api-types";
 import { isExistingDirectory } from "@/lib/file-access";
+import { isExistingPathWithinRoots } from "@/lib/path-security";
 import { samePath } from "@/lib/paths";
 import { readRegularFileText } from "@/lib/regular-file";
 import { isApiRequestAllowed } from "@/lib/request-security";
@@ -107,18 +108,21 @@ export async function GET(req: Request) {
       if (!MARKDOWN_FILE.test(document)) return refuse(415, "Only Markdown documents can be opened");
       const skillDir = path.dirname(loadedPath);
       target = path.resolve(skillDir, document);
-      if (!existsSync(target)) return refuse(404, "Skill document not found");
       const resolvedTarget = physicalPath(target);
-      if (!resolvedTarget || !MARKDOWN_FILE.test(resolvedTarget)) {
+      if (!resolvedTarget) return refuse(404, "Skill document not found");
+      if (!isExistingPathWithinRoots(target, new Set([skillDir]))) {
+        return refuse(403, "Skill document is outside the loaded Skill");
+      }
+      if (!MARKDOWN_FILE.test(resolvedTarget)) {
         return refuse(415, "Only Markdown documents can be opened");
       }
-      const stats = statSync(target);
+      const stats = statSync(resolvedTarget);
       if (!stats.isFile()) return refuse(400, "Skill document is not a regular file");
       if (stats.size > SKILL_CONTENT_MAX_BYTES) return refuse(413, "Skill document is larger than 1 MiB");
     }
 
     const content = document !== null
-      ? readRegularFileText(target, SKILL_CONTENT_MAX_BYTES)
+      ? readRegularFileText(physicalPath(target) ?? target, SKILL_CONTENT_MAX_BYTES)
       : readRegularFileText(loadedPath, SKILL_CONTENT_MAX_BYTES);
     if (content === undefined) {
       return NextResponse.json({ error: document !== null ? "Skill document not found" : "Skill file not found" }, { status: 404 });

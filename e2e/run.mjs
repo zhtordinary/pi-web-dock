@@ -23,6 +23,9 @@ assert.ok(mode !== "dev" || !existsSync(join(root, ".next/dev/lock")), "Use a ch
 const artifacts = join(root, "test-results/e2e");
 mkdirSync(artifacts, { recursive: true });
 const agentDir = mkdtempSync(join(tmpdir(), "pi-web-e2e-"));
+const fixtureHome = join(agentDir, "home");
+const activityFile = join(agentDir, "session-activity.json");
+mkdirSync(fixtureHome, { recursive: true });
 console.log(JSON.stringify({ resource: agentDir, purpose: "synthetic browser session fixtures", cleanup: "finally after browser and server exit" }));
 const project = join(agentDir, "project");
 const sessionDir = join(agentDir, "sessions", "e2e");
@@ -178,7 +181,19 @@ try {
   // Builds use webpack (scripts/build-reader.mjs); Turbopack cannot load the node:sqlite runtime modules.
   server = spawn(process.execPath, [join(root, "node_modules/next/dist/bin/next"), mode, ...(mode === "dev" ? ["--webpack"] : []), "-H", "127.0.0.1", "-p", String(port)], {
     cwd: root,
-    env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_WEB_PASSWORD: "", NEXT_TELEMETRY_DISABLED: "1" },
+    env: {
+      ...process.env,
+      HOME: fixtureHome,
+      USERPROFILE: fixtureHome,
+      XDG_CONFIG_HOME: join(fixtureHome, ".config"),
+      XDG_STATE_HOME: join(fixtureHome, ".local", "state"),
+      XDG_CACHE_HOME: join(fixtureHome, ".cache"),
+      PI_CODING_AGENT_DIR: agentDir,
+      PI_WEB_SESSION_ACTIVITY_FILE: activityFile,
+      PI_WEB_SESSION_ACTIVITY_CONFIG: JSON.stringify({ device: { id: "e2e-fixture", name: "E2E fixture" }, peers: [] }),
+      PI_WEB_PASSWORD: "",
+      NEXT_TELEMETRY_DISABLED: "1",
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   console.log(JSON.stringify({ ownedServerPid: server.pid, cwd: root, port }));
@@ -390,10 +405,12 @@ try {
     const processMarkers = ["E2E intermediate reasoning", "echo E2E tool output", "E2E follow-up reasoning", "E2E process note", "E2E final reasoning"]
       .filter((marker) => processText.includes(marker));
     assert.ok(processMarkers.length >= 2);
+    for (const marker of ["E2E intermediate reasoning", "E2E follow-up reasoning", "E2E final reasoning"]) {
+      assert.equal(processText.split(marker).length - 1, 1, `Missing or duplicated reasoning marker: ${marker}`);
+    }
     for (let index = 1; index < processMarkers.length; index++) {
       assert.ok(processText.indexOf(processMarkers[index - 1]) < processText.indexOf(processMarkers[index]));
     }
-    if (processText.includes("E2E final reasoning")) assert.equal(processText.split("E2E final reasoning").length - 1, 1);
     assert.ok(!(await finalMessage.last().innerText()).includes("E2E final reasoning"));
     await page.getByText("echo E2E tool output", { exact: true }).waitFor();
     await page.getByRole("button", { name: /bash.*echo E2E tool output/ }).click();

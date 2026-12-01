@@ -174,7 +174,7 @@ test("association progress is shown while bounded scans continue, then the creat
     await React.act(async () => { creator.click(); await tick(); });
     assert.deepEqual(opened, ["creator", linked], "a confirmed result can be opened before the rest finishes");
     const cleanup = [...container.querySelectorAll("button[title]")].find((button) => /server checks again|服务端会再次检查|伺服器會再次檢查/.test(button.title));
-    assert.ok(cleanup?.disabled, "partial history must keep worktree removal disabled");
+    assert.equal(cleanup?.disabled, false, "idle historical associations and partial history no longer lock clean merged/at_base removal");
     assert.equal(requests, 2, "advancing progress continues without the old fixed wait");
     await React.act(async () => {
       interceptBackoff = true;
@@ -196,7 +196,7 @@ test("association progress is shown while bounded scans continue, then the creat
       await tick();
     });
     assert.equal(section.querySelector('[data-worktree-associated-session="creator"]'), null, "a new scan must not show an old unverified association");
-    assert.equal(cleanup.disabled, true, "removal stays disabled while an empty history is still loading");
+    assert.equal(cleanup.disabled, false, "empty local session runs allow clean removal even while historical scan runs");
     await React.act(async () => {
       resolveRefresh({ records: [], bindings: [], partial: false, progress: { running: false, processedBytes: 100, totalBytes: 100 } });
       await tick();
@@ -209,30 +209,30 @@ test("association progress is shown while bounded scans continue, then the creat
       await tick();
     });
     assert.match(section.textContent, /32 MiB/, "an oversized entry needs a specific warning rather than an endless refresh hint");
-    assert.equal(cleanup.disabled, true, "an incomplete history never enables removal");
+    assert.equal(cleanup.disabled, false, "oversized historical scan still keeps clean removal enabled when no live session occupies it");
     await React.act(async () => {
       failureResponse = { records: [], bindings: [], partial: true, unknown: true, state: "unknown", progress: { running: false, processedBytes: 100, totalBytes: 100 } };
       window.dispatchEvent(new CustomEvent("pi-web:worktree-management-changed"));
       await tick();
     });
-    assert.match(section.textContent, /历史创建记录.*无法.*核验/);
-    assert.doesNotMatch(section.textContent, /点击刷新重试/, "repeated reads cannot resolve ambiguous history");
-    assert.equal(cleanup.disabled, true, "unresolved history must still block removal");
+    assert.doesNotMatch(section.textContent, /创建记录.*无法.*核验/);
+    assert.doesNotMatch(section.textContent, /点击刷新重试/, "ambiguous history stays quiet");
+    assert.equal(cleanup.disabled, false, "unresolved historical creation records do not lock clean removal");
     await React.act(async () => {
       failureResponse = { ...failureResponse, records: [{ worktreePath: linked, sessionId: "creator", createdAt: "2026-01-01" }] };
       window.dispatchEvent(new CustomEvent("pi-web:worktree-management-changed"));
       await tick();
     });
     assert.ok(section.querySelector('[data-worktree-associated-session="creator"]'), "verified associations remain visible");
-    assert.match(section.textContent, /历史创建记录.*无法.*核验/);
-    assert.equal(cleanup.disabled, true);
+    assert.doesNotMatch(section.textContent, /创建记录.*无法.*核验/);
+    assert.equal(cleanup.disabled, false);
     await React.act(async () => {
       failureResponse = { records: [], bindings: [], partial: true, unknown: true, failure: "unavailable", progress: { running: false, processedBytes: 100, totalBytes: 100 } };
       window.dispatchEvent(new CustomEvent("pi-web:worktree-management-changed"));
       await tick();
     });
     assert.match(section.textContent, /点击刷新重试/, "an actual read failure still offers a retry");
-    assert.equal(cleanup.disabled, true);
+    assert.equal(cleanup.disabled, false);
   } finally {
     await React.act(async () => { root.unmount(); await tick(); });
     clearSessionActivityCache();
@@ -297,6 +297,111 @@ for (const timeoutFirst of [false, true]) test(`the first history hint yields to
     });
     assert.equal(historyCalls, 2, "continue scanning after the graph settles or the wait expires");
     if (timeoutFirst) await React.act(async () => { resolveGraph({ graph, sessionWorktreePath: main }); await tick(); });
+  } finally {
+    await React.act(async () => { root.unmount(); await tick(); });
+    clearSessionActivityCache(); dom.window.close();
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
+});
+
+test("UI cleanup button allows clean merged worktrees with ignored files and blocks active, dirty, or running sessions", async () => {
+  const main = "/ui-cleanup-repo";
+  const mergedIgnored = `${main}/.worktrees/merged-ignored`;
+  const unmerged = `${main}/.worktrees/unmerged`;
+  const occupied = `${main}/.worktrees/occupied`;
+  const dirty = `${main}/.worktrees/dirty`;
+  const graph = computeWorktreeGraphFromDag(
+    main,
+    [
+      { path: main, branch: "main", head: "m2", isMain: true },
+      { path: mergedIgnored, branch: "task/merged", head: "m1", isMain: false, reflog: ["m1\tcommit: landed"] },
+      { path: unmerged, branch: "task/unmerged", head: "a1", isMain: false },
+      { path: occupied, branch: "task/occupied", head: "m1", isMain: false },
+      { path: dirty, branch: "task/dirty", head: "m1", isMain: false },
+    ],
+    ["m2 m1", "m1", "a1 m2"],
+    new Map([
+      ["m2", { timestamp: 20, isoDate: "2026-09-30T00:20:00Z", author: "Dev", subject: "m2" }],
+      ["m1", { timestamp: 10, isoDate: "2026-09-30T00:10:00Z", author: "Dev", subject: "m1" }],
+      ["a1", { timestamp: 30, isoDate: "2026-09-30T00:30:00Z", author: "Dev", subject: "a1" }],
+    ]),
+  );
+  const cleanSummary = (ignoredCount = 0) => ({ state: "clean", hasUncommitted: false, dirtyCount: 0, stagedCount: 0, unstagedCount: 0, untrackedCount: 0, ignoredCount });
+  graph.worktrees.find((w) => w.path === mergedIgnored).dirtySummary = cleanSummary(3);
+  graph.worktrees.find((w) => w.path === unmerged).dirtySummary = cleanSummary(0);
+  graph.worktrees.find((w) => w.path === occupied).dirtySummary = cleanSummary(0);
+  graph.worktrees.find((w) => w.path === dirty).dirtySummary = { state: "dirty", hasUncommitted: true, dirtyCount: 1, stagedCount: 0, unstagedCount: 1, untrackedCount: 0, ignoredCount: 0 };
+
+  const deletedBodies = [];
+  const confirms = [];
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://reader.test/" });
+  dom.window.confirm = (text) => { confirms.push(text); return true; };
+  const previous = new Map();
+  const globals = {
+    window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
+    Node: dom.window.Node, Element: dom.window.Element, HTMLElement: dom.window.HTMLElement,
+    Text: dom.window.Text, Document: dom.window.Document, Event: dom.window.Event,
+    CustomEvent: dom.window.CustomEvent, DOMException: dom.window.DOMException,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    fetch: async (input, init) => {
+      const url = new URL(String(input), "http://reader.test/");
+      if (init?.method === "DELETE") {
+        deletedBodies.push(JSON.parse(init.body));
+        return { ok: true, json: async () => ({ success: true }) };
+      }
+      if (url.pathname === "/api/session-runs") {
+        return {
+          ok: true,
+          json: async () => ({
+            sessions: [{
+              device: { id: "local", name: "Local" },
+              session: { id: "busy-session", cwd: occupied, name: "Busy", firstMessage: "", path: "/tmp/busy.jsonl", created: "2026-01-01", modified: "2026-01-01", messageCount: 1 },
+              projectKey: main,
+              projectLabel: "repo",
+              status: "running",
+              lastActivityAt: "2026-01-01",
+              latestRun: null,
+              currentActivity: { active: true, runId: "r1" },
+              runs: [],
+            }],
+          }),
+        };
+      }
+      if (url.searchParams.has("graph")) return { ok: true, json: async () => ({ graph, sessionWorktreePath: main }) };
+      if (url.searchParams.has("inspect")) return { ok: true, json: async () => ({ inspection: { path: url.searchParams.get("inspect"), dirtyCount: 0, dirtyFiles: [], commitMode: "since-base", commits: [] } }) };
+      if (url.searchParams.has("creationHistory")) return { ok: true, json: async () => ({ records: [], bindings: [], partial: false, progress: { running: false, processedBytes: 10, totalBytes: 10 } }) };
+      throw new Error(`Unexpected request: ${url}`);
+    },
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  }
+  const container = document.createElement("div"); document.body.appendChild(container);
+  const root = createRoot(container);
+  const cleanupButton = () => [...container.querySelectorAll("button[title]")].find((button) => /server checks again|服务端会再次检查|伺服器會再次檢查/.test(button.title));
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(I18nProvider, { initialLocale: "en" }, React.createElement(WorktreeGraphOverlay, {
+        open: true, projectRoot: main, currentWorktreePath: main, preferredPath: unmerged,
+        onClose() {}, onOpenSession() {}, onNewSessionFromNode() {},
+      })));
+      await tick();
+    });
+    assert.equal(cleanupButton()?.disabled, true, "unmerged active worktree must disable removal");
+    await React.act(async () => { container.querySelector('[role="button"][aria-label="task/occupied"]').click(); await tick(); });
+    assert.equal(cleanupButton()?.disabled, true, "live running session must disable removal");
+    await React.act(async () => { container.querySelector('[role="button"][aria-label="task/dirty"]').click(); await tick(); });
+    assert.equal(cleanupButton()?.disabled, true, "uncommitted files must disable removal");
+    await React.act(async () => { container.querySelector('[role="button"][aria-label="task/merged"]').click(); await tick(); });
+    assert.equal(cleanupButton()?.disabled, false, "clean merged worktree with ignored files enables removal");
+    await React.act(async () => { cleanupButton().click(); await tick(); });
+    assert.equal(confirms.length, 1);
+    assert.match(confirms[0], /3 Git-ignored files/);
+    assert.deepEqual(deletedBodies, [{ cwd: main, path: mergedIgnored, allowIgnored: true }]);
   } finally {
     await React.act(async () => { root.unmount(); await tick(); });
     clearSessionActivityCache(); dom.window.close();

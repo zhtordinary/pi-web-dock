@@ -1,4 +1,4 @@
-import { createRequire, findPackageJSON } from "node:module";
+import { findPackageJSON } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -154,7 +154,8 @@ function assertNoAmbiguousLegacyGlob(entries: readonly string[], path: string, t
       // Bind to the SDK instance already in use, not a separately resolved version.
       const manifest = findPackageJSON("@earendil-works/pi-coding-agent", join(process.cwd(), "package.json"));
       if (!manifest) throw new Error("missing SDK package");
-      const sdkRequire = createRequire(join(dirname(manifest), "dist", "core", "package-manager.js"));
+      // Resolve the native loader at runtime so the production bundler leaves it intact.
+      const sdkRequire = process.getBuiltinModule("node:module").createRequire(join(dirname(manifest), "dist", "core", "package-manager.js"));
       const manager = sdkRequire("./package-manager.js") as { DefaultPackageManager: typeof DefaultPackageManager };
       if (manager.DefaultPackageManager !== DefaultPackageManager) throw new Error("SDK identity mismatch");
       const { minimatch } = sdkRequire("minimatch") as Pick<NonNullable<typeof sdkGlobTools>, "minimatch">;

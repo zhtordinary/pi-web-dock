@@ -5,6 +5,7 @@ interface VisibleRow { entryId: string; offset: number }
 export class TranscriptViewport {
   follow = true;
   initialized = false;
+  userScrolled = false;
   private previousScrollTop = 0;
   private anchor: VisibleRow | null = null;
   constructor(private container: () => HTMLElement | null, private changed: (follow: boolean) => void) {}
@@ -21,6 +22,10 @@ export class TranscriptViewport {
   onScroll = (): void => {
     const container = this.container();
     if (!container) return;
+    const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+    if (this.initialized && Math.abs(container.scrollTop - Math.min(this.previousScrollTop, maxScroll)) > 1) {
+      this.userScrolled = true;
+    }
     this.setFollow(getLiveFollowAttached(this.follow, this.previousScrollTop, container.scrollTop, container.clientHeight, container.scrollHeight));
     this.previousScrollTop = container.scrollTop;
     this.anchor = this.measure();

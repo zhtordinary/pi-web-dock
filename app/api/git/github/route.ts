@@ -5,6 +5,7 @@ import { isWindowsAbsolutePath } from "@/lib/paths";
 import { getGitHead, getGitRemoteUrls, getGitStatus } from "@/lib/git-changes";
 import {
   createGitHubPullRequest,
+  fetchGitHubBranchHead,
   fetchGitHubRepositoryInfo,
   fetchGitHubReadOnlySnapshot,
   GitHubHttpError,
@@ -144,6 +145,7 @@ export async function POST(request: NextRequest) {
     if (allStatus.files.length > 0) return invalidWriteResponse("Working tree must be clean before creating a pull request", "dirty_worktree");
     if (!status.branch) return invalidWriteResponse("A named branch is required before creating a pull request", "branch_required");
     if (!status.upstream) return invalidWriteResponse("Push the branch and configure an upstream before creating a pull request", "upstream_required");
+    if (status.divergenceKnown !== true) return invalidWriteResponse("Unable to verify branch synchronization with its upstream", "branch_sync_unknown");
     if (status.ahead !== 0 || status.behind !== 0) return invalidWriteResponse("Push the branch and synchronize it before creating a pull request", "branch_not_synchronized");
 
     const remotes = await getGitRemoteUrls(cwd);
@@ -164,6 +166,16 @@ export async function POST(request: NextRequest) {
     const base = requestedBase || repositoryInfo.defaultBranch || "";
     if (!base || !safeRef(base)) return invalidWriteResponse("A valid base branch is required", "base_invalid", 400);
     if (base === status.branch) return invalidWriteResponse("The current branch cannot be its own pull request base", "base_is_head", 400);
+    const localHead = await getGitHead(cwd);
+    if (!localHead) return invalidWriteResponse("The local HEAD could not be verified", "local_head_unknown");
+    let remoteHead: string;
+    try {
+      remoteHead = await fetchGitHubBranchHead(repository, status.branch, token);
+    } catch (error) {
+      if (error instanceof GitHubHttpError) return invalidWriteResponse("GitHub branch lookup failed", error.rateLimited || error.status === 429 ? "rate_limited" : "github_branch_lookup_failed");
+      return invalidWriteResponse("GitHub branch lookup failed", "github_branch_lookup_failed");
+    }
+    if (remoteHead !== localHead.toLowerCase()) return invalidWriteResponse("The GitHub head branch does not match the local HEAD", "head_sha_mismatch", 409);
 
     try {
       const pullRequest = await createGitHubPullRequest(repository, {

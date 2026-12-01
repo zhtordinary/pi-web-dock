@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 
 const TEST_PATTERNS = [
   "app/**/*.test.mjs",
+  "bin/**/*.test.mjs",
   "components/**/*.test.mjs",
   "hooks/**/*.test.mjs",
   "lib/**/*.test.mjs",

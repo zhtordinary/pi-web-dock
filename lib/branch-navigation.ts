@@ -36,6 +36,20 @@ export function canWriteBranch(state: BranchPosition): boolean {
   return state.ready && state.phase === "current" && state.viewedLeafId === state.runtimeLeafId;
 }
 
+export function promptWritePosition(position: BranchPosition, history: {
+  requestedScope: { sessionId: string; peer: string | null; leafId?: string | null } | null;
+  physicalScope: { sessionId: string; leafId: string | null } | null;
+  transcript: { loaded: boolean; after: string | null };
+} | undefined, sessionId: string, peer: string | null, validationPending: boolean): { leafId: string | null } | null {
+  if (!validationPending && canWriteBranch(position)) return { leafId: position.runtimeLeafId };
+  if (position.phase === "current" && history?.requestedScope?.sessionId === sessionId
+    && history.requestedScope.peer === peer && history.requestedScope.leafId === undefined
+    && history.physicalScope?.sessionId === sessionId && history.transcript.loaded && history.transcript.after === null) {
+    return { leafId: history.physicalScope.leafId };
+  }
+  return null;
+}
+
 type Load = (id: string | null, isCurrent: () => boolean) => Promise<boolean>;
 
 /** One controller per mounted session/peer. Generations discard stale async responses. */

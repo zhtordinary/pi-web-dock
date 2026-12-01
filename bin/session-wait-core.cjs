@@ -8,6 +8,7 @@ const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 const { acquireStateWriteLock, legacyStateWriterLockEntries } = require("./state-write-lock.cjs");
 const { sanitizeProjectCommandEnvironment } = require("./project-command-env.cjs");
+const scheduler = require("./session-scheduler-core.cjs");
 
 const SCHEMA_VERSION = 1;
 const CONDITIONS = new Set(["turn_settled", "task_completed", "acceptance_passed", "ui_request"]);
@@ -15,8 +16,19 @@ const WAIT_STATUSES = new Set(["waiting", "running", "retrying", "blocked", "pau
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
 const EVENT_TYPES = new Set(["ui_request", "turn_settled", "task_completed", "acceptance_passed", "task_failed", "progress", "handoff_accepted", "wake_accepted", "wake_processed", "runtime_event"]);
 const OUTBOX_STATUSES = new Set(["pending", "in_flight", "accepted", "retrying", "queued", "blocked", "unknown", "processed", "cancelled"]);
+const SCHEDULE_STATUSES = new Set(["active", "paused", "blocked", "completed", "cancelled"]);
+const SCHEDULE_TERMINAL_STATUSES = new Set(["completed", "cancelled"]);
+const DEFAULT_SCHEDULE_ACTIVE_LIMIT = 50;
+const DEFAULT_SCHEDULE_BLOCKED_THRESHOLD = 3;
 const MAX_RESULT_BYTES = 2 * 1024 * 1024;
 const MAX_OUTPUT_CHARS = 64 * 1024;
+const CHECKPOINT_STATUSES = new Set(["in_progress", "paused", "blocked", "completed", "failed"]);
+const MAX_CHECKPOINTS_PER_TASK = 20;
+const MAX_CHECKPOINT_TASKS = 200;
+const MAX_CHECKPOINT_BYTES = 16 * 1024;
+const MAX_TERMINAL_WAITS = 500;
+const MAX_TERMINAL_SCHEDULES = 500;
+const UNKNOWN_EXTERNAL_TASK_ERROR = "unknown execution outcome after worker restart; inspect result before retry";
 
 function isoNow() { return new Date().toISOString(); }
 function randomId(prefix = "") { return `${prefix}${crypto.randomBytes(16).toString("hex")}`; }
@@ -93,9 +105,26 @@ function initialState(channel, instanceId = configuredDeviceId()) {
   return {
     schema: SCHEMA_VERSION, channel: ensureChannel(channel), instanceId: assertId(instanceId, "instanceId"),
     revision: 0, createdAt: isoNow(), updatedAt: isoNow(),
-    waits: {}, terminalWaits: {}, plans: {}, events: {}, eventOrder: [], pendingEvents: {}, inbox: {}, outbox: {}, receipts: {},
-    externalTasks: {}, cursors: {}, notifications: {}, peers: {}, pullReceipts: {}, remoteBindings: {},
+    waits: {}, terminalWaits: {}, plans: {}, schedules: {}, terminalSchedules: {}, events: {}, eventOrder: [], pendingEvents: {}, inbox: {}, outbox: {}, receipts: {},
+    externalTasks: {}, cursors: {}, notifications: {}, peers: {}, pullReceipts: {}, remoteBindings: {}, checkpoints: {},
+    stopRequested: {},
+
   };
+}
+function isValidCheckpointRecord(taskId, checkpoint) {
+  if (!isRecord(checkpoint)) return false;
+  if (typeof checkpoint.id !== "string" || !checkpoint.id.trim()) return false;
+  if (checkpoint.taskId !== taskId) return false;
+  if (!isRecord(checkpoint.owner) || typeof checkpoint.owner.deviceId !== "string" || !checkpoint.owner.deviceId.trim() || typeof checkpoint.owner.sessionId !== "string" || !checkpoint.owner.sessionId.trim()) return false;
+  if (!isRecord(checkpoint.writer) || typeof checkpoint.writer.deviceId !== "string" || !checkpoint.writer.deviceId.trim() || typeof checkpoint.writer.sessionId !== "string" || !checkpoint.writer.sessionId.trim()) return false;
+  if (typeof checkpoint.phase !== "string" || !checkpoint.phase.trim()) return false;
+  if (typeof checkpoint.step !== "string" || !checkpoint.step.trim()) return false;
+  if (typeof checkpoint.status !== "string" || !CHECKPOINT_STATUSES.has(checkpoint.status)) return false;
+  if (!Number.isSafeInteger(checkpoint.seq) || checkpoint.seq < 1) return false;
+  if (checkpoint.previousCheckpointId !== undefined && checkpoint.previousCheckpointId !== null && (typeof checkpoint.previousCheckpointId !== "string" || !checkpoint.previousCheckpointId.trim())) return false;
+  if (typeof checkpoint.createdAt !== "string" || !Number.isFinite(Date.parse(checkpoint.createdAt))) return false;
+  if (typeof checkpoint.updatedAt !== "string" || !Number.isFinite(Date.parse(checkpoint.updatedAt))) return false;
+  return true;
 }
 function validateState(state, channel) {
   if (!isRecord(state) || state.schema !== SCHEMA_VERSION) throw new Error("state schema is unknown; refusing to reset");
@@ -103,10 +132,23 @@ function validateState(state, channel) {
   for (const key of ["waits", "plans", "events", "pendingEvents", "inbox", "outbox", "receipts", "externalTasks", "cursors", "notifications"]) {
     if (!isRecord(state[key])) throw new Error(`state.${key} is corrupt`);
   }
-  if (!isRecord(state.peers)) state.peers = {};
-  if (!isRecord(state.pullReceipts)) state.pullReceipts = {};
-  if (!isRecord(state.remoteBindings)) state.remoteBindings = {};
-  if (!isRecord(state.terminalWaits)) state.terminalWaits = {};
+  if (state.peers === undefined) state.peers = {};
+  else if (!isRecord(state.peers)) throw new Error("state.peers is corrupt");
+  if (state.pullReceipts === undefined) state.pullReceipts = {};
+  else if (!isRecord(state.pullReceipts)) throw new Error("state.pullReceipts is corrupt");
+  if (state.remoteBindings === undefined) state.remoteBindings = {};
+  else if (!isRecord(state.remoteBindings)) throw new Error("state.remoteBindings is corrupt");
+  if (state.checkpoints === undefined) state.checkpoints = {};
+  if (!isRecord(state.checkpoints)) throw new Error("state.checkpoints is corrupt");
+  for (const [taskId, history] of Object.entries(state.checkpoints)) {
+    if (!Array.isArray(history) || history.some((checkpoint) => !isValidCheckpointRecord(taskId, checkpoint))) throw new Error("state.checkpoints is corrupt");
+  }
+  for (const key of ["terminalWaits", "schedules", "terminalSchedules"]) {
+    if (state[key] === undefined) state[key] = {};
+    else if (!isRecord(state[key])) throw new Error(`state.${key} is corrupt`);
+  }
+  if (state.stopRequested === undefined) state.stopRequested = {};
+  else if (!isRecord(state.stopRequested)) throw new Error("state.stopRequested is corrupt");
   if (!Array.isArray(state.eventOrder)) throw new Error("state.eventOrder is corrupt");
   return state;
 }
@@ -146,8 +188,9 @@ function readLockOwner(lock) {
 function stateLockConflict(channel) {
   return Object.assign(new Error(`state lock conflict for channel ${channel}`), { code: "ELOCKED" });
 }
-function acquireLock(root, channel) {
-  const release = acquireStateWriteLock(stateFile(root, channel));
+const RECEIPT_LOCK_WAIT_MS = 5_000;
+function acquireLock(root, channel, waitMs = 0) {
+  const release = acquireStateWriteLock(stateFile(root, channel), waitMs);
   try {
     // Legacy owner locks are migrated only under the new kernel writer lock.
     // Operators must stop old-version writers before the upgrade.
@@ -168,7 +211,7 @@ function acquireLock(root, channel) {
 function withTransaction(root, channel, mutator, options = {}) {
   const normalizedRoot = normalizeRoot(root); const normalizedChannel = ensureChannel(channel);
   fs.mkdirSync(normalizedRoot, { recursive: true, mode: 0o700 });
-  const release = acquireLock(normalizedRoot, normalizedChannel);
+  const release = acquireLock(normalizedRoot, normalizedChannel, options.waitMs ?? 0);
   try {
     const state = readState(normalizedRoot, normalizedChannel, options);
     const before = canonicalJson(state);
@@ -176,8 +219,9 @@ function withTransaction(root, channel, mutator, options = {}) {
     const result = mutator(state);
     const cleanedAfter = cleanupFinishedWaits(state);
     const compactedAfter = compactRuntimeHistory(state);
-    if (result?.__abortCommit && !compactedBefore && !cleanedAfter && !compactedAfter) return result.value;
-    const changed = compactedBefore || cleanedAfter || compactedAfter || canonicalJson(state) !== before;
+    const boundedAfter = compactBoundedHistory(state);
+    if (result?.__abortCommit && !compactedBefore && !cleanedAfter && !compactedAfter && !boundedAfter) return result.value;
+    const changed = compactedBefore || cleanedAfter || compactedAfter || boundedAfter || canonicalJson(state) !== before;
     if (!changed && options.commitUnchanged !== true) return result === undefined ? clone(state) : result;
     state.revision += 1; state.updatedAt = isoNow();
     atomicWriteJson(stateFile(normalizedRoot, normalizedChannel), state);
@@ -231,15 +275,54 @@ function waitHasLiveCancellationRecords(state, waitId) {
   if (Object.values(state.inbox).some((receipt) => receipt.body?.waitId === waitId && ["accepted", "in_flight", "queued"].includes(receipt.status))) return true;
   return waitHasOpenRemoteBinding(state, waitId);
 }
+function terminalWaitSummary(wait) {
+  const lastResult = isRecord(wait.lastResult) ? wait.lastResult : null;
+  return {
+    id: wait.id,
+    status: wait.status,
+    condition: wait.condition,
+    createdAt: wait.createdAt,
+    updatedAt: wait.updatedAt || isoNow(),
+    owner: wait.owner ? clone(wait.owner) : undefined,
+    target: wait.target ? clone(wait.target) : undefined,
+    planId: wait.planId ?? null,
+    taskId: wait.taskId ?? null,
+    reason: wait.reason ?? null,
+    nextAction: wait.nextAction || "none",
+    evidenceSource: wait.evidenceSource || lastResult?.evidenceSource || "unspecified",
+    lastEventId: wait.lastEventId || null,
+  };
+}
 function cleanupFinishedWaits(state) {
   let changed = false;
   for (const [id, wait] of Object.entries(state.waits)) {
     if (!wait || !["completed", "cancelled"].includes(wait.status)) continue;
     if (wait.status === "completed" ? waitHasUnsettledRecords(state, id) : waitHasLiveCancellationRecords(state, id)) continue;
-    state.terminalWaits[id] = { id, status: wait.status, updatedAt: wait.updatedAt || isoNow() };
+    state.terminalWaits[id] = terminalWaitSummary(wait);
     delete state.waits[id];
     for (const [bindingId, binding] of Object.entries(state.remoteBindings)) if (binding.waitId === id) delete state.remoteBindings[bindingId];
     changed = true;
+  }
+  return changed;
+}
+function compactBoundedHistory(state) {
+  let changed = false;
+  const trimMap = (map, limit) => {
+    const entries = Object.entries(map || {});
+    if (entries.length <= limit) return;
+    entries.sort(([, left], [, right]) => String(left?.updatedAt || left?.createdAt || left?.at || "").localeCompare(String(right?.updatedAt || right?.createdAt || right?.at || "")));
+    for (const [id] of entries.slice(0, entries.length - limit)) { delete map[id]; changed = true; }
+  };
+  trimMap(state.terminalWaits, MAX_TERMINAL_WAITS);
+  trimMap(state.terminalSchedules, MAX_TERMINAL_SCHEDULES);
+  const checkpointEntries = Object.entries(state.checkpoints || {});
+  for (const [taskId, history] of checkpointEntries) {
+    if (!Array.isArray(history)) throw new Error("state.checkpoints is corrupt");
+    if (history.length > MAX_CHECKPOINTS_PER_TASK) { state.checkpoints[taskId] = history.slice(-MAX_CHECKPOINTS_PER_TASK); changed = true; }
+  }
+  if (checkpointEntries.length > MAX_CHECKPOINT_TASKS) {
+    const ordered = Object.entries(state.checkpoints).sort(([, left], [, right]) => String(left.at(-1)?.updatedAt || left.at(-1)?.createdAt || "").localeCompare(String(right.at(-1)?.updatedAt || right.at(-1)?.createdAt || "")));
+    for (const [taskId] of ordered.slice(0, ordered.length - MAX_CHECKPOINT_TASKS)) { delete state.checkpoints[taskId]; changed = true; }
   }
   return changed;
 }
@@ -275,6 +358,11 @@ function outboxPayloadFromInput(input, messageId, recipient, target, authorizedS
     messageId,
     ...(input.resultEvent ? { resultEvent: clone(input.resultEvent) } : {}),
     ...(input.uiRequest ? { uiRequest: clone(input.uiRequest) } : {}),
+    ...(input.liveParams ? { liveParams: clone(input.liveParams) } : {}),
+    ...(input.scheduleId ? { scheduleId: assertId(input.scheduleId, "outbox.scheduleId") } : {}),
+    ...(input.fireId ? { fireId: assertId(input.fireId, "outbox.fireId") } : {}),
+    ...(input.scheduledFor ? { scheduledFor: assertString(input.scheduledFor, "outbox.scheduledFor", 64) } : {}),
+    ...(input.scheduleMode ? { scheduleMode: assertString(input.scheduleMode, "outbox.scheduleMode", 32) } : {}),
   };
 }
 function makeOutbox(state, input) {
@@ -295,6 +383,11 @@ function makeOutbox(state, input) {
     capability: { version: 1, digest: sha256(payload), payload: clone(payload) }, pullMessageId: null,
     ...(input.resultEvent ? { resultEvent: clone(input.resultEvent) } : {}),
     ...(input.uiRequest ? { uiRequest: clone(input.uiRequest) } : {}),
+    ...(input.liveParams ? { liveParams: clone(input.liveParams) } : {}),
+    ...(input.scheduleId ? { scheduleId: assertId(input.scheduleId, "outbox.scheduleId") } : {}),
+    ...(input.fireId ? { fireId: assertId(input.fireId, "outbox.fireId") } : {}),
+    ...(input.scheduledFor ? { scheduledFor: assertString(input.scheduledFor, "outbox.scheduledFor", 64) } : {}),
+    ...(input.scheduleMode ? { scheduleMode: assertString(input.scheduleMode, "outbox.scheduleMode", 32) } : {}),
   };
   state.outbox[id] = item; return item;
 }
@@ -310,6 +403,8 @@ function outboxCapabilityPayload(item) {
   if (canonicalJson(payload.continuation || null) !== canonicalJson(item.continuation || null)) return null;
   if (item.resultEvent && canonicalJson(payload.resultEvent || null) !== canonicalJson(item.resultEvent)) return null;
   if (canonicalJson(payload.uiRequest || null) !== canonicalJson(item.uiRequest || null)) return null;
+  if (item.liveParams && canonicalJson(payload.liveParams || null) !== canonicalJson(item.liveParams)) return null;
+  for (const key of ["scheduleId", "fireId", "scheduledFor", "scheduleMode"]) if (item[key] !== undefined && payload[key] !== item[key]) return null;
   return clone(payload);
 }
 function verifyOutboxCapability(item) {
@@ -342,6 +437,25 @@ function makeWaitInState(state, input) {
   state.waits[id] = { ...(runtimeGeneration ? { runtimeGeneration } : {}), id, status: "waiting", createdAt: isoNow(), updatedAt: isoNow(), owner, target, condition, planId: input.planId, taskId: input.taskId, generation: input.generation || 1, round: input.round || 1, continuation, authorizedScope: continuation?.authorizedScope || input.authorizedScope || ["resume_prior_work"], progress: "", lastEventId: null, eventCursor: 0, reason: null, nextAction: "wait_for_result" };
   return id;
 }
+function enqueueLiveControl(root, channel, input) {
+  return withTransaction(root, channel, (state) => {
+    const sender = normalizeIdentity(input.sender, "live.sender");
+    const target = normalizeIdentity(input.target, "live.target");
+    if (!isRecord(input.params)) throw new Error("live.params must be an object");
+    const item = makeOutbox(state, {
+      id: input.id,
+      kind: "live_control",
+      recipient: target,
+      target,
+      sender,
+      operation: "live_control",
+      authorizedScope: ["live_session_control"],
+      liveParams: input.params,
+    });
+    return clone(item);
+  });
+}
+
 function createWait(root, channel, input) { return withTransaction(root, channel, (state) => { const waitId = makeWaitInState(state, input); const wait = state.waits[waitId]; const observeDispatch = input.dispatchObserve === true || input.operation === "observe_wait" || (Array.isArray(input.authorizedScope) && input.authorizedScope.includes("observe_wait")); const remoteObservation = observeDispatch && wait.target.deviceId !== wait.owner.deviceId; pushHistory(state, { type: "wait_created", waitId, condition: wait.condition, generation: wait.generation, round: wait.round, observation: true, observeDispatch: remoteObservation }); if (remoteObservation) { makeOutbox(state, { kind: "observe_wait", condition: wait.condition, waitId: wait.id, generation: wait.generation, round: wait.round, taskId: wait.taskId, recipient: wait.target, target: wait.target, owner: wait.owner, operation: "observe_wait", authorizedScope: ["observe_wait"], continuation: null }); wait.observationStatus = "pending"; wait.nextAction = "register_observation"; } return clone(wait); }); }
 function createPlan(root, channel, input) {
   const planId = input.id ? assertId(input.id, "plan.id") : randomId("plan-"); const owner = normalizeIdentity(input.owner, "plan.owner");
@@ -498,7 +612,7 @@ function applyEventInState(state, event) {
         record.matchedWaitIds = matches.map((match) => match.id);
         if (event.type === "progress") {
           const progress = shortText(event.progress || event.summary || "", 1000);
-          for (const match of matches) { if (progress) match.progress = progress; match.updatedAt = isoNow(); match.lastEventId = event.id || match.lastEventId; match.eventCursor += 1; }
+          for (const match of matches) { if (progress) match.progress = progress; match.updatedAt = isoNow(); match.lastEventId = record.id; match.eventCursor += 1; }
           record.outcome = "progress_recorded";
           return { accepted: true, event: clone(record), state: projectState(state) };
         }
@@ -537,8 +651,14 @@ function applyEventInState(state, event) {
     }
     if (event.type === "progress") {
       if (plan && ["paused", "cancelled", "failed", "blocked", "completed"].includes(plan.status)) { record.outcome = "progress_observed_while_blocked"; return { accepted: true, event: clone(record), state: projectState(state) }; }
+      const progress = shortText(event.progress || event.summary || "", 1000);
+      if (wait) {
+        if (progress) wait.progress = progress;
+        wait.updatedAt = isoNow();
+        wait.lastEventId = record.id;
+        wait.eventCursor += 1;
+      }
       if (plan && event.generation === plan.generation && event.round === plan.round) {
-        const progress = shortText(event.progress || event.summary || "", 1000);
         if (progress && progress !== plan.progress) { plan.progress = progress; plan.budget.noProgress = 0; }
         else plan.budget.noProgress += 1;
         if (plan.budget.noProgress >= plan.budget.maxNoProgress) { plan.status = "paused"; plan.error = "no progress threshold reached"; plan.nextAction = "user_review_required"; }
@@ -549,7 +669,7 @@ function applyEventInState(state, event) {
       const binding = remoteBinding || remoteBindingForEvent(state, event, identity);
       if (binding) {
         const peer = state.peers?.[binding.owner.deviceId];
-        if (binding.owner.deviceId !== state.instanceId && (!peer || peer.revokedAt || (Array.isArray(peer.sessions) && !peer.sessions.includes(binding.owner.sessionId)))) {
+        if (binding.owner.deviceId !== state.instanceId && (!peer || !peer.publicKey || peer.revokedAt || (Array.isArray(peer.sessions) && !peer.sessions.includes(binding.owner.sessionId)))) {
           record.outcome = "ignored_owner_peer_not_authorized";
           return { accepted: false, ignored: true, reason: "owner_peer_not_authorized", event: clone(record), state: projectState(state) };
         }
@@ -617,6 +737,253 @@ function applyPendingEvents(state, item) {
   }
   return results;
 }
+function scheduleSpec(schedule) {
+  return {
+    mode: schedule.mode,
+    ...(schedule.intervalMs === undefined ? {} : { intervalMs: schedule.intervalMs }),
+    ...(schedule.startAt ? { startAt: schedule.startAt } : {}),
+    ...(schedule.cron ? { cron: schedule.cron } : {}),
+    ...(schedule.at ? { at: schedule.at } : {}),
+    ...(schedule.timezone ? { timezone: schedule.timezone } : {}),
+  };
+}
+function scheduleNow(options = {}) { return options.now ?? options.clock ?? Date.now(); }
+function scheduleOwnerKey(owner) { return `${owner.deviceId}:${owner.sessionId}`; }
+function scheduleFingerprint(input) {
+  return canonicalJson({
+    mode: input.mode, intervalMs: input.intervalMs, startAt: input.startAt || null, cron: input.cron || null,
+    at: input.at || null, timezone: input.timezone || null, maxRuns: input.maxRuns, endAt: input.endAt || null,
+    misfirePolicy: input.misfirePolicy, misfireGraceMs: input.misfireGraceMs ?? null, overlapPolicy: input.overlapPolicy,
+    target: input.target || null, continuation: input.continuation || null,
+  });
+}
+function scheduleTerminal(state, schedule) {
+  if (SCHEDULE_TERMINAL_STATUSES.has(schedule.status)) state.terminalSchedules[schedule.id] = clone(schedule);
+  else delete state.terminalSchedules[schedule.id];
+}
+function scheduleSetStatus(state, schedule, status, reason) {
+  schedule.status = status; schedule.updatedAt = isoNow(); schedule.reason = reason || null;
+  schedule.nextAction = status === "active" ? "wait_for_trigger" : status === "paused" ? "resume_or_cancel" : "none";
+  scheduleTerminal(state, schedule);
+}
+function scheduleOutboxItems(state, scheduleId) {
+  return Object.values(state.outbox).filter(item => item.scheduleId === scheduleId);
+}
+function scheduleHasUnsettledOutbox(state, scheduleId) {
+  return scheduleOutboxItems(state, scheduleId).some(item => ["pending", "in_flight", "accepted", "retrying", "queued"].includes(item.status));
+}
+function scheduleNextAfter(schedule, timestamp) {
+  return scheduler.calculateNextRunAt(scheduleSpec(schedule), timestamp);
+}
+function scheduleAdvanceToFuture(schedule, now, options = {}) {
+  let next = schedule.nextRunAt ? Date.parse(schedule.nextRunAt) : NaN;
+  let missed = 0; let lastMissed = null; let guard = 0;
+  while (Number.isFinite(next) && next <= now && guard++ < scheduler.MAX_RUNS + 1) {
+    lastMissed = new Date(next).toISOString(); missed += 1;
+    const candidate = scheduleNextAfter(schedule, next);
+    if (!candidate) { next = NaN; break; }
+    next = Date.parse(candidate);
+  }
+  if (missed) { schedule.missedCount = (schedule.missedCount || 0) + missed; schedule.lastMissedAt = lastMissed; }
+  schedule.nextRunAt = Number.isFinite(next) ? new Date(next).toISOString() : null;
+  return { missed, lastMissedAt: lastMissed };
+}
+function scheduleBusy(options, schedule) {
+  if (typeof options.isOwnerBusy === "function") return Boolean(options.isOwnerBusy(clone(schedule.owner), clone(schedule.target)));
+  if (typeof options.ownerBusy === "boolean") return options.ownerBusy;
+  if (isRecord(options.ownerBusy)) return Boolean(options.ownerBusy[scheduleOwnerKey(schedule.owner)] ?? options.ownerBusy[schedule.owner.sessionId]);
+  const state = isRecord(options.ownerState) ? options.ownerState : null;
+  return Boolean(state?.busy || state?.isRunning || state?.isStreaming || state?.isBashRunning || state?.isCompacting || state?.hasPendingUserInteraction);
+}
+function scheduleStopRequested(state, options, schedule) {
+  if (typeof options.isStopRequested === "function") return Boolean(options.isStopRequested(clone(schedule.owner)));
+  if (typeof options.stopRequested === "boolean") return options.stopRequested;
+  return Boolean(state.stopRequested?.[scheduleOwnerKey(schedule.owner)] || state.stopRequested?.[schedule.owner.sessionId]);
+}
+function scheduleOwnerAvailable(options, schedule) {
+  if (typeof options.ownerAvailable === "function") return Boolean(options.ownerAvailable(clone(schedule.owner)));
+  if (typeof options.ownerAvailable === "boolean") return options.ownerAvailable;
+  return true;
+}
+function markScheduleBlocked(state, schedule, reason, force = false) {
+  if (SCHEDULE_TERMINAL_STATUSES.has(schedule.status)) return;
+  schedule.blockedCount = (schedule.blockedCount || 0) + 1;
+  schedule.blockedReason = reason;
+  if (force || reason === "delivery_outcome_unknown" || schedule.blockedCount >= (schedule.blockedThreshold || DEFAULT_SCHEDULE_BLOCKED_THRESHOLD)) scheduleSetStatus(state, schedule, "blocked", reason);
+  else { schedule.reason = reason; schedule.updatedAt = isoNow(); }
+}
+function scheduleFireOutbox(state, schedule, scheduledFor) {
+  const fireId = sha256({ scheduleId: schedule.id, scheduledFor });
+  const existing = scheduleOutboxItems(state, schedule.id).find(item => item.fireId === fireId);
+  if (existing) return { fireId, item: existing, reused: true };
+  const item = makeOutbox(state, {
+    id: `schedule-fire:${fireId}`,
+    messageId: `schedule-fire:${fireId}`,
+    kind: "schedule_fire",
+    scheduleId: schedule.id,
+    fireId,
+    scheduledFor,
+    scheduleMode: schedule.mode,
+    recipient: schedule.owner,
+    target: schedule.owner,
+    owner: schedule.owner,
+    operation: "resume_prior_authorized_work",
+    authorizedScope: ["resume_prior_work"],
+    continuation: { ...schedule.continuation, target: schedule.owner },
+  });
+  schedule.lastFireId = fireId; schedule.lastScheduledFor = scheduledFor;
+  schedule.outboxIds = [...new Set([...(schedule.outboxIds || []), item.id])];
+  return { fireId, item, reused: false };
+}
+function scheduleAdvanceAfterFire(state, schedule, scheduledFor, now) {
+  schedule.runs = (schedule.runs || 0) + 1; schedule.lastRunAt = isoNow(); schedule.blockedCount = 0; schedule.blockedReason = null;
+  if (schedule.mode === "at" || schedule.runs >= schedule.maxRuns) { schedule.nextRunAt = null; scheduleSetStatus(state, schedule, "completed"); return; }
+  const next = scheduleNextAfter(schedule, Date.parse(scheduledFor));
+  schedule.nextRunAt = next;
+  if (!next || Date.parse(next) > Date.parse(schedule.endAt || "9999-12-31T23:59:59.999Z")) { schedule.nextRunAt = null; scheduleSetStatus(state, schedule, "completed", next ? "end_at_reached" : "no_future_occurrence"); return; }
+  // A slow tick must never manufacture a backlog. The next timer is strictly
+  // future, and missed windows are recorded as one bounded aggregate.
+  if (Date.parse(next) <= now) scheduleAdvanceToFuture(schedule, now);
+}
+function scheduleSkipDue(state, schedule, now) {
+  if (schedule.mode === "at") return;
+  const next = scheduleNextAfter(schedule, Date.parse(schedule.nextRunAt));
+  schedule.nextRunAt = next;
+  if (!next || Date.parse(next) <= now) scheduleAdvanceToFuture(schedule, now);
+  if (!schedule.nextRunAt || (schedule.endAt && Date.parse(schedule.nextRunAt) > Date.parse(schedule.endAt))) { schedule.nextRunAt = null; scheduleSetStatus(state, schedule, "completed", "end_at_reached"); }
+}
+function processScheduleInState(state, schedule, now, options = {}) {
+  if (schedule.status !== "active" || !schedule.nextRunAt) return { status: "inactive", schedule };
+  const due = Date.parse(schedule.nextRunAt);
+  if (!Number.isFinite(due)) { markScheduleBlocked(state, schedule, "invalid_next_run_at", true); return { status: "blocked", reason: "invalid_next_run_at", schedule }; }
+  const endAt = schedule.endAt ? Date.parse(schedule.endAt) : Infinity;
+  if (due > endAt) { schedule.nextRunAt = null; scheduleSetStatus(state, schedule, "completed", "end_at_reached"); return { status: "completed", schedule }; }
+  if (due > now) return { status: "not_due", schedule };
+  if (!scheduleOwnerAvailable(options, schedule)) { markScheduleBlocked(state, schedule, "owner_missing_or_archived", true); return { status: "blocked", reason: "owner_missing_or_archived", schedule }; }
+  const recovery = options.recovery === true;
+  if (recovery && schedule.mode === "at") {
+    const grace = schedule.misfireGraceMs == null ? Infinity : schedule.misfireGraceMs;
+    if (schedule.misfirePolicy === "skip" || now - due > grace) {
+      schedule.missedCount = (schedule.missedCount || 0) + 1; schedule.lastMissedAt = new Date(due).toISOString(); schedule.nextRunAt = null; scheduleSetStatus(state, schedule, "completed", "missed");
+      return { status: "missed", schedule };
+    }
+  }
+  if (recovery && ["interval", "cron"].includes(schedule.mode) && schedule.misfirePolicy === "skip") {
+    scheduleAdvanceToFuture(schedule, now);
+    if (!schedule.nextRunAt || Date.parse(schedule.nextRunAt) > endAt) { schedule.nextRunAt = null; scheduleSetStatus(state, schedule, "completed", "end_at_reached"); }
+    return { status: "misfire_skipped", schedule };
+  }
+  const pending = scheduleHasUnsettledOutbox(state, schedule.id);
+  const busy = scheduleBusy(options, schedule);
+  const stopRequested = scheduleStopRequested(state, options, schedule);
+  if (pending && schedule.overlapPolicy === "skip") {
+    schedule.skippedCount = (schedule.skippedCount || 0) + 1; schedule.lastSkippedAt = new Date(due).toISOString();
+    if (schedule.mode === "at") return { status: "coalesced", schedule };
+    scheduleSkipDue(state, schedule, now);
+    return { status: "overlap_skipped", schedule };
+  }
+  if (busy) {
+    if (schedule.mode === "at" && schedule.overlapPolicy === "coalesce") return { status: "coalesced_busy", schedule };
+    schedule.skippedCount = (schedule.skippedCount || 0) + 1; schedule.lastSkippedAt = new Date(due).toISOString();
+    if (schedule.mode !== "at") scheduleSkipDue(state, schedule, now);
+    return { status: "busy_skipped", schedule };
+  }
+  if (stopRequested) {
+    schedule.skippedCount = (schedule.skippedCount || 0) + 1; schedule.lastSkippedAt = new Date(due).toISOString();
+    if (schedule.mode !== "at") scheduleSkipDue(state, schedule, now);
+    return { status: "stop_requested", schedule };
+  }
+  const scheduledFor = schedule.nextRunAt;
+  const fire = scheduleFireOutbox(state, schedule, scheduledFor);
+  if (!fire.reused) scheduleAdvanceAfterFire(state, schedule, scheduledFor, now);
+  else if (schedule.mode !== "at") scheduleAdvanceAfterFire(state, schedule, scheduledFor, now);
+  return { status: fire.reused ? "reused" : "fired", fireId: fire.fireId, outbox: clone(fire.item), schedule };
+}
+function createSchedule(root, channel, input) {
+  if (!isRecord(input)) throw new Error("schedule input is required");
+  const owner = normalizeIdentity(input.owner, "schedule.owner");
+  const target = normalizeIdentity(input.target || owner, "schedule.target");
+  if (target.deviceId !== owner.deviceId && !resolveConfiguredPeerUrl(target.deviceId)) throw new Error("target device is not a configured trusted peer");
+  const continuation = normalizeContinuation(input.continuation, owner);
+  if (!continuation || !sameIdentity(continuation.target, owner)) throw new Error("schedule continuation must target the owner session");
+  const now = scheduleNow(input);
+  const normalized = scheduler.normalizeScheduleSpec(input, { now });
+  const idempotencyKey = input.idempotencyKey === undefined ? null : assertString(input.idempotencyKey, "schedule.idempotencyKey", 160);
+  const fingerprint = scheduleFingerprint({ ...normalized, target, continuation });
+  return withTransaction(root, channel, (state) => {
+    if (idempotencyKey) {
+      const reused = Object.values(state.schedules).find(candidate => candidate.idempotencyKey === idempotencyKey && sameIdentity(candidate.owner, owner));
+      if (reused) {
+        if (reused.specFingerprint !== fingerprint) throw Object.assign(new Error("idempotency_conflict"), { code: "idempotency_conflict" });
+        return { ...clone(reused), reused: true };
+      }
+    }
+    const activeCount = Object.values(state.schedules).filter(candidate => candidate.status === "active" && sameIdentity(candidate.owner, owner)).length;
+    const activeLimit = Number.isInteger(input.activeLimit) ? Math.max(1, Math.min(10_000, input.activeLimit)) : DEFAULT_SCHEDULE_ACTIVE_LIMIT;
+    if (activeCount >= activeLimit) throw Object.assign(new Error("active schedule limit exceeded"), { code: "schedule_limit_exceeded" });
+    const id = input.id ? assertId(input.id, "schedule.id") : randomId("schedule-");
+    if (state.schedules[id] || state.terminalSchedules[id]) throw new Error(`schedule already exists: ${id}`);
+    const schedule = {
+      id, status: "active", createdAt: isoNow(), updatedAt: isoNow(), owner, target, continuation,
+      mode: normalized.mode, intervalMs: normalized.intervalMs, startAt: normalized.startAt, cron: typeof input.cron === "string" ? input.cron : undefined,
+      at: normalized.at, timezone: normalized.timezone, maxRuns: normalized.maxRuns, endAt: normalized.endAt,
+      misfirePolicy: normalized.misfirePolicy, misfireGraceMs: normalized.misfireGraceMs, overlapPolicy: normalized.overlapPolicy,
+      nextRunAt: normalized.nextRunAt, runs: 0, skippedCount: 0, missedCount: 0, blockedCount: 0,
+      lastRunAt: null, lastScheduledFor: null, lastFireId: null, lastMissedAt: null, lastSkippedAt: null,
+      blockedReason: null, blockedThreshold: DEFAULT_SCHEDULE_BLOCKED_THRESHOLD, reason: null, outboxIds: [], idempotencyKey, specFingerprint: fingerprint,
+    };
+    state.schedules[id] = schedule; pushHistory(state, { type: "schedule_created", scheduleId: id, owner, target, mode: schedule.mode });
+    return { ...clone(schedule), reused: false };
+  });
+}
+function getSchedule(root, channel, scheduleId) {
+  const state = withRead(root, channel); const id = scheduleId ? assertId(scheduleId, "scheduleId") : null;
+  return id ? clone(state.schedules[id] || state.terminalSchedules[id] || null) : Object.values(state.schedules).map(clone);
+}
+function listSchedules(root, channel, filter = {}) {
+  const state = withRead(root, channel); return Object.values(state.schedules).filter(schedule => (!filter.scheduleId || schedule.id === filter.scheduleId) && (!filter.owner || sameIdentity(schedule.owner, filter.owner)) && (!filter.scope || filter.scope === "all" || schedule.owner.deviceId === state.instanceId)).map(clone);
+}
+function resumeScheduleInState(state, schedule, now = Date.now()) {
+  if (schedule.status === "cancelled" || schedule.status === "completed") throw new Error(`schedule_${schedule.status}`);
+  if (schedule.mode === "at" && (!schedule.at || Date.parse(schedule.at) <= now)) throw Object.assign(new Error("expired at schedule cannot be resumed"), { code: "schedule_expired" });
+  schedule.nextRunAt = schedule.mode === "at" ? schedule.at : scheduler.calculateNextRunAt(scheduleSpec(schedule), now);
+  if (!schedule.nextRunAt) throw new Error("schedule has no future occurrence");
+  schedule.blockedReason = null; schedule.blockedCount = 0; scheduleSetStatus(state, schedule, "active");
+}
+function transitionSchedule(root, channel, scheduleId, action, reason, actor, options = {}) {
+  return withTransaction(root, channel, state => {
+    const schedule = state.schedules[assertId(scheduleId, "scheduleId")]; if (!schedule) throw new Error("schedule not found");
+    if (actor && !sameIdentity(schedule.owner, actor)) throw Object.assign(new Error("schedule owner mismatch"), { code: "schedule_owner_mismatch" });
+    if (!["pause", "resume", "cancel"].includes(action)) throw new Error(`unsupported schedule transition: ${action}`);
+    if (action === "cancel") {
+      if (schedule.status !== "cancelled") { scheduleSetStatus(state, schedule, "cancelled", reason || "cancelled by user"); schedule.nextRunAt = null; }
+      for (const item of scheduleOutboxItems(state, schedule.id)) if (["pending", "retrying", "queued"].includes(item.status)) { item.status = "cancelled"; item.cancelledAt = isoNow(); item.nextAttemptAt = null; item.error = "schedule cancelled before delivery"; }
+    } else if (action === "pause") {
+      if (schedule.status === "cancelled" || schedule.status === "completed") throw new Error(`schedule_${schedule.status}`);
+      scheduleSetStatus(state, schedule, "paused", reason || "paused by user");
+      for (const item of scheduleOutboxItems(state, schedule.id)) if (["pending", "retrying", "queued"].includes(item.status)) { item.status = "cancelled"; item.cancelledAt = isoNow(); item.nextAttemptAt = null; item.error = "schedule paused before delivery"; }
+    } else {
+      resumeScheduleInState(state, schedule, Date.now());
+    }
+    schedule.updatedAt = isoNow(); pushHistory(state, { type: `schedule_${action}`, scheduleId: schedule.id, reason: schedule.reason });
+    return { ...clone(schedule), controlEffect: "future_continuations_only", targetStopped: false };
+  }, { waitMs: RECEIPT_LOCK_WAIT_MS });
+}
+function tickSchedules(root, channel, options = {}) {
+  const now = scheduleNow(options); return withTransaction(root, channel, state => {
+    const ids = options.scheduleId ? [assertId(options.scheduleId, "scheduleId")] : Object.keys(state.schedules);
+    const results = [];
+    for (const id of ids) { const schedule = state.schedules[id]; if (schedule) results.push(processScheduleInState(state, schedule, now, options)); }
+    return { now: new Date(now).toISOString(), results: results.map(result => ({ ...result, schedule: clone(result.schedule), ...(result.outbox ? { outbox: clone(result.outbox) } : {}) })) };
+  });
+}
+function fireSchedule(root, channel, scheduleId, options = {}) { return tickSchedules(root, channel, { ...options, scheduleId }); }
+function recoverSchedulesInState(state, now = Date.now()) {
+  const results = [];
+  for (const schedule of Object.values(state.schedules)) if (schedule.status === "active" && schedule.nextRunAt && Date.parse(schedule.nextRunAt) <= now) results.push(processScheduleInState(state, schedule, now, { recovery: true }));
+  return results;
+}
+function recoverSchedules(root, channel, options = {}) { const now = scheduleNow(options); return withTransaction(root, channel, state => ({ now: new Date(now).toISOString(), results: recoverSchedulesInState(state, now).map(result => ({ ...result, schedule: clone(result.schedule), ...(result.outbox ? { outbox: clone(result.outbox) } : {}) })) })); }
 function transitionWait(root, channel, waitId, action, reason, actor) { return withTransaction(root, channel, (state) => { const wait = state.waits[assertId(waitId, "waitId")]; if (!wait) throw new Error("wait not found"); if (actor && !sameIdentity(wait.owner, actor)) throw new Error("wait owner mismatch"); if (action === "cancel") { wait.status = "cancelled"; wait.reason = reason || "cancelled by user"; wait.nextAction = "none"; for (const item of Object.values(state.outbox)) if (item.waitId === wait.id && ["pending", "retrying", "queued"].includes(item.status)) { item.status = "cancelled"; item.cancelledAt = isoNow(); } for (const receipt of Object.values(state.inbox)) if (receipt.body?.waitId === wait.id && ["accepted", "queued"].includes(receipt.status)) { receipt.status = "cancelled"; receipt.processedAt = isoNow(); receipt.reason = "wait cancelled before recipient processing"; } } else if (action === "pause") { if (!TERMINAL_STATUSES.has(wait.status)) { wait.status = "paused"; wait.reason = reason || "paused by user"; wait.nextAction = "resume_or_cancel"; } } else if (action === "resume") { if (["paused", "blocked", "failed"].includes(wait.status)) { wait.status = "waiting"; wait.reason = null; wait.nextAction = "wait_for_result"; } } else throw new Error(`unsupported wait transition: ${action}`); wait.updatedAt = isoNow(); if (wait.planId) { const plan = state.plans[wait.planId]; if (plan) { plan.status = action === "cancel" ? "cancelled" : action === "pause" ? "paused" : "waiting"; plan.nextAction = action === "cancel" ? "none" : action === "pause" ? "resume_or_cancel" : "wait_for_result"; plan.updatedAt = isoNow(); } } pushHistory(state, { type: `wait_${action}`, waitId, planId: wait.planId, reason: wait.reason }); return clone(wait); }); }
 function invalidateUiRequestWaitsInState(state, input) {
   const identity = normalizeIdentity(input.identity, "ui_request.identity");
@@ -638,16 +1005,17 @@ function invalidateUiRequestWaitsInState(state, input) {
   return { cancelledWaitIds, cancelledOutboxIds };
 }
 function invalidateUiRequestWaits(root, channel, input) {
-  return withTransaction(root, channel, state => invalidateUiRequestWaitsInState(state, input));
+  return withTransaction(root, channel, state => invalidateUiRequestWaitsInState(state, input), { waitMs: RECEIPT_LOCK_WAIT_MS });
 }
-function getStatus(root, channel, filter = {}) { const state = withRead(root, channel); return { runtimeInboxWarnings: clone(state.runtimeInboxWarnings || []), bindingWarnings: projectState(state).bindingWarnings, schema: state.schema, channel: state.channel, revision: state.revision, updatedAt: state.updatedAt, waits: clone(Object.values(state.waits).filter((wait) => !filter.waitId || wait.id === filter.waitId)), plans: clone(Object.values(state.plans).filter((plan) => !filter.planId || plan.id === filter.planId)), outbox: clone(Object.values(state.outbox).filter((item) => item.status !== "processed")), notifications: clone(Object.values(state.notifications).filter((notification) => !notification.acknowledged)), worker: { stateRoot: normalizeRoot(root), channel: state.channel } }; }
-function projectState(state) { return { runtimeInboxWarnings: clone(state.runtimeInboxWarnings || []), bindingWarnings: Object.values(state.remoteBindings || {}).filter(binding => !binding.condition && !binding.consumedAt).map(binding => ({ bindingId: binding.id, waitId: binding.waitId, reason: "condition_required", nextAction: "reregister_observation_with_explicit_condition" })), schema: state.schema, channel: state.channel, revision: state.revision, updatedAt: state.updatedAt, waits: Object.values(state.waits).map(clone), plans: Object.values(state.plans).map(clone), outbox: Object.values(state.outbox).map(clone) }; }
+function getStatus(root, channel, filter = {}) { const state = withRead(root, channel); return { runtimeInboxWarnings: clone(state.runtimeInboxWarnings || []), bindingWarnings: projectState(state).bindingWarnings, schema: state.schema, deviceId: state.instanceId || configuredDeviceId(), channel: state.channel, revision: state.revision, updatedAt: state.updatedAt, waits: clone(Object.values(state.waits).filter((wait) => !filter.waitId || wait.id === filter.waitId)), terminalWaits: clone(Object.values(state.terminalWaits || {}).filter((wait) => !filter.waitId || wait.id === filter.waitId)), plans: clone(Object.values(state.plans).filter((plan) => !filter.planId || plan.id === filter.planId)), schedules: clone(Object.values(state.schedules).filter((schedule) => !filter.scheduleId || schedule.id === filter.scheduleId)), terminalSchedules: clone(Object.values(state.terminalSchedules).filter((schedule) => !filter.scheduleId || schedule.id === filter.scheduleId)), outbox: clone(Object.values(state.outbox).filter((item) => item.status !== "processed")), notifications: clone(Object.values(state.notifications).filter((notification) => !notification.acknowledged)), worker: { stateRoot: normalizeRoot(root), channel: state.channel, readiness: { driver: "reader", status: "ready" } } }; }
+function projectState(state) { return { runtimeInboxWarnings: clone(state.runtimeInboxWarnings || []), bindingWarnings: Object.values(state.remoteBindings || {}).filter(binding => !binding.condition && !binding.consumedAt).map(binding => ({ bindingId: binding.id, waitId: binding.waitId, reason: "condition_required", nextAction: "reregister_observation_with_explicit_condition" })), schema: state.schema, deviceId: state.instanceId || configuredDeviceId(), channel: state.channel, revision: state.revision, updatedAt: state.updatedAt, waits: Object.values(state.waits).map(clone), terminalWaits: Object.values(state.terminalWaits || {}).map(clone), plans: Object.values(state.plans).map(clone), schedules: Object.values(state.schedules).map(clone), terminalSchedules: Object.values(state.terminalSchedules).map(clone), outbox: Object.values(state.outbox).map(clone) }; }
 function peerPinAllowsOutbox(state, item) {
   if (item.recipient?.deviceId === state.instanceId) return { allowed: true };
   const pin = state.peers?.[item.recipient?.deviceId];
-  if (!pin || pin.revokedAt) return { allowed: false, reason: "peer_not_paired", terminal: true };
-  if (Array.isArray(pin.sessions) && pin.sessions.length > 0 && !pin.sessions.includes(item.recipient.sessionId)) return { allowed: false, reason: "peer_session_not_paired", terminal: true };
-  const transportOperation = item.operation === "report_result" ? "report_result" : item.operation === "observe_wait" ? "observe_wait" : "wake";
+  if (!pin || !pin.publicKey || pin.revokedAt) return { allowed: false, reason: "peer_not_paired", terminal: true };
+  const readerLevelLive = item.operation === "live_control" && item.liveParams?.action === "list_sessions";
+  if (Array.isArray(pin.sessions) && pin.sessions.length > 0 && !readerLevelLive && !pin.sessions.includes(item.recipient.sessionId)) return { allowed: false, reason: "peer_session_not_paired", terminal: true };
+  const transportOperation = item.operation === "live_control" ? "live_control" : item.operation === "report_result" ? "report_result" : item.operation === "observe_wait" ? "observe_wait" : "wake";
   if (Array.isArray(pin.operations) && pin.operations.length > 0 && !pin.operations.includes(transportOperation)) return { allowed: false, reason: "peer_operation_not_paired", terminal: true };
   if (Array.isArray(pin.scopes) && pin.scopes.length > 0 && (item.authorizedScope || []).some((scope) => !pin.scopes.includes(scope))) return { allowed: false, reason: "peer_scope_not_paired", terminal: true };
   return { allowed: true };
@@ -655,6 +1023,19 @@ function peerPinAllowsOutbox(state, item) {
 function outboxAuthorityForState(state, item) {
   if (!outboxCapabilityPayload(item)) return { allowed: false, reason: "outbox_capability_mismatch", terminal: true };
   const peer = peerPinAllowsOutbox(state, item); if (!peer.allowed) return peer;
+  if (item.kind === "schedule_fire") {
+    if (item.scheduleId) {
+      const schedule = state.schedules[item.scheduleId];
+      if (!schedule) return { allowed: false, reason: "schedule_missing", terminal: true };
+      if (schedule.status === "cancelled" || schedule.status === "paused") {
+        // A pause/cancel revokes only future continuations. An already claimed
+        // fire is allowed to finish; beforeSubmit still requires that claim.
+        if (item.status !== "in_flight") return { allowed: false, reason: `schedule_${schedule.status}`, defer: schedule.status === "paused" };
+      }
+      if (schedule.status === "blocked") return { allowed: false, reason: "schedule_blocked", terminal: true };
+      if (state.stopRequested?.[scheduleOwnerKey(schedule.owner)]) return { allowed: false, reason: "owner_stop_requested", defer: true };
+    }
+  }
   if (item.waitId) {
     const wait = state.waits[item.waitId];
     const terminalWait = state.terminalWaits[item.waitId];
@@ -691,9 +1072,10 @@ function outboxDeliveryDecision(root, channel, id) {
 function claimOutboxForDelivery(root, channel, id, options = {}) {
   return withTransaction(root, channel, (state) => {
     const item = state.outbox[assertString(id, "outboxId")];
-    // UI waits are driven only by Reader events. The polling worker cannot
-    // claim a popup notification or bypass the live request preflight guard.
+    // UI waits and schedule fires are Reader-owned. The independent worker
+    // must never claim these messages, even when it sees a pending outbox.
     if (item?.condition === "ui_request" && options.localUiRequestDelivery !== true) return { claimed: false, reason: "ui_request_requires_live_reader_delivery" };
+    if (item?.kind === "schedule_fire" && options.driver !== "reader") return { claimed: false, reason: "schedule_fire_requires_reader_driver" };
     const decision = deliveryDecisionForState(state, item);
     if (!decision.allowed) return { claimed: false, ...decision };
     const claimId = randomId("claim-"); item.status = "in_flight"; item.claim = { id: claimId, ...claimIdentity(), messageId: item.messageId, capabilityDigest: item.capability.digest, claimedAt: isoNow() }; item.attempts += 1; item.lastAttemptAt = isoNow(); item.nextAttemptAt = null;
@@ -718,14 +1100,17 @@ function completeOutboxDelivery(root, channel, id, status, claimId, details = {}
     if (item.status === "processed" && status !== "processed") return { applied: false, reason: "outbox_status_regression", item: clone(item) };
     item.status = status; Object.assign(item, clone(details)); item.lastAttemptAt = item.lastAttemptAt || isoNow();
     if (status === "accepted") { item.acceptedAt = item.acceptedAt || isoNow(); if (item.planId && state.plans[item.planId]) { const plan = state.plans[item.planId]; if (plan.waitId === item.waitId && plan.generation === item.generation && plan.round === item.round) { plan.handoffStatus = "accepted"; plan.history.push({ at: isoNow(), type: "handoff_accepted", generation: item.generation, round: item.round, waitId: item.waitId, receipt: "preflight" }); } } }
-    if (status === "unknown") { item.nextAttemptAt = null; item.error = details.reason || "delivery outcome unknown; inspect recipient before retry"; }
+    if (status === "unknown") {
+      item.nextAttemptAt = null; item.error = details.reason || "delivery outcome unknown; inspect recipient before retry";
+      if (item.scheduleId && state.schedules[item.scheduleId]) markScheduleBlocked(state, state.schedules[item.scheduleId], "delivery_outcome_unknown");
+    }
     if (status === "queued") { item.nextAttemptAt = null; item.error = null; }
     if (status === "retrying") { item.nextAttemptAt = new Date(Date.now() + Math.min(60_000, Math.max(1_000, item.attempts * item.attempts * 1_000))).toISOString(); item.error = "delivery retry scheduled"; }
-    if (status === "blocked" || status === "cancelled") { item.nextAttemptAt = null; item.error = item.error || details.reason || "delivery blocked"; if (status === "blocked" && !state.notifications[`outbox:${item.id}`]) state.notifications[`outbox:${item.id}`] = { id: `outbox:${item.id}`, kind: "final_failure", outboxId: item.id, createdAt: isoNow(), reason: item.error, acknowledged: false }; }
+    if (status === "blocked" || status === "cancelled") { item.nextAttemptAt = null; item.error = item.error || details.reason || "delivery blocked"; if (item.scheduleId && status === "blocked" && state.schedules[item.scheduleId]) markScheduleBlocked(state, state.schedules[item.scheduleId], item.error); if (status === "blocked" && !state.notifications[`outbox:${item.id}`]) state.notifications[`outbox:${item.id}`] = { id: `outbox:${item.id}`, kind: "final_failure", outboxId: item.id, createdAt: isoNow(), reason: item.error, acknowledged: false }; }
     if (status === "processed") { item.processedAt = isoNow(); if (item.planId && state.plans[item.planId]) { const plan = state.plans[item.planId]; if (plan.waitId === item.waitId && plan.generation === item.generation && plan.round === item.round) { plan.handoffStatus = "accepted"; plan.history.push({ at: isoNow(), type: "handoff_accepted", generation: item.generation, round: item.round, waitId: item.waitId, receipt: "processed" }); } } }
     const pendingApplied = (status === "accepted" || status === "processed") ? applyPendingEvents(state, item) : [];
     return { applied: true, item: clone(item), pendingApplied };
-  });
+  }, { waitMs: RECEIPT_LOCK_WAIT_MS });
   return result;
 }
 function acceptOutboxHandoff(root, channel, id, claimId, details = {}) {
@@ -736,11 +1121,12 @@ function acceptOutboxHandoff(root, channel, id, claimId, details = {}) {
     if (item.planId && state.plans[item.planId]) { const plan = state.plans[item.planId]; if (plan.waitId === item.waitId && plan.generation === item.generation && plan.round === item.round) { plan.handoffStatus = "accepted"; plan.history.push({ at: isoNow(), type: "handoff_accepted", generation: item.generation, round: item.round, waitId: item.waitId, receipt: "preflight" }); } }
     const pendingApplied = applyPendingEvents(state, item);
     return { applied: true, item: clone(item), pendingApplied };
-  });
+  }, { waitMs: RECEIPT_LOCK_WAIT_MS });
 }
 function claimOutboxForPull(root, channel, id, peerId, pullMessageId) {
   return withTransaction(root, channel, (state) => {
     const item = state.outbox[assertString(id, "outboxId")];
+    if (item?.kind === "schedule_fire") return { claimed: false, reason: "schedule_fire_requires_reader_driver" };
     if (!item || item.recipient?.deviceId !== assertId(peerId, "peer.deviceId")) return { claimed: false, reason: "outbox_peer_mismatch" };
     const decision = deliveryDecisionForState(state, item); if (!decision.allowed) return { claimed: false, ...decision };
     const claimId = randomId("pull-claim-"); item.status = "in_flight"; item.claim = { id: claimId, ...claimIdentity(), messageId: item.messageId, capabilityDigest: item.capability.digest, claimedAt: isoNow(), mode: "pull" }; item.pullMessageId = item.pullMessageId || assertString(pullMessageId, "pullMessageId"); item.attempts += 1; item.lastAttemptAt = isoNow(); item.nextAttemptAt = null;
@@ -753,7 +1139,7 @@ function listOutboxForPeer(root, channel, peerId) {
 function claimOutbox(root, channel, id, status = "accepted") {
   if (!OUTBOX_STATUSES.has(status)) throw new Error(`unsupported outbox status: ${status}`);
   return withTransaction(root, channel, (state) => {
-    const item = state.outbox[assertString(id, "outboxId")]; if (!item) throw new Error("outbox item not found"); item.attempts += 1; item.status = status; item.lastAttemptAt = isoNow();
+    const item = state.outbox[assertString(id, "outboxId")]; if (!item) throw new Error("outbox item not found"); if (item.kind === "schedule_fire") throw new Error("schedule_fire requires the Reader driver"); item.attempts += 1; item.status = status; item.lastAttemptAt = isoNow();
     if (status === "unknown") { item.nextAttemptAt = null; item.error = "delivery outcome unknown; inspect recipient before retry"; }
     if (status === "retrying") { item.nextAttemptAt = new Date(Date.now() + Math.min(60_000, Math.max(1_000, item.attempts * item.attempts * 1_000))).toISOString(); item.error = "delivery retry scheduled"; }
     if (status === "blocked") { item.nextAttemptAt = null; item.error = item.error || "delivery blocked"; if (!state.notifications[`outbox:${item.id}`]) state.notifications[`outbox:${item.id}`] = { id: `outbox:${item.id}`, kind: "final_failure", outboxId: item.id, createdAt: isoNow(), reason: item.error, acknowledged: false }; }
@@ -782,8 +1168,8 @@ function recordPullReceipt(root, channel, input) {
 function pullReceiptAuthorityForState(state, receipt) {
   if (!receipt.capability || receipt.capability.version !== 1 || receipt.capability.digest !== receipt.itemDigest || sha256(receipt.capability.payload) !== receipt.itemDigest) return { allowed: false, reason: "pull_capability_mismatch", terminal: true, receipt: clone(receipt) };
   const payload = receipt.capability.payload; const pin = state.peers?.[receipt.peerId];
-  if (receipt.peerId !== state.instanceId && (!pin || pin.revokedAt)) return { allowed: false, reason: "pull_peer_not_authorized", terminal: true, receipt: clone(receipt) };
-  const transportOperation = payload.operation === "report_result" ? "report_result" : "wake";
+  if (receipt.peerId !== state.instanceId && (!pin || !pin.publicKey || pin.revokedAt)) return { allowed: false, reason: "pull_peer_not_authorized", terminal: true, receipt: clone(receipt) };
+  const transportOperation = payload.operation === "live_control" ? "live_control" : payload.operation === "report_result" ? "report_result" : "wake";
   if (pin && Array.isArray(pin.operations) && pin.operations.length && !pin.operations.includes(transportOperation)) return { allowed: false, reason: "pull_operation_not_paired", terminal: true, receipt: clone(receipt) };
   if (pin && Array.isArray(pin.scopes) && pin.scopes.length && (payload.authorizedScope || []).some((scope) => !pin.scopes.includes(scope))) return { allowed: false, reason: "pull_scope_not_paired", terminal: true, receipt: clone(receipt) };
   if (payload.waitId) { const wait = state.waits[payload.waitId]; const terminalWait = state.terminalWaits[payload.waitId]; if (terminalWait) return { allowed: false, reason: `wait_${terminalWait.status}`, terminal: true, receipt: clone(receipt) }; if (wait && ["cancelled", "failed", "blocked"].includes(wait.status)) return { allowed: false, reason: `wait_${wait.status}`, terminal: true, receipt: clone(receipt) }; if (wait?.status === "paused") return { allowed: false, reason: "wait_paused", defer: true, receipt: clone(receipt) }; if (wait && payload.generation !== undefined && wait.generation !== payload.generation) return { allowed: false, reason: "wait_generation_mismatch", terminal: true, receipt: clone(receipt) }; if (wait && payload.round !== undefined && wait.round !== payload.round) return { allowed: false, reason: "wait_round_mismatch", terminal: true, receipt: clone(receipt) }; }
@@ -862,8 +1248,8 @@ function inboxWakeDecisionFromState(state, receipt, sessionId, sessionFile, devi
   if (target?.deviceId && deviceId && target.deviceId !== deviceId) return { allowed: false, reason: "inbox_target_device_mismatch" };
   if (target?.sessionId && target.sessionId !== sessionId) return { allowed: false, reason: "inbox_target_session_mismatch" };
   if (target?.sessionFile && sessionFile && !samePath(target.sessionFile, sessionFile)) return { allowed: false, reason: "inbox_target_session_file_mismatch" };
-  const pin = state.peers?.[receipt.sender?.deviceId]; if (receipt.sender?.deviceId !== state.instanceId && (!pin || pin.revokedAt || (Array.isArray(pin.sessions) && !pin.sessions.includes(receipt.sender.sessionId)))) return { allowed: false, reason: "inbox_sender_not_authorized", terminal: true };
-  const transportOperation = receipt.operation === "report_result" ? "report_result" : receipt.operation === "observe_wait" ? "observe_wait" : "wake";
+  const pin = state.peers?.[receipt.sender?.deviceId]; if (receipt.sender?.deviceId !== state.instanceId && (!pin || !pin.publicKey || pin.revokedAt || (Array.isArray(pin.sessions) && !pin.sessions.includes(receipt.sender.sessionId)))) return { allowed: false, reason: "inbox_sender_not_authorized", terminal: true };
+  const transportOperation = receipt.operation === "live_control" ? "live_control" : receipt.operation === "report_result" ? "report_result" : receipt.operation === "observe_wait" ? "observe_wait" : "wake";
   if (pin && Array.isArray(pin.operations) && pin.operations.length > 0 && !pin.operations.includes(transportOperation)) return { allowed: false, reason: "inbox_operation_not_authorized", terminal: true };
   const bodyScopes = Array.isArray(body.authorizedScope) ? body.authorizedScope : [];
   if (pin && Array.isArray(pin.scopes) && pin.scopes.length > 0 && bodyScopes.some((scope) => !pin.scopes.includes(scope))) return { allowed: false, reason: "inbox_scope_not_authorized", terminal: true };
@@ -929,7 +1315,7 @@ function validateExternalTaskSpec(spec) {
   if (!path.isAbsolute(resultLocation)) throw new Error("external task resultLocation must be absolute");
   if (fs.existsSync(resultLocation)) throw new Error("external task resultLocation must not already exist");
   const id = assertId(spec.id || randomId("task-"), "external task id"); const timeoutMs = Number.isInteger(spec.timeoutMs) ? Math.max(100, Math.min(86_400_000, spec.timeoutMs)) : 60_000;
-  return { id, kind: "argv", argv: spec.argv.slice(), cwd: spec.cwd ? path.resolve(assertString(spec.cwd, "external task cwd", 2000)) : undefined, env: {}, resultLocation, timeoutMs, ...(spec.identity ? { identity: normalizeIdentity(spec.identity, "external task identity") } : {}), ...(spec.waitId ? { waitId: assertId(spec.waitId, "external task waitId") } : {}), ...(spec.planId ? { planId: assertId(spec.planId, "external task planId") } : {}), ...(Number.isInteger(spec.generation) ? { generation: spec.generation } : {}), ...(Number.isInteger(spec.round) ? { round: spec.round } : {}), status: "queued", createdAt: isoNow(), startedAt: null, finishedAt: null, pid: null, startToken: null, resultBaseline: null, exitCode: null, signal: null, timedOut: false, error: null };
+  return { id, kind: "argv", argv: spec.argv.slice(), cwd: spec.cwd ? path.resolve(assertString(spec.cwd, "external task cwd", 2000)) : undefined, env: {}, resultLocation, timeoutMs, ...(spec.identity ? { identity: normalizeIdentity(spec.identity, "external task identity") } : {}), ...(spec.waitId ? { waitId: assertId(spec.waitId, "external task waitId") } : {}), ...(spec.planId ? { planId: assertId(spec.planId, "external task planId") } : {}), ...(spec.scheduleId ? { scheduleId: assertId(spec.scheduleId, "external task scheduleId") } : {}), ...(Number.isInteger(spec.generation) ? { generation: spec.generation } : {}), ...(Number.isInteger(spec.round) ? { round: spec.round } : {}), status: "queued", createdAt: isoNow(), startedAt: null, finishedAt: null, pid: null, startToken: null, resultBaseline: null, exitCode: null, signal: null, timedOut: false, error: null };
 }
 function enqueueExternalTask(root, channel, spec) {
   const task = validateExternalTaskSpec(spec);
@@ -964,16 +1350,239 @@ function spawnStructuredTask(root, channel, taskId) {
   child.once("close", (code, signal) => { const evidence = code === 0 ? verifyResultLocation(task.resultLocation) : null; const ok = code === 0 && Boolean(evidence) && !timedOut; const patch = { status: ok ? "completed" : "failed", finishedAt: isoNow(), exitCode: code, signal: signal || null, resultVerified: Boolean(evidence), resultEvidence: evidence, error: ok ? null : (timedOut ? "external task timed out" : code === 0 ? "result location missing or unverifiable" : `external task exited ${code ?? signal}`) }; if (finish(patch)) report(ok, patch, code); });
   return { task: { ...task, status: "running", startToken }, child };
 }
+function checkpointPublic(checkpoint) {
+  if (!checkpoint) return null;
+  const result = clone(checkpoint);
+  delete result.metadata;
+  delete result.fingerprint;
+  return { ...result, metadataOmitted: checkpoint.metadata !== undefined };
+}
+function checkpointOwner(input, label) { return normalizeIdentity(input, label); }
+function checkpointArrays(value, label, maxItems, maxLength) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > maxItems) throw new Error(`${label} is invalid`);
+  return value.map((item) => {
+    if (typeof item === "string") return assertString(item, label, maxLength);
+    if (!isRecord(item)) throw new Error(`${label} is invalid`);
+    const copy = clone(item);
+    if (Buffer.byteLength(canonicalJson(copy), "utf8") > maxLength) throw new Error(`${label} is invalid`);
+    return copy;
+  });
+}
+function checkpointLinkedRecord(state, type, id) {
+  if (!id) return null;
+  const active = state[type]?.[id];
+  if (active) return active;
+  if (type === "waits") return state.terminalWaits?.[id] || null;
+  if (type === "schedules") return state.terminalSchedules?.[id] || null;
+  return null;
+}
+function assertCheckpointLink(state, type, id, owner, label) {
+  const record = checkpointLinkedRecord(state, type, id);
+  if (!record) throw Object.assign(new Error(`${label} not found`), { code: "checkpoint_link_missing" });
+  if (!record.owner || !sameIdentity(record.owner, owner)) throw Object.assign(new Error(`${label} owner mismatch`), { code: "checkpoint_owner_mismatch" });
+  return record;
+}
+function externalTaskHasUnknownOutcome(task) {
+  if (!isRecord(task) || ["completed", "failed"].includes(task.status)) return false;
+  if (task.status === "unknown") return true;
+  if (task.status !== "blocked") return false;
+  return task.outcome === "unknown"
+    || task.recoveryState === "unknown_delivery_hold"
+    || task.error === UNKNOWN_EXTERNAL_TASK_ERROR
+    || (typeof task.error === "string" && task.error.startsWith("unknown execution outcome after worker restart"));
+}
+function externalTaskMatchesCheckpoint(taskId, task, checkpoint) {
+  const taskIds = new Set([taskId, task?.id, task?.taskId].filter(Boolean));
+  return (checkpoint.taskId && taskIds.has(checkpoint.taskId))
+    || (checkpoint.waitId && task?.waitId === checkpoint.waitId)
+    || (checkpoint.planId && task?.planId === checkpoint.planId)
+    || (checkpoint.scheduleId && task?.scheduleId === checkpoint.scheduleId);
+}
+function checkpointUnknownDeliveries(state, checkpoint) {
+  const matches = [];
+  for (const item of Object.values(state.outbox || {})) {
+    if (item.status !== "unknown") continue;
+    if ((checkpoint.waitId && item.waitId === checkpoint.waitId) || (checkpoint.planId && item.planId === checkpoint.planId) || (checkpoint.scheduleId && item.scheduleId === checkpoint.scheduleId) || (checkpoint.taskId && item.taskId === checkpoint.taskId)) matches.push({ kind: "outbox", id: item.id, status: item.status, reason: item.error || "delivery outcome unknown" });
+  }
+  for (const receipt of Object.values(state.inbox || {})) {
+    if (receipt.status !== "unknown") continue;
+    const body = receipt.body || {};
+    if ((checkpoint.waitId && body.waitId === checkpoint.waitId) || (checkpoint.planId && body.planId === checkpoint.planId) || (checkpoint.taskId && body.taskId === checkpoint.taskId)) matches.push({ kind: "inbox", id: receipt.messageId, status: receipt.status, reason: receipt.reason || "delivery outcome unknown" });
+  }
+  for (const receipt of Object.values(state.pullReceipts || {})) {
+    if (receipt.status !== "unknown") continue;
+    if (checkpoint.taskId && receipt.capability?.payload?.taskId === checkpoint.taskId) matches.push({ kind: "pull", id: receipt.id, status: receipt.status, reason: receipt.reason || "delivery outcome unknown" });
+  }
+  for (const [taskId, task] of Object.entries(state.externalTasks || {})) {
+    if (!externalTaskHasUnknownOutcome(task) || !externalTaskMatchesCheckpoint(taskId, task, checkpoint)) continue;
+    matches.push({ kind: "external_task", id: task.id || taskId, status: task.status, reason: task.error || "execution outcome unknown" });
+  }
+  return matches.slice(0, 100);
+}
+function checkpointRecovery(state, checkpoint, unknownDeliveries) {
+  if (unknownDeliveries.length) return { recoveryState: "unknown_delivery_hold", canResume: false, nextAction: "inspect_recipient_receipt" };
+  const linked = [checkpointLinkedRecord(state, "waits", checkpoint.waitId), checkpointLinkedRecord(state, "plans", checkpoint.planId), checkpointLinkedRecord(state, "schedules", checkpoint.scheduleId)].filter(Boolean);
+  if (linked.some(record => record.status === "cancelled")) return { recoveryState: "cancelled", canResume: false, nextAction: "none" };
+  if (checkpoint.status === "completed" || linked.some(record => record.status === "completed")) return { recoveryState: "completed", canResume: false, nextAction: "none" };
+  if (linked.some(record => ["waiting", "running", "retrying", "active"].includes(record.status))) return { recoveryState: "waiting_active", canResume: false, nextAction: "wait_for_bound_condition" };
+  if (["paused", "blocked"].includes(checkpoint.status) || linked.some(record => ["paused", "blocked", "failed"].includes(record.status))) return { recoveryState: "resumable", canResume: true, nextAction: "resume_checkpoint" };
+  if (checkpoint.status === "failed") return { recoveryState: "blocked", canResume: true, nextAction: "review_checkpoint" };
+  return { recoveryState: "resumable", canResume: true, nextAction: "resume_checkpoint" };
+}
+function checkpointQuery(input, ownerArg) {
+  if (typeof input === "string") return { taskId: input, owner: ownerArg };
+  if (!isRecord(input)) throw new Error("checkpoint query is required");
+  return { ...input, owner: input.owner || ownerArg };
+}
+function saveCheckpoint(root, channel, input) {
+  if (!isRecord(input)) throw new Error("checkpoint input is required");
+  const taskId = assertId(input.taskId, "checkpoint.taskId");
+  const owner = checkpointOwner(input.owner, "checkpoint.owner");
+  const writer = checkpointOwner(input.writer, "checkpoint.writer");
+  if (writer.deviceId !== configuredDeviceId()) throw Object.assign(new Error("checkpoint writer is not this Reader"), { code: "checkpoint_writer_mismatch" });
+  const phase = assertString(input.phase, "checkpoint.phase", 120);
+  const step = assertString(input.step, "checkpoint.step", 256);
+  const status = assertString(input.status || "in_progress", "checkpoint.status", 32);
+  if (!["in_progress", "paused", "blocked", "completed", "failed"].includes(status)) throw new Error("unsupported checkpoint status");
+  const waitId = input.waitId == null ? undefined : assertId(input.waitId, "checkpoint.waitId");
+  const planId = input.planId == null ? undefined : assertId(input.planId, "checkpoint.planId");
+  const scheduleId = input.scheduleId == null ? undefined : assertId(input.scheduleId, "checkpoint.scheduleId");
+  const idempotencyKey = input.idempotencyKey == null ? undefined : assertString(input.idempotencyKey, "checkpoint.idempotencyKey", 160);
+  const base = {
+    taskId, owner, writer, ...(waitId ? { waitId } : {}), ...(planId ? { planId } : {}), ...(scheduleId ? { scheduleId } : {}),
+    phase, step, status, summary: input.summary == null ? "" : assertString(input.summary, "checkpoint.summary", 4_000),
+    ...(input.completedSteps === undefined ? {} : { completedSteps: checkpointArrays(input.completedSteps, "checkpoint.completedSteps", 100, 512) }),
+    ...(input.remainingSteps === undefined ? {} : { remainingSteps: checkpointArrays(input.remainingSteps, "checkpoint.remainingSteps", 100, 512) }),
+    ...(input.artifacts === undefined ? {} : { artifacts: checkpointArrays(input.artifacts, "checkpoint.artifacts", 100, 2_000) }),
+    ...(input.resumeHint === undefined ? {} : { resumeHint: assertString(input.resumeHint, "checkpoint.resumeHint", 2_000) }),
+    ...(input.metadata === undefined ? {} : { metadata: clone(input.metadata) }),
+  };
+  if (Buffer.byteLength(canonicalJson(base), "utf8") > MAX_CHECKPOINT_BYTES) throw Object.assign(new Error("checkpoint_too_large"), { code: "checkpoint_too_large" });
+  return withTransaction(root, channel, (state) => {
+    if (waitId) assertCheckpointLink(state, "waits", waitId, owner, "checkpoint wait");
+    if (planId) assertCheckpointLink(state, "plans", planId, owner, "checkpoint plan");
+    if (scheduleId) assertCheckpointLink(state, "schedules", scheduleId, owner, "checkpoint schedule");
+    const history = Array.isArray(state.checkpoints[taskId]) ? state.checkpoints[taskId] : [];
+    if (history.some(checkpoint => !sameIdentity(checkpoint.owner, owner))) throw Object.assign(new Error("checkpoint owner mismatch"), { code: "checkpoint_owner_mismatch" });
+    if (idempotencyKey) {
+      const reused = history.find(checkpoint => checkpoint.idempotencyKey === idempotencyKey && sameIdentity(checkpoint.owner, owner));
+      if (reused) {
+        const fingerprint = canonicalJson({ ...base, idempotencyKey });
+        if (reused.fingerprint !== sha256(fingerprint)) throw Object.assign(new Error("idempotency_conflict"), { code: "idempotency_conflict" });
+        return { ...checkpointPublic(reused), reused: true };
+      }
+    }
+    const expectedSeq = history.length ? Number(history.at(-1).seq) + 1 : 1;
+    const seq = input.seq === undefined ? expectedSeq : input.seq;
+    if (!Number.isSafeInteger(seq) || seq !== expectedSeq) throw Object.assign(new Error("checkpoint sequence is not monotonic"), { code: "checkpoint_sequence_conflict" });
+    const previousCheckpointId = input.previousCheckpointId === undefined ? (history.at(-1)?.id || null) : input.previousCheckpointId;
+    if (previousCheckpointId !== (history.at(-1)?.id || null)) throw Object.assign(new Error("previousCheckpointId does not match the latest checkpoint"), { code: "checkpoint_sequence_conflict" });
+    const checkpoint = { id: input.id ? assertId(input.id, "checkpoint.id") : randomId("checkpoint-"), ...base, seq, previousCheckpointId, ...(idempotencyKey ? { idempotencyKey } : {}), createdAt: isoNow(), updatedAt: isoNow() };
+    if (Buffer.byteLength(canonicalJson(checkpoint), "utf8") > MAX_CHECKPOINT_BYTES) throw Object.assign(new Error("checkpoint_too_large"), { code: "checkpoint_too_large" });
+    checkpoint.fingerprint = sha256(canonicalJson({ ...base, idempotencyKey: idempotencyKey || null }));
+    state.checkpoints[taskId] = [...history, checkpoint].slice(-MAX_CHECKPOINTS_PER_TASK);
+    if (waitId) { const wait = checkpointLinkedRecord(state, "waits", waitId); if (wait) wait.lastCheckpointId = checkpoint.id; }
+    if (planId) { const plan = checkpointLinkedRecord(state, "plans", planId); if (plan) plan.lastCheckpointId = checkpoint.id; }
+    if (scheduleId) { const schedule = checkpointLinkedRecord(state, "schedules", scheduleId); if (schedule) schedule.lastCheckpointId = checkpoint.id; }
+    pushHistory(state, { type: "checkpoint_saved", taskId, checkpointId: checkpoint.id, seq, waitId: waitId || null, planId: planId || null, scheduleId: scheduleId || null });
+    return checkpointPublic(checkpoint);
+  });
+}
+function getCheckpoint(root, channel, input, ownerArg) {
+  const query = checkpointQuery(input, ownerArg); const taskId = assertId(query.taskId, "checkpoint.taskId"); const owner = checkpointOwner(query.owner, "checkpoint.owner");
+  const state = withRead(root, channel); const history = state.checkpoints[taskId];
+  if (!Array.isArray(history) || !history.length) throw Object.assign(new Error("checkpoint not found"), { code: "checkpoint_missing" });
+  if (history.some(checkpoint => !sameIdentity(checkpoint.owner, owner))) throw Object.assign(new Error("checkpoint owner mismatch"), { code: "checkpoint_owner_mismatch" });
+  const latest = history.at(-1); const unknownDeliveries = checkpointUnknownDeliveries(state, latest); const recovery = checkpointRecovery(state, latest, unknownDeliveries);
+  const linkedWait = latest.waitId ? checkpointLinkedRecord(state, "waits", latest.waitId) : null;
+  const linkedPlan = latest.planId ? checkpointLinkedRecord(state, "plans", latest.planId) : null;
+  const linkedSchedule = latest.scheduleId ? checkpointLinkedRecord(state, "schedules", latest.scheduleId) : null;
+  const summary = (record) => record ? { id: record.id, status: record.status, condition: record.condition, updatedAt: record.updatedAt || record.createdAt, lastCheckpointId: record.lastCheckpointId || null } : null;
+  return { taskId, latest: checkpointPublic(latest), history: history.map(checkpointPublic), linkedWait: summary(linkedWait), linkedPlan: summary(linkedPlan), linkedSchedule: summary(linkedSchedule), unknownDeliveries, ...recovery };
+}
+function evaluateCheckpointResume(state, taskId, owner, query) {
+  const history = state.checkpoints[taskId]; if (!Array.isArray(history) || !history.length) throw Object.assign(new Error("checkpoint not found"), { code: "checkpoint_missing" });
+  if (history.some(checkpoint => !sameIdentity(checkpoint.owner, owner))) throw Object.assign(new Error("checkpoint owner mismatch"), { code: "checkpoint_owner_mismatch" });
+  const latest = history.at(-1);
+  if (query.expectedCheckpointId !== undefined && query.expectedCheckpointId !== latest.id) return { ok: false, response: { resumed: false, reason: "checkpoint_cas_conflict", code: "checkpoint_cas_conflict", latestCheckpointId: latest.id } };
+  const unknownDeliveries = checkpointUnknownDeliveries(state, latest);
+  if (unknownDeliveries.length) return { ok: false, response: { resumed: false, reason: "unknown_delivery_hold", code: "unknown_delivery_hold", checkpointId: latest.id, unknownDeliveries } };
+  const linked = [checkpointLinkedRecord(state, "waits", latest.waitId), checkpointLinkedRecord(state, "plans", latest.planId), checkpointLinkedRecord(state, "schedules", latest.scheduleId)].filter(Boolean);
+  if (linked.some(record => ["completed", "cancelled"].includes(record.status)) || ["completed", "failed"].includes(latest.status) || state.stopRequested?.[scheduleOwnerKey(owner)] || state.stopRequested?.[owner.sessionId]) return { ok: false, response: { resumed: false, reason: linked.some(record => record.status === "cancelled") ? "cancelled" : latest.status === "completed" ? "completed" : "owner_stop_requested", code: "checkpoint_not_resumable", checkpointId: latest.id } };
+  return { ok: true, latest, linked };
+}
+function resumeCheckpoint(root, channel, input, ownerArg) {
+  const query = checkpointQuery(input, ownerArg); const taskId = assertId(query.taskId, "checkpoint.taskId"); const owner = checkpointOwner(query.owner, "checkpoint.owner");
+  if (query.dryRun === true) {
+    const check = evaluateCheckpointResume(withRead(root, channel), taskId, owner, query);
+    if (!check.ok) return check.response;
+    return { resumed: true, dryRun: true, checkpointId: check.latest.id, taskId, recoveryState: "resumable", nextAction: "wait_for_bound_condition" };
+  }
+  return withTransaction(root, channel, (state) => {
+    const check = evaluateCheckpointResume(state, taskId, owner, query);
+    if (!check.ok) return abortCommit(check.response);
+    const { latest, linked } = check;
+    for (const record of linked) {
+      const scheduleRecord = record.mode === "interval" || record.mode === "cron" || record.mode === "at";
+      if (scheduleRecord && ["paused", "blocked"].includes(record.status)) resumeScheduleInState(state, record, Date.now());
+      else if (!scheduleRecord && ["paused", "blocked", "failed"].includes(record.status)) record.status = "waiting";
+      record.reason = null; record.nextAction = record.status === "active" ? "wait_for_trigger" : "wait_for_result"; record.updatedAt = isoNow();
+    }
+    pushHistory(state, { type: "checkpoint_resumed", taskId, checkpointId: latest.id, owner });
+    const activeLinked = linked.some(record => ["waiting", "running", "retrying", "active"].includes(record.status));
+    return { resumed: true, checkpointId: latest.id, taskId, recoveryState: activeLinked ? "waiting_active" : "resumable", nextAction: "wait_for_bound_condition" };
+  });
+}
 function pairPeer(root, channel, input) {
   const deviceId = assertId(input.deviceId, "peer.deviceId"); const publicKey = assertString(input.publicKey, "peer.publicKey", 10000); if (!publicKey.includes("PUBLIC KEY")) throw new Error("peer.publicKey must be a public key PEM");
   const sessions = Array.isArray(input.sessions) ? input.sessions.map((value) => assertId(value, "peer.session")).slice(0, 100) : []; if (!sessions.length) throw new Error("peer.sessions requires at least one explicit session");
   const peerUrl = assertString(input.peerUrl, "peer.peerUrl", 2000); const configuredUrl = resolveConfiguredPeerUrl(deviceId); if (!configuredUrl || !sameOrigin(configuredUrl, peerUrl)) throw new Error("peer.peerUrl is not the configured activity peer URL");
-  const operations = Array.isArray(input.operations) ? input.operations.map((value) => assertString(value, "peer.operation", 100)).slice(0, 20) : ["wake", "pull_messages", "report_result", "observe_wait", "receipt", "receipt_query"];
-  const scopes = Array.isArray(input.scopes) ? input.scopes.map((value) => assertString(value, "peer.scope", 100)).slice(0, 20) : ["resume_prior_work", "report_result", "observe_wait", "pull_messages"];
-  if (operations.some((value) => !["wake", "pull_messages", "report_result", "observe_wait", "receipt", "receipt_query"].includes(value))) throw new Error("peer.operations contains unsupported operation"); if (scopes.some((value) => !["resume_prior_work", "report_result", "observe_wait", "pull_messages"].includes(value))) throw new Error("peer.scopes contains unsupported scope");
+  const operations = Array.isArray(input.operations) ? input.operations.map((value) => assertString(value, "peer.operation", 100)).slice(0, 20) : ["wake", "pull_messages", "live_control", "report_result", "observe_wait", "receipt", "receipt_query"];
+  const scopes = Array.isArray(input.scopes) ? input.scopes.map((value) => assertString(value, "peer.scope", 100)).slice(0, 20) : ["resume_prior_work", "live_session_control", "report_result", "observe_wait", "pull_messages"];
+  if (operations.some((value) => !["wake", "pull_messages", "live_control", "report_result", "observe_wait", "receipt", "receipt_query"].includes(value))) throw new Error("peer.operations contains unsupported operation"); if (scopes.some((value) => !["resume_prior_work", "live_session_control", "report_result", "observe_wait", "pull_messages"].includes(value))) throw new Error("peer.scopes contains unsupported scope");
   return withTransaction(root, channel, (state) => { state.peers[deviceId] = { deviceId, peerUrl, publicKey, sessions, operations, scopes, pairedAt: isoNow(), revokedAt: null }; return clone(state.peers[deviceId]); });
 }
-function revokePeer(root, channel, deviceId) { return withTransaction(root, channel, (state) => { const peer = state.peers[assertId(deviceId, "peer.deviceId")]; if (!peer) throw new Error("peer not paired"); peer.revokedAt = isoNow(); return clone(peer); }); }
+function revokePeer(root, channel, deviceId) {
+  const id = assertId(deviceId, "peer.deviceId");
+  return withTransaction(root, channel, (state) => {
+    if (id === state.instanceId) throw new Error("cannot revoke the local device");
+    const configuredUrl = resolveConfiguredPeerUrl(id);
+    const existing = state.peers[id];
+    if (!existing && !configuredUrl) throw new Error("peer is not configured");
+    const peer = existing || { deviceId: id, peerUrl: configuredUrl, publicKey: null, sessions: [], operations: [], scopes: [], pairedAt: null, revokedAt: null };
+    if (!peer.peerUrl && configuredUrl) peer.peerUrl = configuredUrl;
+    peer.revokedAt = isoNow();
+    state.peers[id] = peer;
+    return clone(peer);
+  });
+}
+function restorePeer(root, channel, deviceId) {
+  const id = assertId(deviceId, "peer.deviceId");
+  return withTransaction(root, channel, (state) => {
+    if (id === state.instanceId) throw new Error("cannot restore the local device");
+    const peer = state.peers[id];
+    if (!peer) throw new Error("peer is not revoked");
+    if (!peer.publicKey) {
+      delete state.peers[id];
+      return { deviceId: id, peerUrl: peer.peerUrl || resolveConfiguredPeerUrl(id), publicKey: null, paired: false, revokedAt: null, restoredAt: isoNow() };
+    }
+    peer.revokedAt = null;
+    peer.restoredAt = isoNow();
+    return clone(peer);
+  });
+}
+function isPeerRevoked(root, channel, deviceId) {
+  const id = assertId(deviceId, "peer.deviceId");
+  const file = stateFile(root, channel);
+  if (!fs.existsSync(file)) return false;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) return true;
+    const state = validateState(JSON.parse(fs.readFileSync(file, "utf8")), channel);
+    return Boolean(state.peers?.[id]?.revokedAt);
+  } catch { return true; }
+}
 function listPeerPins(root, channel) { return Object.values(withRead(root, channel).peers).map(clone); }
 function buildPeerPayload(envelope) { const copy = { ...envelope }; delete copy.signature; delete copy.messageDigest; return canonicalJson(copy); }
 function createSignedEnvelope(input, privateKey) { const envelope = { version: 1, messageId: input.messageId || randomId("msg-"), channel: ensureChannel(input.channel), sender: normalizeIdentity(input.sender, "envelope.sender"), recipient: assertId(input.recipient, "envelope.recipient"), operation: assertString(input.operation || "wake", "envelope.operation", 100), scope: Array.isArray(input.scope) ? input.scope.map((v) => assertString(v, "envelope.scope", 160)).slice(0, 20) : ["resume_prior_work"], generation: input.generation, round: input.round, body: isRecord(input.body) ? clone(input.body) : {}, nonce: input.nonce || crypto.randomBytes(16).toString("hex"), timestamp: input.timestamp || Date.now() }; envelope.signature = crypto.sign(null, Buffer.from(buildPeerPayload(envelope)), privateKey).toString("base64url"); envelope.messageDigest = sha256(buildPeerPayload(envelope)); return envelope; }
@@ -985,8 +1594,8 @@ function acceptPeerEnvelope(root, channel, envelope, options = {}) {
   if (envelopeContainsUiRequest(envelope)) return { accepted: false, status: "blocked", reason: "ui_request_local_only" };
   const statePins = withRead(root, channel).peers; if (options.requirePersistentPin && !statePins[envelope?.sender?.deviceId]) return { accepted: false, status: "blocked", reason: "peer_not_paired" }; const pins = options.requirePersistentPin ? statePins : { ...(options.publicKeys || loadPublicKeyPins(process.env.PI_WEB_SESSION_CONTROL_PEER_PUBLIC_KEYS)), ...statePins }; const pin = pinDetails(pins[envelope?.sender?.deviceId]); if (!pin?.publicKey || pin.revokedAt) return { accepted: false, status: "blocked", reason: "peer_not_paired" };
   if (Array.isArray(pin.sessions) && pin.sessions.length > 0 && !pin.sessions.includes(envelope.sender.sessionId)) return { accepted: false, status: "blocked", reason: "peer_session_not_paired" };
-  const requiredScope = envelope.operation === "pull_messages" || envelope.operation === "receipt" || envelope.operation === "receipt_query" ? "pull_messages" : envelope.operation === "report_result" ? "report_result" : envelope.operation === "observe_wait" ? "observe_wait" : envelope.operation === "wake" ? "resume_prior_work" : null;
-  if (!["wake", "pull_messages", "report_result", "observe_wait", "receipt", "receipt_query"].includes(envelope.operation)) return { accepted: false, status: "blocked", reason: "operation_denied" }; if (Array.isArray(pin.operations) && pin.operations.length > 0 && !pin.operations.includes(envelope.operation)) return { accepted: false, status: "blocked", reason: "operation_denied" }; if (Array.isArray(pin.scopes) && pin.scopes.length > 0 && envelope.scope?.some((scope) => !pin.scopes.includes(scope))) return { accepted: false, status: "blocked", reason: "scope_denied" }; if (requiredScope && (!Array.isArray(envelope.scope) || !envelope.scope.includes(requiredScope))) return { accepted: false, status: "blocked", reason: "scope_denied" };
+  const requiredScope = envelope.operation === "pull_messages" || envelope.operation === "receipt" || envelope.operation === "receipt_query" ? "pull_messages" : envelope.operation === "live_control" ? "live_session_control" : envelope.operation === "report_result" ? "report_result" : envelope.operation === "observe_wait" ? "observe_wait" : envelope.operation === "wake" ? "resume_prior_work" : null;
+  if (!["wake", "pull_messages", "live_control", "report_result", "observe_wait", "receipt", "receipt_query"].includes(envelope.operation)) return { accepted: false, status: "blocked", reason: "operation_denied" }; if (Array.isArray(pin.operations) && pin.operations.length > 0 && !pin.operations.includes(envelope.operation)) return { accepted: false, status: "blocked", reason: "operation_denied" }; if (Array.isArray(pin.scopes) && pin.scopes.length > 0 && envelope.scope?.some((scope) => !pin.scopes.includes(scope))) return { accepted: false, status: "blocked", reason: "scope_denied" }; if (requiredScope && (!Array.isArray(envelope.scope) || !envelope.scope.includes(requiredScope))) return { accepted: false, status: "blocked", reason: "scope_denied" };
   if (isRecord(envelope.body) && Array.isArray(envelope.body.authorizedScope) && envelope.body.authorizedScope.some((scope) => !envelope.scope?.includes(scope))) return { accepted: false, status: "blocked", reason: "scope_denied" }; const nestedContinuation = isRecord(envelope.body?.continuation) ? envelope.body.continuation : null; if (nestedContinuation && Array.isArray(nestedContinuation.authorizedScope) && nestedContinuation.authorizedScope.some((scope) => !envelope.scope?.includes(scope))) return { accepted: false, status: "blocked", reason: "continuation_scope_denied" }; if (nestedContinuation?.target && envelope.body?.target && (!sameIdentity(nestedContinuation.target, envelope.body.target) || (nestedContinuation.target.sessionFile && envelope.body.target.sessionFile && nestedContinuation.target.sessionFile !== envelope.body.target.sessionFile))) return { accepted: false, status: "blocked", reason: "continuation_target_mismatch" };
   const verified = verifySignedEnvelope(envelope, pin.publicKey, { channel, recipient: options.recipient, maxSkewMs: options.maxSkewMs ?? 5 * 60_000 }); if (!verified.ok) return { accepted: false, status: "blocked", reason: verified.reason }; const state = withRead(root, channel); if (state.inbox[envelope.messageId]) return { accepted: true, duplicate: true, receipt: state.inbox[envelope.messageId] }; const accepted = acceptInbox(root, channel, envelope); return { accepted: true, duplicate: accepted.duplicate, receipt: accepted.receipt, digest: verified.digest };
 }
@@ -995,11 +1604,16 @@ function recoverState(root, channel) {
   drainRuntimeEvents(root, channel);
   return withTransaction(root, channel, (state) => {
     let changed = false;
-    for (const item of Object.values(state.outbox)) if (item.status === "in_flight" && !claimIsAlive(item.claim)) { item.status = "unknown"; item.nextAttemptAt = null; item.error = "recovery requires recipient acknowledgement; automatic replay disabled"; changed = true; }
+    for (const item of Object.values(state.outbox)) if (item.status === "in_flight" && !claimIsAlive(item.claim)) {
+      item.status = "unknown"; item.nextAttemptAt = null; item.error = "recovery requires recipient acknowledgement; automatic replay disabled"; changed = true;
+      if (item.scheduleId && state.schedules[item.scheduleId]) { markScheduleBlocked(state, state.schedules[item.scheduleId], "delivery_outcome_unknown"); state.schedules[item.scheduleId].blockedReason = "delivery_outcome_unknown"; }
+    }
     for (const receipt of Object.values(state.inbox)) if (receipt.status === "in_flight" && !claimIsAlive(receipt.claim)) { receipt.status = "unknown"; receipt.processedAt = isoNow(); receipt.reason = "recipient side effect may have occurred; automatic replay disabled"; changed = true; }
     for (const receipt of Object.values(state.pullReceipts)) if (receipt.status === "in_flight" && !claimIsAlive(receipt.claim)) { receipt.status = "unknown"; receipt.processedAt = isoNow(); receipt.reason = "pull consumer outcome is unknown; inspect the source receipt before retry"; changed = true; }
-    for (const task of Object.values(state.externalTasks)) if (task.status === "running" && !processAlive(task.pid, task.startToken)) { task.status = "blocked"; task.error = "unknown execution outcome after worker restart; inspect result before retry"; task.updatedAt = isoNow(); changed = true; }
-    if (changed) pushHistory(state, { type: "worker_recovered" }); return changed ? projectState(state) : abortCommit(projectState(state));
+    for (const task of Object.values(state.externalTasks)) if (task.status === "running" && !processAlive(task.pid, task.startToken)) { task.status = "blocked"; task.outcome = "unknown"; task.error = UNKNOWN_EXTERNAL_TASK_ERROR; task.updatedAt = isoNow(); changed = true; }
+    const recoveredSchedules = recoverSchedulesInState(state, Date.now());
+    if (recoveredSchedules.length) changed = true;
+    if (changed) pushHistory(state, { type: "worker_recovered", schedules: recoveredSchedules.map(result => result.schedule?.id).filter(Boolean) }); return changed ? projectState(state) : abortCommit(projectState(state));
   });
 }
 function runtimeInbox(root, channel) { return `${stateFile(root, channel)}.events`; }
@@ -1088,4 +1702,4 @@ function runtimeEvent(root, channel, event) {
     return { queued: true, persisted: true, eventId: durableEvent.id };
   }
 }
-module.exports = { SCHEMA_VERSION, CONDITIONS, WAIT_STATUSES, TERMINAL_STATUSES, isoNow, randomId, canonicalJson, sha256, normalizeIdentity, sameIdentity, samePath, configuredDeviceId, stateFile, readState, withRead, withTransaction, atomicWriteJson, fsyncDirectory, abortCommit, createWait, createPlan, applyEvent, transitionWait, invalidateUiRequestWaits, getStatus, projectState, claimOutbox, claimOutboxForDelivery, uiRequestOutboxClaimIsCurrent, completeOutboxDelivery, acceptOutboxHandoff, claimOutboxForPull, listOutboxForPeer, outboxDeliveryDecision, claimedOutboxDeliveryDecision, verifyOutboxCapability, acceptInbox, completeInbox, claimInboxForDelivery, claimedInboxWakeDecision, listPendingInboxes, inboxWakeDecision, recordPullReceipt, claimPullReceipt, claimedPullReceiptDecision, completePullReceipt, markUnclaimedPullReceiptUnknown, listPullReceipts, acknowledgePullReceipt, applyPeerReceipt, consumeWake, recoverState, runtimeEvent, drainRuntimeEvents, validateExternalTaskSpec, enqueueExternalTask, listExternalTasks, updateExternalTask, spawnStructuredTask, pairPeer, revokePeer, listPeerPins, resolveConfiguredPeerUrl, sameOrigin, createSignedEnvelope, verifySignedEnvelope, generatePeerKeyPair, loadPublicKeyPins, acceptPeerEnvelope };
+module.exports = { SCHEMA_VERSION, CONDITIONS, WAIT_STATUSES, TERMINAL_STATUSES, SCHEDULE_STATUSES, SCHEDULE_TERMINAL_STATUSES, MAX_CHECKPOINTS_PER_TASK, MAX_CHECKPOINT_TASKS, MAX_CHECKPOINT_BYTES, MAX_TERMINAL_WAITS, MAX_TERMINAL_SCHEDULES, ...scheduler, isoNow, randomId, canonicalJson, sha256, normalizeIdentity, sameIdentity, samePath, configuredDeviceId, stateFile, readState, withRead, withTransaction, atomicWriteJson, fsyncDirectory, abortCommit, createWait, createPlan, createSchedule, getSchedule, listSchedules, tickSchedules, fireSchedule, recoverSchedules, transitionSchedule, enqueueLiveControl, applyEvent, transitionWait, invalidateUiRequestWaits, getStatus, projectState, claimOutbox, claimOutboxForDelivery, uiRequestOutboxClaimIsCurrent, completeOutboxDelivery, acceptOutboxHandoff, claimOutboxForPull, listOutboxForPeer, outboxDeliveryDecision, claimedOutboxDeliveryDecision, verifyOutboxCapability, acceptInbox, completeInbox, claimInboxForDelivery, claimedInboxWakeDecision, listPendingInboxes, inboxWakeDecision, recordPullReceipt, claimPullReceipt, claimedPullReceiptDecision, completePullReceipt, markUnclaimedPullReceiptUnknown, listPullReceipts, acknowledgePullReceipt, applyPeerReceipt, consumeWake, recoverState, runtimeEvent, drainRuntimeEvents, validateExternalTaskSpec, enqueueExternalTask, listExternalTasks, updateExternalTask, spawnStructuredTask, saveCheckpoint, getCheckpoint, resumeCheckpoint, pairPeer, revokePeer, restorePeer, isPeerRevoked, listPeerPins, resolveConfiguredPeerUrl, sameOrigin, createSignedEnvelope, verifySignedEnvelope, generatePeerKeyPair, loadPublicKeyPins, acceptPeerEnvelope };

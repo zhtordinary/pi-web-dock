@@ -18,6 +18,7 @@ import { listSessionSummaries } from "@/lib/session-reader";
 import { assertWorktreeRemovalSafe } from "@/lib/worktree-removal-safety";
 import { scanWorktreeAssociations } from "@/lib/worktree-association-scan";
 import { readWorktreeAssociationHints, saveWorktreeAssociationHints } from "@/lib/worktree-association-index";
+import { readRecentManagedBindings } from "@/lib/worktree-recent-bindings";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 
 function validateCwd(cwd: string): NextResponse | null {
@@ -63,10 +64,9 @@ export async function GET(req: Request) {
     if (!cwd) {
       return NextResponse.json({ error: "cwd is required" }, { status: 400 });
     }
-    const denied = validateCwd(cwd);
-    if (denied) return denied;
-
+    const cwdExists = isExistingDirectory(cwd);
     const inspectPath = searchParams.get("inspect");
+    if (!cwdExists && inspectPath) return validateCwd(cwd) ?? NextResponse.json({ error: "cwd must be an existing directory" }, { status: 400 });
     if (inspectPath) {
       try {
         const inspection = await inspectWorktreeNode(cwd, inspectPath);
@@ -80,6 +80,7 @@ export async function GET(req: Request) {
     }
 
     const project = await resolveProject(cwd);
+    if (!cwdExists && !project.isGit) return validateCwd(cwd) ?? NextResponse.json({ error: "cwd must be an existing directory" }, { status: 400 });
     let worktrees: Awaited<ReturnType<typeof listWorktrees>> = [];
     let currentWorktreePath: string | null = null;
     let isGit = true;
@@ -116,7 +117,17 @@ export async function GET(req: Request) {
         await new Promise<void>((resolve) => setImmediate(resolve));
         history = scanWorktreeAssociations(sessions, project.projectRoot, paths, { prioritySessionId });
       }
-      const structuredKeys = new Set(history.bindings
+      const prioritySessions = prioritySessionId ? sessions.filter((session) => session.id === prioritySessionId) : [];
+      const recent = prioritySessions.length === 1 && (history.priorityPending || history.failure)
+        ? readRecentManagedBindings(prioritySessions[0], project.projectRoot, paths) : [];
+      const bindings = [...history.bindings];
+      for (const binding of recent) {
+        if (!bindings.some((item) => item.sessionId === binding.sessionId && item.relation === binding.relation
+          && associationKey(item.sessionId, item.worktreePath) === associationKey(binding.sessionId, binding.worktreePath))) {
+          bindings.push({ ...binding, source: "structured" });
+        }
+      }
+      const structuredKeys = new Set(bindings
         .filter((binding) => binding.relation === "creator")
         .map((binding) => associationKey(binding.sessionId, binding.worktreePath)));
       const records = history.records.filter((record) => !structuredKeys.has(associationKey(record.sessionId, record.worktreePath)));
@@ -134,6 +145,7 @@ export async function GET(req: Request) {
       return NextResponse.json({
         ...history,
         records,
+        bindings,
         partial,
         incomplete,
         unknown,
@@ -197,7 +209,7 @@ export async function PATCH(req: Request) {
   }
 }
 
-// DELETE /api/worktrees  body: { cwd, path }
+// DELETE /api/worktrees  body: { cwd, path, allowIgnored? }
 export async function DELETE(req: Request) {
   const body = await readMutationBody(req);
   if (body instanceof NextResponse) return body;
@@ -205,16 +217,19 @@ export async function DELETE(req: Request) {
   if (typeof path !== "string" || !path) {
     return NextResponse.json({ error: "path is required" }, { status: 400 });
   }
+  const allowIgnored = body.allowIgnored === true;
   try {
-    const identity = await assertWorktreeRemovalSafe(body.cwd, path);
+    const identity = await assertWorktreeRemovalSafe(body.cwd, path, { allowIgnored });
     if (req.signal.aborted) throw new Error("Worktree safety unknown: the request was cancelled");
-    await removeWorktree(body.cwd, path, false, identity);
+    await removeWorktree(body.cwd, path, false, identity, { allowIgnored });
     return NextResponse.json({ success: true });
   } catch (error) {
     const message = errorMessage(error);
     // Report dirty or unavailable safety evidence without offering a force retry.
     const dirty = worktreeRemovalRequiresForce(message);
+    const ignored = /ignored files are present/i.test(message);
+    const unmerged = /unmerged commits/i.test(message);
     const unsafe = message.startsWith("Worktree removal refused:") || message.startsWith("Worktree safety unknown:");
-    return NextResponse.json({ error: message, dirty }, { status: dirty || unsafe ? 409 : 400 });
+    return NextResponse.json({ error: message, dirty, ignored, unmerged }, { status: dirty || unsafe ? 409 : 400 });
   }
 }

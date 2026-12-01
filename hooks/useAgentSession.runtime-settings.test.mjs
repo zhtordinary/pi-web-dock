@@ -56,6 +56,7 @@ function stateHarness(get, hydrate) {
   const writes = [];
   const ctx = {
     useCallback: fn => fn, AbortSignal, encodeURIComponent, apiPath: path => path,
+    RUNTIME_SETTINGS_RETRY_DELAYS_MS: [0, 0], delay: async () => {},
     sessionHookMountedRef: { current: true }, sessionIdRef: { current: "one" },
     currentAgentRunIdRef: { current: null }, promptRunIdRef: { current: 0 },
     stateLoadGenerationRef: { current: 0 }, stateLoadInFlightRef: { current: null }, stateRunRevisionRef: { current: 0 }, runtimeSettingsReadGenerationRef: { current: 0 },
@@ -75,17 +76,41 @@ function stateHarness(get, hydrate) {
 }
 const response = payload => ({ ok: true, json: async () => payload });
 
-test("idle unknown preference is retryable without POST and a later persisted result recovers", async () => {
+test("runtime state hydration requests a lightweight snapshot", async () => {
+  let requested;
+  const { ctx } = stateHarness((path) => {
+    requested = path;
+    return response({ running: false, state: { autoCompactionEnabled: false } });
+  }, assert.fail);
+  await ctx.load("one");
+  assert.equal(requested, "sessions/one/state?systemPrompt=0");
+});
+
+test("idle unknown preference retries in place without POST and recovers", async () => {
   let gets = 0, posts = 0;
   const { ctx, writes } = stateHarness(async () => ++gets === 1
     ? { ok: false, status: 409, json: async () => ({ running: false, code: "session_state_unavailable" }) }
     : response({ running: false, state: { autoCompactionEnabled: false } }), () => { posts++; assert.fail("cold read must not POST"); });
-  assert.equal((await ctx.load("one")).running, false);
-  assert.ok(writes.some(([name, state]) => name === "setRuntimeSettingsRead" && state.status === "error"));
+  const state = await ctx.load("one");
+  assert.equal(state.running, false);
+  assert.equal(state.state.autoCompactionEnabled, false);
+  assert.ok(writes.some(([name, value]) => name === "setAutoCompactionEnabled" && value === false));
+  assert.equal(writes.some(([name, value]) => name === "setRuntimeSettingsRead" && value.status === "error"), false);
   assert.equal(ctx.sessionStatePendingRef.current, false);
-  assert.equal(writes.some(([name]) => name === "setAutoCompactionEnabled"), false);
-  assert.equal((await ctx.load("one")).state.autoCompactionEnabled, false);
   assert.equal(gets, 2); assert.equal(posts, 0);
+});
+
+test("persistent cold preference unavailability stays an explicit session error after bounded retries", async () => {
+  let gets = 0;
+  const { ctx, writes } = stateHarness(async () => {
+    gets++;
+    return { ok: false, status: 409, json: async () => ({ running: false, code: "session_state_unavailable" }) };
+  }, assert.fail);
+  const state = await ctx.load("one");
+  assert.equal(state.running, false);
+  assert.equal(gets, 3);
+  assert.ok(writes.some(([name, value]) => name === "setRuntimeSettingsRead" && value.status === "error" && value.kind === "session"));
+  assert.equal(ctx.sessionStatePendingRef.current, false);
 });
 
 test("a state read straddling a tool start is retried without revoking availability", async () => {
@@ -104,7 +129,7 @@ test("a state read straddling a tool start is retried without revoking availabil
   assert.equal(writes.some(([name, value]) => name === "setRuntimeAvailable" && value === false), false);
 });
 
-test("a second tool transition during the retry leaves availability intact and reports an error", async () => {
+test("a second tool transition during the retry leaves availability intact without poisoning settings state", async () => {
   const requests = [];
   const { ctx, writes } = stateHarness(() => new Promise(resolve => requests.push(resolve)), assert.fail);
   ctx.runtimeAvailableRef.current = true;
@@ -119,7 +144,7 @@ test("a second tool transition during the retry leaves availability intact and r
   assert.equal(await pending, null);
   assert.equal(ctx.runtimeAvailableRef.current, true);
   assert.equal(writes.some(([name, value]) => name === "setRuntimeAvailable" && value === false), false);
-  assert.ok(writes.some(([name, value]) => name === "setRuntimeSettingsRead" && value.status === "error"));
+  assert.equal(writes.some(([name, value]) => name === "setRuntimeSettingsRead" && value.status === "error"), false);
 });
 
 test("a fresh idle snapshot clears tools that ended while their end event was missed", async () => {
@@ -276,15 +301,15 @@ test("global draft preference never hydrates an existing session, even if its ru
 });
 
 
-test("one bounded GET cannot be superseded by retry intervals and explicit retry recovers", async t => {
+test("a transient session state read keeps settings usable and retries automatically", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
-  let gets = 0, posts = 0, recover = false;
+  let gets = 0;
   const { ctx, writes } = stateHarness((_path, options) => {
     gets++;
     assert.ok(options.signal);
-    if (recover) return Promise.resolve(response({ running: false, state: { autoCompactionEnabled: false } }));
-    return new Promise((_, fail) => setTimeout(() => fail(new Error("state GET deadline exceeded")), 15_000));
-  }, () => { posts++; assert.fail("GET-only state read"); });
+    if (gets === 1) return Promise.reject(new Error("temporary state read failure"));
+    return Promise.resolve(response({ running: false, state: { autoCompactionEnabled: false } }));
+  }, assert.fail);
   const start = source.indexOf("  // Unknown run state stays fail-closed;");
   const effect = source.slice(start, source.indexOf("  const retrySessionRead = useCallback", start));
   let cleanup;
@@ -315,29 +340,41 @@ test("one bounded GET cannot be superseded by retry intervals and explicit retry
   const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
   renderEffect();
   t.after(() => cleanup?.());
-  const first = ctx.load("one");
-  t.mock.timers.tick(1_000); await flush();
-  assert.equal(posts, 0);
-  t.mock.timers.tick(14_000); await flush(); // real effect's first 15s interval joins the existing chain
-  assert.equal(gets, 1);
-  assert.equal(ctx.stateLoadGenerationRef.current, 1);
-  t.mock.timers.tick(1_000); await flush();
-  assert.equal(await first, null);
-  assert.equal(ctx.runtimeSettingsRead.status, "error");
-  assert.match(ctx.runtimeSettingsRead.error, /deadline/);
-  t.mock.timers.tick(45_000); await flush(); // several more intervals must not restart error polling
-  assert.equal(gets, 1);
-  assert.equal(posts, 0);
-  recover = true;
-  const retry = source.slice(source.indexOf("  const retryRuntimeSettings = useCallback"), source.indexOf("  const { view: queueRecoveryView"));
-  vm.runInContext(stripTypeScriptTypes(`${retry} globalThis.retry = retryRuntimeSettings;`), ctx);
-  const retried = ctx.retry();
-  t.mock.timers.tick(1_000); await flush();
-  await retried;
+  assert.equal(await ctx.load("one"), null);
+  await flush();
+  assert.equal(ctx.runtimeSettingsRead.status, "loading");
+  assert.equal(writes.some(([name, value]) => name === "setRuntimeSettingsRead" && value.status === "error"), false);
+  t.mock.timers.tick(15_000);
+  await flush();
   assert.equal(gets, 2);
-  assert.equal(posts, 0);
   assert.equal(ctx.runtimeSettingsRead.status, "ready");
   assert.ok(writes.some(([name, value]) => name === "setAutoCompactionEnabled" && value === false));
+});
+
+test("stopAutoRetry syncs set_unattended(false) when active without waking cold off-sessions", async () => {
+  const callback = source.slice(source.indexOf("  const stopAutoRetry = useCallback"), source.indexOf("  const handleThinkingLevelChange = useCallback"));
+  for (const [unattended, runtimeAvailable, expectedFlushes] of [[true, true, 1], [true, false, 1], [false, true, 1], [false, false, 0]]) {
+    const flushes = [];
+    const ctx = {
+      useCallback: fn => fn,
+      isNew: false,
+      newSessionPromotedRef: { current: false },
+      unattendedOverrideRef: { current: true },
+      pendingUnattendedRef: { current: null },
+      sessionIdRef: { current: "s-1" },
+      runtimeAvailableRef: { current: runtimeAvailable },
+      unattended,
+      stopAutoRetryLocal: () => flushes.push("local"),
+      flushPendingUnattended: async (sid) => { flushes.push(["flush", sid, ctx.pendingUnattendedRef.current]); },
+      addNotice: assert.fail,
+    };
+    vm.createContext(ctx);
+    vm.runInContext(stripTypeScriptTypes(`${callback} globalThis.stop = stopAutoRetry;`), ctx);
+    ctx.stop();
+    await Promise.resolve();
+    assert.equal(ctx.pendingUnattendedRef.current, false);
+    assert.deepEqual(flushes, expectedFlushes ? ["local", ["flush", "s-1", false]] : ["local"]);
+  }
 });
 
 test("single-flight joins only the same scope and run; late old finally cannot clear a new flight", async () => {

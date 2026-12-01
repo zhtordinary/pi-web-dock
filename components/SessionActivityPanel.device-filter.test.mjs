@@ -49,7 +49,7 @@ test("activity rows share subagent visibility, model titles, and child status pr
 
 test("keeps panel and activity-sidebar empty states behind data loading", () => {
   assert.equal(
-    (source.match(/!activity\.loading && activity\.data && activity\.groups\.length === 0/g) ?? []).length,
+    (source.match(/!activity\.loading && activity\.hasCurrentSnapshot && !activity\.incompleteSnapshot && activity\.groups\.length === 0/g) ?? []).length,
     2,
   );
 });

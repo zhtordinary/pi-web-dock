@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import { TalkMapOverlay } from "./TalkMapOverlay";
 import { WorktreeGraphOverlay } from "./WorktreeGraphOverlay";
 import { BranchNavigator, BranchNavigatorPanel } from "./BranchNavigator";
+import type { BranchLeafChangeHandler } from "./BranchNavigator";
 import type { WorktreeGraphItem } from "@/lib/worktree-graph-types";
 import type { SessionActivityDevice, SessionActivityItem } from "@/lib/session-activity-types";
 import type { SessionInfo, SessionTreeNode, UserMessage } from "@/lib/types";
@@ -28,7 +29,7 @@ export function AppShellWorktreeBranchNavigator({
 }: {
   tree: SessionTreeNode[];
   activeLeafId: string | null;
-  onLeafChange: (leafId: string | null) => void;
+  onLeafChange: BranchLeafChangeHandler;
   locked: boolean;
   inline?: boolean;
   compact?: boolean;
@@ -50,7 +51,7 @@ export function AppShellWorktreeBranchPanel({
 }: {
   tree: SessionTreeNode[];
   activeLeafId: string | null;
-  onLeafChange: (leafId: string | null) => void;
+  onLeafChange: BranchLeafChangeHandler;
   onToggle: () => void;
   locked: boolean;
   hasSession: boolean;

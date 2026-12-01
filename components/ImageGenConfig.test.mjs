@@ -87,6 +87,13 @@ test("model items are rendered as polished cards with inline quote summary and a
   assert.doesNotMatch(source, /maxWidth: 360/);
 });
 
+test("failed settings writes report an alert and refresh the displayed state", () => {
+  assert.match(source, /const \[writeError, setWriteError\] = useState<string \| null>\(null\)/);
+  assert.match(source, /if \(!r\.ok \|\| !d\.ok\) \{[\s\S]*setWriteError\(d\.error \?\? `HTTP \$\{r\.status\}`\);[\s\S]*await refresh\(\);/);
+  assert.match(source, /catch \(error\) \{[\s\S]*setWriteError\(error instanceof Error \? error\.message : String\(error\)\);[\s\S]*await refresh\(\);/);
+  assert.match(source, /\{writeError && \([\s\S]*role="alert"/);
+});
+
 test("provider add and edit use a focused modal form", () => {
   assert.match(source, /editingProvider !== null && \(/);
   assert.match(source, /role="dialog"[\s\S]*?aria-modal="true"/);

@@ -4,10 +4,10 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { Network, X } from "lucide-react";
 import { useI18n } from "@/hooks/useI18n";
 import { formatRelativeTime } from "@/lib/i18n/format";
-import { canCancel, canPause, canResume, readinessReasonKey, waitConditionKey, waitStatusKey } from "@/lib/session-wait-ui";
+import { canCancel, canPause, canResume, evidenceSourceKey, readinessNextActionKey, readinessReasonKey, waitConditionKey, waitStatusKey } from "@/lib/session-wait-ui";
 import { createWaitStatusRefresher, fetchAllSessionWaitStatus, postSessionWaitControl } from "@/lib/session-wait-client";
 import { openReaderEventSource } from "@/lib/reader-events-client";
-import { isActiveRelation, mergeSessionRelationSnapshots, sessionRelationGroups, type RelationIdentity, type SessionRelationSnapshot, type SessionRelationWait } from "@/lib/session-relations";
+import { isActiveRelation, isActiveSchedule, mergeSessionRelationSnapshots, scheduleRelationGroups, sessionRelationGroups, type RelationIdentity, type SessionRelationSchedule, type SessionRelationSnapshot, type SessionRelationWait } from "@/lib/session-relations";
 
 type Props = {
   sessionId?: string;
@@ -94,8 +94,13 @@ export function SessionWaitPanel({ sessionId, peerId, history = false, onOpenSes
 
   const deviceId = peerId ?? snapshot?.sources?.find(source => source.local)?.deviceId;
   const groups = sessionId && deviceId ? sessionRelationGroups(snapshot?.waits ?? [], { deviceId, sessionId }) : [];
-  const count = new Set(groups.map(group => JSON.stringify([group.peer.deviceId, group.peer.sessionId]))).size;
-  const historical = (snapshot?.waits ?? []).filter(wait => !isActiveRelation(wait));
+  const scheduleGroups = sessionId && deviceId ? scheduleRelationGroups(snapshot?.schedules ?? [], { deviceId, sessionId }) : [];
+  const count = new Set([...groups, ...scheduleGroups].map(group => JSON.stringify([group.peer.deviceId, group.peer.sessionId]))).size;
+  const historicalWaitMap = new Map<string, SessionRelationWait>();
+  for (const wait of snapshot?.terminalWaits ?? []) historicalWaitMap.set(`${wait.source?.deviceId}:${wait.id}`, wait);
+  for (const wait of snapshot?.waits ?? []) if (!historicalWaitMap.has(`${wait.source?.deviceId}:${wait.id}`) && !isActiveRelation(wait)) historicalWaitMap.set(`${wait.source?.deviceId}:${wait.id}`, wait);
+  const historical = [...historicalWaitMap.values()].sort((left, right) => Date.parse(right.updatedAt ?? right.createdAt ?? "") - Date.parse(left.updatedAt ?? left.createdAt ?? ""));
+  const historicalSchedules = (snapshot?.schedules ?? []).filter(schedule => !isActiveSchedule(schedule)).sort((left, right) => Date.parse(right.createdAt ?? right.nextRunAt ?? "") - Date.parse(left.createdAt ?? left.nextRunAt ?? ""));
   const name = (identity?: RelationIdentity) => identity?.title || `${t("sessionRelation.unnamed")} #${identity?.sessionId.slice(0, 8) ?? "?"}`;
   const sourceFor = (identity: RelationIdentity) => snapshot?.sources?.find(source => source.deviceId === identity.deviceId);
   const openSession = (identity: RelationIdentity) => {
@@ -107,31 +112,100 @@ export function SessionWaitPanel({ sessionId, peerId, history = false, onOpenSes
     const refresher = refreshRef.current;
     setBusy(`${wait.source?.deviceId}:${wait.id}`); setOperationError(null);
     try {
-      const response = await postSessionWaitControl(wait.source?.local ? null : wait.source?.deviceId, { operation, waitId: wait.id });
+      if (!wait.source?.deviceId || !snapshot?.channel) throw new Error("wait control identity is unavailable");
+      const response = await postSessionWaitControl(wait.source.local ? null : wait.source.deviceId, { operation, waitId: wait.id, deviceId: wait.source.deviceId, channel: snapshot.channel });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (refreshRef.current === refresher) await refresher?.refresh();
+    } catch (reason) { if (refreshRef.current === refresher) setOperationError(reason instanceof Error ? reason.message : String(reason)); }
+    finally { if (refreshRef.current === refresher) setBusy(null); }
+  };
+  const controlSchedule = async (schedule: SessionRelationSchedule, operation: "pause_schedule" | "resume_schedule" | "cancel_schedule") => {
+    const refresher = refreshRef.current;
+    setBusy(`${schedule.source?.deviceId}:${schedule.id}`); setOperationError(null);
+    try {
+      if (!schedule.source?.deviceId || !snapshot?.channel) throw new Error("schedule control identity is unavailable");
+      const response = await postSessionWaitControl(schedule.source.local ? null : schedule.source.deviceId, { operation, scheduleId: schedule.id, deviceId: schedule.source.deviceId, channel: snapshot.channel });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       if (refreshRef.current === refresher) await refresher?.refresh();
     } catch (reason) { if (refreshRef.current === refresher) setOperationError(reason instanceof Error ? reason.message : String(reason)); }
     finally { if (refreshRef.current === refresher) setBusy(null); }
   };
   const peerButton = (identity: RelationIdentity) => <button type="button" onClick={() => openSession(identity)} disabled={!onOpenSession || !sourceFor(identity)} title={`${identity.deviceId}:${identity.sessionId}`} className="text-left hover:underline focus-visible:outline active:translate-y-px" style={{ background: "none", border: 0, padding: 0, color: "var(--text)", font: "inherit", fontWeight: 600, overflowWrap: "anywhere", cursor: "pointer" }}>{name(identity)}</button>;
-  const renderWait = (wait: SessionRelationWait, incoming = false) => <div key={`${wait.source?.deviceId}:${wait.id}`} data-session-wait={wait.id} style={{ marginTop: 8, fontSize: 12, lineHeight: 1.5 }}>
-    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", color: "var(--text-muted)" }}>
-      <span>{t(wait.condition === "ui_request" ? incoming ? "sessionRelation.monitorsMe" : "sessionRelation.monitorPopup" : incoming ? `sessionRelation.incoming.${wait.condition}` : waitConditionKey(wait.condition))}</span>
-      <span>·</span>
-      <span>{wait.stale || error ? t("sessionRelation.unknown") : wait.status === "completed" && wait.continuationStatus ? t(`sessionRelation.delivery.${["unknown", "blocked"].includes(wait.continuationStatus) ? wait.continuationStatus : "pending"}`) : t(wait.condition === "ui_request" && wait.status === "waiting" ? "sessionRelation.listening" : waitStatusKey(wait.status))}</span>
-      {wait.createdAt && <span>· {formatRelativeTime(wait.createdAt, locale)}</span>}
-    </div>
-    {wait.readiness?.status === "blocked" && !wait.stale && <div style={{ color: "var(--warning, #b45309)", marginTop: 3 }}>{t(readinessReasonKey(wait.readiness.reason)) === readinessReasonKey(wait.readiness.reason) ? t("sessionRelation.blocked") : t(readinessReasonKey(wait.readiness.reason))}</div>}
-    <details style={{ marginTop: 4, color: "var(--text-dim)" }}>
-      <summary style={{ cursor: "pointer", fontSize: 11 }}>{t("sessionRelation.details")}</summary>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, paddingTop: 6 }}>
-        {[...(canPause(wait.status) ? ["pause" as const] : []), ...(canResume(wait.status) ? ["resume" as const] : []), ...((canCancel(wait.status) || (wait.status === "completed" && wait.continuationStatus)) ? ["cancel" as const] : [])].map(operation => <button key={operation} type="button" style={controlStyle} disabled={Boolean(busy || error || wait.stale || !wait.source?.online)} onClick={() => void control(wait, operation)}>{t(`sessionWait.${operation}`)}</button>)}
+  const renderSchedule = (schedule: SessionRelationSchedule) => {
+    const terminal = ["completed", "cancelled"].includes(schedule.status) && !schedule.continuationStatus;
+    const operations = terminal ? [] : [
+      ...(schedule.status === "active" ? ["pause_schedule" as const] : []),
+      ...(["paused", "blocked"].includes(schedule.status) ? ["resume_schedule" as const] : []),
+      ...(["active", "paused", "blocked"].includes(schedule.status) ? ["cancel_schedule" as const] : []),
+    ];
+    return <div key={`${schedule.source?.deviceId}:${schedule.id}`} data-session-schedule={schedule.id} style={{ marginTop: 8, fontSize: 12, lineHeight: 1.5 }}>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", color: "var(--text-muted)" }}>
+        <span>{t(schedule.owner?.deviceId === schedule.target?.deviceId && schedule.owner?.sessionId === schedule.target?.sessionId ? "sessionSchedule.selfLoop" : "sessionSchedule.monitoring")}</span><span>·</span><span>{t(`sessionSchedule.mode.${schedule.mode}`)}</span><span>·</span><span>{schedule.stale || (error && !terminal) ? t("sessionRelation.unknown") : t(`sessionWait.status.${schedule.status}`)}</span>
       </div>
-      <div style={{ fontSize: 11, marginTop: 6 }}>{t("sessionWait.cancelScope")}</div>
-      {wait.reason && <div style={{ marginTop: 4, overflowWrap: "anywhere" }}>{wait.reason}</div>}
-      <div style={{ marginTop: 4, overflowWrap: "anywhere", fontFamily: "var(--font-mono)" }}>{wait.id}</div>
-    </details>
-  </div>;
+      <div style={{ color: "var(--text-dim)", marginTop: 3 }}>{schedule.nextRunAt ? `${t("sessionSchedule.nextRun")}: ${new Date(schedule.nextRunAt).toLocaleString(locale)}` : t("sessionSchedule.noNextRun")} · {schedule.runs ?? 0}/{schedule.maxRuns ?? 1}</div>
+      <details style={{ marginTop: 4, color: "var(--text-dim)" }}>
+        <summary style={{ cursor: "pointer", fontSize: 11 }}>{t("sessionRelation.details")}</summary>
+        {operations.length > 0 && <div style={{ display: "flex", flexWrap: "wrap", gap: 6, paddingTop: 6 }}>
+          {operations.map(operation => <button key={operation} type="button" style={controlStyle} disabled={Boolean(busy || error || schedule.stale || !schedule.source?.online || !schedule.source?.deviceId || !snapshot?.channel)} onClick={() => void controlSchedule(schedule, operation)}>{t(`sessionSchedule.${operation.replace("_schedule", "")}`)}</button>)}
+        </div>}
+        {!terminal && <div style={{ fontSize: 11, marginTop: 6 }}>{t("sessionWait.cancelScope")}</div>}
+        {schedule.reason && <div style={{ marginTop: 4, overflowWrap: "anywhere" }}>{schedule.reason}</div>}
+        {schedule.planSummary && <div data-session-plan-summary style={{ marginTop: 4 }}>{t("sessionWait.planSummary")}: {schedule.planSummary.currentNodeId ?? "?"} · {t("sessionWait.round")}: {schedule.planSummary.round ?? "?"}/{schedule.planSummary.maxRounds ?? "?"}</div>}
+        {schedule.checkpointSummary && <div data-session-checkpoint-summary style={{ marginTop: 4 }}>{t("sessionWait.checkpointSummary")}: {schedule.checkpointSummary.phase} · {schedule.checkpointSummary.step} · {schedule.checkpointSummary.summary}</div>}
+        <div style={{ marginTop: 4, overflowWrap: "anywhere", fontFamily: "var(--font-mono)" }}>{schedule.id}</div>
+      </details>
+    </div>;
+  };
+  const relationGroupsFor = (direction: "outgoing" | "incoming") => {
+    const merged = new Map<string, { direction: "outgoing" | "incoming"; peer: RelationIdentity; waits: SessionRelationWait[]; schedules: SessionRelationSchedule[] }>();
+    for (const group of [...groups, ...scheduleGroups].filter(candidate => candidate.direction === direction)) {
+      const key = `${group.peer.deviceId}:${group.peer.sessionId}`;
+      const current = merged.get(key) ?? { direction, peer: group.peer, waits: [], schedules: [] };
+      current.waits.push(...group.waits); current.schedules.push(...(group.schedules ?? [])); merged.set(key, current);
+    }
+    return [...merged.values()];
+  };
+  const renderWait = (wait: SessionRelationWait, incoming = false) => {
+    const terminal = ["completed", "cancelled"].includes(wait.status) && !wait.continuationStatus;
+    const conditionKey = wait.condition && ["ui_request", "turn_settled", "task_completed", "acceptance_passed"].includes(wait.condition)
+      ? waitConditionKey(wait.condition)
+      : "sessionRelation.unknown";
+    const readiness = wait.readiness;
+    const readinessStatus = readiness && ["ready", "pending", "blocked", "inactive"].includes(readiness.status) ? readiness.status : "inactive";
+    const readinessDriver = readiness?.driver && ["reader", "worker"].includes(readiness.driver) ? readiness.driver : undefined;
+    const readinessReason = readiness ? t(readinessReasonKey(readiness.reason)) : "";
+    const localizedReason = readinessReason === readinessReasonKey(readiness?.reason ?? "") ? t("sessionRelation.unknown") : readinessReason;
+    const readinessNextAction = readiness?.nextAction && readiness.nextAction !== "none" ? t(readinessNextActionKey(readiness.nextAction)) : "";
+    const localizedNextAction = readinessNextAction === readinessNextActionKey(readiness?.nextAction) ? t("sessionWait.next.unknown") : readinessNextAction;
+    const operations = terminal ? [] : [
+      ...(canPause(wait.status) ? ["pause" as const] : []),
+      ...(canResume(wait.status) ? ["resume" as const] : []),
+      ...((canCancel(wait.status) || (wait.status === "completed" && wait.continuationStatus)) ? ["cancel" as const] : []),
+    ];
+    return <div key={`${wait.source?.deviceId}:${wait.id}`} data-session-wait={wait.id} style={{ marginTop: 8, fontSize: 12, lineHeight: 1.5 }}>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", color: "var(--text-muted)" }}>
+        <span>{wait.condition === "ui_request" ? incoming ? t("sessionRelation.monitorsMe") : t("sessionRelation.monitorPopup") : incoming && wait.condition && ["turn_settled", "task_completed", "acceptance_passed"].includes(wait.condition) ? t(`sessionRelation.incoming.${wait.condition}`) : t(conditionKey)}</span>
+        <span>·</span>
+        <span>{wait.stale || (error && !terminal) ? t("sessionRelation.unknown") : wait.status === "completed" && wait.continuationStatus ? t(`sessionRelation.delivery.${["unknown", "blocked"].includes(wait.continuationStatus) ? wait.continuationStatus : "pending"}`) : t(wait.condition === "ui_request" && wait.status === "waiting" ? "sessionRelation.listening" : waitStatusKey(wait.status))}</span>
+        {wait.createdAt && <span>· {formatRelativeTime(wait.createdAt, locale)}</span>}
+      </div>
+      {readiness && !wait.stale && <div style={{ color: readinessStatus === "ready" ? "var(--text-dim)" : "var(--warning, #b45309)", marginTop: 3 }}>
+        {t(`sessionWait.readiness.${readinessStatus}`)}{readiness.reason && readiness.reason !== "none" ? ` · ${localizedReason}` : ""}{readinessDriver ? ` · ${t(`sessionWait.driver.${readinessDriver}`)}` : ""}{readinessNextAction ? ` · ${t("sessionWait.actionLabel")}: ${localizedNextAction}` : ""}
+      </div>}
+      {wait.evidenceSource && <div style={{ color: "var(--text-dim)", marginTop: 3 }}>{t(evidenceSourceKey({ evidenceSource: wait.evidenceSource }))}</div>}
+      {wait.planSummary && <div data-session-plan-summary style={{ color: "var(--text-dim)", marginTop: 3 }}>{t("sessionWait.planSummary")}: {wait.planSummary.currentNodeId ? `${t("sessionWait.currentNode")}: ${wait.planSummary.currentNodeId}` : ""} · {t("sessionWait.round")}: {wait.planSummary.round ?? "?"}/{wait.planSummary.maxRounds ?? "?"}</div>}
+      {wait.checkpointSummary && <div data-session-checkpoint-summary style={{ color: "var(--text-dim)", marginTop: 3 }}>{t("sessionWait.checkpointSummary")}: {wait.checkpointSummary.phase} · {wait.checkpointSummary.step} · {wait.checkpointSummary.summary}</div>}
+      <details style={{ marginTop: 4, color: "var(--text-dim)" }}>
+        <summary style={{ cursor: "pointer", fontSize: 11 }}>{t("sessionRelation.details")}</summary>
+        {operations.length > 0 && <div style={{ display: "flex", flexWrap: "wrap", gap: 6, paddingTop: 6 }}>
+          {operations.map(operation => <button key={operation} type="button" style={controlStyle} disabled={Boolean(busy || error || wait.stale || !wait.source?.online || !wait.source?.deviceId || !snapshot?.channel)} onClick={() => void control(wait, operation)}>{t(`sessionWait.${operation}`)}</button>)}
+        </div>}
+        {!terminal && <div style={{ fontSize: 11, marginTop: 6 }}>{t("sessionWait.cancelScope")}</div>}
+        {wait.reason && <div style={{ marginTop: 4, overflowWrap: "anywhere" }}>{wait.reason}</div>}
+        <div style={{ marginTop: 4, overflowWrap: "anywhere", fontFamily: "var(--font-mono)" }}>{wait.id}</div>
+      </details>
+    </div>;
+  };
 
   if (!history && count === 0) return null;
   const content = <>
@@ -140,12 +214,15 @@ export function SessionWaitPanel({ sessionId, peerId, history = false, onOpenSes
       {!history && <button type="button" aria-label={t("i18n.close")} onClick={close} style={{ background: "none", border: 0, color: "var(--text-muted)", cursor: "pointer", padding: 4 }}><X size={14} /></button>}
     </div>
     {(error || operationError) && <div role="status" style={{ marginTop: 8, fontSize: 12, color: "var(--warning, #b45309)" }}>{t("sessionRelation.refreshFailed")}: {operationError ?? error}</div>}
-    {history ? historical.length === 0 ? <p style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("sessionRelation.noHistory")}</p> : historical.map(wait => <div key={`${wait.source?.deviceId}:${wait.id}`} style={{ padding: "10px 0", borderTop: "1px solid var(--border)", marginTop: 8 }}>
+    {history ? historical.length === 0 && historicalSchedules.length === 0 ? <p style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("sessionRelation.noHistory")}</p> : <>{historical.map(wait => <div key={`${wait.source?.deviceId}:${wait.id}`} style={{ padding: "10px 0", borderTop: "1px solid var(--border)", marginTop: 8 }}>
       <div style={{ fontSize: 12, overflowWrap: "anywhere" }}>{wait.owner ? peerButton(wait.owner) : t("sessionRelation.unnamed")} → {wait.target ? peerButton(wait.target) : t("sessionRelation.unnamed")}</div>
       <div style={{ fontSize: 11, color: "var(--text-dim)" }}>{wait.owner?.deviceName ?? wait.owner?.deviceId} → {wait.target?.deviceName ?? wait.target?.deviceId}</div>
       {renderWait(wait)}
-    </div>) : (["outgoing", "incoming"] as const).map(direction => {
-      const rows = groups.filter(group => group.direction === direction);
+    </div>)}{historicalSchedules.map(schedule => <div key={`${schedule.source?.deviceId}:${schedule.id}`} style={{ padding: "10px 0", borderTop: "1px solid var(--border)", marginTop: 8 }}>
+      <div style={{ fontSize: 12, overflowWrap: "anywhere" }}>{schedule.owner ? peerButton(schedule.owner) : t("sessionRelation.unnamed")} → {schedule.target ? peerButton(schedule.target) : t("sessionRelation.unnamed")}</div>
+      {renderSchedule(schedule)}
+    </div>)}</> : (["outgoing", "incoming"] as const).map(direction => {
+      const rows = relationGroupsFor(direction);
       if (!rows.length) return null;
       return <section key={direction} aria-label={t(`sessionRelation.${direction}`)} style={{ marginTop: 14 }}>
         <div style={{ fontSize: 11, color: "var(--text-dim)", marginBottom: 8 }}>{t(`sessionRelation.${direction}`)} · {rows.length}</div>
@@ -153,6 +230,7 @@ export function SessionWaitPanel({ sessionId, peerId, history = false, onOpenSes
           {peerButton(group.peer)}
           <div style={{ marginTop: 2, fontSize: 11, color: "var(--text-dim)" }}>{group.peer.deviceName ?? sourceFor(group.peer)?.deviceName ?? group.peer.deviceId} · #{group.peer.sessionId.slice(0, 8)}</div>
           {group.waits.map(wait => renderWait(wait, direction === "incoming"))}
+          {group.schedules.map(schedule => renderSchedule(schedule))}
         </div>)}
       </section>;
     })}

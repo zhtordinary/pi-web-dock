@@ -64,6 +64,12 @@ function validName(value: string): boolean {
   return value.length > 0 && value.length <= 100 && GITHUB_NAME_RE.test(value);
 }
 
+function validBranch(value: string): boolean {
+  return value.length > 0 && value.length <= 255
+    && /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(value)
+    && !value.includes("..") && !value.includes("//") && !value.endsWith("/") && !value.endsWith(".lock");
+}
+
 function repositoryParts(rawUrl: string): [string, string] | null {
   const value = rawUrl.trim();
   let rawPath = "";
@@ -240,6 +246,19 @@ export async function fetchGitHubRepositoryInfo(
     ? boundedText((raw as Record<string, unknown>).default_branch, 100) || null
     : null;
   return { defaultBranch };
+}
+
+export async function fetchGitHubBranchHead(
+  repository: GitHubRepository,
+  branch: string,
+  token: string,
+  fetcher: GitHubFetcher = fetch,
+): Promise<string> {
+  if (!validBranch(branch)) throw new Error("GitHub branch is invalid");
+  const raw = await fetchGitHubJson(githubApiUrl(repository, `commits/${encodeURIComponent(branch)}`), token, fetcher);
+  const sha = raw && typeof raw === "object" ? (raw as Record<string, unknown>).sha : undefined;
+  if (typeof sha !== "string" || !/^[0-9a-f]{40}$/i.test(sha)) throw new Error("GitHub returned an invalid branch head");
+  return sha.toLowerCase();
 }
 
 export async function createGitHubPullRequest(

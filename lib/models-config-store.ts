@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -72,6 +73,30 @@ export class ModelsConfigReadError extends Error {
     super(message);
     this.name = "ModelsConfigReadError";
   }
+}
+
+export class ModelsConfigRevisionConflictError extends Error {
+  constructor(message = "Models configuration changed; reload before saving") {
+    super(message);
+    this.name = "ModelsConfigRevisionConflictError";
+  }
+}
+
+export function modelsConfigRevision(data: Record<string, unknown>): string {
+  return createHash("sha256").update(JSON.stringify(data)).digest("hex");
+}
+
+export function modelsConfigEtag(data: Record<string, unknown>): string {
+  return `\"${modelsConfigRevision(data)}\"`;
+}
+
+export function expectedModelsConfigRevision(value: string | null): string {
+  const raw = value?.trim() ?? "";
+  const revision = raw.startsWith("\"") && raw.endsWith("\"") ? raw.slice(1, -1) : raw;
+  if (!/^[a-f0-9]{64}$/.test(revision)) {
+    throw new ModelsConfigRevisionConflictError("A current models configuration revision is required");
+  }
+  return revision;
 }
 
 /**
@@ -156,9 +181,25 @@ export function updateModelsConfig<T>(edit: (document: Record<string, unknown>) 
   } finally { release(); }
 }
 
-export function writeModelsConfig(data: Record<string, unknown>, modelsPath = getModelsConfigPath()): void {
-  updateModelsConfig((current) => {
-    for (const key of Object.keys(current)) delete current[key];
-    for (const [key, value] of Object.entries(sanitizeModelsConfig(data))) Object.defineProperty(current, key, { value, enumerable: true, writable: true, configurable: true });
+export function updateModelsConfigAtRevision<T>(
+  expectedRevision: string,
+  edit: (document: Record<string, unknown>) => T,
+  modelsPath = getModelsConfigPath(),
+): { value: T; revision: string } {
+  return updateModelsConfig((current) => {
+    if (modelsConfigRevision(current) !== expectedRevision) throw new ModelsConfigRevisionConflictError();
+    const value = edit(current);
+    return { value, revision: modelsConfigRevision(current) };
   }, modelsPath);
+}
+
+export function replaceModelsConfig(current: Record<string, unknown>, data: Record<string, unknown>): void {
+  for (const key of Object.keys(current)) delete current[key];
+  for (const [key, value] of Object.entries(sanitizeModelsConfig(data))) {
+    Object.defineProperty(current, key, { value, enumerable: true, writable: true, configurable: true });
+  }
+}
+
+export function writeModelsConfig(data: Record<string, unknown>, modelsPath = getModelsConfigPath()): void {
+  updateModelsConfig((current) => replaceModelsConfig(current, data), modelsPath);
 }

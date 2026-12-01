@@ -123,7 +123,7 @@ test("ChatInput and ChatWindow support segregated image and quote groups with dr
 test("cross-inline quote ranges preserve the original message text nodes", async () => {
   const source = await readFile(new URL("./ChatWindow.tsx", import.meta.url), "utf8");
   const start = source.indexOf("const QUOTE_BLOCK_TAGS");
-  const end = source.indexOf("function HistorySearchContent(", start);
+  const end = source.indexOf("export function ChatWindow(", start);
   assert.ok(start >= 0 && end > start);
   const row = { tagName: "DIV", getAttribute: (name) => name === "data-entry-id" ? "entry" : null };
   const paragraph = { tagName: "P", parentElement: row, replaceChild() { assert.fail("React text must not be replaced"); } };

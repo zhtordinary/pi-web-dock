@@ -1,13 +1,20 @@
 import { open, readdir } from "node:fs/promises";
 import { existsSync, openSync, closeSync, readSync } from "node:fs";
 import type { Dirent } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+
+function comparableSessionPath(filePath: string): string {
+  const resolved = resolve(filePath);
+  return process.platform === "win32" || process.platform === "darwin"
+    ? resolved.toLowerCase()
+    : resolved;
+}
 
 /** True for pi-subagents' persisted child shape, not ordinary session forks. */
 export function isPiSubagentSessionPath(parentPath: string, childPath: string): boolean {
   const root = parentPath.endsWith(".jsonl") ? parentPath.slice(0, -".jsonl".length) : "";
   if (!root) return false;
-  const parts = relative(root, childPath).split(sep);
+  const parts = relative(comparableSessionPath(root), comparableSessionPath(childPath)).split(sep);
   if (parts.length < 3 || parts.at(-1) !== "session.jsonl") return false;
   let index = 0;
   while (index + 1 < parts.length - 1) {
@@ -28,7 +35,7 @@ export interface PiSessionRoots {
 type SessionRootScope = "active" | "archived";
 
 function pathInside(path: string, root: string): boolean {
-  const child = relative(resolve(root), resolve(path));
+  const child = relative(comparableSessionPath(root), comparableSessionPath(path));
   return child !== "" && !child.startsWith(`..${sep}`) && child !== ".." && !isAbsolute(child);
 }
 
@@ -43,7 +50,48 @@ function pathInScope(path: string, scope: SessionRootScope, roots: PiSessionRoot
   if (!sourceScope) return undefined;
   const sourceRoot = sourceScope === "active" ? roots.sessionsDir : roots.archivedSessionsDir;
   const targetRoot = scope === "active" ? roots.sessionsDir : roots.archivedSessionsDir;
-  return join(targetRoot, relative(sourceRoot, path));
+  const relParts = relative(comparableSessionPath(sourceRoot), comparableSessionPath(path)).split(sep);
+  if (!relParts.length || relParts[0] === "" || relParts[0] === ".." || isAbsolute(relParts.join(sep))) return undefined;
+  const resolvedParts = resolve(path).split(sep);
+  return join(resolve(targetRoot), ...resolvedParts.slice(-relParts.length));
+}
+
+export function matchesPiSubagentSessionPath(parentPath: string, childPath: string, roots: PiSessionRoots): boolean {
+  if (isPiSubagentSessionPath(parentPath, childPath)) return true;
+  const childScope = scopeOf(childPath, roots);
+  const comparableParent = childScope ? pathInScope(parentPath, childScope, roots) : undefined;
+  return comparableParent ? isPiSubagentSessionPath(comparableParent, childPath) : false;
+}
+
+/**
+ * Infer the physical parent transcript path for legacy pi-subagents children
+ * whose header omitted `parentSession`.
+ */
+export function inferPiSubagentParentPathFromPath(childPath: string, roots: PiSessionRoots): string | undefined {
+  const resolvedChild = resolve(childPath);
+  if (basename(resolvedChild) !== "session.jsonl") return undefined;
+  const runDir = dirname(resolvedChild);
+  if (!/^run-\d+$/.test(basename(runDir))) return undefined;
+  const childRunDir = dirname(runDir);
+  const childRunName = basename(childRunDir);
+  if (!childRunName || childRunName === "session") return undefined;
+
+  const containerDir = dirname(childRunDir);
+  if (basename(containerDir) === "session") {
+    const parentRunDir = dirname(containerDir);
+    if (!/^run-\d+$/.test(basename(parentRunDir))) return undefined;
+    const candidate = join(parentRunDir, "session.jsonl");
+    return isPiSubagentSessionPath(candidate, resolvedChild) ? candidate : undefined;
+  }
+
+  const scope = scopeOf(resolvedChild, roots);
+  if (!scope) return undefined;
+  const rootDir = resolve(scope === "active" ? roots.sessionsDir : roots.archivedSessionsDir);
+  const bucketDir = dirname(containerDir);
+  if (comparableSessionPath(bucketDir) === comparableSessionPath(rootDir)) return undefined;
+  if (comparableSessionPath(dirname(bucketDir)) !== comparableSessionPath(rootDir)) return undefined;
+  const candidate = `${containerDir}.jsonl`;
+  return isPiSubagentSessionPath(candidate, resolvedChild) ? candidate : undefined;
 }
 
 function readParentSessionPath(filePath: string): string | undefined {
@@ -85,20 +133,23 @@ export function resolvePiSubagentBundleRoot(filePath: string, roots: PiSessionRo
   const visited = new Set<string>();
   while (!visited.has(current)) {
     visited.add(current);
-    const parentHeaderPath = readParentSessionPath(current);
+    const parentHeaderPath = readParentSessionPath(current) ?? inferPiSubagentParentPathFromPath(current, roots);
     if (!parentHeaderPath) break;
 
     const currentScope = scopeOf(current, roots);
+    const parentScope = scopeOf(parentHeaderPath, roots);
+    const otherParentScope: SessionRootScope | undefined =
+      parentScope === "active" ? "archived" : parentScope === "archived" ? "active" : undefined;
     const candidates = [resolve(parentHeaderPath)];
-    if (currentScope) {
-      const counterpart = pathInScope(parentHeaderPath, currentScope, roots);
-      if (counterpart && counterpart !== candidates[0]) candidates.push(counterpart);
+    for (const targetScope of [currentScope, otherParentScope]) {
+      if (!targetScope) continue;
+      const counterpart = pathInScope(parentHeaderPath, targetScope, roots);
+      if (counterpart && !candidates.includes(counterpart)) candidates.push(counterpart);
     }
     const parentPath = candidates.find((candidate) => existsSync(candidate));
     if (!parentPath) break;
 
-    const comparableParent = currentScope ? pathInScope(parentPath, currentScope, roots) ?? parentPath : parentPath;
-    if (!isPiSubagentSessionPath(comparableParent, current)) break;
+    if (!matchesPiSubagentSessionPath(parentPath, current, roots)) break;
     current = parentPath;
   }
   return current;

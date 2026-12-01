@@ -34,52 +34,132 @@ export function filterHiddenProviderNames<T extends string>(
 // 内存缓存：models.json 折叠字段的镜像。模块级单例，跨组件共享。
 let cached: string[] = [];
 let loaded = false;
+let loadingPromise: Promise<string | null> | null = null;
+let serverRevision: string | null = null;
+let pendingPersist: string[] | null = null;
+let pendingPersistGeneration = 0;
+let persistPromise: Promise<string | null> | null = null;
 
-async function persist(names: readonly string[]): Promise<void> {
-  if (typeof window === "undefined") return;
-  try {
-    const res = await fetch(`/api/${COLLAPSED_API}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ collapsedProviders: names }),
-    });
-    if (!res.ok) {
-      console.warn("[pi-web] failed to persist collapsed providers:", res.status);
-    }
-  } catch (error) {
-    console.warn("[pi-web] collapsed providers persist failed:", String(error));
-  }
+function responseRevision(response: Response): string | null {
+  const raw = response.headers.get("etag")?.trim() ?? "";
+  const revision = raw.startsWith("\"") && raw.endsWith("\"") ? raw.slice(1, -1) : raw;
+  return /^[a-f0-9]{64}$/.test(revision) ? revision : null;
 }
 
-/** 启动/激活时预取一次服务端折叠状态；失败时保持空缓存（组件可继续折叠）。
- * 一旦本地已发生过写入（writeCollapsedProviderNames 将 loaded 置真），
- * 本地缓存即为最新权威，忽略仍可能到达的服务端旧值，避免覆盖用户刚做的折叠。 */
-export function loadCollapsedProviderNames(): void {
-  if (typeof window === "undefined") return;
-  fetch(`/api/${COLLAPSED_API}`, { cache: "no-store" })
-    .then((r) => (r.ok ? r.json() : null))
-    .then((data) => {
-      if (loaded) return;
-      cached = normalizeCollapsedProviderNames(data?.collapsedProviders);
+async function loadCollapsedProviders(): Promise<string | null> {
+  if (typeof window === "undefined") return null;
+  if (serverRevision) return serverRevision;
+  if (loadingPromise) return loadingPromise;
+  loadingPromise = fetch(`/api/${COLLAPSED_API}`, { cache: "no-store" })
+    .then((response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const revision = responseRevision(response);
+      if (!revision) throw new Error("Missing collapsed providers revision");
+      return response.json().then((data) => ({ data, revision }));
+    })
+    .then(({ data, revision }) => {
+      serverRevision = revision;
+      if (!pendingPersist) cached = normalizeCollapsedProviderNames(data?.collapsedProviders);
       loaded = true;
       window.dispatchEvent(new Event(COLLAPSED_PROVIDERS_CHANGED_EVENT));
+      return revision;
     })
-    .catch((error) => console.warn("[pi-web] collapsed providers load failed:", String(error)));
+    .catch((error) => {
+      console.warn("[pi-web] collapsed providers load failed:", String(error));
+      return null;
+    })
+    .finally(() => {
+      loadingPromise = null;
+    });
+  return loadingPromise;
+}
+
+async function persistPending(): Promise<string | null> {
+  if (typeof window === "undefined") return null;
+  if (!serverRevision && !(await loadCollapsedProviders())) return null;
+  while (pendingPersist && serverRevision) {
+    const names = pendingPersist;
+    pendingPersist = null;
+    try {
+      const res = await fetch(`/api/${COLLAPSED_API}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "If-Match": `\"${serverRevision}\"`,
+        },
+        body: JSON.stringify({ collapsedProviders: names }),
+      });
+      if (res.status === 409) {
+        serverRevision = null;
+        pendingPersist = null;
+        loaded = false;
+        await loadCollapsedProviders();
+        console.warn("[pi-web] collapsed providers changed elsewhere; reload required");
+        return null;
+      }
+      if (!res.ok) {
+        pendingPersist = names;
+        console.warn("[pi-web] failed to persist collapsed providers:", res.status);
+        return null;
+      }
+      const revision = responseRevision(res);
+      if (!revision) {
+        pendingPersist = names;
+        console.warn("[pi-web] collapsed providers response revision is unavailable");
+        return null;
+      }
+      serverRevision = revision;
+    } catch (error) {
+      pendingPersist = names;
+      console.warn("[pi-web] collapsed providers persist failed:", String(error));
+      return null;
+    }
+  }
+  return serverRevision;
+}
+
+function persistCollapsedProviders(): Promise<string | null> {
+  if (typeof window === "undefined") return Promise.resolve(null);
+  if (!persistPromise) {
+    const generation = pendingPersistGeneration;
+    persistPromise = persistPending().finally(() => {
+      persistPromise = null;
+      if (pendingPersist && pendingPersistGeneration !== generation) void persistCollapsedProviders();
+    });
+  }
+  return persistPromise;
+}
+
+/** Load the server snapshot before accepting iframe state or writing a revision-bound update. */
+export function loadCollapsedProviderNames(): Promise<string | null> {
+  return loadCollapsedProviders();
 }
 
 export function readCollapsedProviderNames(): string[] {
   return cached;
 }
 
-export function writeCollapsedProviderNames(names: readonly string[]): void {
+/** Update the local mirror and wait for its revision-bound write to finish. */
+export function writeCollapsedProviderNames(names: readonly string[]): Promise<string | null> {
   const normalized = normalizeCollapsedProviderNames(names);
   cached = normalized;
   loaded = true;
+  pendingPersist = normalized;
+  pendingPersistGeneration += 1;
   window.dispatchEvent(new Event(COLLAPSED_PROVIDERS_CHANGED_EVENT));
-  void persist(normalized);
+  return persistCollapsedProviders();
 }
 
-/** 服务端折叠状态是否已成功预取加载；未加载时写回前应跳过，避免用空缓存覆盖。 */
+/** Keep the shared preference writer aligned after another models.json write succeeds. */
+export function setCollapsedProvidersRevision(revision: string): void {
+  if (/^[a-f0-9]{64}$/.test(revision)) serverRevision = revision;
+}
+
+/** Whether a server revision is available for safe cross-frame synchronization. */
+export function isCollapsedProvidersReady(): boolean {
+  return serverRevision !== null;
+}
+
 export function isCollapsedProvidersLoaded(): boolean {
   return loaded;
 }

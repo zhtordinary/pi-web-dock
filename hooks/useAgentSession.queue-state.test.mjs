@@ -29,6 +29,7 @@ function harness() {
   const streamState = { isStreaming: false };
   const ctx = {
     useCallback: fn => fn, AbortSignal, AbortController, encodeURIComponent, Map, Set,
+    RUNTIME_SETTINGS_RETRY_DELAYS_MS: [], delay: async () => {},
     console: { error() {} }, window: { setTimeout, clearTimeout },
     cacheKeyForSession: sid => sid, apiPath: path => path,
     QueuedDraftProjection, readQueuedDraftState, getPendingQueueRecall, getQueueRecallOperation,

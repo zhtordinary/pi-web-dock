@@ -1,16 +1,33 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { waitReadiness, workerHealth } from "./session-wait-ui";
 import { localDeviceIdentity, readActivityConfig } from "./activity-peers";
 import { createWaitDrainScheduler } from "./session-wait-drain";
 import { getRpcSession } from "./rpc-manager";
 import { createRemoteUiObservers } from "./session-ui-remote";
-import { requestRemoteSessionControl, trustedSessionPeer } from "./session-control-remote";
+import { trustedSessionPeer } from "./session-control-remote";
 import { emitActivityEvent, subscribeActivityEvents } from "./activity-events";
 
 const require = createRequire(import.meta.url);
+function isRecord(value: unknown): value is Record<string, unknown> { return Boolean(value && typeof value === "object" && !Array.isArray(value)); }
+const WAIT_STATUS_PRIVATE_KEYS = new Set(["metadata", "continuation", "capability", "specFingerprint"]);
+type SafeWaitStatusValue = string | number | boolean | null | undefined | SafeWaitStatusValue[] | { [key: string]: SafeWaitStatusValue };
+function redactWaitStatusValue(value: unknown): SafeWaitStatusValue {
+  if (value === null || value === undefined || typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return value.map(redactWaitStatusValue);
+  if (!isRecord(value)) return undefined;
+  const result: { [key: string]: SafeWaitStatusValue } = {};
+  for (const [key, nested] of Object.entries(value)) {
+    if (WAIT_STATUS_PRIVATE_KEYS.has(key)) continue;
+    result[key] = redactWaitStatusValue(nested);
+  }
+  return result;
+}
+export function redactWaitStatusRecord(value: Record<string, unknown>): Record<string, unknown> {
+  return redactWaitStatusValue(value) as Record<string, unknown>;
+}
 const core = require("../bin/session-wait-core.cjs") as typeof import("../bin/session-wait-core.cjs");
 
 export type SessionIdentity = {
@@ -37,10 +54,21 @@ export function localWaitIdentity(sessionId: string, sessionFile?: string | null
   };
 }
 
+type UiRequestSnapshot = {
+  runtimeStatus: string;
+  runtimeGeneration: string;
+  sessionFile?: string;
+  requests: Array<{ id: string; method: string; expiresAt?: number }>;
+};
 type RemoteRuntime = { observers: ReturnType<typeof createRemoteUiObservers>; close: () => void };
 const remoteRuntimeKey = Symbol.for("pi-web.remote-ui-waits");
 const remoteRuntimes = ((globalThis as Record<symbol, unknown>)[remoteRuntimeKey] ??= new Map()) as Map<string, RemoteRuntime>;
 const remoteRuntimeId = () => JSON.stringify([getSessionWaitStateRoot(), getSessionWaitChannel()]);
+const remotePeerRevocations = new Set<string>();
+function remotePeerRevocationKey(deviceId: string) { return `${getSessionWaitStateRoot()}\u0000${getSessionWaitChannel()}\u0000${deviceId}`; }
+function remotePeerRevoked(root: string, channel: string, deviceId: string): boolean {
+  return core.isPeerRevoked(root, channel, deviceId) || remotePeerRevocations.has(remotePeerRevocationKey(deviceId));
+}
 function remoteUiSnapshot(target: SessionIdentity) { return remoteRuntimes.get(remoteRuntimeId())?.observers.snapshot(target) ?? null; }
 
 export function synchronizeRemoteUiWaits(): void {
@@ -50,6 +78,11 @@ export function synchronizeRemoteUiWaits(): void {
   let runtime = remoteRuntimes.get(key);
   if (!runtime) {
     const observers = createRemoteUiObservers(channel, (target, snapshot) => {
+      if (snapshot.peerRevoked || remotePeerRevoked(root, channel, target.deviceId)) {
+        remotePeerRevocations.add(remotePeerRevocationKey(target.deviceId));
+        emitActivityEvent({ kind: "wait" });
+        return;
+      }
       const state = core.readState(root, channel);
       for (const value of Object.values(state.waits)) {
         const wait = value as { id: string; condition: string; status: string; target: SessionIdentity; runtimeGeneration: string };
@@ -76,17 +109,25 @@ export function synchronizeRemoteUiWaits(): void {
   try {
     const status = core.getStatus(root, channel) as { waits: Array<{ id: string; condition: string; status: string; target: SessionIdentity }>; outbox: Array<{ waitId?: string; status: string }> };
     const localId = localDeviceIdentity(readActivityConfig(), new Date().toISOString()).id;
-    runtime.observers.sync(status.waits.filter(wait => wait.condition === "ui_request" && wait.target.deviceId !== localId
-      && (["waiting", "running", "retrying"].includes(wait.status) || (wait.status === "completed" && status.outbox.some(item => item.waitId === wait.id && ["pending", "retrying", "queued", "in_flight"].includes(item.status))))).map(wait => wait.target));
+    const targets = new Map<string, SessionIdentity>();
+    for (const wait of status.waits) {
+      if (wait.condition !== "ui_request" || wait.target.deviceId === localId) continue;
+      if (!["waiting", "running", "retrying"].includes(wait.status)
+        && !(wait.status === "completed" && status.outbox.some(item => item.waitId === wait.id && ["pending", "retrying", "queued", "in_flight"].includes(item.status)))) continue;
+      targets.set(JSON.stringify([wait.target.deviceId, wait.target.sessionId]), wait.target);
+    }
+    runtime.observers.sync([...targets.values()].filter(target => !remotePeerRevoked(root, channel, target.deviceId)));
   } catch (error) { runtime.observers.sync([]); console.error("[session-wait] remote UI state unavailable:", error instanceof Error ? error.message : String(error)); }
 }
 export function closeRemoteUiWaits(): void { remoteRuntimes.get(remoteRuntimeId())?.close(); }
+export function closeRemoteUiWaitsForPeer(deviceId: string): void { remoteRuntimes.get(remoteRuntimeId())?.observers.revoke(deviceId); }
+export function clearRemotePeerRevocation(deviceId: string): void { remotePeerRevocations.delete(remotePeerRevocationKey(deviceId)); }
 
 export function observeWaitCapability(deviceId: string, sessionId: string): { allowed: boolean; reason?: string } {
   const root = getSessionWaitStateRoot(); const channel = getSessionWaitChannel();
   try {
     const peer = (core.listPeerPins(root, channel) as Array<Record<string, unknown>>).find((candidate) => candidate.deviceId === deviceId);
-    if (!peer || peer.revokedAt) return { allowed: false, reason: "observe_wait_peer_not_paired" };
+    if (!peer || !peer.publicKey || peer.revokedAt) return { allowed: false, reason: "observe_wait_peer_not_paired" };
     const sessions = Array.isArray(peer.sessions) ? peer.sessions : []; if (!sessions.includes(sessionId)) return { allowed: false, reason: "observe_wait_session_not_paired" };
     const operations = Array.isArray(peer.operations) ? peer.operations : []; const scopes = Array.isArray(peer.scopes) ? peer.scopes : [];
     if (!operations.includes("observe_wait") || !scopes.includes("observe_wait")) return { allowed: false, reason: "observe_wait_capability_not_paired" };
@@ -103,10 +144,125 @@ export function createPersistentWait(input: Record<string, unknown>) {
 const ownerDrain = createWaitDrainScheduler(drainLocalOwnerOutbox);
 let uiDrainRequested = false;
 function scheduleLocalOwnerOutboxDrain(): void { uiDrainRequested = true; ownerDrain.request(); }
+
+const MAX_NODE_TIMEOUT_MS = 2_147_483_647;
+type ScheduleDriver = { root: string; channel: string; timer: ReturnType<typeof setTimeout> | null; watcher: FSWatcher | null; closed: boolean };
+const scheduleDriverKey = Symbol.for("pi-web.session-schedule-driver");
+const scheduleDrivers = ((globalThis as Record<symbol, unknown>)[scheduleDriverKey] ??= new Map()) as Map<string, ScheduleDriver>;
+function scheduleDriverId(root: string, channel: string): string { return `${root}\u0000${channel}`; }
+function scheduleDriverFor(root: string, channel: string): ScheduleDriver {
+  const key = scheduleDriverId(root, channel);
+  const existing = scheduleDrivers.get(key);
+  if (existing) return existing;
+  const driver: ScheduleDriver = { root, channel, timer: null, watcher: null, closed: false };
+  scheduleDrivers.set(key, driver);
+  return driver;
+}
+function ownerBusy(owner: SessionIdentity): boolean {
+  const session = getRpcSession(owner.sessionId);
+  if (!session?.isAlive()) return false;
+  return Boolean(session.isRunning() || session.inner.isStreaming || session.inner.isBashRunning || session.inner.isCompacting || session.hasPendingUserInteraction());
+}
+function ownerStopped(owner: SessionIdentity): boolean { return Boolean(getRpcSession(owner.sessionId)?.isStopRequested?.()); }
+function clearScheduleDriverTimer(driver: ScheduleDriver): void { if (driver.timer) clearTimeout(driver.timer); driver.timer = null; }
+function armScheduleDriver(driver: ScheduleDriver): void {
+  if (driver.closed) return;
+  clearScheduleDriverTimer(driver);
+  let schedules: Array<Record<string, unknown>> = [];
+  try { schedules = core.listSchedules(driver.root, driver.channel, { status: "active" }) as Array<Record<string, unknown>>; }
+  catch { return; }
+  const active = schedules.filter(schedule => schedule.status === "active" && typeof schedule.nextRunAt === "string");
+  if (!active.length) return;
+  const next = Math.min(...active.map(schedule => Date.parse(String(schedule.nextRunAt))).filter(Number.isFinite));
+  if (!Number.isFinite(next)) return;
+  const delay = Math.max(0, next - Date.now());
+  const chunk = delay === 0 ? 1_000 : Math.min(delay, MAX_NODE_TIMEOUT_MS);
+  driver.timer = setTimeout(() => {
+    driver.timer = null;
+    if (driver.closed) return;
+    try {
+      const result = core.tickSchedules(driver.root, driver.channel, {
+        now: Date.now(),
+        isOwnerBusy: (owner: SessionIdentity) => ownerBusy(owner),
+        isStopRequested: (owner: SessionIdentity) => ownerStopped(owner),
+      }) as Record<string, unknown>;
+      if (Array.isArray(result.results) && result.results.some((item: unknown) => isRecord(item) && ["fired", "reused"].includes(String(item.status)))) scheduleLocalOwnerOutboxDrain();
+    } catch (error) { console.error("[session-wait] schedule driver tick failed:", error instanceof Error ? error.message : String(error)); }
+    armScheduleDriver(driver);
+  }, chunk);
+  driver.timer.unref?.();
+}
+function alignScheduleDriver(): void {
+  const root = getSessionWaitStateRoot(); const channel = getSessionWaitChannel();
+  if (!existsSync(core.stateFile(root, channel))) return;
+  const driver = scheduleDriverFor(root, channel);
+  driver.closed = false;
+  if (!driver.watcher) {
+    try {
+      driver.watcher = watch(root, { persistent: false }, (_event, filename) => {
+        if (!filename || String(filename) === `${channel}.json` || String(filename).startsWith(`${channel}.json.`)) armScheduleDriver(driver);
+      });
+      driver.watcher.on("error", () => { driver.watcher = null; });
+    } catch { /* the timer remains authoritative when a filesystem watcher is unavailable */ }
+  }
+  armScheduleDriver(driver);
+}
+export function closeSessionWaitRuntime(): void {
+  const key = scheduleDriverId(getSessionWaitStateRoot(), getSessionWaitChannel());
+  const driver = scheduleDrivers.get(key); if (!driver) return;
+  driver.closed = true; clearScheduleDriverTimer(driver); driver.watcher?.close(); driver.watcher = null; scheduleDrivers.delete(key);
+}
+function projectSchedule(schedule: Record<string, unknown>): Record<string, unknown> {
+  const safeSchedule = redactWaitStatusRecord(schedule);
+  const status = String(safeSchedule.status);
+  return {
+    ...safeSchedule,
+    registered: true,
+    readiness: {
+      driver: "reader",
+      status: ["completed", "cancelled"].includes(status) ? "inactive" : status === "blocked" ? "blocked" : "ready",
+      reason: status === "active" ? "reader_lifecycle_driven" : status === "paused" ? "schedule_paused" : status === "blocked" ? safeSchedule.blockedReason || "schedule_blocked" : "none",
+      nextAction: status === "active" ? "wait_for_trigger" : status === "paused" ? "resume_or_cancel" : "none",
+    },
+  };
+}
+export function createPersistentSchedule(input: Record<string, unknown>) {
+  const result = core.createSchedule(getSessionWaitStateRoot(), getSessionWaitChannel(), input) as Record<string, unknown>;
+  alignScheduleDriver(); scheduleLocalOwnerOutboxDrain(); return projectSchedule(result);
+}
+export function readPersistentScheduleStatus(scheduleId?: string, owner?: SessionIdentity) {
+  const root = getSessionWaitStateRoot(); const channel = getSessionWaitChannel();
+  if (scheduleId) {
+    const result = core.getSchedule(root, channel, scheduleId) as Record<string, unknown> | null;
+    if (result && owner && !core.sameIdentity(result.owner, owner)) throw new Error("schedule owner mismatch");
+    return result ? projectSchedule(result) : result;
+  }
+  return (core.listSchedules(root, channel, owner ? { owner } : {}) as Array<Record<string, unknown>>).map(projectSchedule);
+}
+export function transitionPersistentSchedule(scheduleId: string, action: "pause" | "resume" | "cancel", reason?: string, actor?: SessionIdentity) {
+  const result = core.transitionSchedule(getSessionWaitStateRoot(), getSessionWaitChannel(), scheduleId, action, reason, actor) as Record<string, unknown>;
+  alignScheduleDriver(); if (action === "resume") scheduleLocalOwnerOutboxDrain(); return projectSchedule(result);
+}
 export function createHandoffPlan(input: Record<string, unknown>) {
-  const result = core.createPlan(getSessionWaitStateRoot(), getSessionWaitChannel(), input);
+  const result = core.createPlan(getSessionWaitStateRoot(), getSessionWaitChannel(), input) as Record<string, unknown>;
   scheduleLocalOwnerOutboxDrain();
-  return { ...result, wait: projectRegisteredWait(result.wait as Record<string, unknown>) };
+  return { ...result, ...(isRecord(result.plan) ? { plan: redactWaitStatusRecord(result.plan) } : {}), wait: projectRegisteredWait(result.wait as Record<string, unknown>) };
+}
+export function savePersistentCheckpoint(input: Record<string, unknown>, owner: SessionIdentity) {
+  const writer = localWaitIdentity(owner.sessionId, owner.sessionFile);
+  const result = core.saveCheckpoint(getSessionWaitStateRoot(), getSessionWaitChannel(), { ...input, owner, writer });
+  scheduleLocalOwnerOutboxDrain();
+  return result;
+}
+export function readPersistentCheckpoint(taskId: string, owner: SessionIdentity) {
+  return core.getCheckpoint(getSessionWaitStateRoot(), getSessionWaitChannel(), { taskId, owner });
+}
+export function resumePersistentCheckpoint(input: Record<string, unknown>, owner: SessionIdentity) {
+  const result = core.resumeCheckpoint(getSessionWaitStateRoot(), getSessionWaitChannel(), { ...input, owner }) as Record<string, unknown>;
+  if (!input.dryRun && result.resumed === true) {
+    alignScheduleDriver(); synchronizeRemoteUiWaits(); scheduleLocalOwnerOutboxDrain();
+  }
+  return result;
 }
 const localOutboxDrains = new Set<string>();
 export function drainLocalOwnerOutboxes(): Promise<void> { uiDrainRequested = true; return ownerDrain.flush(); }
@@ -128,12 +284,18 @@ async function drainLocalOwnerOutbox(): Promise<boolean> {
     const recipient = item.recipient && typeof item.recipient === "object" ? item.recipient as Record<string, unknown> : null;
     if (!recipient || recipient.deviceId !== localDeviceId || !["pending", "retrying", ...(item.condition === "ui_request" && includeQueuedUi ? ["queued"] : [])].includes(String(item.status))) continue;
     const observedUi = item.uiRequest as { identity?: SessionIdentity } | undefined;
-    if (observedUi?.identity && observedUi.identity.deviceId !== localDeviceId && !remoteUiSnapshot(observedUi.identity)) continue;
+    if (observedUi?.identity && observedUi.identity.deviceId !== localDeviceId) {
+      if (remotePeerRevoked(root, channel, observedUi.identity.deviceId)) {
+        try { core.claimOutbox(root, channel, String(item.id), "cancelled"); } catch {}
+        continue;
+      }
+      if (!remoteUiSnapshot(observedUi.identity)) continue;
+    }
     if (item.nextAttemptAt && Date.parse(String(item.nextAttemptAt)) > Date.now()) { retry = true; continue; }
     const id = String(item.id); if (localOutboxDrains.has(id)) continue; localOutboxDrains.add(id);
     let claim: { claimed?: boolean; claimId?: string; capability?: Record<string, unknown>; reason?: string; terminal?: boolean } | undefined;
     try {
-      claim = core.claimOutboxForDelivery(root, channel, id, { localUiRequestDelivery: true }) as NonNullable<typeof claim>;
+      claim = core.claimOutboxForDelivery(root, channel, id, { localUiRequestDelivery: true, driver: "reader" }) as NonNullable<typeof claim>;
       if (!claim.claimed || !claim.claimId || !claim.capability) { if (claim.terminal) { try { core.claimOutbox(root, channel, id, "cancelled"); } catch (error) { console.error("[session-wait] terminal outbox cleanup failed:", error); } } continue; }
       const claimId = claim.claimId;
       const payload = claim.capability;
@@ -145,6 +307,7 @@ async function drainLocalOwnerOutbox(): Promise<boolean> {
         const target = payload.target && typeof payload.target === "object" ? payload.target as Record<string, unknown> : recipient;
         let continuation = payload.continuation && typeof payload.continuation === "object" ? payload.continuation as Record<string, unknown> : null;
         const uiRequest = payload.uiRequest && typeof payload.uiRequest === "object" ? payload.uiRequest as Record<string, unknown> : null;
+        let observedRemoteSnapshot: UiRequestSnapshot | null = null;
         const admission: { value?: ReturnType<typeof core.claimedOutboxDeliveryDecision> } = {};
         let beforeSubmit = () => {
           admission.value = core.claimedOutboxDeliveryDecision(root, channel, id, claimId);
@@ -153,27 +316,26 @@ async function drainLocalOwnerOutbox(): Promise<boolean> {
         if (uiRequest) {
           const identity = uiRequest.identity as SessionIdentity;
           if (identity.deviceId !== localDeviceId) {
-            let observed: Record<string, unknown>;
-            try {
-              const response = await requestRemoteSessionControl(identity.deviceId, { action: "pending_ui", target: identity.sessionId }, { deviceId: localDeviceId, sessionId: String(recipient.sessionId) });
-              observed = JSON.parse(response.content[0].text);
-            } catch (error) {
-              core.completeOutboxDelivery(root, channel, id, "retrying", claimId, { reason: error instanceof Error ? error.message : String(error) });
-              retry = true; continue;
+            if (remotePeerRevoked(root, channel, identity.deviceId)) {
+              core.completeOutboxDelivery(root, channel, id, "cancelled", claimId, { reason: "peer_revoked" });
+              continue;
             }
-            const snapshot = observed.pendingUi as { runtimeStatus: string; runtimeGeneration: string; requests: Array<{ id: string }> } | undefined;
-            if (observed.error || observed.sessionFile !== identity.sessionFile || snapshot?.runtimeStatus !== "live" || snapshot.runtimeGeneration !== uiRequest.runtimeGeneration || !snapshot.requests.some((request: { id: string }) => request.id === uiRequest.requestId)) {
+            const snapshot = remoteUiSnapshot(identity) ?? observedRemoteSnapshot;
+            if (!snapshot || snapshot.runtimeStatus !== "live" || snapshot.runtimeGeneration !== uiRequest.runtimeGeneration || !snapshot.requests.some((request: { id: string }) => request.id === uiRequest.requestId)) {
               core.completeOutboxDelivery(root, channel, id, "cancelled", claimId, { reason: "ui_request_no_longer_pending" });
               continue;
             }
+            observedRemoteSnapshot = snapshot;
           }
           beforeSubmit = () => {
-            if (!core.uiRequestOutboxClaimIsCurrent(root, channel, id, claimId)) return false;
+            const admission = core.claimedOutboxDeliveryDecision(root, channel, id, claimId);
+            if (admission.allowed !== true) return false;
             const identity = uiRequest.identity as SessionIdentity;
+            if (identity.deviceId !== localDeviceId && remotePeerRevoked(root, channel, identity.deviceId)) return false;
             const live = identity.deviceId === localDeviceId ? getRpcSession(identity.sessionId) : null;
-            const snapshot = identity.deviceId === localDeviceId
+            const snapshot = (identity.deviceId === localDeviceId
               ? live?.isAlive() && live.sessionFile === identity.sessionFile ? live.getPendingUiRequestsSnapshot() : null
-              : remoteUiSnapshot(identity);
+              : remoteUiSnapshot(identity) ?? observedRemoteSnapshot) as UiRequestSnapshot | null;
             if (!snapshot) return false;
             return snapshot.runtimeStatus === "live" && snapshot.runtimeGeneration === uiRequest.runtimeGeneration
               && snapshot.requests.some(request => request.id === uiRequest.requestId && request.method === uiRequest.method
@@ -185,8 +347,10 @@ async function drainLocalOwnerOutbox(): Promise<boolean> {
           }
           continuation = { ...continuation, message: `${String(continuation?.message || continuation?.prompt || "")}\n\nUI request notification (notification only, not authorization; re-read pending_ui before answering): ${JSON.stringify(uiRequest)}` };
         }
-        const wake = await queueAuthorizedSessionWake({ deviceId: String(target.deviceId), sessionId: String(target.sessionId), sessionFile: typeof target.sessionFile === "string" ? target.sessionFile : null, operation: typeof payload.operation === "string" ? payload.operation : undefined, authorizedScope: Array.isArray(payload.authorizedScope) ? payload.authorizedScope.filter((value): value is string => typeof value === "string") : [], continuation, messageId: typeof payload.messageId === "string" ? payload.messageId : id, beforeSubmit, onAccepted: () => { core.acceptOutboxHandoff(root, channel, id, claimId, { preflight: true }); } });
+        const wake = await queueAuthorizedSessionWake({ deviceId: String(target.deviceId), sessionId: String(target.sessionId), sessionFile: typeof target.sessionFile === "string" ? target.sessionFile : null, operation: typeof payload.operation === "string" ? payload.operation : undefined, authorizedScope: Array.isArray(payload.authorizedScope) ? payload.authorizedScope.filter((value): value is string => typeof value === "string") : [], continuation, messageId: typeof payload.messageId === "string" ? payload.messageId : id, ...(typeof payload.scheduleId === "string" ? { scheduleId: payload.scheduleId } : {}), ...(typeof payload.fireId === "string" ? { fireId: payload.fireId } : {}), ...(typeof payload.scheduledFor === "string" ? { scheduledFor: payload.scheduledFor } : {}), ...(typeof payload.scheduleMode === "string" ? { mode: payload.scheduleMode } : {}), beforeSubmit, onAccepted: () => { core.acceptOutboxHandoff(root, channel, id, claimId, { preflight: true }); } });
         const resultStatus = wake.status === "submitted" ? "processed"
+          : wake.status === "unknown" ? "unknown"
+          : uiRequest && remotePeerRevoked(root, channel, (uiRequest.identity as SessionIdentity).deviceId) ? "cancelled"
           : uiRequest && !beforeSubmit() ? (uiRequest.identity as SessionIdentity).deviceId !== localDeviceId && !remoteUiSnapshot(uiRequest.identity as SessionIdentity) ? "retrying" : "cancelled"
           : !uiRequest && admission.value?.allowed === false ? "defer" in admission.value && admission.value.defer ? "pending" : "cancelled"
           : wake.status === "queued_busy" ? uiRequest ? "queued" : "pending"
@@ -210,9 +374,82 @@ export function initializeSessionWaitRuntime(): void {
   const root = getSessionWaitStateRoot(); const channel = getSessionWaitChannel();
   if (!existsSync(core.stateFile(root, channel))) return;
   try { core.recoverState(root, channel); } catch (error) { console.error("[session-wait] startup recovery failed:", error instanceof Error ? error.message : String(error)); return; }
+  alignScheduleDriver();
   synchronizeRemoteUiWaits();
   void drainLocalOwnerOutboxes().catch((error) => console.error("[session-wait] startup owner continuation drain failed:", error instanceof Error ? error.message : String(error)));
 }
+const REPORTABLE_EVENT_TYPES = new Set(["progress", "task_completed", "acceptance_passed", "task_failed"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+export function normalizeReportedEvent(input: unknown, expectedIdentity?: SessionIdentity, params: { waitId?: unknown; taskId?: unknown } = {}): Record<string, unknown> {
+  if (!isPlainRecord(input)) throw new Error("event must be a plain object");
+  const event = { ...input };
+  if (typeof event.type !== "string" || !REPORTABLE_EVENT_TYPES.has(event.type)) {
+    throw new Error(`unsupported report_result event type: ${String(event.type ?? "undefined")}`);
+  }
+  if (event.identity !== undefined && !isPlainRecord(event.identity)) throw new Error("event.identity must be a plain object");
+  const identity = isPlainRecord(event.identity) ? event.identity : undefined;
+  if (expectedIdentity) {
+    const fields: Array<[string, unknown]> = [
+      ["deviceId", expectedIdentity.deviceId],
+      ["sessionId", expectedIdentity.sessionId],
+      ["sessionFile", expectedIdentity.sessionFile ?? null],
+    ];
+    for (const [key, expected] of fields) {
+      if (event[key] !== undefined && event[key] !== expected) throw new Error(`event.${key} conflicts with the caller identity`);
+      if (identity && (key === "deviceId" || key === "sessionId") && identity[key] !== expected) throw new Error(`event.identity.${key} conflicts with the caller identity`);
+      if (identity?.[key] !== undefined && key === "sessionFile" && identity[key] !== expected) throw new Error(`event.identity.${key} conflicts with the caller identity`);
+    }
+    event.identity = { ...expectedIdentity };
+  } else if (identity) {
+    event.identity = { ...identity };
+  }
+  for (const key of ["waitId", "taskId"]) {
+    const supplied = params[key as "waitId" | "taskId"];
+    if (supplied !== undefined && event[key] !== undefined && event[key] !== supplied) throw new Error(`event.${key} conflicts with params.${key}`);
+    if (supplied !== undefined) event[key] = supplied;
+  }
+  delete event.deviceId;
+  delete event.sessionId;
+  delete event.sessionFile;
+  delete event.source;
+  delete event.externalTask;
+  return event;
+}
+
+function compactResultEvent(value: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(value)) return undefined;
+  const result: Record<string, unknown> = {};
+  for (const key of ["id", "type", "waitId", "planId", "taskId", "generation", "round", "success", "resultLocation", "acceptance", "progress", "reason", "summary", "evidenceSource", "outcome"]) {
+    if (value[key] !== undefined) result[key] = value[key];
+  }
+  return result;
+}
+
+export function projectEventReceipt(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) return { rejected: true, reason: "invalid event receipt" };
+  const result: Record<string, unknown> = {};
+  for (const key of ["accepted", "duplicate", "ignored", "pending", "rejected", "reason", "outcome", "persisted", "queued"]) {
+    if (value[key] !== undefined) result[key] = value[key];
+  }
+  const event = compactResultEvent(value.event);
+  if (event) result.event = event;
+  const outbox = isRecord(value.outbox) ? value.outbox : isRecord(value.outboxReceipt) ? value.outboxReceipt : undefined;
+  if (outbox) {
+    const receipt: Record<string, unknown> = {};
+    for (const key of ["id", "status", "messageId", "waitId", "planId", "taskId", "operation", "createdAt", "nextAttemptAt"]) {
+      if (outbox[key] !== undefined) receipt[key] = outbox[key];
+    }
+    result.outboxReceipt = receipt;
+  }
+  return result;
+}
+
 export function applyPersistentEvent(input: Record<string, unknown>) {
   if (input.type === "ui_request") throw new Error("ui_request is produced only by the live runtime; external reports cannot synthesize popup notifications");
   const result = core.applyEvent(getSessionWaitStateRoot(), getSessionWaitChannel(), input);
@@ -223,46 +460,113 @@ export function applyPersistedEvent(input: Record<string, unknown>) { return app
 export function transitionPersistentWait(waitId: string, action: "pause" | "cancel" | "resume", reason?: string, actor?: SessionIdentity) {
   const result = core.transitionWait(getSessionWaitStateRoot(), getSessionWaitChannel(), waitId, action, reason, actor); synchronizeRemoteUiWaits(); if (action === "resume") scheduleLocalOwnerOutboxDrain(); return { ...projectRegisteredWait(result), controlEffect: "future_continuations_only", targetStopped: false };
 }
-export function readPersistentWaitStatus(filter: Record<string, unknown> = {}) {
+export function readPersistentWaitStatus(filter: Record<string, unknown> = {}, owner?: SessionIdentity) {
   const root = getSessionWaitStateRoot(); const channel = getSessionWaitChannel();
   const status = core.getStatus(root, channel, filter) as Record<string, unknown>;
-  status.peers = core.listPeerPins(root, channel);
+  const pins = core.listPeerPins(root, channel) as Array<Record<string, unknown>>;
   const healthFile = process.env.PI_WEB_SESSION_WAIT_HEALTH_FILE?.trim() || join(root, `worker-${channel}.health.json`);
-  try { status.worker = { ...(status.worker as Record<string, unknown>), healthFile, health: JSON.parse(readFileSync(healthFile, "utf8")) }; }
-  catch { status.worker = { ...(status.worker as Record<string, unknown>), healthFile, health: { status: "blocked", reason: "health file missing" } }; }
+  let health: Record<string, unknown>;
+  try { health = JSON.parse(readFileSync(healthFile, "utf8")) as Record<string, unknown>; }
+  catch { health = { status: "blocked", reason: "health file missing" }; }
+  const baseWorker = status.worker as Record<string, unknown>;
+  status.worker = { channel, readiness: baseWorker.readiness, health: { status: health.status, ...(typeof health.reason === "string" ? { reason: health.reason } : {}) } };
+  status.waits = (status.waits as Array<Record<string, unknown>>).map(redactWaitStatusRecord);
+  status.terminalWaits = (status.terminalWaits as Array<Record<string, unknown>>).map(redactWaitStatusRecord);
+  status.plans = (status.plans as Array<Record<string, unknown>>).map(redactWaitStatusRecord);
+  status.schedules = (status.schedules as Array<Record<string, unknown>>).map(redactWaitStatusRecord);
+  status.terminalSchedules = (status.terminalSchedules as Array<Record<string, unknown>>).map(redactWaitStatusRecord);
+  status.deviceId = typeof status.deviceId === "string" ? status.deviceId : localDeviceIdentity(readActivityConfig(), new Date().toISOString()).id;
+  status.channel = channel;
   const localDeviceId = localDeviceIdentity(readActivityConfig(), new Date().toISOString()).id;
-  const worker = status.worker as Record<string, unknown>;
-  const healthy = workerHealth(worker.health).status === "healthy";
+  const healthy = workerHealth(health).status === "healthy";
   const tasks = core.listExternalTasks(root, channel);
   const outbox = Array.isArray(status.outbox) ? status.outbox as Array<Record<string, unknown>> : [];
-  status.waits = (status.waits as Array<Record<string, unknown>>).map(wait => {
-    const target = wait.target as SessionIdentity;
-    const remote = target.deviceId !== localDeviceId;
-    const pins = status.peers as Array<Record<string, unknown>>;
-    const pin = pins.find(pin => pin.deviceId === target.deviceId);
-    const plan = wait.planId ? (status.plans as Array<Record<string, unknown>>).find(plan => plan.id === wait.planId) : undefined;
+  const checkpointState = core.readState(root, channel) as Record<string, unknown>;
+  const checkpointHistories = isRecord(checkpointState.checkpoints) ? checkpointState.checkpoints as Record<string, Record<string, unknown>[]> : {};
+  const compactCheckpoint = (checkpoint: Record<string, unknown>, recoveryState?: string) => ({ checkpointId: checkpoint.id, phase: checkpoint.phase, step: checkpoint.step, status: checkpoint.status, summary: typeof checkpoint.summary === "string" ? checkpoint.summary : "", updatedAt: checkpoint.updatedAt || checkpoint.createdAt, recoveryState: recoveryState || "resumable" });
+  const checkpointFor = (record: Record<string, unknown>, ownerIdentity?: unknown) => {
+    let latest: Record<string, unknown> | undefined;
+    let recoveryState: string | undefined;
+    if (typeof record.taskId === "string" && ownerIdentity) {
+      try { const result = core.getCheckpoint(root, channel, { taskId: record.taskId, owner: ownerIdentity }) as Record<string, unknown>; latest = isRecord(result.latest) ? result.latest : undefined; recoveryState = typeof result.recoveryState === "string" ? result.recoveryState : undefined; } catch { /* projection remains redacted when ownership cannot be proved */ }
+    }
+    if (!latest) {
+      for (const history of Object.values(checkpointHistories)) {
+        const candidate = history.at(-1);
+        if (!candidate || (ownerIdentity && !core.sameIdentity(candidate.owner, ownerIdentity))) continue;
+        if ((record.id && (candidate.waitId === record.id || candidate.planId === record.id || candidate.scheduleId === record.id)) || candidate.lastCheckpointId === record.id) latest = candidate;
+      }
+    }
+    return latest ? compactCheckpoint(latest, recoveryState) : undefined;
+  };
+  const decorateWait = (wait: Record<string, unknown>) => {
+    const target = isRecord(wait.target) ? wait.target as SessionIdentity : undefined;
+    const remote = Boolean(target && target.deviceId !== localDeviceId);
+    const pin = target ? pins.find(candidate => candidate.deviceId === target.deviceId) : undefined;
+    const peerRevoked = Boolean(target && remote && (core.isPeerRevoked(root, channel, target.deviceId) || remotePeerRevocations.has(remotePeerRevocationKey(target.deviceId))));
+    const plan = wait.planId ? (status.plans as Array<Record<string, unknown>>).find(candidate => candidate.id === wait.planId) : undefined;
     const nodes = Array.isArray(plan?.nodes) ? plan.nodes as Array<Record<string, unknown>> : [];
-    const node = nodes.find(node => node.id === plan?.currentNodeId);
+    const node = nodes.find(candidate => candidate.id === plan?.currentNodeId);
+    const planSummary = plan ? { currentNodeId: plan.currentNodeId || null, round: plan.round || 1, maxRounds: isRecord(plan.budget) ? plan.budget.maxRounds : plan.maxRounds || null, handoffStatus: plan.handoffStatus || null } : undefined;
+    const checkpointSummary = checkpointFor(wait, wait.owner);
     const scopes = Array.isArray(node?.scope) ? node.scope : ["resume_prior_work"];
-    const peer = !remote || wait.condition === "ui_request" ? undefined : !wait.planId ? observeWaitCapability(target.deviceId, target.sessionId)
-      : { allowed: Boolean(pin && !pin.revokedAt && Array.isArray(pin.sessions) && pin.sessions.includes(target.sessionId) && Array.isArray(pin.operations) && pin.operations.includes("wake") && Array.isArray(pin.scopes) && scopes.every(scope => (pin.scopes as unknown[]).includes(scope)) && typeof pin.peerUrl === "string" && core.sameOrigin(pin.peerUrl, core.resolveConfiguredPeerUrl(target.deviceId) ?? "")), reason: "handoff_peer_not_authorized_or_configured" };
-    const readiness = waitReadiness(wait as { status?: unknown; condition?: unknown; target?: { deviceId?: unknown } }, { localDeviceId, workerHealthy: healthy, externalTask: tasks.some(task => task.waitId === wait.id && !["completed", "failed"].includes(String(task.status))), peerReason: peer?.allowed === false ? peer.reason : undefined, unknownDelivery: outbox.some(item => item.waitId === wait.id && item.status === "unknown") });
-    if (wait.condition === "ui_request" && !["completed", "failed", "cancelled"].includes(String(wait.status))) {
+    const peer = !target || !remote || wait.condition === "ui_request" ? undefined : !wait.planId ? observeWaitCapability(target.deviceId, target.sessionId)
+      : { allowed: Boolean(pin && pin.publicKey && !pin.revokedAt && !peerRevoked && Array.isArray(pin.sessions) && pin.sessions.includes(target.sessionId) && Array.isArray(pin.operations) && pin.operations.includes("wake") && Array.isArray(pin.scopes) && scopes.every(scope => (pin.scopes as unknown[]).includes(scope)) && typeof pin.peerUrl === "string" && core.sameOrigin(pin.peerUrl, core.resolveConfiguredPeerUrl(target.deviceId) ?? "")), reason: "handoff_peer_not_authorized_or_configured" };
+    const readiness = waitReadiness(wait as { status?: unknown; condition?: unknown; target?: { deviceId?: unknown }; lastResult?: unknown }, { localDeviceId, workerHealthy: healthy, externalTask: tasks.some(task => task.waitId === wait.id && !["completed", "failed"].includes(String(task.status))), peerReason: peerRevoked ? "peer_revoked" : peer?.allowed === false ? peer.reason : undefined, unknownDelivery: outbox.some(item => item.waitId === wait.id && item.status === "unknown") });
+    if (wait.condition === "ui_request" && !["completed", "failed", "cancelled"].includes(String(wait.status)) && target) {
       const live = !remote ? getRpcSession(target.sessionId) : null;
-      const snapshot = remote ? remoteUiSnapshot(target) : live?.isAlive() ? live.getPendingUiRequestsSnapshot() : null;
-      let reason = !snapshot || snapshot.runtimeStatus !== "live" ? remote ? "remote_ui_unavailable" : "runtime_not_live"
+      const snapshot = (remote ? remoteUiSnapshot(target) : live?.isAlive() ? live.getPendingUiRequestsSnapshot() : null) as UiRequestSnapshot | null;
+      let reason = peerRevoked ? "peer_revoked" : !snapshot || snapshot.runtimeStatus !== "live" ? remote ? "remote_ui_unavailable" : "runtime_not_live"
         : (remote ? (snapshot as { sessionFile?: string }).sessionFile : live?.sessionFile) !== target.sessionFile ? "runtime_session_file_mismatch"
         : snapshot.runtimeGeneration !== wait.runtimeGeneration ? "runtime_replaced" : null;
-      if (remote) { try { trustedSessionPeer(target.deviceId); } catch { reason = "remote_ui_unavailable"; } }
+      if (remote) { try { trustedSessionPeer(target.deviceId, channel); } catch (error) { reason = /revoked/i.test(error instanceof Error ? error.message : String(error)) ? "peer_revoked" : "remote_ui_unavailable"; } }
       if (reason) Object.assign(readiness, { status: "blocked", reason, nextAction: "renew_ui_wait" });
     }
-    return { ...wait, registered: true, readiness, continuationStatus: outbox.find(item => item.waitId === wait.id && !["cancelled", "processed"].includes(String(item.status)))?.status ?? null, evidenceSource: (wait.lastResult as Record<string, unknown> | undefined)?.evidenceSource ?? "unspecified" };
+    return { ...wait, registered: true, ...(planSummary ? { planSummary } : {}), ...(checkpointSummary ? { checkpointSummary } : {}), readiness, continuationStatus: outbox.find(item => item.waitId === wait.id && !["cancelled", "processed"].includes(String(item.status)))?.status ?? null, evidenceSource: (wait.evidenceSource as string | undefined) ?? (wait.lastResult as Record<string, unknown> | undefined)?.evidenceSource ?? "unspecified" };
+  };
+  status.waits = (status.waits as Array<Record<string, unknown>>).map(decorateWait);
+  status.terminalWaits = (Array.isArray(status.terminalWaits) ? status.terminalWaits as Array<Record<string, unknown>> : []).map(decorateWait);
+  const scheduleRecords = [
+    ...(Array.isArray(status.schedules) ? (status.schedules as Array<Record<string, unknown>>).filter(schedule => !["completed", "cancelled"].includes(String(schedule.status))) : []),
+    ...(Array.isArray(status.terminalSchedules) ? status.terminalSchedules as Array<Record<string, unknown>> : []),
+  ];
+  status.schedules = scheduleRecords.map(schedule => {
+    const scheduleOutbox = outbox.filter(item => item.scheduleId === schedule.id);
+    const statusName = String(schedule.status);
+    const blocked = statusName === "blocked" || scheduleOutbox.some(item => item.status === "unknown");
+    const checkpointSummary = checkpointFor(schedule, schedule.owner);
+    return {
+      ...schedule,
+      ...(checkpointSummary ? { checkpointSummary } : {}),
+      registered: true,
+      readiness: {
+        driver: "reader",
+        status: ["completed", "cancelled"].includes(statusName) ? "inactive" : blocked ? "blocked" : "ready",
+        reason: blocked ? (schedule.blockedReason || "delivery_outcome_unknown") : statusName === "paused" ? "schedule_paused" : "reader_lifecycle_driven",
+        nextAction: statusName === "active" ? "wait_for_trigger" : statusName === "paused" ? "resume_or_cancel" : "none",
+      },
+      continuationStatus: scheduleOutbox.find(item => !["cancelled", "processed"].includes(String(item.status)))?.status ?? null,
+    };
   });
+  delete status.peers;
+  delete status.outbox;
+  if (owner) {
+    const waits = status.waits as Array<Record<string, unknown>>;
+    const terminalWaits = status.terminalWaits as Array<Record<string, unknown>>;
+    const allMatching = [...waits, ...terminalWaits].filter(wait => wait.id === filter.waitId);
+    if (filter.waitId && allMatching.length > 0 && allMatching.some(wait => !isRecord(wait.owner) || !core.sameIdentity(wait.owner, owner))) throw new Error("wait owner mismatch");
+    const ownWaits = waits.filter(wait => isRecord(wait.owner) && core.sameIdentity(wait.owner, owner));
+    const ownTerminalWaits = terminalWaits.filter(wait => isRecord(wait.owner) && core.sameIdentity(wait.owner, owner));
+    const ownPlans = (status.plans as Array<Record<string, unknown>>).filter(plan => isRecord(plan.owner) && core.sameIdentity(plan.owner, owner));
+    return { deviceId: status.deviceId, channel: status.channel, revision: status.revision, updatedAt: status.updatedAt, waits: ownWaits, terminalWaits: ownTerminalWaits, plans: ownPlans, worker: status.worker };
+  }
   return status;
 }
 function projectRegisteredWait(wait: Record<string, unknown>): Record<string, unknown> {
   const status = readPersistentWaitStatus({ waitId: wait.id });
-  return (status.waits as Array<Record<string, unknown>>)[0] ?? wait;
+  return (status.waits as Array<Record<string, unknown>>)[0]
+  ?? (status.terminalWaits as Array<Record<string, unknown>>).find(candidate => candidate.id === wait.id)
+  ?? redactWaitStatusRecord(wait);
 }
 export function claimPersistentOutbox(id: string, status: "in_flight" | "accepted" | "queued" | "unknown" | "processed" | "blocked" | "retrying" | "cancelled" = "accepted") {
   return core.claimOutbox(getSessionWaitStateRoot(), getSessionWaitChannel(), id, status);

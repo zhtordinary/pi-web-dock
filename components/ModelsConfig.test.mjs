@@ -447,6 +447,23 @@ test("keeps provider visibility in the full config save", () => {
   assert.match(save, /\}, \[applyProviderRename, collapsedProviders, config,/);
 });
 
+test("waits for provider visibility persistence before the full config save", () => {
+  const saveStart = source.indexOf("const handleSave = useCallback(async (): Promise<boolean>");
+  const saveEnd = source.indexOf("const isMainDirty", saveStart);
+  const save = source.slice(saveStart, saveEnd);
+  const visibilityStart = save.indexOf("if (!remotePeer && collapsedProvidersDirtyRef.current)");
+  const visibilityBarrier = save.indexOf("const revision = await pending", visibilityStart);
+  const fullSave = save.indexOf('fetch(apiFor(remotePeer, "models-config")');
+
+  assert.match(source, /collapsedProvidersPersistRef/);
+  assert.match(source, /writeCollapsedProviderNames\(names\)/);
+  assert.ok(visibilityStart >= 0, "full save must coordinate provider visibility");
+  assert.ok(visibilityBarrier >= 0, "full save must await the visibility write");
+  assert.ok(visibilityBarrier < fullSave, "visibility revision must settle before the full PUT");
+  assert.match(save, /modelsConfigRevisionRef\.current = revision/);
+  assert.match(save, /setCollapsedProvidersRevision\(revision\)/);
+});
+
 test("hidden model rows are opt-in without filtering providers", () => {
   assert.match(source, /const \[showHiddenModels, setShowHiddenModels\] = useState\(false\)/);
   assert.match(source, /const hiddenModelCount = customProviders\.reduce/);

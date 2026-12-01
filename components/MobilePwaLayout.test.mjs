@@ -82,7 +82,7 @@ test("collapses secondary composer chrome while the mobile keyboard is open", ()
   assert.match(chatInputSource, /className="chat-input-shell"/);
   assert.match(extensionStatusBarSource, /className=\{`extension-status-shelf/);
   assert.match(chatWindowSource, /className="chat-content /);
-  assert.match(chatWindowSource, /className=\{`new-session-container /);
+  assert.match(chatWindowSource, /className=\{isEmptyNew \? `new-session-container /);
   assert.match(chatWindowSource, /className="new-session-brand /);
   assert.match(viewportHookSource, /activeElement\.isConnected/);
   // Phone landscape exceeds the 640px breakpoint but has the least height.

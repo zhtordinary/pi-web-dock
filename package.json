@@ -45,6 +45,7 @@
     "lint": "eslint .",
     "test:terminal": "node e2e/terminal.mjs",
     "test:e2e": "node e2e/run.mjs",
+    "test:e2e:opt-in": "node e2e/prompt-suggester-chain.test.mjs && node e2e/idle-session-send.test.mjs",
     "test:e2e:scroll": "node e2e/chat-scroll.mjs",
     "test": "node scripts/run-reader-tests.mjs",
     "verify:release-tree": "node scripts/check-release-tree.mjs",

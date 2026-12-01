@@ -2,13 +2,26 @@ import { NextResponse } from "next/server";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { acceptSessionControlEnvelope } from "@/lib/session-control-auth";
 import { localDeviceIdentity, readActivityConfig } from "@/lib/activity-peers";
-import { applyPersistentEvent, getSessionWaitChannel, getSessionWaitStateRoot } from "@/lib/session-waits";
+import { applyPersistentEvent, getSessionWaitChannel, getSessionWaitStateRoot, normalizeReportedEvent, projectEventReceipt } from "@/lib/session-waits";
 import { createRequire } from "node:module";
 import { queueAuthorizedSessionWake } from "@/lib/session-control-wake";
 const require = createRequire(import.meta.url);
 const core = require("../../../../bin/session-wait-core.cjs") as typeof import("../../../../bin/session-wait-core.cjs");
 export const dynamic = "force-dynamic";
 function blocked(reason: string, status = 403) { return NextResponse.json({ accepted: false, status: "blocked", reason }, { status }); }
+function projectInboxReceipt(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const receipt = value as Record<string, unknown>;
+  const projected: Record<string, unknown> = {};
+  for (const key of ["messageId", "status", "operation", "acceptedAt", "processedAt", "reason", "eventOutcome", "outboxId", "receiptStatus", "wakeStatus", "sessionId", "id"]) {
+    if (receipt[key] !== undefined) projected[key] = receipt[key];
+  }
+  return projected;
+}
+function envelopeHasEvent(envelope: Record<string, unknown>): boolean {
+  const body = envelope.body && typeof envelope.body === "object" ? envelope.body as Record<string, unknown> : undefined;
+  return Boolean(body?.event && typeof body.event === "object" && !Array.isArray(body.event));
+}
 function preflightEnvelope(envelope: Record<string, unknown>, localId: string): void {
   const operation = typeof envelope.operation === "string" ? envelope.operation : ""; const sender = envelope.sender && typeof envelope.sender === "object" ? envelope.sender as Record<string, unknown> : null; const body = envelope.body && typeof envelope.body === "object" ? envelope.body as Record<string, unknown> : {};
   if (!sender || typeof sender.deviceId !== "string" || typeof sender.sessionId !== "string") throw new Error("sender identity is required");
@@ -18,9 +31,10 @@ function preflightEnvelope(envelope: Record<string, unknown>, localId: string): 
   const target = body.target && typeof body.target === "object" ? body.target as Record<string, unknown> : null;
   const event = body.event && typeof body.event === "object" ? body.event as Record<string, unknown> : null;
   if (event) {
+    if (!["progress", "task_completed", "acceptance_passed", "task_failed"].includes(String(event.type))) throw new Error(`unsupported report_result event type: ${String(event.type ?? "undefined")}`);
     const identity = event.identity && typeof event.identity === "object" ? event.identity as Record<string, unknown> : null;
     if (!identity || identity.deviceId !== sender.deviceId || identity.sessionId !== sender.sessionId || !target || target.deviceId !== sender.deviceId || target.sessionId !== sender.sessionId) throw new Error("event actor/target must match signed sender");
-    if (identity.sessionFile && sender.sessionFile && identity.sessionFile !== sender.sessionFile) throw new Error("event session file must match signed sender");
+    if (identity.sessionFile !== undefined && identity.sessionFile !== sender.sessionFile) throw new Error("event session file must match signed sender");
     if (envelope.generation !== undefined && event.generation !== undefined && envelope.generation !== event.generation) throw new Error("generation mismatch");
     if (envelope.round !== undefined && event.round !== undefined && envelope.round !== event.round) throw new Error("round mismatch");
     return;
@@ -55,7 +69,8 @@ export async function POST(request: Request) {
     const receipt = result.receipt as Record<string, unknown> | undefined;
     if (result.duplicate) {
       const status = receipt?.status === "processed" ? "processed" : receipt?.status === "queued" ? "queued" : receipt?.status === "blocked" ? "blocked" : "unknown";
-      return NextResponse.json({ accepted: true, duplicate: true, status, receipt });
+      const eventResponse = operation === "report_result" || (operation === "wake" && envelopeHasEvent(envelope));
+      return NextResponse.json({ accepted: true, duplicate: true, status, receipt: eventResponse ? projectInboxReceipt(receipt) : receipt });
     }
     if (operation === "observe_wait") {
       core.completeInbox(getSessionWaitStateRoot(), getSessionWaitChannel(), messageId, "processed", { observation: true, target: (envelope.body as Record<string, unknown>)?.target });
@@ -71,6 +86,7 @@ export async function POST(request: Request) {
       core.completeInbox(root, channel, messageId, "processed", { outboxCount: outbox.length }); return NextResponse.json({ accepted: true, duplicate: false, status: "accepted", receipt, pullMessageId: messageId, outbox });
     }
     const body = envelope.body && typeof envelope.body === "object" ? envelope.body as Record<string, unknown> : {};
+    const target = body.target && typeof body.target === "object" ? body.target as Record<string, unknown> : null;
     if (operation === "receipt_query") {
       const targetMessageId = typeof body.messageId === "string" ? body.messageId : ""; const senderDevice = (envelope.sender as Record<string, unknown>)?.deviceId; const state = core.readState(getSessionWaitStateRoot(), getSessionWaitChannel()); const target = state.inbox[targetMessageId];
       if (target && target.sender?.deviceId === senderDevice) { const status = ["processed", "queued", "blocked", "unknown"].includes(target.status) ? target.status : "unknown"; return NextResponse.json({ accepted: true, duplicate: false, status, receipt, targetReceipt: target }); }
@@ -86,7 +102,6 @@ export async function POST(request: Request) {
       core.completeInbox(getSessionWaitStateRoot(), getSessionWaitChannel(), messageId, "processed", { outboxId: applied.id, receiptStatus: applied.status });
       return NextResponse.json({ accepted: true, duplicate: false, status: "processed", receipt, outbox: applied });
     }
-    const target = body.target && typeof body.target === "object" ? body.target as Record<string, unknown> : null;
     if (operation === "report_result" || (operation === "wake" && body.event)) {
       const event = body.event && typeof body.event === "object" ? body.event as Record<string, unknown> : null;
       const identity = event?.identity && typeof event.identity === "object" ? event.identity as Record<string, unknown> : null;
@@ -97,10 +112,17 @@ export async function POST(request: Request) {
       if (!target || target.deviceId !== sender.deviceId || target.sessionId !== sender.sessionId || (target.sessionFile && identity.sessionFile && target.sessionFile !== identity.sessionFile)) return blocked("event_target_does_not_match_signed_sender", 403);
       if (envelope.generation !== undefined && event.generation !== undefined && envelope.generation !== event.generation) return blocked("generation_mismatch", 422);
       if (envelope.round !== undefined && event.round !== undefined && envelope.round !== event.round) return blocked("round_mismatch", 422);
-      core.completeInbox(getSessionWaitStateRoot(), getSessionWaitChannel(), messageId, "in_flight"); const applied = applyPersistentEvent(event);
+      const senderIdentity = sender as { deviceId: string; sessionId: string; sessionFile?: string | null };
+      const normalizedEvent = normalizeReportedEvent(event, senderIdentity);
+      core.completeInbox(getSessionWaitStateRoot(), getSessionWaitChannel(), messageId, "in_flight"); const applied = applyPersistentEvent(normalizedEvent);
       const appliedRecord = applied as Record<string, unknown>; const accepted = appliedRecord.accepted === true; const pending = appliedRecord.pending === true;
       core.completeInbox(getSessionWaitStateRoot(), getSessionWaitChannel(), messageId, accepted ? "processed" : pending ? "queued" : "blocked", { eventOutcome: accepted ? "accepted" : pending ? "pending_handoff" : "ignored" });
-      return NextResponse.json({ accepted: true, duplicate: false, status: accepted ? "processed" : pending ? "queued" : "blocked", receipt, event: applied });
+      const projected = projectEventReceipt(applied);
+      const eventReceipt: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(projected)) {
+        if (key !== "accepted" && key !== "duplicate") eventReceipt[key] = value;
+      }
+      return NextResponse.json({ accepted: true, duplicate: false, status: accepted ? "processed" : pending ? "queued" : "blocked", receipt: projectInboxReceipt(receipt), ...eventReceipt });
     }
     if (!target || target.deviceId !== localId || typeof target.sessionId !== "string") return blocked("wake_target_mismatch", 422);
     if (typeof body.operation !== "string" || body.operation !== "resume_prior_authorized_work") return blocked("unsupported_wake_operation", 422);

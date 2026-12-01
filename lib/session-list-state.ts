@@ -1,3 +1,4 @@
+import { isHiddenRelation } from "./session-family.ts";
 import type { SessionInfo } from "./types";
 
 export function shouldApplySessionListResponse(
@@ -34,8 +35,9 @@ export function mergeProjectList(
   sessions: SessionInfo[],
   knownProjects: ReadonlyArray<{ path: string; addedAt: string }>,
 ): string[] {
-  const activity = new Map<string, string>(); // root -> latest session modified
+  const activity = new Map<string, string>(); // root -> latest visible session modified
   for (const session of sessions) {
+    if (isHiddenRelation(session.relation)) continue;
     const root = session.projectRoot ?? session.cwd;
     if (!root) continue;
     const previous = activity.get(root);

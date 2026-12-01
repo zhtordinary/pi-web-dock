@@ -1,7 +1,14 @@
 import { createHash } from "node:crypto";
 import type { AgentMessage, AssistantContentBlock, AssistantMessage, SessionEntry, ToolResultMessage } from "./types";
 import { entryToUiMessage, getSessionDisplayEntries } from "./session-reader";
-import { getSessionMessageTextSegments } from "./session-search";
+import {
+  getRawSessionMessageSegments,
+  getSessionMessageTextSegments,
+  parseSessionSearchTerms,
+  resolveSearchSegmentForTerm,
+  type RawSearchSegment,
+} from "./session-search";
+import { visibleMarkdownText } from "./session-search-text";
 import { formatUserQuestion, sessionDisplayInputs } from "./session-hover-preview";
 import { findFinalAssistantIndex, isResponseTurnAnchor } from "./response-duration";
 import { splitFinalAssistantBlocks } from "./message-display";
@@ -59,6 +66,11 @@ export interface HistoryProjection extends HistoryScope {
   readonly questions: readonly HistoryQuestionAnchor[];
   readonly displayInputs: ReadonlyMap<string, string>;
   readonly firstUserEntryId: string | null;
+  readonly nodeCountOverride?: number;
+  /** A bounded tail projection is complete at the file end but not at its start. */
+  readonly partialBeforeEntryId?: string | null;
+  readonly partialAtEnd?: boolean;
+  readonly totalMessages: number;
 }
 
 interface ProjectionOptions {
@@ -68,6 +80,20 @@ interface ProjectionOptions {
   cwd?: string;
   /** Derived from the same read snapshot, never from a second stat of the file. */
   sourceRevision?: string;
+  /** Physical JSONL record ordinal of entries[0]; full snapshots use zero. */
+  physicalOrdinalBase?: number;
+  /** Optional exact metadata obtained without materializing message bodies. */
+  firstUserEntryIdOverride?: string | null;
+  nodeCountOverride?: number;
+  totalMessagesOverride?: number;
+  displayInputsOverride?: ReadonlyMap<string, string>;
+  clientMessageIdsOverride?: ReadonlyMap<string, string>;
+  /** Optional bounded-tail coverage metadata. Full projections omit this. */
+  partial?: {
+    beforeEntryId: string | null;
+    totalMessages: number;
+    atEnd?: boolean;
+  };
 }
 
 const MAX_QUERY_CHARACTERS = 256;
@@ -121,6 +147,21 @@ function clip(text: string, count: number): string {
   return text.slice(0, textBoundary(text, Math.min(count, text.length)));
 }
 
+function tailSlice(text: string, count: number): string {
+  if (count <= 0) return "";
+  const start = Math.max(0, text.length - count);
+  const code = text.charCodeAt(start);
+  const safeStart = code >= 0xdc00 && code <= 0xdfff ? start + 1 : start;
+  return text.slice(safeStart);
+}
+
+function clipTail(text: string, count: number): string {
+  if (count <= 0) return "";
+  if (text.length <= count) return text;
+  const marker = count >= 3 ? "..." : ".".repeat(count);
+  return `${marker}${tailSlice(text, count - marker.length)}`;
+}
+
 function messageForEntry(projection: Pick<HistoryProjection, "displayInputs">, entry: SessionEntry): AgentMessage {
   const message = entryToUiMessage(entry, {});
   if (!message) throw new HistoryReadError(500, "history_invalid_projection", "History entry is not displayable");
@@ -143,19 +184,30 @@ function rawPreview(entry: SessionEntry, displayInputs: ReadonlyMap<string, stri
   if (entry.type === "compaction") return clip(entry.summary, HISTORY_PREVIEW_CHARACTERS);
   if (entry.type === "branch_summary") return clip(entry.summary, HISTORY_PREVIEW_CHARACTERS);
   if (entry.type !== "message" || entry.message.role !== "user") return "";
-  let text = displayInputs.get(entry.id);
-  if (text === undefined) {
+  const displayInput = displayInputs.get(entry.id);
+  let text: string;
+  if (displayInput !== undefined) {
+    text = displayInput;
+  } else {
     const content = entry.message.content;
-    if (typeof content === "string") text = clip(content, 8192);
+    if (typeof content === "string") text = clipTail(content, 8192);
     else {
       text = "";
+      let truncated = false;
       for (const block of content.slice(0, MAX_STRUCTURE_ITEMS)) {
-        if (block.type === "text") text += `${clip(block.text, 8192 - text.length)}\n`;
-        if (text.length >= 8192) break;
+        if (block.type !== "text") continue;
+        const next = `${text}${block.text}\n`;
+        if (next.length > 8192) {
+          text = tailSlice(next, 8192);
+          truncated = true;
+        } else {
+          text = next;
+        }
       }
+      if (truncated) text = `...${tailSlice(text, 8189)}`;
     }
   }
-  return clip(formatUserQuestion(clip(text, 8192), 2), HISTORY_PREVIEW_CHARACTERS);
+  return clipTail(formatUserQuestion(clipTail(text, 8192), 2), HISTORY_PREVIEW_CHARACTERS);
 }
 
 /** A display-only parent chain. No SessionManager navigation or JSONL write occurs. */
@@ -167,9 +219,9 @@ export function createHistoryProjection(entries: SessionEntry[], options: Projec
     throw new HistoryReadError(404, "history_leaf_not_found", "Selected history branch does not exist");
   }
   const selected = getSessionDisplayEntries(entries, leafId);
-  const displayInputs = sessionDisplayInputs(entries);
-  const orderKeys = historyOrderKeys(entries);
-  const clientMessageIds = historyClientMessageIds(entries);
+  const displayInputs = options.displayInputsOverride ?? sessionDisplayInputs(entries);
+  const orderKeys = historyOrderKeys(entries, options.physicalOrdinalBase ?? 0);
+  const clientMessageIds = options.clientMessageIdsOverride ?? historyClientMessageIds(entries);
   const hash = createHash("sha256").update(JSON.stringify({
     sessionId: options.sessionId, leafId, source: options.sourceRevision ?? null,
   }));
@@ -206,7 +258,14 @@ export function createHistoryProjection(entries: SessionEntry[], options: Projec
   }
   return {
     sessionId: options.sessionId, leafId, revision: hash.digest("base64url"),
-    requestedLeafId: options.leafId, cwd: options.cwd, entries: selected, positions, orderKeys, clientMessageIds, nodes, questions, displayInputs, firstUserEntryId,
+    requestedLeafId: options.leafId, cwd: options.cwd, entries: selected, positions, orderKeys, clientMessageIds, nodes, questions, displayInputs,
+    firstUserEntryId: options.firstUserEntryIdOverride ?? firstUserEntryId,
+    ...(options.nodeCountOverride !== undefined ? { nodeCountOverride: options.nodeCountOverride } : {}),
+    ...(options.partial ? {
+      partialBeforeEntryId: options.partial.beforeEntryId,
+      partialAtEnd: options.partial.atEnd === true,
+      totalMessages: options.totalMessagesOverride ?? options.partial.totalMessages,
+    } : { totalMessages: selected.length }),
   };
 }
 
@@ -369,11 +428,38 @@ function collapsedTurn(projection: HistoryProjection, start: number, end: number
     const process = message.role === "toolResult" || message.role === "bashExecution"
       || (message.role === "assistant" && (!finals.has(index) || !!split?.processBlocks.length));
     const answer = split && process && split.answerBlocks.length > 0;
-    const item = windowItem(projection, entry, index, answer ? { ...message, content: split.answerBlocks } as AssistantMessage : message, Boolean(answer));
-    item.process = process;
-    item.toolCallCount = message.role === "assistant" && Array.isArray(message.content) ? message.content.filter(block => block.type === "toolCall").length : 0;
+    const toolCallCount = message.role === "assistant" && Array.isArray(message.content)
+      ? message.content.filter(block => block.type === "toolCall").length
+      : 0;
+    let item: HistoryWindowItem;
+    if (process && !answer) {
+      // Avoid serializing full process bodies just to discard them as placeholders.
+      item = {
+        entryId: entry.id,
+        orderKey: projection.orderKeys.get(entry.id)!,
+        clientMessageId: projection.clientMessageIds.get(entry.id),
+        role: message.role,
+        sourceType: entry.type,
+        messageIndex: index,
+        turnAnchor: turnAnchorForMessage(projection, index),
+        contentState: "placeholder",
+        process: true,
+        toolCallCount,
+        message: null,
+        deferred: [],
+      };
+    } else {
+      item = windowItem(
+        projection,
+        entry,
+        index,
+        answer ? { ...message, content: split!.answerBlocks } as AssistantMessage : message,
+        Boolean(answer),
+      );
+      item.process = process;
+      item.toolCallCount = toolCallCount;
+    }
     if (finals.has(index) && writtenFiles.length > 0) item.writtenFiles = writtenFiles;
-    if (process && !answer) { item.message = null; item.contentState = "placeholder"; item.deferred = []; }
     slice.items.push(item);
   }
   return slice;
@@ -387,11 +473,29 @@ export function getHistoryWindow(projection: HistoryProjection, options: History
     badRequest("Process expansion requires from/to and optionally after/limit");
   }
   if (options.turns !== undefined && options.limit !== undefined) badRequest("Use turns or limit, not both");
-  const total = projection.entries.length;
+  const total = projection.totalMessages;
+  const entryTotal = projection.entries.length;
   let start: number;
   let end: number;
   let target: number | undefined;
   const slices: WindowSlice[] = [];
+  const makePageFrom = (selectedSlices: readonly WindowSlice[], rangeEnd: number): HistoryWindowPage => {
+    const first = selectedSlices[0]?.start ?? start;
+    const last = selectedSlices.at(-1)?.end ?? end;
+    const boundedAtEnd = projection.partialAtEnd === true && last === projection.entries.length;
+    const boundedBefore = first > 0
+      ? projection.entries[first]?.id ?? null
+      : projection.partialBeforeEntryId ?? null;
+    return {
+      ...scope(projection), kind: "window", items: selectedSlices.flatMap(slice => slice.items),
+      totalMessages: total, firstUserEntryId: projection.firstUserEntryId,
+      lastUserEntryId: projection.questions.at(-1)?.entryId ?? null,
+      nodeCount: projection.nodeCountOverride ?? projection.nodes.length, nodeOffset: nodeOffsetForMessage(projection, first),
+      before: boundedBefore,
+      after: last < (range ? rangeEnd : total) && !boundedAtEnd ? projection.entries[last - 1]?.id ?? null : null,
+      coverage: { start: first === 0 && projection.partialBeforeEntryId === undefined, end: boundedAtEnd || last === total },
+    };
+  };
   if (range) {
     const first = position(projection, options.from!);
     end = position(projection, options.to!) + 1;
@@ -406,7 +510,7 @@ export function getHistoryWindow(projection: HistoryProjection, options: History
     const count = integer(options.turns ?? options.limit, HISTORY_PAGE_TURNS, 1, HISTORY_MAX_TURNS);
     const starts = turnStarts(projection);
     const turnAt = (index: number) => Math.max(0, starts.findLastIndex(value => value <= index));
-    start = 0; end = total;
+    start = 0; end = entryTotal;
     let first: number;
     let last: number;
     if (options.before !== undefined) {
@@ -423,28 +527,70 @@ export function getHistoryWindow(projection: HistoryProjection, options: History
         : Math.max(0, Math.min(turnAt(target) - Math.floor(count / 2), starts.length - count));
       last = Math.min(starts.length - 1, first + count - 1);
     }
-    for (let turn = first; turn <= last; turn++) {
-      const turnStart = starts[turn];
-      const turnEnd = starts[turn + 1] ?? total;
-      const from = Math.max(start, turnStart);
-      const to = Math.min(end, turnEnd);
-      if (from < to) slices.push(collapsedTurn(projection, from, to, turnStart, turnEnd));
+    const ENVELOPE_SLACK_BYTES = 4096;
+    if (target === undefined && options.after !== undefined) {
+      // Forward pagination keeps the earliest turns; stop once adding another turn exceeds the page budget.
+      let itemsBytes = 0;
+      for (let turn = first; turn <= last; turn++) {
+        const turnStart = starts[turn];
+        const turnEnd = starts[turn + 1] ?? entryTotal;
+        const from = Math.max(start, turnStart);
+        const to = Math.min(end, turnEnd);
+        if (from >= to) continue;
+        const slice = collapsedTurn(projection, from, to, turnStart, turnEnd);
+        const sliceBytes = byteLength(slice.items);
+        const nextItemsBytes = slices.length === 0 ? sliceBytes : itemsBytes + sliceBytes - 1;
+        if (slices.length > 0) {
+          if (nextItemsBytes >= HISTORY_PAGE_BYTES) break;
+          if (nextItemsBytes + ENVELOPE_SLACK_BYTES > HISTORY_PAGE_BYTES) {
+            slices.push(slice);
+            if (byteLength(makePageFrom(slices, end)) > HISTORY_PAGE_BYTES) {
+              slices.pop();
+              break;
+            }
+            itemsBytes = nextItemsBytes;
+            continue;
+          }
+        }
+        slices.push(slice);
+        itemsBytes = nextItemsBytes;
+      }
+    } else if (target === undefined) {
+      // Default tail and `before` pagination keep the newest turns in range; build backward to skip discarded turns.
+      const reversed: WindowSlice[] = [];
+      let itemsBytes = 0;
+      for (let turn = last; turn >= first; turn--) {
+        const turnStart = starts[turn];
+        const turnEnd = starts[turn + 1] ?? entryTotal;
+        const from = Math.max(start, turnStart);
+        const to = Math.min(end, turnEnd);
+        if (from >= to) continue;
+        const slice = collapsedTurn(projection, from, to, turnStart, turnEnd);
+        const sliceBytes = byteLength(slice.items);
+        const nextItemsBytes = reversed.length === 0 ? sliceBytes : itemsBytes + sliceBytes - 1;
+        if (reversed.length > 0) {
+          if (nextItemsBytes >= HISTORY_PAGE_BYTES) break;
+          if (nextItemsBytes + ENVELOPE_SLACK_BYTES > HISTORY_PAGE_BYTES) {
+            const candidate = [slice, ...reversed.slice().reverse()];
+            if (byteLength(makePageFrom(candidate, end)) > HISTORY_PAGE_BYTES) break;
+          }
+        }
+        reversed.push(slice);
+        itemsBytes = nextItemsBytes;
+      }
+      for (let index = reversed.length - 1; index >= 0; index--) slices.push(reversed[index]);
+    } else {
+      for (let turn = first; turn <= last; turn++) {
+        const turnStart = starts[turn];
+        const turnEnd = starts[turn + 1] ?? entryTotal;
+        const from = Math.max(start, turnStart);
+        const to = Math.min(end, turnEnd);
+        if (from < to) slices.push(collapsedTurn(projection, from, to, turnStart, turnEnd));
+      }
     }
   }
   const rangeEnd = end;
-  const makePage = (): HistoryWindowPage => {
-    const first = slices[0]?.start ?? start;
-    const last = slices.at(-1)?.end ?? end;
-    return {
-      ...scope(projection), kind: "window", items: slices.flatMap(slice => slice.items),
-      totalMessages: total, firstUserEntryId: projection.firstUserEntryId,
-      lastUserEntryId: projection.questions.at(-1)?.entryId ?? null,
-      nodeCount: projection.nodes.length, nodeOffset: nodeOffsetForMessage(projection, first),
-      before: first > 0 ? projection.entries[first]?.id ?? null : null,
-      after: last < (range ? rangeEnd : total) ? projection.entries[last - 1]?.id ?? null : null,
-      coverage: { start: first === 0, end: last === total },
-    };
-  };
+  const makePage = (): HistoryWindowPage => makePageFrom(slices, rangeEnd);
   let page = makePage();
   while (byteLength(page) > HISTORY_PAGE_BYTES && slices.length > 1) {
     let removeEnd = range || options.after !== undefined;
@@ -482,8 +628,40 @@ export function getHistoryWindow(projection: HistoryProjection, options: History
   return assertBudget(page);
 }
 
-function literalPattern(query: string): RegExp {
-  return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+const historySearchSegmentsCache = new WeakMap<HistoryProjection, Map<number, RawSearchSegment[]>>();
+
+function projectionRawSegments(projection: HistoryProjection, messageIndex: number): RawSearchSegment[] {
+  let cache = historySearchSegmentsCache.get(projection);
+  if (!cache) {
+    cache = new Map();
+    historySearchSegmentsCache.set(projection, cache);
+  }
+  const existing = cache.get(messageIndex);
+  if (existing) return existing;
+  const entry = projection.entries[messageIndex];
+  const message = messageForEntry(projection, entry);
+  const segments = message.role === "user" || message.role === "assistant"
+    ? getRawSessionMessageSegments(message)
+    : [];
+  cache.set(messageIndex, segments);
+  return segments;
+}
+
+function visibleBlockIndex(segments: RawSearchSegment[], rawIndex: number): number {
+  let blockIndex = 0;
+  for (let i = 0; i < rawIndex; i += 1) {
+    const seg = segments[i];
+    if (seg.visible === undefined) {
+      seg.visible = visibleMarkdownText(seg.raw, { collapseSkill: seg.collapseSkill });
+      seg.lower = seg.visible.toLowerCase();
+    }
+    if (seg.visible) blockIndex += 1;
+  }
+  return blockIndex;
+}
+
+function escapeSearchRegex(query: string): string {
+  return query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export function searchHistory(projection: HistoryProjection, options: HistorySearchOptions): HistorySearchPage {
@@ -491,17 +669,40 @@ export function searchHistory(projection: HistoryProjection, options: HistorySea
   if (query.length > MAX_QUERY_CHARACTERS) badRequest("History query is too long");
   const limit = integer(options.limit, HISTORY_SEARCH_MATCHES, 1, HISTORY_SEARCH_MATCHES);
   const offset = pageOffset(projection, "search", options, query);
-  const matches: HistorySearchPage["matches"] = [];
+  let matches: HistorySearchPage["matches"] = [];
   let total = 0;
   if (query !== "") {
+    const terms = parseSessionSearchTerms(query);
+    const effectiveTerms = terms.length > 0 ? terms : [query];
+    const effectiveTermsLower = effectiveTerms.map((term) => term.toLowerCase());
+    const sortedTerms = [...effectiveTerms].sort((a, b) => b.length - a.length);
+    const pattern = new RegExp(sortedTerms.map(escapeSearchRegex).join("|"), "giu");
+    const matchedTerms = new Set<number>();
+
     for (let messageIndex = 0; messageIndex < projection.entries.length; messageIndex += 1) {
       const entry = projection.entries[messageIndex];
-      const message = messageForEntry(projection, entry);
-      if (message.role !== "user" && message.role !== "assistant") continue;
-      const segments = getSessionMessageTextSegments(message);
-      for (let blockIndex = 0; blockIndex < segments.length; blockIndex += 1) {
-        const text = segments[blockIndex];
-        for (const match of text.matchAll(literalPattern(query))) {
+      if (entry.type !== "message" || (entry.message.role !== "user" && entry.message.role !== "assistant")) continue;
+      const segments = projectionRawSegments(projection, messageIndex);
+      for (let rawIndex = 0; rawIndex < segments.length; rawIndex += 1) {
+        const segment = segments[rawIndex];
+        let resolved: { visible: string; lower: string } | null = null;
+        for (let t = 0; t < effectiveTermsLower.length; t += 1) {
+          resolved = resolveSearchSegmentForTerm(segment, effectiveTermsLower[t]);
+          if (resolved) break;
+        }
+        if (!resolved || !resolved.visible) continue;
+        let hasAnyHit = false;
+        for (let t = 0; t < effectiveTermsLower.length; t += 1) {
+          if (resolved.lower.includes(effectiveTermsLower[t])) {
+            matchedTerms.add(t);
+            hasAnyHit = true;
+          }
+        }
+        if (!hasAnyHit) continue;
+        const text = resolved.visible;
+        const blockIndex = visibleBlockIndex(segments, rawIndex);
+        pattern.lastIndex = 0;
+        for (const match of text.matchAll(pattern)) {
           const matchIndex = total++;
           if (matchIndex < offset || matches.length >= limit) continue;
           const index = match.index;
@@ -513,10 +714,14 @@ export function searchHistory(projection: HistoryProjection, options: HistorySea
         }
       }
     }
+    if (matchedTerms.size < effectiveTermsLower.length) {
+      matches = [];
+      total = 0;
+    }
   }
   return assertBudget({
     ...scope(projection), kind: "search", query, matches, total, offset,
-    before: offset > 0 ? cursor(projection, "search", Math.max(0, offset - limit), query) : null,
+    before: offset > 0 && total > 0 ? cursor(projection, "search", Math.max(0, offset - limit), query) : null,
     after: offset + matches.length < total ? cursor(projection, "search", offset + matches.length, query) : null,
   });
 }

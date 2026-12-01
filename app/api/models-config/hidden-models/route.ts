@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
 import { invalidateModelsCache } from "@/lib/models-cache";
-import { readModelsConfig, writeModelsConfig } from "@/lib/models-config-store";
+import {
+  ModelsConfigRevisionConflictError,
+  expectedModelsConfigRevision,
+  modelsConfigEtag,
+  readModelsConfig,
+  updateModelsConfigAtRevision,
+} from "@/lib/models-config-store";
 import { normalizeHiddenModelReferences } from "@/lib/model-visibility";
 
 export const dynamic = "force-dynamic";
@@ -11,18 +17,27 @@ export const dynamic = "force-dynamic";
 
 export async function GET() {
   const cfg = readModelsConfig();
-  return NextResponse.json({ hiddenModels: normalizeHiddenModelReferences(cfg.hiddenModels) });
+  return NextResponse.json(
+    { hiddenModels: normalizeHiddenModelReferences(cfg.hiddenModels) },
+    { headers: { ETag: modelsConfigEtag(cfg), "Cache-Control": "no-store" } },
+  );
 }
 
 export async function PUT(req: Request) {
   try {
+    const expectedRevision = expectedModelsConfigRevision(req.headers.get("if-match"));
     const body = await req.json() as { hiddenModels?: unknown };
-    const cfg = readModelsConfig();
-    cfg.hiddenModels = normalizeHiddenModelReferences(body.hiddenModels);
-    writeModelsConfig(cfg);
+    const saved = updateModelsConfigAtRevision(expectedRevision, (cfg) => {
+      cfg.hiddenModels = normalizeHiddenModelReferences(body.hiddenModels);
+      return cfg.hiddenModels;
+    });
     invalidateModelsCache();
-    return NextResponse.json({ success: true, hiddenModels: cfg.hiddenModels });
+    return NextResponse.json(
+      { success: true, hiddenModels: saved.value },
+      { headers: { ETag: `\"${saved.revision}\"`, "Cache-Control": "no-store" } },
+    );
   } catch (error) {
+    if (error instanceof ModelsConfigRevisionConflictError) return NextResponse.json({ error: error.message }, { status: 409 });
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
 }

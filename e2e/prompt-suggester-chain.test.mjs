@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -32,7 +32,17 @@ try {
   }
   assert.ok(packageTests.some(path => path.endsWith("/session-start.test.mjs")), "the reviewed package must include startup regressions");
   const dependencyLink = join(packageDir, "node_modules");
-  await symlink(join(root, "node_modules"), dependencyLink, "dir");
+  await mkdir(dependencyLink);
+  for (const name of await readdir(join(root, "node_modules"))) {
+    if (name === "pi-subagents") continue;
+    await symlink(join(root, "node_modules", name), join(dependencyLink, name));
+  }
+  const testAgentDir = process.env.READER_TEST_PI_AGENT_DIR ?? join(userInfo().homedir, ".pi/agent");
+  const piSubagentsPath = join(testAgentDir, "npm/node_modules/pi-subagents");
+  await lstat(piSubagentsPath);
+  const piSubagentsPackage = JSON.parse(await readFile(join(piSubagentsPath, "package.json"), "utf8"));
+  assert.equal(piSubagentsPackage.name, "pi-subagents", "the current tested plugin dependency must be pi-subagents");
+  await symlink(piSubagentsPath, join(dependencyLink, "pi-subagents"));
   try {
     const unit = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...packageTests], {
       cwd: packageDir,
@@ -43,9 +53,9 @@ try {
     assert.equal(unit.status, 0, `${unit.error ?? ""}\n${unit.stdout}\n${unit.stderr}`);
     const passed = Number(unit.stdout.match(/^# pass (\d+)$/m)?.[1]);
     assert.ok(passed >= packageTests.length, "nested tests must actually execute");
-    console.log(JSON.stringify({ phase: "independent-package-unit-tests", packageVersion, testFiles: packageTests.length, passed }));
+    console.log(JSON.stringify({ phase: "independent-package-unit-tests", packageVersion, piSubagentsVersion: piSubagentsPackage.version, testFiles: packageTests.length, passed }));
   } finally {
-    await unlink(dependencyLink);
+    await rm(dependencyLink, { recursive: true, force: true });
   }
   provider = createServer(async (req, res) => {
     const chunks = []; for await (const chunk of req) chunks.push(chunk);
@@ -183,10 +193,14 @@ try {
     if (width === 1280) {
       const sessionInfoButton = page.getByRole("button", { name: "会话信息", exact: true });
       await sessionInfoButton.click();
-      await page.getByText(/suggester 费用/).waitFor({ state: "visible" });
-      await page.getByText(/历史.*估算/).waitFor({ state: "visible" });
-      assert.equal(await page.getByText(/扩展：suggester usage/).count(), 0);
-      assert.equal(await page.getByText("单独显示，不计入会话总费用。", { exact: true }).count(), 0);
+      const costPanel = page.locator(".session-info-popover");
+      await costPanel.getByText("总费用", { exact: true }).waitFor({ state: "visible" });
+      const pluginRow = costPanel.getByRole("button", { name: "插件费用", exact: true });
+      await pluginRow.click();
+      await costPanel.getByText(/suggester 费用/i).waitFor({ state: "visible" });
+      await costPanel.getByText(/历史.*估算/).waitFor({ state: "visible" });
+      assert.equal(await costPanel.getByText(/扩展：suggester usage/).count(), 0);
+      assert.equal(await costPanel.getByText("单独显示，不计入会话总费用。", { exact: true }).count(), 0);
       assert.equal(await page.locator(".extension-widget-trigger").filter({ hasText: "suggester-panel" }).count(), 0);
       await sessionInfoButton.click();
       await page.getByRole("button", { name: "插件", exact: true }).click();

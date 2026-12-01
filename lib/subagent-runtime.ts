@@ -57,7 +57,8 @@ import {
 import { getSkillInvocationModes } from "./skill-policy";
 import { getSubagentSettingsPath, isBuiltInSubagentsEnabled, readSubagentSettings } from "./subagent-settings";
 import { SubagentQueue } from "./subagent-queue";
-import { addWorktree, removeWorktree } from "./worktree";
+import { removeWorktree } from "./worktree";
+import { createManagedWorktree } from "./worktree-managed";
 import { randomUUID } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
 import {
@@ -590,7 +591,13 @@ export function createSubagentController(
         ? (rawMaxTurns ?? parentRemoteHost.policy.orchestration.maxTurns)
         : rawMaxTurns && rawMaxTurns > 0 ? Math.floor(rawMaxTurns) : undefined;
       if (isolation === "worktree") {
-        isolatedWorktree = await addWorktree(parent.cwd, `pi-web-agent-${randomUUID()}`);
+        isolatedWorktree = await createManagedWorktree(
+          parent.cwd,
+          `pi-web-agent-${randomUUID()}`,
+          parent.inner.sessionManager,
+          () => parent.isAlive() && dependencies.getSession(parentSessionId) === parent,
+          request.signal,
+        );
       }
       const childCwd = isolatedWorktree?.path ?? parent.cwd;
       const childProjectRoot = await readerRuntimeProjectRoot(childCwd);
@@ -1230,7 +1237,8 @@ export function createSubagentController(
   async function steer(sessionId: string, message: string, parentContext?: StartSubagentRequest["parentContext"]): Promise<void> {
     const stored = getSubagentRuns().get(sessionId);
     const owned = stored?.run ?? await get(sessionId, parentContext);
-    if (owned) authorizeParent(owned, parentContext, "steer-child");
+    if (!owned) throw new Error("Subagent not found");
+    authorizeParent(owned, parentContext, "steer-child");
     const wrapper = dependencies.getSession(sessionId);
     if (!wrapper?.isAlive() || !wrapper.isRunning()) throw new Error("Subagent is not running");
     if (stored?.turnLimitReached) throw new Error("Subagent reached its turn limit and is stopping; resume it to continue");
@@ -1315,7 +1323,8 @@ export function createSubagentController(
     const wrapper = dependencies.getSession(sessionId);
     const stored = getSubagentRuns().get(sessionId);
     const owned = stored?.run ?? await get(sessionId, parentContext);
-    if (owned) authorizeParent(owned, parentContext, "abort-child");
+    if (!owned) throw new Error("Subagent not found");
+    authorizeParent(owned, parentContext, "abort-child");
     if (stored?.run.status === "queued") {
       stored.abortRequested = true;
       if (!stored.cancelQueued?.()) throw new Error("Subagent is no longer queued");

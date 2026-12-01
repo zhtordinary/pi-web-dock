@@ -76,12 +76,12 @@ test("reads a loaded Skill through a symlink outside the resource directory", as
   assert.deepEqual(await response.json(), { content: escapedSkillContent });
 });
 
-test("opens a Markdown document outside the Skill directory", async () => {
+test("rejects a Markdown document outside the loaded Skill directory", async () => {
   const document = join(root, "outside-reference.md");
   await writeFile(document, "# External reference\n");
   const response = await getContent(skillPath, { document });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { content: "# External reference\n" });
+  assert.equal(response.status, 403);
+  assert.deepEqual(await response.json(), { error: "Skill document is outside the loaded Skill" });
 });
 
 test("refuses a Markdown file that is not a loaded skill", async () => {

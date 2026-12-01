@@ -1,69 +1,71 @@
 import { execFile } from "child_process";
-import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "fs";
-import { homedir } from "os";
-import { join, resolve } from "path";
+import { existsSync, lstatSync, realpathSync } from "fs";
 import { promisify } from "util";
+import { projectGitEnvironment } from "./git-environment.ts";
 import { isPathWithinRoots } from "./path-security";
 import { samePath } from "./paths";
-import { getRpcSessionInfos } from "./rpc-manager";
-import { getPiSessionRoots } from "./session-archive";
+import {
+  getRpcSessionInfos,
+  getSessionExecutionSnapshots,
+  getWaitingForUserRpcSessionIds,
+} from "./rpc-manager";
 import { readSiblingExecution } from "./session-channel-control";
-import { getSessionEntries, listAllSessions, listArchivedSessions } from "./session-reader";
-import { listSessionsIncremental } from "./session-list-scanner";
-import { findWorktreeBindingRecords } from "./worktree-bindings";
-import { findWorktreeCreationEvidence } from "./worktree-creation-history";
+import { listAllSessions, listArchivedSessions } from "./session-reader";
 import { assertWorktreeDirectoryIdentity, collectWorktreeDirtySummaries, listWorktrees, type WorktreeDirectoryIdentity } from "./worktree";
 
-type SafetySession = {
-  id: string;
-  path?: string;
-  cwd: string;
-  name?: string;
-  created: string;
-  projectRoot?: string;
-};
+const execFileAsync = promisify(execFile);
 
-type InventoryRoot = {
-  directory: string;
-  paths: ReadonlySet<string>;
-};
+export interface WorktreeRemovalSafetyOptions {
+  /** Explicit user confirmation that gitignored files inside the worktree may be removed. */
+  allowIgnored?: boolean;
+}
 
-function assertKnownSessionInventory(
-  sessionPaths: ReadonlySet<string>,
-  deletedSessionPaths: ReadonlySet<string>,
-): void {
-  const roots = getPiSessionRoots();
-  const pending: InventoryRoot[] = [
-    { directory: roots.sessionsDir, paths: sessionPaths },
-    { directory: roots.archivedSessionsDir, paths: sessionPaths },
-    { directory: roots.deletedSessionsDir, paths: deletedSessionPaths },
-  ];
-  let inspected = 0;
+function isCwdWithinWorktree(cwd: string | undefined, roots: Set<string>): boolean {
+  if (!cwd) return false;
+  return isPathWithinRoots(existsSync(cwd) ? realpathSync(cwd) : cwd, roots);
+}
+
+async function assertMergedIntoMain(projectRoot: string, targetPath: string, hasBranch: boolean): Promise<void> {
+  let targetHead = "";
+  let mainHead = "";
   try {
-    while (pending.length) {
-      const current = pending.pop()!;
-      const info = lstatSync(current.directory, { throwIfNoEntry: false });
-      if (!info) continue;
-      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("unknown session directory");
-      for (const entry of readdirSync(current.directory, { withFileTypes: true })) {
-        // pi-subagents stores non-session JSONL artifacts here; the canonical
-        // session scanner intentionally excludes this directory as well.
-        if (entry.name === "subagent-artifacts" && (entry.isDirectory() || entry.isSymbolicLink())) continue;
-        if (++inspected > 100_000 || entry.isSymbolicLink()) throw new Error("incomplete session inventory");
-        const path = join(current.directory, entry.name);
-        if (entry.isDirectory()) pending.push({ directory: path, paths: current.paths });
-        else if (entry.name.endsWith(".jsonl") && (!entry.isFile() || !current.paths.has(resolve(path)))) {
-          throw new Error("unindexed session file");
-        }
-      }
-    }
+    const env = projectGitEnvironment();
+    const [targetOut, mainOut] = await Promise.all([
+      execFileAsync("git", ["-C", targetPath, "rev-parse", "--verify", "HEAD"], { timeout: 8_000, env }),
+      execFileAsync("git", ["-C", projectRoot, "rev-parse", "--verify", "HEAD"], { timeout: 8_000, env }),
+    ]);
+    targetHead = targetOut.stdout.trim();
+    mainHead = mainOut.stdout.trim();
   } catch {
-    throw new Error("Worktree safety unknown: session inventory is incomplete");
+    throw new Error("Worktree safety unknown: commit ancestry is unavailable");
+  }
+  if (!targetHead || !mainHead) {
+    throw new Error("Worktree safety unknown: commit ancestry is unavailable");
+  }
+  if (targetHead === mainHead) return;
+  try {
+    await execFileAsync("git", ["-C", projectRoot, "merge-base", "--is-ancestor", targetHead, mainHead], {
+      timeout: 8_000,
+      env: projectGitEnvironment(),
+    });
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) {
+      throw new Error(
+        hasBranch
+          ? "Worktree removal refused: worktree has unmerged commits"
+          : "Worktree removal refused: detached HEAD has unmerged commits",
+      );
+    }
+    throw new Error("Worktree safety unknown: commit ancestry is unavailable");
   }
 }
 
-/** Refuse rather than infer that a linked checkout and its references are disposable. */
-export async function assertWorktreeRemovalSafe(cwd: string, path: string): Promise<WorktreeDirectoryIdentity> {
+/** Refuse removal when live sessions/processes occupy the checkout or unmerged/uncommitted work remains. */
+export async function assertWorktreeRemovalSafe(
+  cwd: string,
+  path: string,
+  options?: WorktreeRemovalSafetyOptions,
+): Promise<WorktreeDirectoryIdentity> {
   const worktrees = await listWorktrees(cwd);
   const physicalPath = realpathSync(path);
   const stat = lstatSync(physicalPath);
@@ -81,81 +83,54 @@ export async function assertWorktreeRemovalSafe(cwd: string, path: string): Prom
   const summary = (await collectWorktreeDirtySummaries([target])).get(target.path);
   if (!summary || summary.state === "unavailable") throw new Error("Worktree safety unknown: working tree status is unavailable");
   if (summary.hasUncommitted) throw new Error("Worktree contains modified or untracked files");
-  if (summary.ignoredCount) throw new Error("Worktree removal refused: ignored files are present");
+  if (summary.ignoredCount && !options?.allowIgnored) throw new Error("Worktree removal refused: ignored files are present");
 
-  const [persisted, archived, sibling] = await Promise.all([
-    listAllSessions({ readOnly: true }), listArchivedSessions({ readOnly: true }), readSiblingExecution(),
-  ]);
+  await assertMergedIntoMain(projectRoot, target.path, Boolean(target.branch));
+
+  for (const [startingCwd, count] of globalThis.__piStartingSessionCwds ?? []) {
+    if (count > 0 && isCwdWithinWorktree(startingCwd, roots)) {
+      throw new Error("Worktree removal refused: an active session uses this directory");
+    }
+  }
+
+  const rpcInfos = getRpcSessionInfos();
+  const localSnapshots = getSessionExecutionSnapshots();
+  const localWaiting = new Set(getWaitingForUserRpcSessionIds());
+  for (const session of rpcInfos) {
+    const exec = localSnapshots[session.id];
+    const busy = exec?.active === true || (exec?.queuedCount ?? 0) > 0 || localWaiting.has(session.id);
+    if (busy && isCwdWithinWorktree(session.cwd, roots)) {
+      throw new Error("Worktree removal refused: an active session uses this directory");
+    }
+  }
+
+  const sibling = await readSiblingExecution();
   if (!sibling.complete) throw new Error("Worktree safety unknown: another Reader channel is unavailable");
-  let deletedSessionInfos: Awaited<ReturnType<typeof listSessionsIncremental>>;
-  try {
-    deletedSessionInfos = await listSessionsIncremental({
-      sessionsDir: getPiSessionRoots().deletedSessionsDir,
-      readOnly: true,
-      requireComplete: true,
-    });
-  } catch {
-    throw new Error("Worktree safety unknown: session inventory is incomplete");
-  }
-  const sessions: SafetySession[] = [...persisted, ...archived, ...getRpcSessionInfos()];
-  const deletedSessions: SafetySession[] = deletedSessionInfos.map((session) => ({
-    id: session.id,
-    path: session.path,
-    cwd: session.cwd,
-    name: session.name,
-    created: session.created.toISOString(),
-  }));
-  assertKnownSessionInventory(
-    new Set(sessions.flatMap((session) => session.path ? [resolve(session.path)] : [])),
-    new Set(deletedSessions.flatMap((session) => session.path ? [resolve(session.path)] : [])),
-  );
-  const ids = new Set(sessions.map((session) => session.id));
-  if (Object.keys(sibling.execution).some((id) => !ids.has(id))) {
-    throw new Error("Worktree safety unknown: another Reader session could not be located");
-  }
-  const inspectedPaths = new Set<string>();
-  let remainingBytes = 256 * 1024 * 1024;
-  const inspectSessionHistory = (session: SafetySession): void => {
-    if (!session.path) return;
-    const sessionPath = resolve(session.path);
-    if (inspectedPaths.has(sessionPath)) return;
-    inspectedPaths.add(sessionPath);
-    try {
-      const size = statSync(sessionPath).size;
-      if (size > 64 * 1024 * 1024 || size > remainingBytes) throw new Error("Worktree safety unknown: session history is too large to inspect");
-      remainingBytes -= size;
-      const entries = getSessionEntries(sessionPath);
-      const creationEvidence = findWorktreeCreationEvidence(entries, session, [target.path], homedir(), projectRoot);
-      if (creationEvidence.uncertain) {
-        throw new Error("Worktree safety unknown: worktree creation history is incomplete");
+  const busySiblingIds = Object.entries(sibling.execution)
+    .filter(([, state]) => state.active || state.queuedCount > 0)
+    .map(([id]) => id);
+  if (busySiblingIds.length > 0) {
+    const [persisted, archived] = await Promise.all([
+      listAllSessions({ readOnly: true }),
+      listArchivedSessions({ readOnly: true }),
+    ]);
+    const sessionById = new Map<string, { cwd?: string }>();
+    for (const session of [...persisted, ...archived, ...rpcInfos]) {
+      sessionById.set(session.id, session);
+    }
+    for (const id of busySiblingIds) {
+      const session = sessionById.get(id);
+      if (!session) throw new Error("Worktree safety unknown: another Reader session could not be located");
+      if (isCwdWithinWorktree(session.cwd, roots)) {
+        throw new Error("Worktree removal refused: an active session uses this directory");
       }
-      if (creationEvidence.records.length || findWorktreeBindingRecords(entries, session, projectRoot, [target.path]).length) {
-        throw new Error("Worktree removal refused: a session is associated with this worktree");
-      }
-    } catch (error) {
-      if (error instanceof Error && error.message.startsWith("Worktree ")) throw error;
-      throw new Error("Worktree safety unknown: session history is unavailable");
     }
-  };
-  for (const session of sessions) {
-    if (session.cwd && isPathWithinRoots(existsSync(session.cwd) ? realpathSync(session.cwd) : session.cwd, roots)) {
-      throw new Error("Worktree removal refused: a session uses this directory");
-    }
-    if (!session.path || !session.projectRoot || !samePath(session.projectRoot, projectRoot)) continue;
-    inspectSessionHistory(session);
   }
-  for (const session of deletedSessions) {
-    if (session.cwd && isPathWithinRoots(existsSync(session.cwd) ? realpathSync(session.cwd) : session.cwd, roots)) {
-      throw new Error("Worktree removal refused: a session uses this directory");
-    }
-    // Deleted sessions are not active, but their immutable history can still
-    // prove a worktree association and must remain part of the safety check.
-    inspectSessionHistory(session);
-  }
+
   if (process.platform === "win32") throw new Error("Worktree safety unknown: process inspection is unavailable");
   try {
     const executable = process.platform === "darwin" ? "/usr/sbin/lsof" : "/usr/bin/lsof";
-    const result = await promisify(execFile)(executable, ["-nP", "-t", "+D", physicalPath], { timeout: 15_000, maxBuffer: 1024 * 1024 });
+    const result = await execFileAsync(executable, ["-nP", "-t", "+D", physicalPath], { timeout: 15_000, maxBuffer: 1024 * 1024 });
     if (result.stderr.trim()) throw new Error("Worktree safety unknown: process inspection was incomplete");
     if (result.stdout.trim()) throw new Error("Worktree removal refused: a process is using this directory");
   } catch (error) {

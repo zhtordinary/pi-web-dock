@@ -5,7 +5,7 @@ import { acquireStateWriteLock } from "./state-file-transaction";
 /** Closure refuses all owned work, including children whose files move with the parent. */
 export async function closeIdleSession(sessionId: string, sessionFile: string): Promise<void> {
   const parent = getRpcSession(sessionId);
-  const runtimes = [...new Set([...(parent?.isAlive() ? [parent] : []), ...getRpcSessionTree(sessionFile)])];
+  const runtimes = [...new Set([...(parent?.isAlive() ? [parent] : []), ...(sessionFile ? getRpcSessionTree(sessionFile) : [])])];
   const identities = [{ id: sessionId, path: sessionFile }, ...runtimes.map(rpc => ({ id: rpc.sessionId, path: rpc.sessionFile }))];
   for (const identity of identities) {
     const background = getSessionBackgroundRunIds(identity);
@@ -26,7 +26,9 @@ export async function closeIdleSession(sessionId: string, sessionFile: string): 
       })]);
     } finally { if (timer) clearTimeout(timer); }
     // UI disposal can finish before the last native writer releases ownership.
-    const release = acquireStateWriteLock(rpc.sessionFile);
-    release();
+    if (rpc.sessionFile) {
+      const release = acquireStateWriteLock(rpc.sessionFile);
+      release();
+    }
   }
 }

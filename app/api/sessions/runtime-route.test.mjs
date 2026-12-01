@@ -32,6 +32,9 @@ const { getProjectIdentity } = await jiti.import("../../../lib/project-identity.
 const { SessionManager } = await jiti.import("@earendil-works/pi-coding-agent");
 
 test("deleting an unpersisted session shuts down its runtime and invalidates caches", async (t) => {
+  const previousBoundPort = process.env.PI_WEB_BOUND_PORT;
+  delete process.env.PI_WEB_BOUND_PORT;
+  t.after(() => { if (previousBoundPort === undefined) delete process.env.PI_WEB_BOUND_PORT; else process.env.PI_WEB_BOUND_PORT = previousBoundPort; });
   const dir = await mkdtemp(join(tmpdir(), "pi-web-delete-empty-"));
   const sessionDir = join(stateRoot, "sessions", "runtime");
   await mkdir(sessionDir, { recursive: true });
@@ -54,11 +57,13 @@ test("deleting an unpersisted session shuts down its runtime and invalidates cac
     let shutdownCalled = false;
     const childPath = join(sessionDir, `child-${id}.jsonl`);
     if (persistOnShutdown) {
-      await writeFile(childPath, `${JSON.stringify({ type: "session", parentSession: filePath })}\n`);
+      await writeFile(childPath, `${JSON.stringify({ type: "session", id: "child-" + id, parentSession: filePath })}\n`);
     }
     globalThis.__piSessions.set(id, {
       isAlive: () => true,
-      isRunning: () => !shutdownCalled,
+      isRunning: () => false,
+      getExecutionState: () => ({ active: false, queuedCount: 0 }),
+      setUnattendedEnabled: () => {},
       cwd: dir,
       sessionFile: filePath,
       sessionId: id,
@@ -69,14 +74,13 @@ test("deleting an unpersisted session shuts down its runtime and invalidates cac
         globalThis.__piSessions.delete(id);
       },
     });
-    assert.ok(getRunningRpcSessionIds().includes(id));
     const response = await deleteSession(
       new Request(`http://localhost/api/sessions/${id}`, { method: "DELETE" }),
       { params: Promise.resolve({ id }) },
     );
 
     const responseBody = await response.json();
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 200, JSON.stringify(responseBody));
     assert.equal(responseBody.ok, true);
     assert.equal(responseBody.deleted, true);
     assert.equal(shutdownCalled, true);
@@ -99,6 +103,9 @@ test("deleting an unpersisted session shuts down its runtime and invalidates cac
 });
 
 test("project-hidden live sessions can be deleted before first persistence", async (t) => {
+  const previousBoundPort = process.env.PI_WEB_BOUND_PORT;
+  delete process.env.PI_WEB_BOUND_PORT;
+  t.after(() => { if (previousBoundPort === undefined) delete process.env.PI_WEB_BOUND_PORT; else process.env.PI_WEB_BOUND_PORT = previousBoundPort; });
   const dir = await mkdtemp(join(tmpdir(), "pi-web-delete-hidden-runtime-"));
   const previousRegistry = globalThis.__piSessions;
   const previousHiddenState = await readFile(process.env.PI_WEB_HIDDEN_FILE, "utf8").catch(() => null);
@@ -108,7 +115,9 @@ test("project-hidden live sessions can be deleted before first persistence", asy
   let shutdownCalled = false;
   globalThis.__piSessions = new Map([[id, {
     isAlive: () => true,
-    isRunning: () => true,
+    isRunning: () => false,
+    getExecutionState: () => ({ active: false, queuedCount: 0 }),
+    setUnattendedEnabled: () => {},
     cwd: dir,
     sessionFile: filePath,
     sessionId: id,
@@ -150,7 +159,7 @@ test("session listing merges live registry snapshots and honors force refresh", 
 test("detail reads require durable JSONL while the legacy context route keeps its live contract", () => {
   const detailGet = detailRoute.slice(detailRoute.indexOf("export async function GET"), detailRoute.indexOf("export async function PATCH"));
   assert.match(detailGet, /resolveSessionPathReadOnly\(id\)/);
-  assert.match(detailGet, /getSessionReadSnapshot\(resolvedPath\)/);
+  assert.match(detailGet, /getSessionReadSnapshotAsync\(resolvedPath\)/);
   assert.doesNotMatch(detailGet, /getRpcSession|ensureQuestionAnalysisJobsForSession|startRpcSession/);
   const liveLookup = contextRoute.indexOf("getRpcSession(id)");
   const pathLookup = contextRoute.indexOf("resolveSessionPath(id)");

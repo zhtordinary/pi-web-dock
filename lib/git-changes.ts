@@ -56,23 +56,27 @@ function physicalPath(filePath: string): string | null {
   }
 }
 
-async function readGitInfo(repositoryRoot: string): Promise<Pick<GitStatusResponse, "branch" | "upstream" | "ahead" | "behind">> {
+async function readGitInfo(repositoryRoot: string): Promise<Pick<GitStatusResponse, "branch" | "upstream" | "ahead" | "behind" | "divergenceKnown">> {
   const [branchResult, upstreamResult] = await Promise.all([
     git(repositoryRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]).then((value) => value.trim() || null).catch(() => null),
     git(repositoryRoot, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]).then((value) => value.trim() || null).catch(() => null),
   ]);
   let ahead = 0;
   let behind = 0;
+  let divergenceKnown = !upstreamResult;
   if (upstreamResult) {
     try {
       const [aheadText, behindText] = (await git(repositoryRoot, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])).trim().split(/\s+/);
-      ahead = Number.parseInt(aheadText || "0", 10) || 0;
-      behind = Number.parseInt(behindText || "0", 10) || 0;
+      if (!/^\d+$/.test(aheadText || "") || !/^\d+$/.test(behindText || "")) throw new Error("invalid Git divergence count");
+      ahead = Number.parseInt(aheadText, 10);
+      behind = Number.parseInt(behindText, 10);
+      divergenceKnown = Number.isSafeInteger(ahead) && Number.isSafeInteger(behind);
     } catch {
-      // Keep the branch status usable when the upstream is stale or unavailable.
+      // Unknown divergence must not be projected as synchronized.
+      divergenceKnown = false;
     }
   }
-  return { branch: branchResult, upstream: upstreamResult, ahead, behind };
+  return { branch: branchResult, upstream: upstreamResult, ahead, behind, divergenceKnown };
 }
 
 const GIT_HISTORY_MAX_LIMIT = 30;
@@ -306,6 +310,7 @@ export async function getGitStatus(cwd: string): Promise<GitStatusResponse> {
       upstream: null,
       ahead: 0,
       behind: 0,
+      divergenceKnown: false,
       files: [],
       additions: 0,
       deletions: 0,

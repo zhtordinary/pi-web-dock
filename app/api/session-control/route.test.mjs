@@ -14,3 +14,16 @@ test("session-control routes share security gates and persistent state", () => {
   assert.match(wake, /completePullReceipt/); assert.doesNotMatch(wake, /applyPersistentEvent/);
   assert.match(peer, /acceptSessionControlEnvelope/); assert.match(peer, /queueAuthorizedSessionWake/); assert.match(peer, /completeInbox/); assert.match(peer, /pull_messages/);
 });
+
+test("session-control validates device and channel bindings before dispatch", () => {
+  const [main] = files;
+  assert.match(main, /function authority\(\)/);
+  assert.match(main, /function validateQueryBindings/);
+  assert.match(main, /function validateBodyBindings/);
+  assert.match(main, /expectedDeviceId/);
+  assert.match(main, /expectedChannel/);
+  assert.match(main, /status: 400/);
+  assert.match(main, /status: 409/);
+  assert.match(main, /validateBodyBindings\(body, expected\);\s*if \(operation === "wait"\)/);
+  assert.match(main, /return NextResponse\.json\(\{ \.\.\.value, \.\.\.authority\(\) \}\)/);
+});

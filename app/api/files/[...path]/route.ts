@@ -35,7 +35,8 @@ import {
   writeTextFileAtomicSync,
 } from "@/lib/file-edit";
 import { filePathFromApiSegments, samePath } from "@/lib/paths";
-import { assertWorktreeDirectoryIdentity, linkedWorktreeForTrash, unregisterTrashedWorktree } from "@/lib/worktree";
+import { isPathWithinRoots } from "@/lib/path-security";
+import { assertWorktreeDirectoryIdentity, linkedWorktreeForTrash, listWorktrees, resolveProject, unregisterTrashedWorktree } from "@/lib/worktree";
 import { assertWorktreeRemovalSafe } from "@/lib/worktree-removal-safety";
 import { renamePathNoClobberSync } from "@/lib/file-rename";
 import { isBinaryTextFile, readTextPreviewChunk } from "@/lib/text-preview";
@@ -754,6 +755,18 @@ export async function DELETE(
       return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
     const gitEntry = stat.isDirectory() ? fs.lstatSync(path.join(filePath, ".git"), { throwIfNoEntry: false }) : undefined;
+    if (stat.isDirectory() && !gitEntry) {
+      const project = await resolveProject(filePath);
+      if (project.isGit) {
+        const physicalTarget = fs.realpathSync(filePath);
+        const nested = (await listWorktrees(project.projectRoot)).find((candidate) => {
+          if (candidate.isMain) return false;
+          try { return isPathWithinRoots(fs.realpathSync(candidate.path), new Set([physicalTarget])); }
+          catch { return true; }
+        });
+        if (nested) return NextResponse.json({ error: "Worktree parent removal refused: remove each registered worktree after its safety checks" }, { status: 409 });
+      }
+    }
     const worktree = gitEntry ? await linkedWorktreeForTrash(filePath) : null;
     if (gitEntry && !worktree) return NextResponse.json({ error: "Git checkout removal refused: the linked worktree could not be verified" }, { status: 409 });
     if (worktree) {

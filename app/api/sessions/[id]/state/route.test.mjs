@@ -2,23 +2,29 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
+import * as imageAttachments from "../../../../../lib/image-attachments.ts";
 
 const getSource = await readFile(new URL("./route.ts", import.meta.url), "utf8");
 const postSource = await readFile(new URL("../../../agent/[id]/route.ts", import.meta.url), "utf8");
-function fixture({ preference, inherited = false, live = false, missing = false, readError, liveAfterRead = false, bindingError = false } = {}) {
+function fixture({ preference, inherited = false, live = false, shuttingDown = false, starting = false, missing = false, readError, liveAfterRead = false, bindingError = false } = {}) {
   const calls = { read: 0, resolve: 0, authority: 0, start: 0, send: 0, commands: [] };
   let currentLive = live;
-  const runtime = { isAlive: () => currentLive, send: async (command) => { calls.send++; calls.commands.push(command); return { autoCompactionEnabled: false, model: { id: "actual", provider: "live" } }; } };
+  const runtime = { isAlive: () => currentLive, isShuttingDown: () => shuttingDown, send: async (command) => { calls.send++; calls.commands.push(command); return { autoCompactionEnabled: false, model: { id: "actual", provider: "live" } }; } };
   const dependencies = {
     "next/server": { NextResponse: { json: (value, init) => Response.json(value, init) } },
-    "@/lib/rpc-manager": { getRpcSession: () => runtime, startRpcSession: async () => { calls.start++; return { session: runtime }; }, assertRpcSessionRuntimeBinding: async () => { calls.authority++; if (bindingError) throw new Error("Git authority unavailable"); } },
+    "@/lib/rpc-manager": { getRpcSession: () => runtime, isRpcSessionStarting: () => starting, startRpcSession: async () => { calls.start++; return { session: runtime }; }, assertRpcSessionRuntimeBinding: async () => { calls.authority++; if (bindingError) throw new Error("Git authority unavailable"); } },
     "@/lib/session-reader": {
       resolveSessionPath: async () => { calls.resolve++; return missing ? null : "/fixture/session.jsonl"; },
       resolveSessionPathReadOnly: async () => { calls.resolve++; return missing ? null : "/fixture/session.jsonl"; },
     },
-    "@/lib/session-persisted-state": { readPersistedSessionState: async () => { calls.read++; if (liveAfterRead) currentLive = true; if (readError) throw new Error(readError); return typeof preference === "boolean" ? { autoCompactionEnabled: preference, ...(inherited ? { autoCompactionSource: "inherited" } : {}) } : {}; } },
+    "@/lib/session-read-cache": { getSessionReadSnapshotAsync: async () => ({ entries: [], header: { cwd: "/fixture" } }) },
+    "@/lib/session-persisted-state": {
+      readPersistedSessionState: async () => { calls.read++; if (liveAfterRead) currentLive = true; if (readError) throw new Error(readError); return typeof preference === "boolean" ? { autoCompactionEnabled: preference, ...(inherited ? { autoCompactionSource: "inherited" } : {}) } : {}; },
+      readPersistedSessionStateFromEntries: () => { calls.read++; if (liveAfterRead) currentLive = true; if (readError) throw new Error(readError); return typeof preference === "boolean" ? { autoCompactionEnabled: preference, ...(inherited ? { autoCompactionSource: "inherited" } : {}) } : {}; },
+    },
     "@/lib/live-agent-events": { redactLiveValue: value => value },
     "@/lib/missing-cwd": { cwdMissingBody: () => ({}), missingCwdFromError: () => undefined },
+    "@/lib/image-attachments": imageAttachments,
     "@/lib/queue-recall-store": {}, "@/lib/session-tool-selection": {}, "@/lib/branch-navigation": {}, "@/lib/activity-peers": {}, "@/lib/paths": {}, "@/lib/request-security": {}, "@/lib/reader-control-receipts": {},
   };
   const load = source => {
@@ -78,8 +84,22 @@ test("lightweight session state preserves cold reads and forwards the option to 
   assert.deepEqual(cold.calls.commands, []);
   const live = fixture({ live: true });
   assert.equal((await live.get()).status, 200);
-  assert.equal((await live.get("?systemPrompt=0")).status, 200);
-  assert.deepEqual(live.calls.commands, [{ type: "get_state" }, { type: "get_state", systemPrompt: false }]);
+  assert.equal((await live.get("?systemPrompt=1")).status, 200);
+  assert.deepEqual(live.calls.commands, [{ type: "get_state", systemPrompt: false }, { type: "get_state" }]);
+});
+
+test("runtime shutdown is retryable and never falls back to persisted state", async () => {
+  const f = fixture({ preference: true, live: true, shuttingDown: true });
+  const response = await f.get(); const body = await response.json();
+  assert.equal(response.status, 503); assert.equal(body.code, "session_runtime_unavailable");
+  assert.equal(f.calls.read, 0); assert.equal(f.calls.send, 0);
+});
+
+test("runtime startup is retryable and never falls back to persisted state", async () => {
+  const f = fixture({ preference: true, starting: true });
+  const response = await f.get(); const body = await response.json();
+  assert.equal(response.status, 503); assert.equal(body.code, "session_runtime_unavailable");
+  assert.equal(f.calls.read, 0); assert.equal(f.calls.send, 0);
 });
 
 test("missing sessions stay 404 and cold POST state/control never wakes a runtime", async () => {

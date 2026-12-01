@@ -1,7 +1,9 @@
+import { lstatSync } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
 import type { SessionEntry, SessionInfo } from "./types";
 
 export const WORKTREE_BINDING_CUSTOM_TYPE = "pi-web:worktree-binding";
+export const WORKTREE_CREATION_CUSTOM_TYPE = "pi-web:worktree-creation";
 
 export type WorktreeBindingAction = "bind" | "release";
 export type WorktreeBindingRelation = "creator" | "task-root";
@@ -18,6 +20,7 @@ export interface WorktreeBindingData {
   relation: WorktreeBindingRelation;
   projectRoot: string;
   worktreePath: string;
+  worktreeIdentity?: { dev: number; ino: number };
 }
 
 export interface WorktreeBindingRecord {
@@ -49,12 +52,20 @@ function parseBinding(value: unknown): WorktreeBindingData | undefined {
   const projectRoot = normalizeAbsolutePath(value.projectRoot);
   const worktreePath = normalizeAbsolutePath(value.worktreePath);
   if (!projectRoot || !worktreePath) return undefined;
+  let worktreeIdentity: WorktreeBindingData["worktreeIdentity"];
+  if (value.worktreeIdentity !== undefined) {
+    if (!isRecord(value.worktreeIdentity) || !Number.isSafeInteger(value.worktreeIdentity.dev)
+      || !Number.isSafeInteger(value.worktreeIdentity.ino) || (value.worktreeIdentity.dev as number) < 0
+      || (value.worktreeIdentity.ino as number) <= 0) return undefined;
+    worktreeIdentity = { dev: value.worktreeIdentity.dev as number, ino: value.worktreeIdentity.ino as number };
+  }
   return {
     version: 1,
     action: value.action,
     relation: value.relation,
     projectRoot,
     worktreePath,
+    ...(worktreeIdentity ? { worktreeIdentity } : {}),
   };
 }
 
@@ -72,7 +83,9 @@ function isActiveBinding(
     const candidate = parseBinding(entry.data);
     if (!candidate || candidate.projectRoot !== binding.projectRoot
       || candidate.relation !== binding.relation || candidate.worktreePath !== binding.worktreePath) continue;
-    return candidate.action === "bind";
+    if (candidate.action !== "bind") return false;
+    return !binding.worktreeIdentity || (candidate.worktreeIdentity?.dev === binding.worktreeIdentity.dev
+      && candidate.worktreeIdentity?.ino === binding.worktreeIdentity.ino);
   }
   return false;
 }
@@ -91,10 +104,12 @@ export function appendWorktreeBinding(
     relation: input.relation,
     projectRoot: normalize(input.projectRoot),
     worktreePath: normalize(input.worktreePath),
+    ...(input.worktreeIdentity ? { worktreeIdentity: input.worktreeIdentity } : {}),
   };
   if (!isAbsolute(data.projectRoot) || !isAbsolute(data.worktreePath)) {
     throw new Error("Worktree binding paths must be absolute");
   }
+  if (!parseBinding(data)) throw new Error("Invalid worktree binding identity");
   if (data.action === "bind" && isActiveBinding(manager.getEntries(), data)) return false;
   manager.appendCustomEntry(WORKTREE_BINDING_CUSTOM_TYPE, data);
   return true;
@@ -111,11 +126,51 @@ export function createWorktreeBindingCollector(
     worktreePaths.map(normalizeAbsolutePath).filter((path): path is string => Boolean(path)),
   );
   const active = new Map<string, { binding: WorktreeBindingData; createdAt: string }>();
+  const pending = new Map<string, string>();
+  let uncertain = false;
+  function evidence(paths?: readonly string[]): { records: WorktreeBindingRecord[]; uncertain: boolean } {
+    const selected = paths ? new Set(paths.map(normalize)) : registeredPaths;
+    const records: WorktreeBindingRecord[] = [];
+    let identityUnknown = false;
+    for (const { binding, createdAt } of active.values()) {
+      if (selected && !selected.has(binding.worktreePath)) continue;
+      if (binding.worktreeIdentity) {
+        try {
+          const stat = lstatSync(binding.worktreePath);
+          if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== binding.worktreeIdentity.dev || stat.ino !== binding.worktreeIdentity.ino) continue;
+        } catch { identityUnknown = true; continue; }
+      }
+      records.push({ worktreePath: binding.worktreePath, sessionId: session.id, relation: binding.relation, createdAt,
+        ...(session.name ? { sessionName: session.name } : {}) });
+    }
+    return { records, uncertain: uncertain || identityUnknown || [...pending.values()].some((path) => !selected || selected.has(path)) };
+  }
   return {
     add(entry: SessionEntry) {
-      if (entry.type !== "custom" || entry.customType !== WORKTREE_BINDING_CUSTOM_TYPE) return;
+      if (entry.type !== "custom") return;
+      if (entry.customType === WORKTREE_CREATION_CUSTOM_TYPE) {
+        if (!isRecord(entry.data)) { uncertain = true; return; }
+        const data = entry.data;
+        const root = normalizeAbsolutePath(data.projectRoot);
+        if (root && root !== normalizedProjectRoot) return;
+        const path = normalizeAbsolutePath(data.worktreePath);
+        if (data.version !== 1 || !root || !path || typeof data.operationId !== "string" || !data.operationId
+          || (data.action !== "begin" && data.action !== "settled")) { uncertain = true; return; }
+        if (data.action === "begin") {
+          if (pending.has(data.operationId) || pending.size >= 4096) { uncertain = true; return; }
+          pending.set(data.operationId, path);
+        } else if (pending.get(data.operationId) === path) pending.delete(data.operationId);
+        else uncertain = true;
+        return;
+      }
+      if (entry.customType !== WORKTREE_BINDING_CUSTOM_TYPE) return;
       const binding = parseBinding(entry.data);
-      if (!binding || binding.projectRoot !== normalizedProjectRoot || (registeredPaths && !registeredPaths.has(binding.worktreePath))) return;
+      if (!binding) {
+        const root = isRecord(entry.data) ? normalizeAbsolutePath(entry.data.projectRoot) : undefined;
+        if (!root || root === normalizedProjectRoot) uncertain = true;
+        return;
+      }
+      if (binding.projectRoot !== normalizedProjectRoot || (registeredPaths && !registeredPaths.has(binding.worktreePath))) return;
       const key = bindingKey(binding.relation, binding.worktreePath);
       if (binding.action === "release") active.delete(key);
       else {
@@ -123,14 +178,21 @@ export function createWorktreeBindingCollector(
         active.set(key, { binding, createdAt: entry.timestamp });
       }
     },
-    records: (): WorktreeBindingRecord[] => [...active.values()].map(({ binding, createdAt }) => ({
-      worktreePath: binding.worktreePath,
-      sessionId: session.id,
-      relation: binding.relation,
-      createdAt,
-      ...(session.name ? { sessionName: session.name } : {}),
-    })),
+    evidence,
+    uncertain: (): boolean => evidence().uncertain,
+    records: (): WorktreeBindingRecord[] => evidence().records,
   };
+}
+
+export function findWorktreeBindingEvidence(
+  entries: readonly SessionEntry[],
+  session: Pick<SessionInfo, "id" | "name">,
+  projectRoot: string,
+  worktreePaths: readonly string[],
+): { records: WorktreeBindingRecord[]; uncertain: boolean } {
+  const collector = createWorktreeBindingCollector(session, projectRoot, worktreePaths);
+  for (const entry of entries) collector.add(entry);
+  return collector.evidence();
 }
 
 export function findWorktreeBindingRecords(
@@ -139,7 +201,5 @@ export function findWorktreeBindingRecords(
   projectRoot: string,
   worktreePaths: readonly string[],
 ): WorktreeBindingRecord[] {
-  const collector = createWorktreeBindingCollector(session, projectRoot, worktreePaths);
-  for (const entry of entries) collector.add(entry);
-  return collector.records();
+  return findWorktreeBindingEvidence(entries, session, projectRoot, worktreePaths).records;
 }

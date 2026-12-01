@@ -4,10 +4,13 @@ import { useState, useCallback, useMemo } from "react";
 import type { BranchPreview, SessionEntry, SessionTreeNode } from "@/lib/types";
 import { useI18n } from "@/hooks/useI18n";
 
+export type BranchLeafChangeResult = void | boolean | Promise<void | boolean>;
+export type BranchLeafChangeHandler = (leafId: string | null) => BranchLeafChangeResult;
+
 interface Props {
   tree: SessionTreeNode[];
   activeLeafId: string | null;
-  onLeafChange: (leafId: string | null) => void;
+  onLeafChange: BranchLeafChangeHandler;
   /** When true, renders as a compact inline button for embedding in a top bar */
   inline?: boolean;
   /** Controlled open state for inline mode */
@@ -387,7 +390,7 @@ function TreeNodeView({ node, activeLeafId, activePathIds, depth, isLast, parent
 interface BranchPanelProps {
   tree: SessionTreeNode[];
   activeLeafId: string | null;
-  onLeafChange: (leafId: string | null) => void;
+  onLeafChange: BranchLeafChangeHandler;
   onToggle?: () => void;
   hasSession?: boolean;
   busy?: boolean;
@@ -407,8 +410,14 @@ function BranchPanelContent({ tree, activeLeafId, onLeafChange, onToggle, hasSes
   const branchSwitchLocked = busy || locked;
   const handleSelect = useCallback((id: string) => {
     if (branchSwitchLocked) return;
-    onLeafChange(id);
-    onToggle?.();
+    // Keep the panel open when navigation is rejected or fails. Closing it
+    // before the async branch load settles makes a failed switch look like a
+    // successful click that simply did nothing.
+    void Promise.resolve(onLeafChange(id))
+      .then((changed) => {
+        if (changed !== false) onToggle?.();
+      })
+      .catch(() => {});
   }, [branchSwitchLocked, onLeafChange, onToggle]);
   const selectBranch = branchSwitchLocked ? undefined : handleSelect;
   const lockedNotice = branchSwitchLocked && (

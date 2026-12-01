@@ -81,17 +81,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function truncatePreview(value: string, length: number): string {
+  return Array.from(value).slice(0, length).join("");
+}
+
 function appendPreviewText(current: string, value: unknown): string {
-  if (typeof value !== "string" || current.length > MAX_BRANCH_PREVIEW_LENGTH) return current;
+  if (typeof value !== "string" || Array.from(current).length > MAX_BRANCH_PREVIEW_LENGTH) return current;
   const normalized = value.replace(/\s+/g, " ").trim();
   if (!normalized) return current;
   const separator = current ? " " : "";
   const prefix = current + separator;
-  if (prefix.length >= MAX_BRANCH_PREVIEW_LENGTH + 1) {
-    return prefix.slice(0, MAX_BRANCH_PREVIEW_LENGTH + 1);
+  if (Array.from(prefix).length >= MAX_BRANCH_PREVIEW_LENGTH + 1) {
+    return truncatePreview(prefix, MAX_BRANCH_PREVIEW_LENGTH + 1);
   }
-  const remaining = MAX_BRANCH_PREVIEW_LENGTH + 1 - prefix.length;
-  return prefix + normalized.slice(0, remaining);
+  const remaining = MAX_BRANCH_PREVIEW_LENGTH + 1 - Array.from(prefix).length;
+  return prefix + truncatePreview(normalized, remaining);
 }
 
 function previewForEntry(entry: ProjectableEntry): BranchPreview | undefined {
@@ -115,8 +119,8 @@ function previewForEntry(entry: ProjectableEntry): BranchPreview | undefined {
     }
   }
 
-  if (text.length > MAX_BRANCH_PREVIEW_LENGTH) {
-    text = text.slice(0, MAX_BRANCH_PREVIEW_LENGTH) + "…";
+  if (Array.from(text).length > MAX_BRANCH_PREVIEW_LENGTH) {
+    text = truncatePreview(text, MAX_BRANCH_PREVIEW_LENGTH) + "…";
   } else if (!text) {
     text = hasImage
       ? "[image]"
@@ -162,12 +166,16 @@ export function projectTreeForResponse<T extends ProjectableTreeNode<T>>(
     }
   }
 
-  const cloneNode = (node: T, compressedEntryIds?: string[], branchPreview?: BranchPreview): T => ({
-    ...node,
-    children: [],
-    ...(compressedEntryIds?.length ? { compressedEntryIds } : {}),
-    ...(branchPreview ? { branchPreview } : {}),
-  });
+  const cloneNode = (node: T, compressedEntryIds?: string[], branchPreview?: BranchPreview): T => {
+    const { message: _message, ...entry } = node.entry;
+    return {
+      ...node,
+      entry: entry as unknown as T["entry"],
+      children: [],
+      ...(compressedEntryIds?.length ? { compressedEntryIds } : {}),
+      ...(branchPreview ? { branchPreview } : {}),
+    };
+  };
   const projectedRoots = nodes.map((node) => cloneNode(node, undefined, previewForEntry(node.entry)));
   const tasks = nodes.map((source, index) => ({
     source,

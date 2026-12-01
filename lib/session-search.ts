@@ -1,6 +1,8 @@
 import type { AssistantMessage, SessionInfo } from "./types";
 import { splitFinalAssistantBlocks } from "./message-display";
-import { visibleMarkdownText } from "./session-search-text";
+import { MAX_SEARCHABLE_MARKDOWN_CHARS, parseSessionSearchTerms, visibleMarkdownText } from "./session-search-text";
+export { parseSessionSearchTerms };
+import { skillExpansionToCommand } from "./slash-display";
 import { readSessionRecap } from "./session-recap";
 
 export interface SessionSearchResult {
@@ -44,6 +46,76 @@ function clipText(t: string, q: string, radius: number, prefix = ""): string {
   );
 }
 
+/** Extract raw searchable message blocks before Markdown/skill normalization. */
+export interface RawSearchSegment {
+  role: "user" | "assistant";
+  raw: string;
+  collapseSkill: boolean;
+  rawLower?: string;
+  visible?: string;
+  lower?: string;
+}
+
+const INLINE_MARKDOWN_SPLITTER_RE = /[*_`~<\[\]\\&$!\r]| {2,}\n/;
+
+function hasMissingChar(haystackLower: string, needleLower: string): boolean {
+  for (let i = 0; i < needleLower.length; i += 1) {
+    if (!haystackLower.includes(needleLower[i])) return true;
+  }
+  return false;
+}
+
+export function getRawSessionMessageSegments(message: { role?: string; content?: unknown } | undefined): RawSearchSegment[] {
+  if (!message || (message.role !== "user" && message.role !== "assistant")) return [];
+  let content = message.content;
+  if (message.role === "assistant" && Array.isArray(content)) {
+    content = splitFinalAssistantBlocks({ ...message, content } as AssistantMessage).answerBlocks;
+  }
+  const rawTexts: string[] = [];
+  if (Array.isArray(content)) {
+    for (const c of content) {
+      if (!c || typeof c !== "object") continue;
+      const part = c as { type?: string; text?: unknown };
+      if (part.type === "text" && typeof part.text === "string") rawTexts.push(part.text);
+    }
+  } else if (typeof content === "string") {
+    rawTexts.push(content);
+  }
+  if (message.role === "user") {
+    const joined = rawTexts.join("\n");
+    return joined ? [{ role: "user", raw: joined, collapseSkill: true }] : [];
+  }
+  return rawTexts.filter(Boolean).map((raw) => ({ role: "assistant" as const, raw, collapseSkill: false }));
+}
+
+/** Resolve and memoize a segment's visible text only when a term can possibly match it. */
+export function resolveSearchSegmentForTerm(segment: RawSearchSegment, termLower: string): { visible: string; lower: string } | null {
+  if (segment.visible !== undefined && segment.lower !== undefined) {
+    return { visible: segment.visible, lower: segment.lower };
+  }
+  if (segment.collapseSkill) {
+    const compactSkill = skillExpansionToCommand(segment.raw);
+    if (compactSkill) {
+      segment.visible = compactSkill;
+      segment.lower = compactSkill.toLowerCase();
+      return { visible: segment.visible, lower: segment.lower };
+    }
+  }
+  if (segment.raw.length > MAX_SEARCHABLE_MARKDOWN_CHARS) {
+    segment.visible = "";
+    segment.lower = "";
+    return { visible: "", lower: "" };
+  }
+  const rawLower = (segment.rawLower ??= segment.raw.toLowerCase());
+  if (!rawLower.includes(termLower)) {
+    if (!INLINE_MARKDOWN_SPLITTER_RE.test(segment.raw)) return null;
+    if (!segment.raw.includes("&") && hasMissingChar(rawLower, termLower)) return null;
+  }
+  segment.visible = visibleMarkdownText(segment.raw, { collapseSkill: segment.collapseSkill });
+  segment.lower = segment.visible.toLowerCase();
+  return { visible: segment.visible, lower: segment.lower };
+}
+
 /** Extract visible transcript segments with the same block boundaries as MessageView. */
 export function getSessionMessageTextSegments(message: { role?: string; content?: unknown } | undefined): string[] {
   if (!message) return [];
@@ -69,6 +141,8 @@ export function getSessionMessageTextSegments(message: { role?: string; content?
 }
 
 export interface SessionSearchCount {
+  /** The file exceeded the bounded scan budget; matches are partial. */
+  incomplete?: boolean;
   /** Total occurrences across visible message text and session titles. */
   matchCount: number;
   /** Occurrences inside user/assistant text; title matches are excluded. */
@@ -94,43 +168,36 @@ interface SearchAccumulator {
 
 const SEARCHABLE_MESSAGE_ROLE_RE = /"message"\s*:\s*\{\s*"role"\s*:\s*"(user|assistant)"/;
 const MAX_NON_SEARCHABLE_LINE_PARSE_CHARS = 64 * 1024;
-const SEARCH_CACHE_MAX_ENTRIES = 64;
-const SEARCH_CACHE_MAX_CHARS = 8 * 1024 * 1024;
+const SEARCH_CACHE_MAX_ENTRIES = 512;
+const SEARCH_CACHE_MAX_CHARS = 32 * 1024 * 1024;
+const SEARCH_SCAN_MAX_CHARS = 32 * 1024 * 1024;
+const SEARCH_SCAN_MAX_LINE_CHARS = 4 * 1024 * 1024;
 
-type SearchCacheEntry = { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number; text: string };
+interface SearchableTitle {
+  text: string;
+  lower: string;
+}
+
+interface SessionSearchSurface {
+  content: RawSearchSegment[];
+  titles: SearchableTitle[];
+  chars: number;
+  incomplete: boolean;
+}
+
+type SearchCacheEntry = { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number; surface: SessionSearchSurface };
 const searchCache = new Map<string, SearchCacheEntry>();
 let searchCacheChars = 0;
-
-/** Split terms without treating punctuation or regex operators specially. */
-export function parseSessionSearchTerms(query: string): string[] {
-  const terms: string[] = [];
-  let current = "";
-  let quoted = false;
-  for (const char of query.trim()) {
-    if (char === '"' && (quoted || !current)) {
-      if (quoted && current) terms.push(current);
-      if (quoted) current = "";
-      quoted = !quoted;
-    } else if (!quoted && /\s/u.test(char)) {
-      if (current) terms.push(current);
-      current = "";
-    } else {
-      current += char;
-    }
-  }
-  if (current) terms.push(current);
-  return [...new Set(terms)];
-}
 
 function emptySearchCount(): SessionSearchCount {
   return { matchCount: 0, contentMatchCount: 0, titleMatchCount: 0, snippets: [] };
 }
 
-function mergeTermCounts(states: SearchAccumulator[], terms: string[]): SessionSearchCount {
-  if (states.length === 0) return emptySearchCount();
+function mergeTermCounts(states: SearchAccumulator[], incomplete = false): SessionSearchCount {
+  if (states.length === 0) return incomplete ? { ...emptySearchCount(), incomplete: true } : emptySearchCount();
   const contentComplete = states.every((state) => state.contentMatchCount > 0);
   const titleComplete = states.every((state) => state.titleMatchCount > 0);
-  if (!contentComplete && !titleComplete) return emptySearchCount();
+  if (!contentComplete && !titleComplete) return incomplete ? { ...emptySearchCount(), incomplete: true } : emptySearchCount();
   const useContent = contentComplete;
   const counts = states.map((state) => useContent ? state.contentMatchCount : state.titleMatchCount);
   const matchCount = Math.min(...counts);
@@ -145,12 +212,11 @@ function mergeTermCounts(states: SearchAccumulator[], terms: string[]): SessionS
       snippets.push(snippet);
     }
   }
-  return { matchCount, contentMatchCount, titleMatchCount, snippets };
+  return { ...(incomplete ? { incomplete: true } : {}), matchCount, contentMatchCount, titleMatchCount, snippets };
 }
 
-function recordMatches(text: string, q: string, prefix: string, state: SearchAccumulator, source: "content" | "title"): void {
+function recordMatches(text: string, lower: string, q: string, prefix: string, state: SearchAccumulator, source: "content" | "title"): void {
   if (!q) return;
-  const lower = text.toLowerCase();
   let idx = lower.indexOf(q);
   while (idx !== -1) {
     state.matchCount += 1;
@@ -167,16 +233,21 @@ function recordMatches(text: string, q: string, prefix: string, state: SearchAcc
   }
 }
 
-function countQueryInLine(line: string, q: string, state: SearchAccumulator): void {
-  if (!q) return;
-  // Tool-result and metadata lines can contain megabytes of output. Their role
-  // is emitted near the start of normal Pi JSON, so skip oversized non-searchable
-  // lines before allocating another lower-case copy or JSON object. Searchable
-  // message lines must still be parsed when the query only appears after the
-  // visible Markdown/skill extraction step.
+function extractLineSurface(line: string, surface: SessionSearchSurface): void {
+  if (line.length > SEARCH_SCAN_MAX_LINE_CHARS) {
+    if (SEARCHABLE_MESSAGE_ROLE_RE.test(line)) surface.incomplete = true;
+    return;
+  }
+  // Tool-result and metadata lines can contain megabytes of output. Skip
+  // lines that cannot be user/assistant messages or session/recap titles
+  // before parsing JSON.
   const searchableMessageLine = SEARCHABLE_MESSAGE_ROLE_RE.test(line);
-  if (!searchableMessageLine && line.length > MAX_NON_SEARCHABLE_LINE_PARSE_CHARS) return;
-  if (!searchableMessageLine && !line.toLowerCase().includes(q)) return;
+  if (!searchableMessageLine) {
+    if (line.length > MAX_NON_SEARCHABLE_LINE_PARSE_CHARS) return;
+    const maybeMessage = line.includes('"message"') && (line.includes('"user"') || line.includes('"assistant"'));
+    const maybeTitle = line.includes('"session_info"') || line.includes('"session-recap-title:result"');
+    if (!maybeMessage && !maybeTitle) return;
+  }
 
   let obj: unknown = null;
   try {
@@ -192,21 +263,55 @@ function countQueryInLine(line: string, q: string, state: SearchAccumulator): vo
   };
   const message = record.message;
   if (message?.role === "user" || message?.role === "assistant") {
-    for (const text of getSessionMessageTextSegments(message)) recordMatches(text, q, `${message.role}: `, state, "content");
+    for (const segment of getRawSessionMessageSegments(message)) {
+      surface.content.push(segment);
+      surface.chars += segment.raw.length;
+    }
     return;
   }
 
-  if (record.type === "session_info" && typeof record.name === "string") {
-    recordMatches(record.name, q, "title: ", state, "title");
+  if (record.type === "session_info" && typeof record.name === "string" && record.name) {
+    surface.titles.push({ text: record.name, lower: record.name.toLowerCase() });
+    surface.chars += record.name.length;
     return;
   }
   const recapTitle = readSessionRecap(record)?.title;
-  if (recapTitle) recordMatches(recapTitle, q, "title: ", state, "title");
-  // All other custom/metadata rows stay outside the locatable message surface.
+  if (recapTitle) {
+    surface.titles.push({ text: recapTitle, lower: recapTitle.toLowerCase() });
+    surface.chars += recapTitle.length;
+  }
 }
 
-function finishSearch(state: SearchAccumulator): SessionSearchCount {
+function countQueryInSurface(surface: SessionSearchSurface, q: string): SessionSearchCount {
+  const query = q.trim();
+  if (!query) return emptySearchCount();
+  const terms = parseSessionSearchTerms(query);
+  // `""` is intentionally a literal query, matching the upstream search contract.
+  const effectiveTerms = (terms.length > 0 ? terms : [query]).map((term) => term.toLowerCase());
+  const states = effectiveTerms.map((): SearchAccumulator => ({
+    snippets: [], seen: new Set(), matchCount: 0, contentMatchCount: 0, titleMatchCount: 0,
+  }));
+
+  for (const segment of surface.content) {
+    for (let index = 0; index < effectiveTerms.length; index += 1) {
+      const term = effectiveTerms[index];
+      const resolved = resolveSearchSegmentForTerm(segment, term);
+      if (resolved && resolved.lower) {
+        recordMatches(resolved.visible, resolved.lower, term, `${segment.role}: `, states[index], "content");
+      }
+    }
+  }
+  for (const title of surface.titles) {
+    for (let index = 0; index < effectiveTerms.length; index += 1) {
+      recordMatches(title.text, title.lower, effectiveTerms[index], "title: ", states[index], "title");
+    }
+  }
+  return effectiveTerms.length === 1 ? finishSearch(states[0], surface.incomplete) : mergeTermCounts(states, surface.incomplete);
+}
+
+function finishSearch(state: SearchAccumulator, incomplete = false): SessionSearchCount {
   return {
+    ...(incomplete ? { incomplete: true } : {}),
     matchCount: state.matchCount,
     contentMatchCount: state.contentMatchCount,
     titleMatchCount: state.titleMatchCount,
@@ -218,19 +323,19 @@ function finishSearch(state: SearchAccumulator): SessionSearchCount {
 export function countQueryInSession(text: string, q: string): SessionSearchCount {
   const query = q.trim();
   if (!query) return emptySearchCount();
-  const terms = parseSessionSearchTerms(query);
-  // `""` is intentionally a literal query, matching the upstream search contract.
-  const effectiveTerms = terms.length > 0 ? terms : [query];
-  const states = effectiveTerms.map((): SearchAccumulator => ({
-    snippets: [], seen: new Set(), matchCount: 0, contentMatchCount: 0, titleMatchCount: 0,
-  }));
+  const surface: SessionSearchSurface = { content: [], titles: [], chars: 0, incomplete: false };
   for (const line of text.split("\n")) {
-    effectiveTerms.forEach((term, index) => countQueryInLine(line, term.toLowerCase(), states[index]));
+    if (surface.chars >= SEARCH_SCAN_MAX_CHARS) {
+      surface.incomplete = true;
+      break;
+    }
+    extractLineSurface(line, surface);
+    if (surface.incomplete) break;
   }
-  return effectiveTerms.length === 1 ? finishSearch(states[0]) : mergeTermCounts(states, effectiveTerms);
+  return countQueryInSurface(surface, query);
 }
 
-async function readSearchText(filePath: string): Promise<string> {
+async function readSearchSurface(filePath: string, signal?: AbortSignal): Promise<SessionSearchSurface> {
   let stamp;
   try {
     const current = await stat(filePath);
@@ -240,23 +345,35 @@ async function readSearchText(filePath: string): Promise<string> {
   }
   const cached = searchCache.get(filePath);
   if (cached && Object.entries(stamp).every(([key, value]) => cached[key as keyof typeof stamp] === value)) {
-    return cached.text;
+    searchCache.delete(filePath);
+    searchCache.set(filePath, cached);
+    return cached.surface;
   }
   if (cached) {
     searchCache.delete(filePath);
-    searchCacheChars -= cached.text.length;
+    searchCacheChars -= cached.surface.chars;
   }
 
-  const chunks: string[] = [];
+  if (signal?.aborted) throw new Error("Search aborted");
+  const surface: SessionSearchSurface = { content: [], titles: [], chars: 0, incomplete: false };
   const input = createReadStream(filePath, { encoding: "utf8" });
   const lines = createInterface({ input, crlfDelay: Infinity });
+  const abort = () => input.destroy(new Error("Search aborted"));
+  signal?.addEventListener("abort", abort, { once: true });
   try {
-    for await (const line of lines) chunks.push(line);
+    for await (const line of lines) {
+      if (signal?.aborted) throw new Error("Search aborted");
+      if (surface.chars >= SEARCH_SCAN_MAX_CHARS) {
+        surface.incomplete = true;
+        break;
+      }
+      extractLineSurface(line, surface);
+    }
   } finally {
+    signal?.removeEventListener("abort", abort);
     lines.close();
     input.destroy();
   }
-  const text = chunks.join("\n");
   // Re-stat after reading: an append or atomic replacement during the scan is
   // not stored under the earlier stamp and will be read fresh next time.
   let after;
@@ -264,25 +381,25 @@ async function readSearchText(filePath: string): Promise<string> {
     const current = await stat(filePath);
     after = { dev: current.dev, ino: current.ino, size: current.size, mtimeMs: current.mtimeMs, ctimeMs: current.ctimeMs };
   } catch {
-    return text;
+    return surface;
   }
-  if (text.length <= SEARCH_CACHE_MAX_CHARS && Object.entries(stamp).every(([key, value]) => after[key as keyof typeof stamp] === value)) {
-    while (searchCache.size >= SEARCH_CACHE_MAX_ENTRIES || searchCacheChars + text.length > SEARCH_CACHE_MAX_CHARS) {
+  if (!surface.incomplete && surface.chars <= SEARCH_CACHE_MAX_CHARS && Object.entries(stamp).every(([key, value]) => after[key as keyof typeof stamp] === value)) {
+    while (searchCache.size >= SEARCH_CACHE_MAX_ENTRIES || searchCacheChars + surface.chars > SEARCH_CACHE_MAX_CHARS) {
       const oldest = searchCache.entries().next().value as [string, SearchCacheEntry] | undefined;
       if (!oldest) break;
       searchCache.delete(oldest[0]);
-      searchCacheChars -= oldest[1].text.length;
+      searchCacheChars -= oldest[1].surface.chars;
     }
-    if (searchCache.size < SEARCH_CACHE_MAX_ENTRIES && searchCacheChars + text.length <= SEARCH_CACHE_MAX_CHARS) {
-      searchCache.set(filePath, { ...stamp, text });
-      searchCacheChars += text.length;
+    if (searchCache.size < SEARCH_CACHE_MAX_ENTRIES && searchCacheChars + surface.chars <= SEARCH_CACHE_MAX_CHARS) {
+      searchCache.set(filePath, { ...stamp, surface });
+      searchCacheChars += surface.chars;
     }
   }
-  return text;
+  return surface;
 }
 
-/** Stream a session file, reusing a bounded stamp-keyed text cache. */
-export async function countQueryInSessionFile(filePath: string, q: string): Promise<SessionSearchCount> {
+/** Stream a session file, reusing a bounded stamp-keyed extracted search surface. */
+export async function countQueryInSessionFile(filePath: string, q: string, signal?: AbortSignal): Promise<SessionSearchCount> {
   if (!q.trim()) return emptySearchCount();
-  return countQueryInSession(await readSearchText(filePath), q);
+  return countQueryInSurface(await readSearchSurface(filePath, signal), q);
 }

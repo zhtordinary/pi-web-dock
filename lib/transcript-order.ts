@@ -7,10 +7,13 @@ export function historyEntryOrderKey(entry: SessionEntry, appendOrdinal: number,
 }
 
 /** Physical append ordinals remain stable when the display timeline gains a compaction card. */
-export function historyOrderKeys(entries: readonly SessionEntry[]): Map<string, HistoryOrderKey> {
-  const positions = new Map(entries.map((entry, index) => [entry.id, index]));
-  return new Map(entries.map((entry, index) => [entry.id, historyEntryOrderKey(entry, index,
-    entry.type === 'compaction' ? positions.get(entry.firstKeptEntryId) : undefined)]));
+export function historyOrderKeys(entries: readonly SessionEntry[], ordinalBase = 0): Map<string, HistoryOrderKey> {
+  const positions = new Map(entries.map((entry, index) => [entry.id, ordinalBase + index]));
+  return new Map(entries.map((entry, index) => {
+    const ordinal = ordinalBase + index;
+    return [entry.id, historyEntryOrderKey(entry, ordinal,
+      entry.type === 'compaction' ? positions.get(entry.firstKeptEntryId) : undefined)];
+  }));
 }
 
 export function isHistoryOrderKey(value: unknown): value is HistoryOrderKey {

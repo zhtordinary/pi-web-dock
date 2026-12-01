@@ -4,6 +4,7 @@ export const BUILTIN_RUNTIME_EXTENSION_NAMES = {
   projectCommandEnvironment: "pi-web-project-command-environment",
   projectCommandPowerShell: "pi-web-project-command-powershell",
   sessionControl: "pi-web-session-control",
+  worktreeCreate: "pi-web-worktree-create",
   subagents: "pi-web-subagents",
   exactSystemPrompt: "pi-web-exact-system-prompt",
   imageGenerationOutput: "pi-web-image-generation-output",
@@ -84,6 +85,15 @@ export const BUILTIN_RUNTIME_EXTENSIONS = [
     sourcePath: "lib/session-control.ts",
     ...readerInline,
     capabilities: [{ kind: "tool", name: "session_control" }],
+  },
+  {
+    id: BUILTIN_RUNTIME_EXTENSION_NAMES.worktreeCreate,
+    labelKey: "i18n.builtinRuntimeExtensionWorktreeCreate",
+    descriptionKey: "i18n.builtinRuntimeExtensionWorktreeCreateDescription",
+    category: "capability",
+    sourcePath: "lib/worktree-create-extension.ts",
+    ...readerInline,
+    capabilities: [{ kind: "tool", name: "reader_worktree_create" }],
   },
   {
     id: BUILTIN_RUNTIME_EXTENSION_NAMES.subagents,

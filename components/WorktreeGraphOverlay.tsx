@@ -635,12 +635,11 @@ export function WorktreeGraphOverlay({
     || ((creationHistory?.unknown || creationHistory?.failure) && !creationHistory.records.some((record) => record.sessionId === currentSessionId)
       && !currentCreatorBinding)));
   const workspaceActionsDisabled = !graphFresh || provisionalSelection || unknownSelection;
-  const associatedSessionsIncomplete = Boolean(associatedSessionsError || creationHistoryError || creationHistory?.partial);
+  const associatedSessionsUnknown = Boolean(creationHistory?.unknown && !creationHistory.failure && !associatedSessionsError && !creationHistoryError);
+  const associatedSessionsIncomplete = Boolean(!associatedSessionsUnknown && (associatedSessionsError || creationHistoryError || creationHistory?.partial));
   const associatedSessionsWarning = creationHistory?.failure === "entry_too_large"
     ? "worktreeGraph.associatedSessionsEntryTooLarge"
-    : creationHistory?.unknown && !creationHistory.failure && !associatedSessionsError && !creationHistoryError
-      ? "worktreeGraph.associatedSessionsUnknown"
-      : selectedWorktreeSessions.length === 0 ? "worktreeGraph.associatedSessionsUnavailable" : "worktreeGraph.associatedSessionsPartial";
+    : selectedWorktreeSessions.length === 0 ? "worktreeGraph.associatedSessionsUnavailable" : "worktreeGraph.associatedSessionsPartial";
 
   const githubUrl = graph?.githubUrl ?? null;
   const githubRepo = graph?.githubRepository ?? null;
@@ -697,15 +696,19 @@ export function WorktreeGraphOverlay({
     }, 1800);
   }, []);
 
-  const handleDeleteWorktree = useCallback(async (targetPath: string) => {
+  const handleDeleteWorktree = useCallback(async (targetPath: string, ignoredCount = 0) => {
     if (!projectRoot) return;
-    if (!window.confirm(t("worktreeGraph.removeConfirm"))) return;
+    const allowIgnored = ignoredCount > 0;
+    const promptText = allowIgnored
+      ? t("worktreeGraph.removeConfirmIgnored", { count: ignoredCount })
+      : t("worktreeGraph.removeConfirm");
+    if (!window.confirm(promptText)) return;
     setDeletingPath(targetPath);
     try {
       const res = await fetch(apiPathForPeer(remotePeer, "worktrees"), {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd: projectRoot, path: targetPath }),
+        body: JSON.stringify(allowIgnored ? { cwd: projectRoot, path: targetPath, allowIgnored: true } : { cwd: projectRoot, path: targetPath }),
       });
       if (res.ok) {
         setSelectedPath(null);
@@ -1856,32 +1859,62 @@ export function WorktreeGraphOverlay({
                   </a>
                 )}
 
-                {!selectedWorktree.isMain && selectedWorktree.path !== currentGraphWorktreePath && (
-                  <button
-                    type="button"
-                    title={t("worktreeGraph.cleanupSafetyHint")}
-                    disabled={!graphFresh || deletingPath === selectedWorktree.path || associatedSessionsLoading || creationHistoryLoading || associatedSessionsIncomplete || selectedWorktreeSessions.length > 0 || selectedWorktree.dirtySummary?.state !== "clean" || selectedWorktree.dirtySummary.ignoredCount > 0}
-                    onClick={() => void handleDeleteWorktree(selectedWorktree.path)}
-                    style={{
-                      width: "100%",
-                      height: 28,
-                      borderRadius: 6,
-                      background: "var(--bg)",
-                      border: "1px solid color-mix(in srgb, #ef4444 40%, var(--border))",
-                      color: "#ef4444",
-                      fontSize: 11,
-                      cursor: deletingPath === selectedWorktree.path ? "not-allowed" : "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      gap: 5,
-                      marginTop: 2,
-                    }}
-                  >
-                    <Trash2 size={12} />
-                    <span>{deletingPath === selectedWorktree.path ? t("worktreeGraph.cleaningUp") : t("worktreeGraph.cleanupWorktree")}</span>
-                  </button>
-                )}
+                {!selectedWorktree.isMain && selectedWorktree.path !== currentGraphWorktreePath && (() => {
+                  const isLiveSessionStatus = (status: SessionActivityItem["status"] | undefined) =>
+                    status === "running" || status === "retrying" || status === "waiting_user";
+                  const hasLiveAssociatedSession = associatedSessions.some((item) =>
+                    worktreeForCwd(graph?.worktrees ?? [], item.session.cwd)?.path === selectedWorktree.path
+                    && (
+                      isLiveSessionStatus(item.status)
+                      || item.currentActivity?.active === true
+                      || item.execution?.active === true
+                      || (item.execution?.queuedCount ?? 0) > 0
+                    ),
+                  ) || selectedWorktreeSessions.some((item) => isLiveSessionStatus(item.status));
+                  const cleanupDisabled = workspaceActionsDisabled
+                    || deletingPath === selectedWorktree.path
+                    || associatedSessionsLoading
+                    || Boolean(associatedSessionsError)
+                    || selectedWorktree.dirtySummary?.state !== "clean"
+                    || selectedWorktree.status === "active"
+                    || hasLiveAssociatedSession;
+                  const cleanupHint = !graphFresh || workspaceActionsDisabled || deletingPath === selectedWorktree.path || associatedSessionsLoading || Boolean(associatedSessionsError)
+                    ? t("worktreeGraph.cleanupSafetyHint")
+                    : selectedWorktree.dirtySummary?.state !== "clean"
+                      ? t("worktreeGraph.cleanupBlockedDirty")
+                      : selectedWorktree.status === "active"
+                        ? t("worktreeGraph.cleanupBlockedUnmerged")
+                        : hasLiveAssociatedSession
+                          ? t("worktreeGraph.cleanupBlockedLiveSession")
+                          : t("worktreeGraph.cleanupSafetyHint");
+                  return (
+                    <button
+                      type="button"
+                      title={cleanupHint}
+                      disabled={cleanupDisabled}
+                      onClick={() => void handleDeleteWorktree(selectedWorktree.path, selectedWorktree.dirtySummary?.ignoredCount ?? 0)}
+                      style={{
+                        width: "100%",
+                        height: 28,
+                        borderRadius: 6,
+                        background: "var(--bg)",
+                        border: "1px solid color-mix(in srgb, #ef4444 40%, var(--border))",
+                        color: "#ef4444",
+                        fontSize: 11,
+                        cursor: cleanupDisabled ? "not-allowed" : "pointer",
+                        opacity: cleanupDisabled ? 0.55 : 1,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 5,
+                        marginTop: 2,
+                      }}
+                    >
+                      <Trash2 size={12} />
+                      <span>{deletingPath === selectedWorktree.path ? t("worktreeGraph.cleaningUp") : t("worktreeGraph.cleanupWorktree")}</span>
+                    </button>
+                  );
+                })()}
               </div>
 
               {/* Git Node Lineage Info */}

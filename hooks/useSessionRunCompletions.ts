@@ -55,10 +55,11 @@ export function useSessionRunCompletions(
       }
     };
     const source = openReaderEventSource(["activity", "peer_state", "activity_meta"]);
-    source.onopen = () => { void refresh(); };
+    source.onopen = () => { if (snapshot !== null) void refresh(); };
     source.onmessage = (message: MessageEvent<string>) => {
       try {
-        const event = JSON.parse(message.data) as SessionActivityEventPayload;
+        const event = JSON.parse(message.data) as SessionActivityEventPayload & { snapshot?: boolean };
+        if (event.snapshot === true) return;
         // A live start can precede its snapshot, including a short foreground turn.
         if (event.type === "activity" && event.kind !== "session" && event.status === "running" && !event.replay
           && typeof event.device === "string" && event.device
@@ -72,6 +73,9 @@ export function useSessionRunCompletions(
               && candidate.device.id === event.device);
             if (item && (item.latestRun?.runId !== event.runId || item.latestRun?.status === "running")) {
               snapshot = applySessionActivityEvent(snapshot, event).response;
+            } else if (!item) {
+              initialStarts = initialStarts.filter((start) => start.device !== event.device || start.sessionId !== event.sessionId);
+              initialStarts.push({ device: event.device, sessionId: event.sessionId, runId: event.runId });
             }
           }
         }

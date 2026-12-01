@@ -3,7 +3,7 @@ import type { SessionActivityDevice } from "./session-activity-types";
 
 export interface ActivityConfig {
   device?: { id?: string; name?: string; url?: string; order?: number };
-  peers?: Array<{ id: string; name: string; url: string; order?: number }>;
+  peers?: Array<{ id: string; name: string; url: string; order?: number; inboundOnly?: boolean }>;
 }
 
 export function readActivityConfig(): ActivityConfig {
@@ -26,18 +26,49 @@ export function localDeviceIdentity(config: ActivityConfig, generatedAt: string)
 
 export function configuredPeerList(config: ActivityConfig, local: SessionActivityDevice): Array<{ id: string; name: string; url: string }> {
   const peers = Array.isArray(config.peers) ? config.peers : [];
-  return peers.filter((peer) => peer.id && peer.name && peer.url && peer.id !== local.id);
+  return peers.filter((peer) => peer.id && peer.name && peer.url && peer.id !== local.id && peer.inboundOnly !== true);
 }
 
-/** 按设备 id 解析可达 baseUrl（含本机 device.url），找不到返回 null。 */
+/** 按设备 id 解析可达 baseUrl（含本机 device.url 与 inboundOnly 信任对端），找不到返回 null。 */
 export function resolvePeerUrl(peerId: string): string | null {
   const config = readActivityConfig();
   const local = localDeviceIdentity(config, new Date().toISOString());
   if (local.id === peerId && config.device?.url) {
     return config.device.url;
   }
-  const peer = configuredPeerList(config, local).find((candidate) => candidate.id === peerId);
+  const peers = Array.isArray(config.peers) ? config.peers : [];
+  const peer = peers.find((candidate) => candidate.id === peerId && candidate.id !== local.id && candidate.url);
   return peer?.url ?? null;
+}
+
+/**
+ * Rewrite a peer base URL for the channel that issued the request.
+ * Preview HTTPS :30144 must reach the peer's preview HTTPS :30144, not its production :30143.
+ */
+export function peerUrlForLocalChannel(baseUrl: string, channel?: string): string {
+  try {
+    const target = new URL(baseUrl);
+    const selectedChannel = (channel ?? process.env.PI_WEB_SESSION_WAIT_CHANNEL ?? "").trim();
+    const previewChannel = process.env.PI_WEB_BOUND_PORT === "30142" || selectedChannel === "preview-30142";
+    if (previewChannel && target.port === "30143") target.port = "30144";
+    return target.toString().replace(/\/$/u, "");
+  } catch {
+    return baseUrl;
+  }
+}
+
+export function peerUrlForChannel(baseUrl: string, requestUrl: string, headers?: Headers): string {
+  try {
+    const request = new URL(requestUrl);
+    const forwardedPort = headers?.get("x-forwarded-port")?.split(",", 1)[0]?.trim();
+    const forwardedHost = headers?.get("x-forwarded-host")?.split(",", 1)[0]?.trim() ?? headers?.get("host")?.split(",", 1)[0]?.trim();
+    const headerPort = forwardedPort || (forwardedHost ? new URL(`http://${forwardedHost}`).port : "");
+    const requestPort = headerPort || request.port;
+    const requestChannel = requestPort === "30144" ? "preview-30142" : undefined;
+    return peerUrlForLocalChannel(baseUrl, requestChannel);
+  } catch {
+    return baseUrl;
+  }
 }
 
 /**
@@ -47,17 +78,5 @@ export function resolvePeerUrl(peerId: string): string | null {
 export function resolvePeerUrlForRequest(peerId: string, requestUrl: string, headers?: Headers): string | null {
   const baseUrl = resolvePeerUrl(peerId);
   if (!baseUrl) return null;
-  try {
-    const request = new URL(requestUrl);
-    const forwardedPort = headers?.get("x-forwarded-port")?.split(",", 1)[0]?.trim();
-    const forwardedHost = headers?.get("x-forwarded-host")?.split(",", 1)[0]?.trim() ?? headers?.get("host")?.split(",", 1)[0]?.trim();
-    const headerPort = forwardedPort || (forwardedHost ? new URL(`http://${forwardedHost}`).port : "");
-    const requestPort = headerPort || request.port;
-    const previewChannel = requestPort === "30144" || process.env.PI_WEB_BOUND_PORT === "30142";
-    const target = new URL(baseUrl);
-    if (previewChannel && target.port === "30143") target.port = "30144";
-    return target.toString().replace(/\/$/u, "");
-  } catch {
-    return baseUrl;
-  }
+  return peerUrlForChannel(baseUrl, requestUrl, headers);
 }

@@ -1,7 +1,7 @@
 import { execFile } from "child_process";
 import { existsSync, lstatSync, mkdirSync, realpathSync } from "fs";
 import { stat as statAsync } from "fs/promises";
-import { basename, dirname, join, resolve } from "path";
+import path, { basename, dirname, join, resolve } from "path";
 import { promisify } from "util";
 import { samePath, toNativePath } from "./paths";
 import { isPathWithinRoots } from "./path-security";
@@ -220,11 +220,41 @@ export async function collectWorktreeDirtySummaries(
   return new Map(rows);
 }
 
+export function canonicalizeCaseOnlyPath(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (!filePath || (platform !== "win32" && platform !== "darwin") || platform !== process.platform) {
+    return filePath;
+  }
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const resolved = pathApi.resolve(filePath);
+  const parsedRoot = pathApi.parse(resolved).root;
+  const segments = resolved.slice(parsedRoot.length).split(pathApi.sep).filter(Boolean);
+  let current = parsedRoot;
+  for (let index = 0; index < segments.length; index++) {
+    const next = pathApi.join(current, segments[index]!);
+    try {
+      if (lstatSync(next).isSymbolicLink()) {
+        current = next;
+        continue;
+      }
+      const canonicalLeaf = pathApi.basename(realpathSync.native(next));
+      current = canonicalLeaf ? pathApi.join(current, canonicalLeaf) : next;
+    } catch {
+      return pathApi.join(current, ...segments.slice(index));
+    }
+  }
+  return current;
+}
+
 function realPathOrSelf(filePath: string): string {
   try {
-    return process.platform === "win32" ? realpathSync.native(filePath) : realpathSync(filePath);
+    return process.platform === "win32" || process.platform === "darwin"
+      ? realpathSync.native(filePath)
+      : realpathSync(filePath);
   } catch {
-    return filePath;
+    return canonicalizeCaseOnlyPath(filePath);
   }
 }
 
@@ -235,9 +265,14 @@ function realPathOrSelf(filePath: string): string {
  */
 function inferRemovedWorktree(cwd: string): ProjectInfo | null {
   const parent = dirname(cwd);
+  const grandparent = dirname(parent);
   const repoRoot = basename(parent) === ".worktrees"
-    ? dirname(parent)
-    : parent.endsWith("-worktrees") ? parent.slice(0, -"-worktrees".length) : null;
+    ? grandparent
+    : parent.endsWith("-worktrees")
+      ? parent.slice(0, -"-worktrees".length)
+      : basename(grandparent) === "worktrees" && basename(cwd).startsWith("pi-worktree-")
+        ? join(dirname(grandparent), basename(parent))
+        : null;
   if (!repoRoot || !existsSync(join(repoRoot, ".git"))) return null;
   return { projectRoot: realPathOrSelf(repoRoot), isGit: true, branch: basename(cwd), isWorktree: true, isTopLevel: true };
 }
@@ -349,9 +384,11 @@ async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
   try {
     if (!existsSync(cwd)) {
       return inferRemovedWorktree(cwd)
-        ?? { projectRoot: cwd, isGit: false, branch: null, isWorktree: false, isTopLevel: false };
+        ?? { projectRoot: canonicalizeCaseOnlyPath(cwd), isGit: false, branch: null, isWorktree: false, isTopLevel: false };
     }
-    if (!hasGitAncestor(cwd)) return { projectRoot: cwd, isGit: false, branch: null, isWorktree: false, isTopLevel: false };
+    if (!hasGitAncestor(cwd)) {
+      return { projectRoot: canonicalizeCaseOnlyPath(cwd), isGit: false, branch: null, isWorktree: false, isTopLevel: false };
+    }
     const out = await gitRaw(cwd, [
       "rev-parse", "--path-format=absolute",
       "--git-common-dir", "--git-dir", "--show-toplevel",
@@ -376,7 +413,7 @@ async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
     const isWorktreeTopLevel = !samePath(gitDir, commonDir) && isTopLevel;
     const topLevelProjectRoot = isWorktreeTopLevel ? dirname(commonDir) : toplevel;
     info = {
-      projectRoot: isTopLevel ? realPathOrSelf(topLevelProjectRoot) : cwd,
+      projectRoot: isTopLevel ? realPathOrSelf(topLevelProjectRoot) : canonicalizeCaseOnlyPath(cwd),
       isGit: true,
       branch: ref && ref !== "HEAD" ? ref : null,
       isWorktree: isWorktreeTopLevel,
@@ -385,7 +422,7 @@ async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
     };
   } catch (error) {
     if (isTransientGitError(error)) throw error;
-    info = { projectRoot: cwd, isGit: false, branch: null, isWorktree: false, isTopLevel: false };
+    info = { projectRoot: canonicalizeCaseOnlyPath(cwd), isGit: false, branch: null, isWorktree: false, isTopLevel: false };
   }
 
   return info;
@@ -535,9 +572,36 @@ export async function buildWorktreeGraph(
     }
   }
 
+  const spineSet = new Set<string>();
+  let spineCursor = mainHead;
+  while (spineCursor && !spineSet.has(spineCursor)) {
+    spineSet.add(spineCursor);
+    const next = parentFirst.get(spineCursor);
+    if (!next) break;
+    spineCursor = next;
+  }
+
+  const reflogTargets = rawWorktrees.filter((w) => !w.isMain && w.head && spineSet.has(w.head));
+  const reflogByPath = new Map<string, string[]>();
+  if (reflogTargets.length > 0) {
+    await Promise.all(reflogTargets.map(async (w) => {
+      try {
+        const refArg = w.branch ? `refs/heads/${w.branch}` : "HEAD";
+        const refCwd = w.branch ? projectRoot : w.path;
+        const out = await git(refCwd, ["reflog", "show", "-n", "200", "--format=%H%x09%gs", refArg], 5_000);
+        if (out) reflogByPath.set(w.path, out.split("\n"));
+      } catch {
+        // Missing or expired reflog falls back to pure DAG classification.
+      }
+    }));
+  }
+
   const graph = computeWorktreeGraphFromDag(
     projectRoot,
-    rawWorktrees,
+    rawWorktrees.map((w) => {
+      const reflog = reflogByPath.get(w.path);
+      return reflog ? { ...w, reflog } : w;
+    }),
     dagLines,
     commitMeta,
   );
@@ -651,6 +715,12 @@ function findWorktreeByPath(worktrees: readonly WorktreeInfo[], candidate: strin
   return worktrees.find((worktree) => samePath(worktree.path, candidate));
 }
 
+/** Include prunable registrations when proving a failed creation left no checkout. */
+export async function isWorktreeRegistered(cwd: string, path: string): Promise<boolean> {
+  const output = await gitRaw(cwd, ["worktree", "list", "--porcelain", "-z"]);
+  return output.split("\0").some((field) => field.startsWith("worktree ") && samePath(toNativePath(field.slice(9)), path));
+}
+
 export function findCurrentWorktreePath(worktrees: readonly WorktreeInfo[], cwd: string): string | null {
   if (!cwd || !existsSync(cwd)) return null;
   const actualCwd = realPathOrSelf(cwd);
@@ -663,12 +733,20 @@ function sanitizeBranchForDir(branch: string): string {
   return branch.replace(/[\/\\:*?"<>|\s]+/g, "-").replace(/^-+|-+$/g, "");
 }
 
-export async function addWorktree(cwd: string, branch: string): Promise<{ path: string; branch: string }> {
+export async function addWorktree(
+  cwd: string,
+  branch: string,
+  beforeCreate?: (projectRoot: string, worktreePath: string) => void,
+  baseRef?: string,
+): Promise<{ path: string; branch: string }> {
   const trimmed = branch.trim();
   if (!trimmed) throw new Error("Branch name is required");
 
   const dirName = sanitizeBranchForDir(trimmed);
   if (!dirName || dirName === "." || dirName === "..") throw new Error(`Invalid branch name: ${branch}`);
+  if (baseRef !== undefined && (!baseRef.trim() || baseRef.length > 512 || /^-/.test(baseRef) || /[\x00-\x1f\x7f]/.test(baseRef))) {
+    throw new Error("Invalid base reference");
+  }
 
   const repoRoot = await getRepoRoot(cwd);
   const baseDir = join(repoRoot, ".worktrees");
@@ -699,6 +777,9 @@ export async function addWorktree(cwd: string, branch: string): Promise<{ path: 
     branchExists = false;
   }
 
+  if (branchExists && baseRef !== undefined) throw new Error("A base reference cannot be used with an existing branch");
+  const explicitBase = baseRef === undefined ? undefined : await git(repoRoot, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]);
+  beforeCreate?.(repoRoot, worktreePath);
   try {
     // Large repos (30k+ files) can take minutes to checkout.
     const WORKTREE_TIMEOUT = 5 * 60_000;
@@ -707,12 +788,14 @@ export async function addWorktree(cwd: string, branch: string): Promise<{ path: 
     } else {
       // New branch: prefer the remote-tracking tip (refs/remotes/origin/<branch>)
       // over local HEAD when the user already fetched it; fall back to HEAD.
-      let startFrom: string | undefined;
-      try {
-        await git(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${trimmed}`]);
-        startFrom = `refs/remotes/origin/${trimmed}`;
-      } catch {
-        startFrom = undefined;
+      let startFrom = explicitBase;
+      if (!startFrom) {
+        try {
+          await git(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${trimmed}`]);
+          startFrom = `refs/remotes/origin/${trimmed}`;
+        } catch {
+          startFrom = undefined;
+        }
       }
       const addArgs = ["worktree", "add", "-b", trimmed, "--", worktreePath];
       if (startFrom) addArgs.push(startFrom);
@@ -759,7 +842,13 @@ export function assertWorktreeDirectoryIdentity(path: string, expected: Worktree
   throw new Error("Worktree safety unknown: directory identity changed");
 }
 
-export async function removeWorktree(cwd: string, worktreePath: string, force = false, expected?: WorktreeDirectoryIdentity): Promise<void> {
+export async function removeWorktree(
+  cwd: string,
+  worktreePath: string,
+  force = false,
+  expected?: WorktreeDirectoryIdentity,
+  options?: { allowIgnored?: boolean },
+): Promise<void> {
   const worktrees = await listWorktrees(cwd);
   // Git reports worktrees by their real path; the caller's may run through a link
   // (macOS's /var and /tmp are links to /private/...).
@@ -770,7 +859,7 @@ export async function removeWorktree(cwd: string, worktreePath: string, force = 
   if (!force) {
     const summary = (await collectWorktreeDirtySummaries([target])).get(target.path);
     if (!summary || summary.state === "unavailable") throw new Error("Worktree safety unknown: working tree status is unavailable");
-    if (summary.ignoredCount) throw new Error("Worktree removal refused: ignored files are present");
+    if (summary.ignoredCount && !options?.allowIgnored) throw new Error("Worktree removal refused: ignored files are present");
   }
   if (expected) assertWorktreeDirectoryIdentity(target.path, expected);
 

@@ -6,9 +6,13 @@ import { ProviderEntryError, checkProviderEntries } from "@/lib/model-provider-c
 import { ModelImageLimitError, checkModelImageLimits } from "@/lib/model-image-limits";
 import {
   ModelsConfigReadError,
+  ModelsConfigRevisionConflictError,
   detectProviderRenames,
+  expectedModelsConfigRevision,
+  modelsConfigEtag,
   readModelsConfig,
-  writeModelsConfig,
+  replaceModelsConfig,
+  updateModelsConfigAtRevision,
 } from "@/lib/models-config-store";
 
 export const dynamic = "force-dynamic";
@@ -25,12 +29,15 @@ async function migrateDefaultProvider(
 
   settings.setDefaultProvider(defaultRename.newName);
   await settings.flush();
+  const errors = settings.drainErrors();
+  if (errors.length) throw errors[0].error;
   return true;
 }
 
 export async function GET() {
   try {
-    return NextResponse.json(readModelsConfig());
+    const data = readModelsConfig();
+    return NextResponse.json(data, { headers: { ETag: modelsConfigEtag(data), "Cache-Control": "no-store" } });
   } catch (error) {
     if (error instanceof ModelsConfigReadError) {
       return NextResponse.json({ error: error.message }, { status: 422 });
@@ -41,23 +48,29 @@ export async function GET() {
 
 export async function PUT(req: Request) {
   try {
-    const previous = readModelsConfig();
+    const expectedRevision = expectedModelsConfigRevision(req.headers.get("if-match"));
     const rawBody = await req.json() as Record<string, unknown>;
     const body = normalizeContextWindowOverrides(rawBody);
     // Refuse an entry pi itself would drop on load: saving it would leave a
     // provider that never appears, with no hint which entry caused it.
     checkProviderEntries(body);
     checkModelImageLimits(body);
-    const providerRenames = detectProviderRenames(previous, body);
-    writeModelsConfig(body);
-    const defaultProviderMigrated = await migrateDefaultProvider(providerRenames);
+    const saved = updateModelsConfigAtRevision(expectedRevision, (current) => {
+      const providerRenames = detectProviderRenames(current, body);
+      replaceModelsConfig(current, body);
+      return providerRenames;
+    });
+    const defaultProviderMigrated = await migrateDefaultProvider(saved.value);
     const runtimeRefresh = await refreshRpcSessionModels({ timeoutMs: MODEL_RUNTIME_REFRESH_TIMEOUT_MS });
-    return NextResponse.json({ success: true, providerRenames, defaultProviderMigrated, runtimeRefresh });
+    return NextResponse.json(
+      { success: true, providerRenames: saved.value, defaultProviderMigrated, runtimeRefresh },
+      { headers: { ETag: `\"${saved.revision}\"`, "Cache-Control": "no-store" } },
+    );
   } catch (error) {
     if (error instanceof ContextWindowError || error instanceof ProviderEntryError || error instanceof ModelImageLimitError) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
-    if (error instanceof ModelsConfigReadError) {
+    if (error instanceof ModelsConfigReadError || error instanceof ModelsConfigRevisionConflictError) {
       return NextResponse.json({ error: error.message }, { status: 409 });
     }
     return NextResponse.json({ error: String(error) }, { status: 500 });

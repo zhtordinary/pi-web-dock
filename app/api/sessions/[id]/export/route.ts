@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto";
 import { execFile } from "child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { basename, dirname, join } from "path";
 import { promisify } from "util";
@@ -118,8 +118,8 @@ export async function GET(
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
 
-    const tempDir = join(tmpdir(), "pi-web-export");
-    mkdirSync(tempDir, { recursive: true });
+    const tempDir = mkdtempSync(join(tmpdir(), "pi-web-export-"));
+    chmodSync(tempDir, 0o700);
 
     const sessionBase = basename(filePath, ".jsonl");
     const fileName = `pi-session-${sessionBase}.html`;
@@ -140,7 +140,7 @@ export async function GET(
         },
       });
     } finally {
-      rmSync(outputPath, { force: true });
+      rmSync(tempDir, { recursive: true, force: true });
     }
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });

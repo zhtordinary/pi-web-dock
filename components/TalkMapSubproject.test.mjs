@@ -117,6 +117,8 @@ test("Talk Map card copy uses hover preview line spacing and formats questions",
   assert.match(source, /setExpandedRecapIds\(\(current\) =>/);
   assert.match(source, /session\.copied/);
   assert.match(source, /data-talk-map-questions-content[\s\S]*?visibleQuestions\.map/);
+  assert.match(source, /flexDirection: "column-reverse"/);
+  assert.match(source, /maxHeight: "calc\(1\.5em \* 5\)"/);
   assert.doesNotMatch(source, />\n\s*›\n/);
 
   const ghostStart = source.indexOf("data-talk-map-ghost-card");

@@ -1,5 +1,5 @@
 import { getReaderRuntimeChannel, READER_RUNTIME_BUILD } from "@/lib/reader-runtime-build";
-import { configuredPeerList, localDeviceIdentity, readActivityConfig } from "@/lib/activity-peers";
+import { configuredPeerList, localDeviceIdentity, peerUrlForChannel, readActivityConfig } from "@/lib/activity-peers";
 import { activityCursor, activityEventsSince, subscribeActivityEvents } from "@/lib/activity-events";
 import { subscribePeerActivity } from "@/lib/peer-activity-poller";
 import { getRunningRpcSessionIds, subscribeRunningSessions, getWaitingForUserRequests, subscribeWaitingUserRequests } from "@/lib/rpc-manager";
@@ -38,7 +38,8 @@ export async function GET(request: Request) {
       register(subscribeWaitingUserRequests(sessions => emit({ type: "waiting_user", device: local.id, sessions })));
       register(subscribeSessionWaitChanges());
       for (const peer of configuredPeerList(config, local)) {
-        const subscription = subscribePeerActivity(peer,
+        const subscription = subscribePeerActivity(
+          { ...peer, url: peerUrlForChannel(peer.url, request.url, request.headers) },
           event => { if (shouldForward(event, peer.id)) emit(activity({ ...event }, peer.id)); },
           state => emit({ type: "peer_state", device: peer.id, online: state === "online" }));
         register(() => subscription.unsubscribe());

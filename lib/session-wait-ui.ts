@@ -9,6 +9,16 @@ export function waitConditionKey(condition: string): string {
 export function waitActionKey(action?: string): string {
   return action && action !== "none" ? `sessionWait.action.${action}` : "sessionWait.next.none";
 }
+const READINESS_NEXT_ACTIONS = new Set([
+  "none", "resume_or_cancel", "inspect_recipient_receipt", "inspect_or_resume", "check_peer_pairing_and_scope",
+  "configure_worker_with_explicit_authorization", "wait_for_bound_condition", "renew_ui_wait", "wait_for_trigger",
+  "dependency_review_required", "failure_branch_or_user_review", "user_review_required", "register_observation", "unknown",
+]);
+export function readinessNextActionKey(action?: string): string {
+  if (!action || action === "none") return "sessionWait.next.none";
+  const suffix = action.startsWith("sessionWait.next.") ? action.slice("sessionWait.next.".length) : action;
+  return `sessionWait.next.${READINESS_NEXT_ACTIONS.has(suffix) ? suffix : "unknown"}`;
+}
 export function canPause(status: string): boolean { return ["waiting", "running", "retrying"].includes(status); }
 export function canResume(status: string): boolean { return ["paused", "blocked", "failed"].includes(status); }
 export function canCancel(status: string): boolean { return !["completed", "failed", "cancelled"].includes(status); }

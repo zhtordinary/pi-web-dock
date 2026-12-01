@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import { localDeviceId } from "@/lib/activity-peers";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { lstatSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { withStateFileTransaction } from "@/lib/state-file-transaction";
+import { writePrivateFileAtomicSync } from "@/lib/atomic-file";
 
 export const dynamic = "force-dynamic";
 
@@ -15,13 +17,17 @@ interface ActivityConfig {
 }
 
 function readConfig(): ActivityConfig {
+  let metadata: ReturnType<typeof lstatSync>;
   try {
-    if (!existsSync(CONFIG_FILE)) return {};
-    return JSON.parse(readFileSync(CONFIG_FILE, "utf8")) as ActivityConfig;
+    metadata = lstatSync(CONFIG_FILE);
   } catch (error) {
-    console.warn("[pi-web] session activity config unavailable:", error instanceof Error ? error.message : String(error));
-    return {};
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
   }
+  if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error("Session activity config must be a regular file");
+  const parsed: unknown = JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Session activity config must be an object");
+  return parsed as ActivityConfig;
 }
 
 /**
@@ -64,18 +70,19 @@ export async function POST(req: Request) {
     const peerId = remoteDevice.id;
     const peerName = typeof remoteDevice.name === "string" && remoteDevice.name.trim() ? remoteDevice.name.trim() : peerId;
     const peerUrl = target.origin;
-    const config = readConfig();
-    if (localDeviceId(config) === peerId) {
-      return NextResponse.json({ error: "This is the local device address", code: "peer_is_local" }, { status: 400 });
-    }
-    const peers = Array.isArray(config.peers) ? config.peers : [];
-    if (peers.some((peer) => peer.id === peerId)) {
-      return NextResponse.json({ error: "The device is already in the list", code: "peer_exists" }, { status: 400 });
-    }
-    const nextPeers = [...peers, { id: peerId, name: peerName, url: peerUrl }];
-    mkdirSync(dirname(CONFIG_FILE), { recursive: true });
-    writeFileSync(CONFIG_FILE, JSON.stringify({ ...config, peers: nextPeers }, null, 2) + "\n");
-    return NextResponse.json({ added: true, peer: { id: peerId, name: peerName, url: peerUrl } });
+    return withStateFileTransaction(CONFIG_FILE, () => {
+      const config = readConfig();
+      if (localDeviceId(config) === peerId) {
+        return NextResponse.json({ error: "This is the local device address", code: "peer_is_local" }, { status: 400 });
+      }
+      const peers = Array.isArray(config.peers) ? config.peers : [];
+      if (peers.some((peer) => peer.id === peerId)) {
+        return NextResponse.json({ error: "The device is already in the list", code: "peer_exists" }, { status: 400 });
+      }
+      const nextPeers = [...peers, { id: peerId, name: peerName, url: peerUrl }];
+      writePrivateFileAtomicSync(CONFIG_FILE, JSON.stringify({ ...config, peers: nextPeers }, null, 2) + "\n");
+      return NextResponse.json({ added: true, peer: { id: peerId, name: peerName, url: peerUrl } });
+    });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }

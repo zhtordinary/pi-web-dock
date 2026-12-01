@@ -89,7 +89,7 @@ These features stay off until you install or configure them; everything else wor
 ## Data and access
 
 - Sessions are pi's own JSONL files under `<agent dir>/sessions/`; Pi Web Dock reads and writes them through the pi SDK.
-- The file interface has separate read and write roots, configurable under **Settings → General → File access**. On first use, it includes known project and session roots, the configured agent and custom prompts locations, `~/.pi`, `~/Sync`, and `~/.agents/skills`. The policy is stored in `~/.config/pi-web-reader/file-permissions.json` by default. This policy does not sandbox agent tools, terminals, extensions, or external apps.
+- The file interface follows the operating-system permissions of the Pi Web process and does not maintain a separate read/write root list. Legacy `file-permissions.json` files and their initialization markers are left untouched for rollback; the retired settings endpoint returns `410`. This boundary does not sandbox agent tools, terminals, extensions, or external apps.
 - Interface state (favorites, hidden sessions, peers, and similar settings) is stored in small JSON files under `~/.config/pi-web-reader/` and the pi agent directory.
 
 ## Development

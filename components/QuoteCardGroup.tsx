@@ -223,6 +223,7 @@ export function QuoteCardGroup({
             {/* 编号的引用详情 */}
             {isHovered && !isEditing && (
               <div
+                className={compact ? "quote-preview-surface quote-preview-surface--compact" : "quote-preview-surface"}
                 onClick={(e) => e.stopPropagation()}
                 onMouseEnter={() => handleCardMouseEnter(quote.id)}
                 onMouseLeave={handleCardMouseLeave}
@@ -231,10 +232,8 @@ export function QuoteCardGroup({
                   bottom: "calc(100% + 6px)",
                   left: 0,
                   zIndex: 1200,
-                  minWidth: 280,
-                  maxWidth: compact ? 300 : 400,
                   maxHeight: "var(--quote-preview-max-height, calc(100dvh - 24px))",
-                  overflowY: "auto",
+                  overflow: "hidden",
                   overflowX: "hidden",
                   borderRadius: 12,
                   background: "var(--bg, #ffffff)",
@@ -245,53 +244,6 @@ export function QuoteCardGroup({
                   cursor: "default",
                 }}
               >
-                <div className="quote-preview-actions" style={{ width: "max-content", gap: 2 }}>
-                  <button
-                    type="button"
-                    title={t("quote.reEdit")}
-                    aria-label={`${t("quote.reEdit")} [${num}]`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      startEdit(quote);
-                    }}
-                    style={{
-                      background: "none",
-                      border: "none",
-                      padding: 5,
-                      width: 28,
-                      height: 28,
-                      cursor: "pointer",
-                      color: "var(--text-muted)",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      borderRadius: 4,
-                    }}
-                    onMouseEnter={(e) => {
-                      e.currentTarget.style.color = "var(--text)";
-                    }}
-                    onMouseLeave={(e) => {
-                      e.currentTarget.style.color = "var(--text-muted)";
-                    }}
-                  >
-                    <Pencil size={13} strokeWidth={1.8} />
-                  </button>
-                  <button
-                    type="button"
-                    className="quote-delete-button"
-                    style={{ boxSizing: "border-box", width: 28, minWidth: 28, height: 28, minHeight: 28, padding: 5 }}
-                    aria-label={`${t("quote.remove")} [${num}]`}
-                    title={`${t("quote.remove")} [${num}]`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRemoveQuote(quote.id);
-                      if (editingId === quote.id) setEditingId(null);
-                    }}
-                  >
-                    <Trash2 size={13} strokeWidth={1.8} />
-                  </button>
-                </div>
-
                 <div className="quote-preview-content">
                   <button
                     type="button"
@@ -308,6 +260,36 @@ export function QuoteCardGroup({
                       {quote.reply || t("quote.noComment")}
                     </span>
                   </div>
+                </div>
+
+                <div className="quote-preview-actions">
+                  <button
+                    type="button"
+                    className="quote-edit-button"
+                    title={t("quote.reEdit")}
+                    aria-label={`${t("quote.reEdit")} [${num}]`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      startEdit(quote);
+                    }}
+                  >
+                    <Pencil size={13} strokeWidth={1.8} />
+                    <span>{t("quote.reEdit")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="quote-delete-button"
+                    aria-label={`${t("quote.remove")} [${num}]`}
+                    title={`${t("quote.remove")} [${num}]`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemoveQuote(quote.id);
+                      if (editingId === quote.id) setEditingId(null);
+                    }}
+                  >
+                    <Trash2 size={13} strokeWidth={1.8} />
+                    <span>{t("i18n.delete")}</span>
+                  </button>
                 </div>
               </div>
             )}

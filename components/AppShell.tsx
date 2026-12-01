@@ -34,6 +34,7 @@ import { openReaderEventSource } from "@/lib/reader-events-client";
 import { createRemoteSessionMutationClient, type MutationTarget, type PendingSessionMutation } from "@/lib/remote-session-mutation";
 import { isSessionMutationBridgeAuthenticationRequired } from "@/lib/session-mutation-bridge";
 import { ChatWindow } from "./ChatWindow";
+import type { BranchLeafChangeHandler } from "./BranchNavigator";
 import { SIDEKICK_RIGHT_PANEL_TARGET_ID, SIDEKICK_TOPBAR_PORTAL_ID } from "./SidekickDrawer";
 import { CUSTOM_PROMPTS_CHANGED_EVENT } from "@/lib/custom-prompt-types";
 
@@ -64,6 +65,7 @@ import {
   COLLAPSED_PROVIDERS_CHANGED_EVENT,
   COLLAPSED_PROVIDERS_REQUEST_EVENT,
   COLLAPSED_PROVIDERS_SYNC_EVENT,
+  isCollapsedProvidersReady,
   loadCollapsedProviderNames,
   readCollapsedProviderNames,
   writeCollapsedProviderNames,
@@ -71,6 +73,7 @@ import {
 import { getFileName, normalizeFilePathSlashes } from "@/lib/file-paths";
 import { apiPathForPeer } from "@/lib/file-api";
 import { clearSessionActivityCache, fetchSessionActivity } from "@/lib/session-activity-fetch";
+import { prefetchLocalInitialSessionHistory } from "@/lib/session-history-controller";
 import { formatMetricNumber as formatMetricNumberValue } from "@/lib/format-metric-number";
 import { buildAtMentionText, buildFileAtMentionsText, buildFileLineMentionText } from "@/lib/file-fuzzy";
 import {
@@ -82,7 +85,7 @@ import { sessionCompletionTag, type SessionCompletionIdentity } from "@/lib/sess
 import { getInitialNavigation, withTabOpen } from "@/lib/initial-navigation";
 import { clearTabOpenSession, getTabOpen, setTabOpenNewSession, setTabOpenSession } from "@/lib/tab-session";
 import { canRefreshPreview, hasRefreshRisk } from "@/lib/preview-refresh";
-import { hasMemoryDraftContent } from "@/lib/draft-store";
+import { advanceNewDraftInstance, hasMemoryDraftContent, initialNewDraftInstance } from "@/lib/draft-store";
 import {
   clearLastOpen,
   getLastOpenSession,
@@ -668,8 +671,9 @@ function isMobileViewport(): boolean {
     && window.matchMedia(MOBILE_VIEWPORT_QUERY).matches;
 }
 
-function buildNewSessionDraftKey(cwd: string, subprojectId?: string | null): string {
-  return subprojectId ? `new:${cwd}:subproject:${subprojectId}` : `new:${cwd}`;
+function buildNewSessionDraftKey(cwd: string, subprojectId?: string | null, instanceId?: number): string {
+  const base = subprojectId ? `new:${cwd}:subproject:${subprojectId}` : `new:${cwd}`;
+  return instanceId === undefined ? base : `${base}:instance:${instanceId}`;
 }
 
 function buildNewSessionPrefill(label?: string | null): string | null {
@@ -720,18 +724,23 @@ function buildEmbeddedReaderUrl(device: SessionActivityDevice, {
   }
 }
 
+const localSessionLookups = new Map<string, Promise<SessionInfo | null>>();
+
 async function loadLocalSession(sessionId: string): Promise<SessionInfo | null> {
-  for (const query of ["", "?archived=1"]) {
-    const response = await fetch("/api/sessions" + query, { cache: "no-store" });
-    if (!response.ok) throw new Error("Session list HTTP " + response.status);
+  const pending = localSessionLookups.get(sessionId);
+  if (pending) return pending;
+  const request = (async () => {
+    const response = await fetch(`/api/sessions?sessionId=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+    if (!response.ok) throw new Error("Session lookup HTTP " + response.status);
     const body = await response.json() as { sessions: SessionInfo[] };
-    const session = body.sessions.find((item) => item.id === sessionId);
-    if (session) return session;
+    return body.sessions.find((session) => session.id === sessionId) ?? null;
+  })();
+  localSessionLookups.set(sessionId, request);
+  try {
+    return await request;
+  } finally {
+    if (localSessionLookups.get(sessionId) === request) localSessionLookups.delete(sessionId);
   }
-  const response = await fetch(`/api/sessions?sessionId=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
-  if (!response.ok) throw new Error("Session lookup HTTP " + response.status);
-  const body = await response.json() as { sessions: SessionInfo[] };
-  return body.sessions.find((session) => session.id === sessionId) ?? null;
 }
 
 function withSearchHighlight(url: string, searchTerm?: string | null): string {
@@ -1128,6 +1137,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   const [newSessionSubprojectId, setNewSessionSubprojectId] = useState<string | null>(() => initialNavigation.subprojectId);
   const [newSessionSubprojectLabel, setNewSessionSubprojectLabel] = useState<string | null>(() => initialNavigation.subprojectLabel);
   const activeNewSessionDraftKeyRef = useRef<string | null>(null);
+  const newSessionDraftInstanceRef = useRef(initialNewDraftInstance());
   const [initialCwdStatus, setInitialCwdStatus] = useState<"idle" | "validating" | "ready" | "error">(
     () => initialNavigation.requestedCwd ? "validating" : "idle",
   );
@@ -1434,18 +1444,18 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   const [branchTree, setBranchTree] = useState<SessionTreeNode[]>([]);
   const [branchActiveLeafId, setBranchActiveLeafId] = useState<string | null>(null);
   const [branchSwitchLocked, setBranchSwitchLocked] = useState(false);
-  const branchLeafChangeFnRef = useRef<((leafId: string | null) => void) | null>(null);
+  const branchLeafChangeFnRef = useRef<BranchLeafChangeHandler | null>(null);
 
-  const handleBranchDataChange = useCallback((tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked = false) => {
+  const handleBranchDataChange = useCallback((tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: BranchLeafChangeHandler, locked = false) => {
     setBranchTree(tree);
     setBranchActiveLeafId(activeLeafId);
     setBranchSwitchLocked(locked);
     branchLeafChangeFnRef.current = onLeafChange;
   }, []);
 
-  const handleBranchLeafChange = useCallback((leafId: string | null) => {
-    branchLeafChangeFnRef.current?.(leafId);
-  }, []);
+  const handleBranchLeafChange = useCallback((leafId: string | null): ReturnType<BranchLeafChangeHandler> => (
+    branchLeafChangeFnRef.current?.(leafId)
+  ), []);
 
   const [systemPrompt, setSystemPrompt] = useState<string | null>(null);
   const [systemTools, setSystemTools] = useState<ToolEntry[] | null>(null);
@@ -1516,6 +1526,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   }, []);
 
   const syncCollapsedProvidersToIframe = useCallback((providers = readCollapsedProviderNames()) => {
+    if (!isCollapsedProvidersReady()) return;
     embeddedIframeRef.current?.contentWindow?.postMessage(
       { type: COLLAPSED_PROVIDERS_SYNC_EVENT, providers, fromParent: true },
       "*",
@@ -1563,6 +1574,10 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       if (event.source !== embeddedIframeRef.current?.contentWindow) return;
       const data = event.data as { type?: unknown; providers?: unknown } | null;
       if (data?.type === COLLAPSED_PROVIDERS_REQUEST_EVENT) {
+        if (!isCollapsedProvidersReady()) {
+          loadCollapsedProviderNames();
+          return;
+        }
         event.source?.postMessage(
           { type: COLLAPSED_PROVIDERS_SYNC_EVENT, providers: readCollapsedProviderNames(), fromParent: true },
           event.origin || "*",
@@ -1570,6 +1585,10 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
         return;
       }
       if (data?.type !== COLLAPSED_PROVIDERS_SYNC_EVENT || !Array.isArray(data.providers)) return;
+      if (!isCollapsedProvidersReady()) {
+        loadCollapsedProviderNames();
+        return;
+      }
       const names = data.providers.filter((name): name is string => typeof name === "string" && name.trim().length > 0);
       writeCollapsedProviderNames(names);
       window.dispatchEvent(new Event(COLLAPSED_PROVIDERS_CHANGED_EVENT));
@@ -1952,11 +1971,11 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       const next = new URLSearchParams(window.location.search);
       if (filters.archiveView === "archived" && next.get("scope") !== "hidden") next.set("view", "archived");
       else next.delete("view");
-      if (next.toString() !== window.location.search.replace(/^\?/, "")) router.replace(`?${next.toString()}`, { scroll: false });
+      if (next.toString() !== window.location.search.replace(/^\?/, "")) window.history.replaceState(window.history.state, "", next.toString() ? `${window.location.pathname}?${next.toString()}` : window.location.pathname);
     };
     if (!embeddedReaderMode) syncArchiveViewToUrl();
     return subscribeSharedFiltersBroadcast(syncArchiveViewToUrl);
-  }, [embeddedReaderMode, embeddedReaderUrl, router]);
+  }, [embeddedReaderMode, embeddedReaderUrl]);
 
   useEffect(() => {
     const handleFiltersMessage = (event: MessageEvent) => {
@@ -2529,7 +2548,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
         // The sidebar will notify us when it adopts this cwd. Avoid remounting
         // the just-created empty chat during that initial synchronization.
         suppressCwdBumpRef.current = true;
-        activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(data.cwd, initialNavigation.subprojectId);
+        activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(data.cwd, initialNavigation.subprojectId, newSessionDraftInstanceRef.current);
         setNewSessionSubprojectId(initialNavigation.subprojectId);
         setNewSessionSubprojectLabel(initialNavigation.subprojectLabel);
         setNewSessionCwd(data.cwd);
@@ -2651,7 +2670,6 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     projectKey?: string | null,
   ) => {
     invalidateWorkspaceRestore();
-    rememberProjectPath(cwd);
     ensureCwdAllowed(cwd);
     const currentFreshCwd = newSessionCwd ?? activeCwd;
     const pendingSelection = pendingAgentSelectionRef.current;
@@ -2662,6 +2680,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       && pendingSelection.projectRoot === (projectRoot ?? cwd),
     );
     pendingAgentSelectionRef.current = null;
+    rememberProjectPath(agentSelectionSync ? (projectRoot ?? cwd) : cwd);
     if (!agentSelectionSync) {
       updateManualFileContext(resolveMainlineFileContext({
         deviceId: activePeerIdRef.current ?? null,
@@ -2697,7 +2716,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     }
     // Close any session that belongs to a different project — it no longer
     // matches the selected project directory.
-    activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(cwd);
+    activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(cwd, null, advanceNewDraftInstance(newSessionDraftInstanceRef));
     setSelectedSession(null);
     setNewSessionSubprojectId(null);
     setNewSessionSubprojectLabel(null);
@@ -2964,7 +2983,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     ensureCwdAllowed(cwd);
     const ghostConversion = options?.talkMapGhost;
     setPendingRestoreMessage(options?.initialMessage ? { role: "user", content: options.initialMessage } : null);
-    const draftKey = buildNewSessionDraftKey(cwd, nextSubprojectId);
+    const draftKey = buildNewSessionDraftKey(cwd, nextSubprojectId, advanceNewDraftInstance(newSessionDraftInstanceRef));
     activeNewSessionDraftKeyRef.current = draftKey;
     pendingTalkMapGhostConversionRef.current = ghostConversion ? { ...ghostConversion, draftKey } : null;
     setSelectedSession(null);
@@ -3945,17 +3964,16 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     if (shellParams.get("device") || shellParams.get("scope") === "hidden" || shellParams.get("scope") === "favorites") return;
     if (!initialSessionId || initialSessionRestored) return;
     let cancelled = false;
+    const abortPrefetch = prefetchLocalInitialSessionHistory(initialSessionId);
     void (async () => {
       try {
         const target = await loadLocalSession(initialSessionId);
+        if (cancelled || !target) abortPrefetch();
         if (cancelled) return;
-        if (target) {
-          const hl = new URLSearchParams(window.location.search).get("hl") ?? undefined;
-          handleSelectSession(target, true, hl);
-        } else {
-          handleInitialRestoreDone();
-        }
+        if (target) handleSelectSession(target, true, new URLSearchParams(window.location.search).get("hl") ?? undefined);
+        else handleInitialRestoreDone();
       } catch {
+        abortPrefetch();
         if (!cancelled) handleInitialRestoreDone();
       }
     })();
@@ -4162,7 +4180,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       const cwd = selectedSession.cwd;
       const subprojectId = selectedSession.subprojectId ?? null;
       clearLastOpen(workspaceKeyOf(selectedSession));
-      activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(cwd, subprojectId);
+      activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(cwd, subprojectId, advanceNewDraftInstance(newSessionDraftInstanceRef));
       setSelectedSession(null);
       setNewSessionSubprojectId(subprojectId);
       setNewSessionSubprojectLabel(null);
@@ -4989,7 +5007,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   const effectiveNewSessionSubprojectLabel = newSessionCwd ? newSessionSubprojectLabel : null;
   const newSessionPrefill = buildNewSessionPrefill(effectiveNewSessionSubprojectLabel);
   const newSessionDraftKey = selectedSession === null && effectiveNewSessionCwd
-    ? buildNewSessionDraftKey(effectiveNewSessionCwd, effectiveNewSessionSubprojectId)
+    ? buildNewSessionDraftKey(effectiveNewSessionCwd, effectiveNewSessionSubprojectId, newSessionDraftInstanceRef.current)
     : null;
   useLayoutEffect(() => {
     activeNewSessionDraftKeyRef.current = newSessionDraftKey;
@@ -5095,10 +5113,11 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
         // Only a local directory can become the default project: a session
         // from another device carries a foreign absolute cwd that would fail
         // every local project-trust / model request.
-        const runs = await fetchSessionActivity<{ sessions?: Array<{ projectKey?: string; session?: { cwd?: string; projectRoot?: string } }>; knownProjects?: Array<{ key: string; path: string }> }>(
+        const runs = await fetchSessionActivity<{ sessions?: Array<{ projectKey?: string; session?: { cwd?: string; projectRoot?: string; relation?: SessionInfo["relation"] } }>; knownProjects?: Array<{ key: string; path: string }> }>(
           "/api/session-runs?scope=local",
         );
         if (cancelled) return;
+        const visibleRuns = (runs?.sessions ?? []).filter((item) => !isHiddenRelation(item.session?.relation));
         // A persisted single-project activity filter owns the lock even when
         // that project has zero sessions; otherwise a saved filter reloads to
         // the top-ranked session project instead. Resolution stays inside the
@@ -5107,7 +5126,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
         const filterProjects = readSharedFilters().project;
         if (filterProjects.length === 1) {
           const byKey = new Map<string, string>();
-          for (const item of runs?.sessions ?? []) {
+          for (const item of visibleRuns) {
             if (!item.session) continue;
             const key = item.projectKey ?? item.session.cwd ?? "";
             if (key) byKey.set(key, item.session.projectRoot ?? item.session.cwd ?? "");
@@ -5118,7 +5137,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
           const lockedCwd = byKey.get(filterProjects[0]);
           if (lockedCwd) { setNewSessionCwd(lockedCwd); return; }
         }
-        const firstCwd = runs?.sessions?.[0]?.session?.cwd;
+        const firstCwd = visibleRuns[0]?.session?.cwd;
         if (firstCwd) { setNewSessionCwd(firstCwd); return; }
         const projects = await fetch("/api/projects", { cache: "no-store" }).then((r) => r.json()) as { projects?: { path?: string }[] };
         if (cancelled) return;
@@ -5840,7 +5859,9 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     version: topBarSessionVersion,
     modelConfigRevision: modelsRefreshKey,
     peer: topBarSessionPeer,
-    loadCost: Boolean(topBarSessionId),
+    // ChatWindow starts the shared cost read after its first history window;
+    // the top bar only observes that projection and must not win the cold-read race.
+    loadCost: false,
     loadPreview: false,
   });
   const contextUsage = liveContextUsage ?? topBarDetails.cost?.contextUsage ?? sessionStats?.contextUsage ?? null;

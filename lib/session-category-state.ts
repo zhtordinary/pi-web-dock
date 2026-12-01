@@ -1,6 +1,8 @@
-import { withStateFileTransaction } from "./state-file-transaction.ts";
+import { withStateFilesTransaction } from "./state-file-transaction.ts";
+import { FAVORITES_FILE, SESSION_CATEGORIES_FILE } from "./session-storage-files.ts";
+export { SESSION_CATEGORIES_FILE } from "./session-storage-files.ts";
 import { mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { writePrivateFileAtomicSync } from "./atomic-file.ts";
 import { emitActivityEvent } from "./activity-events.ts";
 
@@ -33,9 +35,6 @@ export function filterSessionsByCategory<T extends { id: string }>(
 ): T[] {
   return sessions.filter((session) => (sessionCategoryFromState(state, session.id) ?? null) === category);
 }
-
-export const SESSION_CATEGORIES_FILE = process.env.PI_WEB_SESSION_CATEGORIES_FILE
-  ?? join(process.env.HOME ?? ".", ".config", "pi-web-reader", "session-categories.json");
 
 const EMPTY: SessionCategoryState = {
   to_discuss: [],
@@ -73,9 +72,9 @@ function load(): SessionCategoryState {
   return next;
 }
 
-function persist(next: SessionCategoryState): void {
-    mkdirSync(dirname(SESSION_CATEGORIES_FILE), { recursive: true });
-    writePrivateFileAtomicSync(SESSION_CATEGORIES_FILE, `${JSON.stringify({ schemaVersion: 1, ...next }, null, 2)}\n`);
+export function replaceSessionCategoryState(next: SessionCategoryState): void {
+  mkdirSync(dirname(SESSION_CATEGORIES_FILE), { recursive: true });
+  writePrivateFileAtomicSync(SESSION_CATEGORIES_FILE, `${JSON.stringify({ schemaVersion: 1, ...next }, null, 2)}\n`);
   globalThis.__piSessionCategoryStateCache = next;
 }
 
@@ -88,7 +87,7 @@ export function sessionCategory(sessionId: string): SessionStorageCategory | und
 }
 
 export function setSessionCategory(sessionId: string, category: SessionStorageCategory | null): SessionCategoryState {
-  return withStateFileTransaction(SESSION_CATEGORIES_FILE, () => {
+  return withStateFilesTransaction([FAVORITES_FILE, SESSION_CATEGORIES_FILE], () => {
   const id = sessionId.trim();
   if (!id) return load();
   const state = load();
@@ -104,7 +103,7 @@ export function setSessionCategory(sessionId: string, category: SessionStorageCa
   else if (category === "completed") completed.push(id);
 
   const next: SessionCategoryState = { to_discuss, to_revise, completed };
-  persist(next);
+  replaceSessionCategoryState(next);
   emitActivityEvent({ kind: "session", sessionId: id });
   return load();
   });

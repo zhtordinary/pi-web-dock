@@ -31,12 +31,19 @@ function openAppsConfigPath(): string {
 }
 
 function readOpenAppsConfig(): { apps?: Array<{ id?: unknown; label?: unknown; linux?: unknown }>; excludes?: unknown } {
+  const configPath = openAppsConfigPath();
   try {
-    const configPath = openAppsConfigPath();
     if (!existsSync(configPath)) return {};
-    return JSON.parse(readFileSync(configPath, "utf8")) as { apps?: Array<{ id?: unknown; label?: unknown; linux?: unknown }>; excludes?: unknown };
-  } catch {
-    return {};
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as { apps?: unknown; excludes?: unknown };
+    if (!config || typeof config !== "object" || Array.isArray(config) || (config.apps !== undefined && !Array.isArray(config.apps)) || (config.excludes !== undefined && !Array.isArray(config.excludes))) {
+      throw new Error("invalid structure");
+    }
+    return config as { apps?: Array<{ id?: unknown; label?: unknown; linux?: unknown }>; excludes?: unknown };
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return {};
+    if (error instanceof Error && error.message === "invalid structure") throw new Error(`Invalid open-apps configuration: ${configPath}`);
+    if (error instanceof SyntaxError) throw new Error(`Invalid open-apps configuration: ${configPath}`);
+    throw new Error(`Failed to read open-apps configuration: ${configPath}`);
   }
 }
 
@@ -51,7 +58,7 @@ function writeOpenAppsConfig(config: { apps?: Array<{ id: string; label: string;
 
 /**
  * 增删显示清单：add = 显式加入 apps（不受类型过滤/枚举影响）；
- * remove = 枚举结果排除（excludes）或从显式 apps 删除。
+ * remove = 枚举结果或显式映射加入 excludes。
  * add 的 appId 必须来自当前枚举全集（linux 无枚举源 → 无法添加）。
  */
 export function mutateOpenApps(action: "add" | "remove", appId: string): void {
@@ -69,19 +76,14 @@ export function mutateOpenApps(action: "add" | "remove", appId: string): void {
     if (process.platform !== "darwin") {
       throw new Error("adding apps is only supported on macOS");
     }
-    const known = listOpenApps().find((app) => app.id === appId);
+    const known = listOpenApps(undefined, true).find((app) => app.id === appId);
     if (!known) throw new Error(`Unknown app: ${appId}`);
     if (!apps.some((entry) => entry.id === appId)) {
       apps.push({ id: known.id, label: known.label, linux: undefined });
     }
     excludes.delete(appId);
   } else {
-    const explicitIndex = apps.findIndex((entry) => entry.id === appId);
-    if (explicitIndex >= 0) {
-      apps.splice(explicitIndex, 1);
-    } else if (!excludes.has(appId)) {
-      excludes.add(appId);
-    }
+    excludes.add(appId);
   }
 
   writeOpenAppsConfig({ apps, excludes: [...excludes].sort() });
@@ -139,12 +141,12 @@ function findAppPath(appId: string): string | null {
 // 枚举 + plist 解析结果缓存（TTL 60s：装/卸/新装最多 1 分钟反映，防高频扫描）。
 const enumCache = new Map<string, { ts: number; apps: OpenApp[] }>();
 
-export function listOpenApps(ext?: string): OpenApp[] {
+export function listOpenApps(ext?: string, includeExcluded = false): OpenApp[] {
   const configPath = openAppsConfigPath();
   const now = Date.now();
   // 缓存仅 darwin（枚举 + 逐 app 读 plist 贵）；linux 映射文件小，每次实时读。
   let apps: OpenApp[] | null = null;
-  if (process.platform === "darwin") {
+  if (process.platform === "darwin" && !includeExcluded) {
     const cached = enumCache.get(configPath);
     if (cached && now - cached.ts < ENUM_CACHE_TTL_MS) apps = cached.apps;
   }
@@ -175,12 +177,12 @@ export function listOpenApps(ext?: string): OpenApp[] {
       });
     }
     // excludes（「减去应用」）：从清单删除。
-    const configExcludes = readOpenAppsConfig().excludes;
+    const configExcludes = includeExcluded ? undefined : readOpenAppsConfig().excludes;
     if (Array.isArray(configExcludes)) {
       for (const id of configExcludes) byId.delete(String(id));
     }
     apps = [...byId.values()].sort((a, b) => a.label.localeCompare(b.label));
-    if (process.platform === "darwin") enumCache.set(configPath, { ts: now, apps });
+    if (process.platform === "darwin" && !includeExcluded) enumCache.set(configPath, { ts: now, apps });
   }
 
   if (ext && process.platform === "darwin") {

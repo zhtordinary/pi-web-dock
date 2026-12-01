@@ -89,8 +89,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       relation: side ? { kind: "side", parentSessionId: id } : { kind: "fork", originSessionId: id },
     }, { headers: NO_STORE });
   } catch (error) {
+    if ((error as { code?: string }).code === "ELOCKED") return refusal(409, "session_busy", "Session lifecycle operation is in progress");
     if (error instanceof SessionForkError) {
-      const status = error.code === "not_found" ? 404 : error.code === "cwd-invalid" ? 400 : 409;
+      const status = error.code === "cleanup-unknown" ? 503 : error.code === "not_found" ? 404 : error.code === "cwd-invalid" ? 400 : 409;
       return refusal(status, error.code, error.message);
     }
     return refusal(500, "failed", error instanceof Error ? error.message : String(error));

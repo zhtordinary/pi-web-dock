@@ -7,7 +7,8 @@ const route = await readFile(new URL("./route.ts", import.meta.url), "utf8");
 test("slash favorites API supports no-store GET and normalized PUT", () => {
   assert.match(route, /export async function GET/);
   assert.match(route, /export async function PUT/);
-  assert.match(route, /readSlashFavoriteState/);
+  assert.match(route, /readSlashFavoriteSnapshot/);
+  assert.match(route, /slashFavoriteRevisionForState/);
   assert.match(route, /setSlashFavoriteKeys/);
   assert.match(route, /setSlashFavoriteCategories/);
   assert.match(route, /isApiRequestAllowed\(req\)/);

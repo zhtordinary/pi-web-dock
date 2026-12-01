@@ -19,6 +19,16 @@ import { basename, join, resolve, sep } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { writePrivateFileAtomicSync } from "./atomic-file";
 import { findPiSubagentSessionPaths } from "./session-child-tree";
+import { readSessionRecap, type SessionRecapSummary } from "./session-recap";
+import { isContinuationPrompt, textContent } from "./user-question";
+
+export interface ScannedSessionActivityMetadata {
+	modelName?: string;
+	lastUserMessage?: string;
+	lastAskedAt?: string;
+	lastRecap?: SessionRecapSummary;
+	hasErrorTail?: boolean;
+}
 
 export interface ScannedSessionInfo {
 	path: string;
@@ -67,15 +77,27 @@ interface IndexEntry {
 	resume?: ResumePoint;
 }
 
+interface ActivityIndexEntry {
+	fp: Fingerprint;
+	activity: ScannedSessionActivityMetadata;
+}
+
+interface ScannedFileResult {
+	info: ScannedSessionInfo;
+	resume?: ResumePoint;
+	activity?: ScannedSessionActivityMetadata;
+}
+
 type RawEntry = Record<string, unknown>;
 
 function isRecord(value: unknown): value is RawEntry {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-// Bump on any change to what foldEntry() counts: a resumed scan adds to totals
-// counted under the rules its prefix was scanned with.
+// Keep v2 compatible with sibling channels sharing pi-web-session-index.json;
+// activity tail metadata persists separately in pi-web-session-activity-index.json.
 const INDEX_FORMAT_VERSION = 2;
+const ACTIVITY_INDEX_FORMAT_VERSION = 1;
 /** A trailing throttle: a run's rescans rewrite the index once per window. */
 const INDEX_PERSIST_DELAY_MS = 5_000;
 const RESUME_SAMPLE_BYTES = 512;
@@ -86,6 +108,9 @@ declare global {
 	var __piWebScanIndexFormatVersion: number | undefined;
 	var __piWebScanIndexLoaded: boolean | undefined;
 	var __piWebScanIndexSave: PendingIndexSave | undefined;
+	var __piWebActivityIndex: Map<string, ActivityIndexEntry> | undefined;
+	var __piWebActivityIndexLoaded: boolean | undefined;
+	var __piWebActivityIndexDirtyPath: string | undefined;
 }
 
 /** A queued index write: where it goes and what, both fixed by the last scan that changed it. */
@@ -227,6 +252,11 @@ interface ScanTotals {
 	messageCount: number;
 	firstMessage: string;
 	lastActivityTime?: number;
+	modelName?: string;
+	lastUserMessage?: string;
+	lastAskedAt?: string;
+	lastRecap?: SessionRecapSummary;
+	hasErrorTail?: boolean;
 }
 
 function readHeader(entry: RawEntry, head: Buffer | undefined): SessionHeader {
@@ -246,14 +276,30 @@ function readHeader(entry: RawEntry, head: Buffer | undefined): SessionHeader {
 	};
 }
 
-// Uses the SDK's buildSessionInfo() semantics for displayed metadata. A change
-// to these rules must bump INDEX_FORMAT_VERSION (resumed totals keep the old ones).
+// Uses the SDK's buildSessionInfo() semantics for displayed metadata, and folds
+// the lightweight activity tail fields in the same pass so cold listings avoid
+// re-parsing session JSONL files. Any rule change must bump INDEX_FORMAT_VERSION.
 function foldEntry(totals: ScanTotals, entry: RawEntry): void {
 	if (entry.type === "session_info") {
 		totals.name =
 			typeof entry.name === "string" && entry.name.trim()
 				? entry.name.trim()
 				: undefined;
+		return;
+	}
+	if (entry.type === "model_change" && typeof entry.modelId === "string" && entry.modelId.trim()) {
+		const provider = typeof entry.provider === "string" ? entry.provider.trim() : "";
+		totals.modelName = provider ? `${provider}/${entry.modelId.trim()}` : entry.modelId.trim();
+		return;
+	}
+	if (entry.type === "custom") {
+		if (entry.customType === "pi-web:subagent" && isRecord(entry.data)) {
+			const model = entry.data.model;
+			if (typeof model === "string" && model.trim()) totals.modelName = model.trim();
+		}
+		const recap = readSessionRecap(entry);
+		if (recap) totals.lastRecap = recap;
+		return;
 	}
 	if (entry.type !== "message") return;
 	totals.messageCount++;
@@ -263,16 +309,25 @@ function foldEntry(totals: ScanTotals, entry: RawEntry): void {
 		totals.lastActivityTime = Math.max(totals.lastActivityTime ?? 0, activityTime);
 	}
 
-	if (totals.firstMessage) return;
-	const message = entry.message as RawEntry | undefined;
-	if (
-		!message ||
-		typeof message.role !== "string" ||
-		!("content" in message)
-	)
+	const message = isRecord(entry.message) ? entry.message : undefined;
+	if (!message) return;
+
+	totals.hasErrorTail = message.role === "assistant" && message.stopReason === "error";
+	if (message.role === "assistant") {
+		const provider = typeof message.provider === "string" ? message.provider.trim() : "";
+		const model = typeof message.model === "string" ? message.model.trim() : "";
+		if (model) totals.modelName = provider ? `${provider}/${model}` : model;
 		return;
+	}
 	if (message.role !== "user") return;
-	totals.firstMessage = extractTextContent(message);
+	if (!totals.firstMessage && "content" in message) {
+		totals.firstMessage = extractTextContent(message);
+	}
+	const userText = textContent(message.content);
+	if (userText && !isContinuationPrompt(userText)) {
+		totals.lastUserMessage = userText;
+		totals.lastAskedAt = typeof entry.timestamp === "string" ? entry.timestamp : undefined;
+	}
 }
 
 function sampleCheck(head: Buffer, tail: Buffer): string {
@@ -384,7 +439,8 @@ async function readResumeSample(
 async function scanSessionFile(
 	filePath: string,
 	previous?: IndexEntry,
-): Promise<Omit<IndexEntry, "fp"> | null> {
+	previousActivity?: ScannedSessionActivityMetadata,
+): Promise<ScannedFileResult | null> {
 	try {
 		const stats = await stat(filePath);
 		const resumed = previous?.resume && previous.resume.ino === stats.ino
@@ -395,6 +451,7 @@ async function scanSessionFile(
 		let start = 0;
 		let sample: Buffer = Buffer.alloc(0);
 		const totals: ScanTotals = { messageCount: 0, firstMessage: "" };
+		const hasActivityBase = !resumed || previousActivity !== undefined;
 		if (previous?.resume && resumed) {
 			const { info, resume } = previous;
 			start = resume.offset;
@@ -413,6 +470,13 @@ async function scanSessionFile(
 			totals.messageCount = info.messageCount;
 			totals.firstMessage = resume.hasFirstMessage ? info.firstMessage : "";
 			totals.lastActivityTime = resume.lastActivityTime;
+			if (previousActivity) {
+				totals.modelName = previousActivity.modelName;
+				totals.lastUserMessage = previousActivity.lastUserMessage;
+				totals.lastAskedAt = previousActivity.lastAskedAt;
+				totals.lastRecap = previousActivity.lastRecap;
+				totals.hasErrorTail = previousActivity.hasErrorTail;
+			}
 		}
 
 		let restCounted = false;
@@ -461,6 +525,15 @@ async function scanSessionFile(
 				messageCount: totals.messageCount,
 				firstMessage: totals.firstMessage || "(no messages)",
 			},
+			...(hasActivityBase ? {
+				activity: {
+					...(totals.modelName ? { modelName: totals.modelName } : {}),
+					...(totals.lastUserMessage ? { lastUserMessage: totals.lastUserMessage } : {}),
+					...(totals.lastAskedAt ? { lastAskedAt: totals.lastAskedAt } : {}),
+					...(totals.lastRecap ? { lastRecap: totals.lastRecap } : {}),
+					hasErrorTail: totals.hasErrorTail === true,
+				},
+			} : {}),
 			// An inode of 0 (no stable one on this filesystem) never resumes.
 			resume: head && headerEnd > 0 && !restCounted && stats.ino > 0
 				? {
@@ -497,19 +570,28 @@ async function enumerateSessionFiles(sessionsDir: string, requireComplete = fals
 	}
 
 	const files: string[] = [];
+	const parentRootCandidates = new Map<string, string>();
 	for (const dir of dirs) {
 		const dirPath = join(sessionsDir, dir.name);
 		try {
-			for (const f of await readdir(dirPath)) {
-				if (f.endsWith(".jsonl")) files.push(join(dirPath, f));
+			for (const entry of await readdir(dirPath, { withFileTypes: true })) {
+				if (entry.name.endsWith(".jsonl")) {
+					const filePath = join(dirPath, entry.name);
+					files.push(filePath);
+					const bundleDir = filePath.slice(0, -".jsonl".length);
+					if (existsSync(bundleDir)) parentRootCandidates.set(bundleDir, filePath);
+				} else if (entry.isDirectory() && entry.name !== "subagent-artifacts") {
+					// Archived or pruned parents can leave active/legacy subagent bundles behind in sessionsDir.
+					const bundleDir = join(dirPath, entry.name);
+					parentRootCandidates.set(bundleDir, `${bundleDir}.jsonl`);
+				}
 			}
 		} catch (error) {
 			if (requireComplete) throw error;
 			// unreadable project dir: same skip-as-absent semantics as the SDK
 		}
 	}
-	const parentsWithChildRoots = files.filter((parentPath) => existsSync(parentPath.slice(0, -".jsonl".length)));
-	const children = await Promise.all(parentsWithChildRoots.map(async (parentPath) => {
+	const children = await Promise.all([...parentRootCandidates.values()].map(async (parentPath) => {
 		try { return await findPiSubagentSessionPaths(parentPath, { requireComplete }); }
 		catch (error) {
 			if (requireComplete) throw error;
@@ -575,6 +657,100 @@ function readResumePoint(value: unknown): ResumePoint | undefined {
 	};
 }
 
+function readPersistedRecap(value: unknown): SessionRecapSummary | undefined | null {
+	if (value === undefined) return undefined;
+	if (!isRecord(value) || typeof value.recap !== "string" || !value.recap) return null;
+	if (value.title !== undefined && typeof value.title !== "string") return null;
+	if (value.completedAt !== undefined && (typeof value.completedAt !== "number" || !Number.isFinite(value.completedAt))) return null;
+	let tasks: SessionRecapSummary["tasks"];
+	if (value.tasks !== undefined) {
+		if (!Array.isArray(value.tasks)) return null;
+		tasks = [];
+		for (const rawTask of value.tasks) {
+			if (
+				!isRecord(rawTask) ||
+				typeof rawTask.title !== "string" ||
+				!rawTask.title ||
+				(rawTask.status !== "active" && rawTask.status !== "completed" && rawTask.status !== "paused" && rawTask.status !== "blocked")
+			) return null;
+			tasks.push({ title: rawTask.title, status: rawTask.status });
+		}
+	}
+	return {
+		recap: value.recap,
+		...(value.title !== undefined ? { title: value.title } : {}),
+		...(tasks !== undefined ? { tasks } : {}),
+		...(value.completedAt !== undefined ? { completedAt: value.completedAt } : {}),
+	};
+}
+
+function readPersistedActivity(value: unknown): ScannedSessionActivityMetadata | null {
+	if (!isRecord(value)) return null;
+	if (
+		(value.modelName !== undefined && typeof value.modelName !== "string") ||
+		(value.lastUserMessage !== undefined && typeof value.lastUserMessage !== "string") ||
+		(value.lastAskedAt !== undefined && typeof value.lastAskedAt !== "string") ||
+		(value.hasErrorTail !== undefined && typeof value.hasErrorTail !== "boolean")
+	) return null;
+	const lastRecap = readPersistedRecap(value.lastRecap);
+	if (lastRecap === null) return null;
+	return {
+		...(value.modelName !== undefined ? { modelName: value.modelName } : {}),
+		...(value.lastUserMessage !== undefined ? { lastUserMessage: value.lastUserMessage } : {}),
+		...(value.lastAskedAt !== undefined ? { lastAskedAt: value.lastAskedAt } : {}),
+		...(lastRecap !== undefined ? { lastRecap } : {}),
+		hasErrorTail: value.hasErrorTail === true,
+	};
+}
+
+function getActivityIndex(): Map<string, ActivityIndexEntry> {
+	if (!globalThis.__piWebActivityIndex) globalThis.__piWebActivityIndex = new Map();
+	return globalThis.__piWebActivityIndex;
+}
+
+function activityIndexFilePath(agentDir = getAgentDir()): string {
+	return join(agentDir, "pi-web-session-activity-index.json");
+}
+
+function loadPersistedActivityIndex(): void {
+	if (globalThis.__piWebActivityIndexLoaded) return;
+	globalThis.__piWebActivityIndexLoaded = true;
+	const path = activityIndexFilePath();
+	if (!existsSync(path)) return;
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+		if (!isRecord(parsed) || parsed.version !== ACTIVITY_INDEX_FORMAT_VERSION || !isRecord(parsed.entries)) {
+			getActivityIndex().clear();
+			return;
+		}
+		const index = getActivityIndex();
+		for (const [pathKey, entry] of Object.entries(parsed.entries)) {
+			if (!isRecord(entry) || !isRecord(entry.fp)) continue;
+			const { fp } = entry;
+			if (
+				typeof fp.size !== "number" || !Number.isSafeInteger(fp.size) || fp.size < 0 ||
+				typeof fp.mtimeMs !== "number" || !Number.isFinite(fp.mtimeMs)
+			) continue;
+			const activity = readPersistedActivity(entry.activity);
+			if (!activity) continue;
+			index.set(pathKey, { fp: { size: fp.size, mtimeMs: fp.mtimeMs }, activity });
+		}
+	} catch {
+		// corrupt activity index => rebuild on demand, never surface an error
+	}
+}
+
+function persistActivityIndex(path: string): void {
+	try {
+		writePrivateFileAtomicSync(
+			path,
+			JSON.stringify({ version: ACTIVITY_INDEX_FORMAT_VERSION, entries: Object.fromEntries(getActivityIndex()) }),
+		);
+	} catch {
+		// persistence is best-effort; in-memory cache remains authoritative
+	}
+}
+
 function loadPersistedIndex(): void {
 	ensureIndexFormat();
 	if (globalThis.__piWebScanIndexLoaded) return;
@@ -630,6 +806,44 @@ function loadPersistedIndex(): void {
 	}
 }
 
+export function readScannedSessionActivityMetadata(
+	filePath: string,
+	size: number,
+	mtimeMs: number,
+): ScannedSessionActivityMetadata | undefined {
+	loadPersistedActivityIndex();
+	const index = getActivityIndex();
+	const cached = index.get(filePath) ?? index.get(resolve(filePath));
+	if (!cached || cached.fp.size !== size || cached.fp.mtimeMs !== mtimeMs) return undefined;
+	return cached.activity;
+}
+
+export function recordScannedSessionActivityMetadata(
+	filePath: string,
+	size: number,
+	mtimeMs: number,
+	metadata: ScannedSessionActivityMetadata,
+): void {
+	loadPersistedActivityIndex();
+	const normalized: ScannedSessionActivityMetadata = {
+		...(metadata.modelName ? { modelName: metadata.modelName } : {}),
+		...(metadata.lastUserMessage ? { lastUserMessage: metadata.lastUserMessage } : {}),
+		...(metadata.lastAskedAt ? { lastAskedAt: metadata.lastAskedAt } : {}),
+		...(metadata.lastRecap ? { lastRecap: metadata.lastRecap } : {}),
+		hasErrorTail: metadata.hasErrorTail === true,
+	};
+	getActivityIndex().set(filePath, { fp: { size, mtimeMs }, activity: normalized });
+	const targetPath = activityIndexFilePath();
+	if (globalThis.__piWebActivityIndexDirtyPath === targetPath) return;
+	globalThis.__piWebActivityIndexDirtyPath = targetPath;
+	queueMicrotask(() => {
+		const path = globalThis.__piWebActivityIndexDirtyPath;
+		if (!path) return;
+		globalThis.__piWebActivityIndexDirtyPath = undefined;
+		persistActivityIndex(path);
+	});
+}
+
 function persistIndex(): void {
 	const pending = globalThis.__piWebScanIndexSave;
 	if (!pending) return;
@@ -677,6 +891,7 @@ export async function listSessionsIncremental(
 	options: { deferDetails?: boolean; sessionsDir?: string; readOnly?: boolean; requireComplete?: boolean } = {},
 ): Promise<ScannedSessionInfo[]> {
 	loadPersistedIndex();
+	loadPersistedActivityIndex();
 	const deferDetails = options.deferDetails ?? false;
 
 	const agentDir = getAgentDir();
@@ -687,6 +902,7 @@ export async function listSessionsIncremental(
 	// Observe-only callers may reuse fingerprints but must not mutate the map
 	// that another UI request could already have queued for persistence.
 	const index = options.readOnly ? new Map(getIndex()) : getIndex();
+	const activityIndex = options.readOnly ? new Map(getActivityIndex()) : getActivityIndex();
 	const present = new Set(files);
 	const normalizedSessionsDir = resolve(sessionsDir);
 	const stale: string[] = [];
@@ -696,6 +912,15 @@ export async function listSessionsIncremental(
 		if (belongsToRoot && !present.has(known)) stale.push(known);
 	}
 	for (const pathKey of stale) index.delete(pathKey);
+	let activityMutated = false;
+	for (const known of [...activityIndex.keys()]) {
+		const normalizedKnown = resolve(known);
+		const belongsToRoot = normalizedKnown === normalizedSessionsDir || normalizedKnown.startsWith(`${normalizedSessionsDir}${sep}`);
+		if (belongsToRoot && !present.has(known)) {
+			activityIndex.delete(known);
+			activityMutated = true;
+		}
+	}
 
 	const fingerprints = await Promise.all(
 		files.map(async (filePath) => {
@@ -753,17 +978,34 @@ export async function listSessionsIncremental(
 	});
 
 	await runPool(changed, async ({ filePath, fp, resultIndex, previous }) => {
-		const scanned = await scanSessionFile(filePath, previous);
+		const prevActivityEntry = previous ? activityIndex.get(filePath) : undefined;
+		const previousActivity = previous && prevActivityEntry
+			&& prevActivityEntry.fp.size === previous.fp.size
+			&& prevActivityEntry.fp.mtimeMs === previous.fp.mtimeMs
+			? prevActivityEntry.activity
+			: undefined;
+		const scanned = await scanSessionFile(filePath, previous, previousActivity);
 		if (scanned) {
-			index.set(filePath, { fp, ...scanned });
+			index.set(filePath, { fp, info: scanned.info, ...(scanned.resume ? { resume: scanned.resume } : {}) });
+			if (scanned.activity) {
+				activityIndex.set(filePath, { fp, activity: scanned.activity });
+				activityMutated = true;
+			} else if (activityIndex.delete(filePath)) {
+				activityMutated = true;
+			}
 			results[resultIndex] = scanned.info;
 		} else {
 			index.delete(filePath);
+			if (activityIndex.delete(filePath)) activityMutated = true;
 		}
 	});
 
 	if (options.requireComplete && results.some((result) => result === null)) throw new Error("Session inventory is incomplete");
 	if (!options.readOnly && (changed.length > 0 || stale.length > 0)) queueIndexPersist(indexFilePath(agentDir));
+	if (!options.readOnly && activityMutated) {
+		globalThis.__piWebActivityIndexDirtyPath = undefined;
+		persistActivityIndex(activityIndexFilePath(agentDir));
+	}
 
 	// Preserve catalogue order for timestamp ties, independently of cache hits
 	// and the order in which concurrent file reads complete.
@@ -789,6 +1031,9 @@ export function resetSessionScanIndexForTests(): void {
 	globalThis.__piWebScanIndexFormatVersion = undefined;
 	globalThis.__piWebScanIndexLoaded = undefined;
 	globalThis.__piWebScanIndexSave = undefined;
+	globalThis.__piWebActivityIndex = undefined;
+	globalThis.__piWebActivityIndexLoaded = undefined;
+	globalThis.__piWebActivityIndexDirtyPath = undefined;
 	globalThis.__piSessionMembership = undefined;
 	globalThis.__piSessionMembershipCheck = undefined;
 }

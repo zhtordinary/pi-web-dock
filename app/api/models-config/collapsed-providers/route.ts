@@ -1,5 +1,11 @@
 import { NextResponse } from "next/server";
-import { readModelsConfig, writeModelsConfig } from "@/lib/models-config-store";
+import {
+  ModelsConfigRevisionConflictError,
+  expectedModelsConfigRevision,
+  modelsConfigEtag,
+  readModelsConfig,
+  updateModelsConfigAtRevision,
+} from "@/lib/models-config-store";
 import { normalizeCollapsedProviderNames } from "@/lib/model-visibility-preference";
 
 export const dynamic = "force-dynamic";
@@ -10,17 +16,26 @@ export const dynamic = "force-dynamic";
 
 export async function GET() {
   const cfg = readModelsConfig();
-  return NextResponse.json({ collapsedProviders: normalizeCollapsedProviderNames(cfg.collapsedProviders) });
+  return NextResponse.json(
+    { collapsedProviders: normalizeCollapsedProviderNames(cfg.collapsedProviders) },
+    { headers: { ETag: modelsConfigEtag(cfg), "Cache-Control": "no-store" } },
+  );
 }
 
 export async function PUT(req: Request) {
   try {
+    const expectedRevision = expectedModelsConfigRevision(req.headers.get("if-match"));
     const body = await req.json() as { collapsedProviders?: unknown };
-    const cfg = readModelsConfig();
-    cfg.collapsedProviders = normalizeCollapsedProviderNames(body.collapsedProviders);
-    writeModelsConfig(cfg);
-    return NextResponse.json({ success: true });
+    const saved = updateModelsConfigAtRevision(expectedRevision, (cfg) => {
+      cfg.collapsedProviders = normalizeCollapsedProviderNames(body.collapsedProviders);
+      return cfg.collapsedProviders;
+    });
+    return NextResponse.json(
+      { success: true, collapsedProviders: saved.value },
+      { headers: { ETag: `\"${saved.revision}\"`, "Cache-Control": "no-store" } },
+    );
   } catch (error) {
+    if (error instanceof ModelsConfigRevisionConflictError) return NextResponse.json({ error: error.message }, { status: 409 });
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
 }

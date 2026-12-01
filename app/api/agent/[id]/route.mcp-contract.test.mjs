@@ -3,7 +3,9 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import ts from "typescript";
+import { createJiti } from "jiti";
 
+const { validateAgentImages } = await createJiti(import.meta.url, { interopDefault: true }).import("../../../../lib/image-attachments.ts");
 const source = await readFile(new URL("./route.ts", import.meta.url), "utf8");
 const managed = source.slice(source.indexOf("async function handleManagedControl"));
 
@@ -99,6 +101,7 @@ function routeFixture({ uiError, retryError, raceQueue = false, failPersistence 
   let sendCalls = 0;
   let releaseCalls = 0;
   let persistenceCalls = 0;
+  const checkedLeaves = [];
   const session = {
     cwd: "/tmp/reader-managed-queue-fixture",
     inner: { sessionManager: {} },
@@ -122,7 +125,7 @@ function routeFixture({ uiError, retryError, raceQueue = false, failPersistence 
     },
     send: async (command) => {
       sendCalls++;
-      if (sendRejection) throw new Error("invalid fixture images");
+      if (sendRejection) throw sendRejection instanceof Error ? sendRejection : new Error("fixture response lost");
       if (command.type === "extension_ui_response") {
         if (uiError) throw Object.assign(new Error("request rejected"), {code:uiError});
         assert.equal(command.runtimeGeneration,"boot-1");
@@ -167,7 +170,7 @@ function routeFixture({ uiError, retryError, raceQueue = false, failPersistence 
       if (previous) return previous.requestFingerprint === input.requestFingerprint
         ? { receipt: previous, replayed: true, conflict: false }
         : { receipt: { ...previous, outcome: "conflict", error: { code: "idempotency_conflict" } }, replayed: false, conflict: true };
-      const receipt = { ...input, receiptId: "receipt-1", outcome: "accepted" };
+      const receipt = { ...input, receiptId: `receipt-${receipts.size + 1}`, outcome: "accepted" };
       receipts.set(key, receipt);
       if (raceQueue) queueRevision = "queue-raced";
       return { receipt, replayed: false, conflict: false };
@@ -193,7 +196,11 @@ function routeFixture({ uiError, retryError, raceQueue = false, failPersistence 
       startRpcSession: async (id, file) => { startCalls.push({ id, file }); if (startError) throw startError; sessionInactive = false; return { session, realSessionId: id }; },
     },
     "@/lib/session-tool-selection": {},
-    "@/lib/branch-navigation": { matchesExpectedLeaf: () => true },
+    "@/lib/image-attachments": { validateAgentImages },
+    "@/lib/branch-navigation": {
+      matchesExpectedLeaf: (_manager, leaf) => { checkedLeaves.push(leaf); return true; },
+      isBranchPositionError: error => error instanceof Error && error.message === "Conversation position changed",
+    },
     "@/lib/activity-peers": { localDeviceIdentity: () => ({ id: "fixture" }), readActivityConfig: () => ({}) },
     "@/lib/paths": { samePath: (a, b) => a === b },
     "@/lib/live-agent-events": { redactLiveValue: (value) => (bindingRejection || lookupRejection) && typeof value === "string" ? "[projected-error]" : value },
@@ -216,6 +223,7 @@ function routeFixture({ uiError, retryError, raceQueue = false, failPersistence 
     receipts,
     reservationResponse: testModule.exports.testReservationResponse,
     calls: () => ({ clearCalls, bindCalls }),
+    checkedLeaves: () => checkedLeaves,
     lifecycleCalls: () => ({ sendCalls, releaseCalls, persistenceCalls }),
     get: async () => {
       const response = await testModule.exports.GET(new Request("http://reader.invalid/api/agent/fixture"), { params: Promise.resolve({ id: "fixture-session" }) });
@@ -231,6 +239,20 @@ function routeFixture({ uiError, retryError, raceQueue = false, failPersistence 
     },
   };
 }
+
+test("unmanaged prompt failures after dispatch do not claim rejection without proof", async () => {
+  const command = { readerMcpControl: undefined, idempotencyKey: undefined, type: "prompt", message: "input" };
+  const unknown = routeFixture({ sendRejection: true });
+  const result = await unknown.post(command);
+  assert.equal(result.status, 500);
+  assert.equal(result.body.code, "prompt_outcome_unknown");
+  assert.notEqual(result.body.accepted, false);
+  assert.equal(unknown.lifecycleCalls().sendCalls, 1);
+  const stale = routeFixture({ sendRejection: new Error("Conversation position changed") });
+  const rejected = await stale.post(command);
+  assert.equal(rejected.body.code, "prompt_rejected");
+  assert.equal(rejected.body.accepted, false);
+});
 
 test("managed message commands start a persisted runtime like opening the session in the UI, once authorized", async () => {
   const fixture = routeFixture({ inactive: true });
@@ -272,6 +294,31 @@ test("managed message commands start a persisted runtime like opening the sessio
     assert.equal(other.startCalls(), 1);
     assert.equal(other.lifecycleCalls().sendCalls, 1);
   }
+});
+
+test("managed image-only prompts bind the null root and replay without duplicate execution", async () => {
+  const fixture = routeFixture({ inactive: true });
+  const prompt = { type: "prompt", message: "", images: [{ type: "image", data: "AQID", mimeType: "image/png" }],
+    expectedLeafId: null, idempotencyKey: "image-prompt-1" };
+  const sent = await fixture.post(prompt);
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.deepEqual(fixture.checkedLeaves(), [null]);
+  assert.equal(fixture.lifecycleCalls().sendCalls, 1);
+  const replay = await fixture.post(prompt);
+  assert.equal(replay.body.replayed, true);
+  assert.equal(fixture.lifecycleCalls().sendCalls, 1);
+  const conflict = await fixture.post({ ...prompt, images: [{ type: "image", data: "BAUG", mimeType: "image/png" }] });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.code, "idempotency_conflict");
+  assert.equal(fixture.lifecycleCalls().sendCalls, 1);
+  const empty = await fixture.post({ ...prompt, idempotencyKey: "empty-prompt-1", images: [] });
+  assert.equal(empty.status, 400);
+  assert.equal(fixture.lifecycleCalls().sendCalls, 1);
+  const ten = await fixture.post({ ...prompt, idempotencyKey: "ten-images-1", images: Array(10).fill(prompt.images[0]) });
+  assert.equal(ten.status, 200);
+  const tooMany = await fixture.post({ ...prompt, idempotencyKey: "too-many-images-1", images: Array(11).fill(prompt.images[0]) });
+  assert.equal(tooMany.body.code, "invalid_images");
+  assert.equal(fixture.lifecycleCalls().sendCalls, 2);
 });
 
 test("managed commands that act on a running runtime never start one", async () => {

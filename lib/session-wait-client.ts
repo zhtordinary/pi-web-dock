@@ -13,6 +13,7 @@ export async function fetchAllSessionWaitStatus(fetcher: SessionWaitFetch = fetc
 }
 
 export async function postSessionWaitControl(peerId: string | null | undefined, body: Record<string, unknown>, fetcher: SessionWaitFetch = fetch): Promise<Response> {
+  if (peerId && body.deviceId !== undefined && body.deviceId !== peerId) throw new Error("peerId and body.deviceId mismatch");
   return fetcher(sessionWaitApiPath(peerId), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 }
 

@@ -23,7 +23,7 @@ type Dependencies = {
   create: (body: Record<string, unknown>, onCreated: (binding: CreatedBinding) => Promise<void>, context: CreateDiagnosticContext) => Promise<Result>;
 };
 const CONTROL_KEYS = ["deviceId", "readerMcpControl", "idempotencyKey", "requestFingerprint", "dryRun", "confirm", "confirmationReason", "expectedBootId", "expectedRevision", "expectedQueueRevision"];
-const CREATE_KEYS = ["type", "cwd", "toolNames", "strictToolAllowlist", "provider", "modelId", "thinkingLevel", "fastMode", "autoCompactionEnabled", "contextSourceSessionId"];
+const CREATE_KEYS = ["type", "cwd", "toolNames", "strictToolAllowlist", "provider", "modelId", "thinkingLevel", "fastMode", "autoCompactionEnabled", "contextSourceSessionId", "worktreeBinding"];
 const MANAGED_CREATE_FAILURE_CODES = new Set([
   "create_outcome_unknown",
   "create_runtime_failed",

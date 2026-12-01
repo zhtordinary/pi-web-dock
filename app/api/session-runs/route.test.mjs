@@ -7,6 +7,7 @@ import { isHiddenInState } from "../../../lib/hidden-state.ts";
 import { readCatalogMetadata } from "../../../lib/catalog-metadata.ts";
 import { filterSessionsByCategory, sessionCategoryFromState } from "../../../lib/session-category-state.ts";
 import { isSessionStorageCategory, sessionStorageScopeFor } from "../../../lib/session-storage-scope.ts";
+import { isHiddenRelation } from "../../../lib/session-family.ts";
 
 const source = await readFile(new URL("./route.ts", import.meta.url), "utf8");
 const chatWindowSource = await readFile(new URL("../../../components/ChatWindow.tsx", import.meta.url), "utf8");
@@ -20,24 +21,37 @@ const code = ts.transpileModule(`${source.slice(activityStart, activityEnd)}\n${
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, initialReadError = false, finalReadError = false, hidden = [], hiddenProjects = [], visibleSessions = [], hiddenReadError = false, categories = { to_discuss: [], to_revise: [], completed: [] }, parents = {}, running = [], waiting = [], retrying = [], knownProjects = [], unstableList = false } = {}) {
-  const sessions = ["a", "b", "c"].map((id) => ({ id, path: `/fixture/${id}`, cwd: "/project", modified: "2026-01-01T00:00:00Z", ...(parents[id] ? { parentSessionId: parents[id] } : {}) }));
+function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, initialReadError = false, finalReadError = false, hidden = [], hiddenProjects = [], visibleSessions = [], hiddenReadError = false, categories = { to_discuss: [], to_revise: [], completed: [] }, parents = {}, relations = {}, sessionProjects = {}, running = [], waiting = [], retrying = [], knownProjects = [], runtimeSessions = [], unstableList = false } = {}) {
+  const sessions = ["a", "b", "c"].map((id) => ({
+    id,
+    path: `/fixture/${id}`,
+    cwd: `/${sessionProjects[id] ?? "project"}`,
+    modified: "2026-01-01T00:00:00Z",
+    ...(parents[id] ? { parentSessionId: parents[id] } : {}),
+    ...(relations[id] ? { relation: relations[id] } : {}),
+  }));
   const reads = [], subagentInputs = [], restoredInputs = [], listCalls = [], supplementaryProjects = [], knownProjectReads = [];
-  let observations = 0, favoriteReads = 0, listVersion = 0;
+  let observations = 0, favoriteReads = 0, listVersion = 0, unattendedReads = 0;
   const list = async (archived, options) => {
     const projectIds = options.projectSessionIds && Array.from(options.projectSessionIds);
     listCalls.push({ archived, force: options.force, readOnly: options.readOnly, projectIds });
-    return sessions.map((session) => ({ ...session, projectKey: !projectIds || projectIds.includes(session.id) ? "project" : `unresolved:${session.id}` }));
+    return sessions.map((session) => ({ ...session, projectKey: !projectIds || projectIds.includes(session.id) ? (sessionProjects[session.id] ?? "project") : `unresolved:${session.id}` }));
   };
   const ctx = {
     readConfig: () => ({}), localDevice: () => ({ id: "local" }),
     listAllSessions: (options) => list(false, options), listArchivedSessions: (options) => list(true, options), getSessionListVersion: () => listVersion,
-    attachSessionProjectInfo: async (items) => {
-      supplementaryProjects.push(Array.from(items, (item) => item.id));
-      return items.map((item) => ({ ...item, projectKey: "project", isGit: true }));
+    getRpcSessionInfos: () => runtimeSessions,
+    mergeSessionLists: (persisted, runtime) => {
+      const byId = new Map([...runtime, ...persisted].map((session) => [session.id, session]));
+      return [...byId.values()].sort((a, b) => b.modified.localeCompare(a.modified));
+    },
+    attachSessionProjectInfo: async (items, projectIds) => {
+      if (items.length) supplementaryProjects.push(Array.from(items, (item) => item.id));
+      return items.map((item) => ({ ...item, projectKey: !projectIds || projectIds.has(item.id) ? "project" : `unresolved:${item.id}`, isGit: true }));
     },
     applySubprojectAssignments: (items) => items.map((item) => ({ ...item, subprojectId: item.projectKey === "project" ? "subproject" : undefined })),
     lineageParentId: (session) => session.parentSessionId,
+    isHiddenRelation,
     resolveNearestLineageAncestorAsync: async () => undefined, getStoredParentSessionId: async () => undefined,
     readFavoriteState: () => {
       favoriteReads += 1;
@@ -63,7 +77,8 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
       getUnattendedConfigured: () => false, getSchedulerState: () => retrying.includes(id) ? { active: true } : null,
       isRetryInFlight: () => false, isUserPromptActive: () => running.includes(id),
     } : undefined,
-    getPersistedUnattendedState: () => null,
+    getPersistedUnattendedState: (id) => { unattendedReads += 1; return id === "b" ? { enabled: true } : null; },
+    listPersistedUnattendedStates: () => { unattendedReads += 1; return [{ sessionId: "b", state: { enabled: true } }]; },
     projectSessionRuns: (records, sessionId, active) => ({
       runs: records.filter((record) => record.sessionId === sessionId).sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 8),
       currentActivity: { active, runId: active ? records.find((record) => record.sessionId === sessionId && record.status === "running")?.runId ?? null : null },
@@ -75,8 +90,15 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
     getProjectIdentity: (value) => ({ key: "project", label: value }), listSubprojects: () => [], listSubprojectSortSettings: () => [],
   };
   vm.runInNewContext(code, ctx);
-  return { build: ctx.build, project: ctx.project, reads, subagentInputs, restoredInputs, listCalls, supplementaryProjects, knownProjectReads, running, waiting, retrying, get observations() { return observations; } };
+  return { build: ctx.build, project: ctx.project, reads, subagentInputs, restoredInputs, listCalls, supplementaryProjects, knownProjectReads, running, waiting, retrying, get observations() { return observations; }, get unattendedReads() { return unattendedReads; } };
 }
+
+test("activity response reads the unattended snapshot once for all sessions", async () => {
+  const f = fixture({ initialFavorites: [] });
+  const result = await f.build(false, "local");
+  assert.deepEqual(Array.from(result.sessions, (item) => [item.session.id, item.unattended]), [["a", false], ["b", true], ["c", false]]);
+  assert.equal(f.unattendedReads, 1, "one response must not reread the same persisted state for each row");
+});
 
 function projectedItem(f, {
   status = "completed",
@@ -108,6 +130,8 @@ function projectedItem(f, {
     new Set(),
     new Map(),
     { hasErrorTail: false },
+    undefined,
+    new Set(),
   );
   return { item, run, session };
 }
@@ -293,6 +317,20 @@ test("favorites activity reads histories only for candidates that can be returne
   assert.equal(f.observations, 1);
 });
 
+test("active favorites include a transient runtime session without duplicating persisted sessions", async () => {
+  const runtimeSessions = [
+    { id: "live", path: "", cwd: "/project", modified: "2026-01-02T00:00:00Z", transient: true },
+    { id: "a", path: "", cwd: "/project", modified: "2026-01-01T00:00:00Z", transient: true },
+  ];
+  const f = fixture({ initialFavorites: ["a", "live"], runtimeSessions });
+  const active = await f.build(false, "favorites");
+  assert.deepEqual(Array.from(active.sessions, (item) => item.session.id), ["live", "a"]);
+  assert.equal(active.sessions[0].session.transient, true);
+  assert.equal(active.sessions[1].session.path, "/fixture/a", "persisted metadata remains authoritative");
+  const archived = await fixture({ initialFavorites: ["a", "live"], runtimeSessions }).build(true, "favorites");
+  assert.deepEqual(Array.from(archived.sessions, (item) => item.session.id), ["a"]);
+});
+
 test("favorites retain nonfavorite lineage, live state, and all-session background observation", async () => {
   const f = fixture({ initialFavorites: ["a"], parents: { a: "b" }, running: ["a", "c"], hidden: ["b"] });
   const result = await f.build(false, "favorites");
@@ -372,6 +410,7 @@ test("selected projects work for active and archived read-only lists", async () 
 test("known projects are filtered by visibility and scope before Git inspection", async () => {
   for (const [scope, options, expected] of [
     ["favorites", {}, ["project"]],
+    ["favorites", { initialFavorites: ["a", "b"], sessionProjects: { b: "other" }, relations: { b: { kind: "subagent", parentSessionId: "missing", profile: "explore", description: "x", status: "completed" } } }, ["project"]],
     ["local", { hiddenProjects: ["other"] }, ["project"]],
     ["hidden", { hiddenProjects: ["other"] }, ["other"]],
     ["to_discuss", { initialFavorites: [], categories: { to_discuss: ["a"], to_revise: [], completed: [] } }, ["project"]],

@@ -16,7 +16,7 @@ test("summary: eight rotating sessions avoid transcript reads even with the read
   const { GET } = await jiti.import("./route.ts");
   const { cacheSessionPath } = await jiti.import("../../../../../lib/session-reader.ts");
   const { invalidateSessionReadCache } = await jiti.import("../../../../../lib/session-read-cache.ts");
-  const original = { openSync: fs.openSync, closeSync: fs.closeSync, readSync: fs.readSync, createReadStream: fs.createReadStream, parse: JSON.parse };
+  const original = { openSync: fs.openSync, closeSync: fs.closeSync, readSync: fs.readSync, createReadStream: fs.createReadStream, promisesOpen: fs.promises.open, parse: JSON.parse };
   const tracked = new Set();
   let metrics;
   fs.openSync = function (path, ...args) {
@@ -39,6 +39,17 @@ test("summary: eight rotating sessions avoid transcript reads even with the read
       if (metrics) metrics.historyBytes += Buffer.byteLength(chunk);
     });
     return stream;
+  };
+  fs.promises.open = async function (path, ...args) {
+    const handle = await original.promisesOpen.call(this, path, ...args);
+    if (!String(path).startsWith(directory + sep)) return handle;
+    const read = handle.read.bind(handle);
+    handle.read = async (...readArgs) => {
+      const result = await read(...readArgs);
+      if (metrics) metrics.historyBytes += result.bytesRead;
+      return result;
+    };
+    return handle;
   };
   JSON.parse = function (value, ...args) {
     if (metrics) {
@@ -117,6 +128,7 @@ test("summary: eight rotating sessions avoid transcript reads even with the read
     fs.closeSync = original.closeSync;
     fs.readSync = original.readSync;
     fs.createReadStream = original.createReadStream;
+    fs.promises.open = original.promisesOpen;
     JSON.parse = original.parse;
     syncBuiltinESMExports();
     invalidateSessionReadCache();

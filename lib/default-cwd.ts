@@ -30,9 +30,18 @@ export function createDefaultCwdDirectory(now = new Date(), home = homedir()): s
       if (current.isSymbolicLink() || !current.isDirectory()) {
         throw new Error("Default directory must be a regular directory");
       }
+      continue;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    try {
       mkdirSync(candidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const current = lstatSync(candidate);
+    if (current.isSymbolicLink() || !current.isDirectory()) {
+      throw new Error("Default directory must be a regular directory");
     }
   }
   return dir;

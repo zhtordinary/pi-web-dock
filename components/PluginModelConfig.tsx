@@ -5,6 +5,7 @@ import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { parseCompactionModel, parseCompactionThinking, type CompactionModelSelection } from "@/lib/compaction-model";
 import { getThinkingChoices, type ThinkingSelection } from "@/lib/thinking-level";
+import { SKILL_TRIGGER_ANALYSIS_PLUGIN_ID } from "@/lib/api-types";
 import type { PluginModelSettingsRow } from "@/lib/plugin-model-settings";
 import { ReaderFloatingSelect } from "./ReaderFloatingSelect";
 import { ConfigButton, ConfigDetailStack, ConfigDetailTitle, ConfigNotice } from "./SettingsUi";
@@ -147,7 +148,7 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
   };
   const renderModelRow = (label: string, model: CompactionModelSelection | null | "mixed", thinking: string,
     options: string[], onModel: (next: CompactionModelSelection | null) => void, onThinking?: (next: string) => void,
-    autoBehavior?: "model" | "session") => {
+    autoBehavior?: "model" | "session", followLabel = t("compactionModel.follow")) => {
     const selected = model && model !== "mixed" ? model : null;
     const providers = [...new Set(models.map((item) => item.provider))].sort();
     if (selected?.provider && !providers.includes(selected.provider)) providers.push(selected.provider);
@@ -181,7 +182,7 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
           options={[
             ...(model === "mixed" ? [{ value: MIXED, label: t("pluginModels.mixed"), disabled: true }] : []),
             ...(selected && !selected.provider ? [{ value: UNRESOLVED, label: t("pluginModels.unknownProvider"), disabled: true }] : []),
-            { value: "", label: t("compactionModel.follow") },
+            { value: "", label: followLabel },
             ...visibleProviders.map((provider) => ({ value: provider, label: provider })),
           ]}
           onChange={(provider) => changeModel(provider ? { provider, modelId: models.find((item) => item.provider === provider)?.modelId ?? "" } : null)} />
@@ -191,7 +192,7 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
           options={selected ? [
             ...choices.map((item) => ({ value: item.modelId, label: item.name === item.modelId ? item.modelId : `${item.name} · ${item.modelId}` })),
             ...(unavailable ? [{ value: selected.modelId, label: selected.modelId }] : []),
-          ] : [{ value: "", label: model === "mixed" ? t("pluginModels.mixed") : t("compactionModel.follow") }]}
+          ] : [{ value: "", label: model === "mixed" ? t("pluginModels.mixed") : followLabel }]}
           onChange={(modelId) => selected && changeModel({ ...selected, modelId })} />
         <ReaderFloatingSelect appearance="field" ariaLabel={`${label} ${t("pluginModels.thinking")}`} containerStyle={{ minWidth: 0, width: "100%", gridColumn: mobile ? "1 / -1" : undefined }}
           value={thinking} disabled={disabled || !onThinking || model === "mixed"}
@@ -229,8 +230,16 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
             {renderModelRow(t("compactionModel.name"), rows.compaction, rows.compactionThinking ?? inheritedCompactionThinking,
               [...(!rows.compaction ? ["session-default"] : []), ...(rows.compaction ? getThinkingChoices(undefined) : ["auto", "off"])], changeCompaction,
               (thinking) => { setRows((current) => ({ ...current, compactionThinking: thinking === "session-default" ? null : thinking as ThinkingSelection })); setSavedOk(false); setError(null); }, "model")}
-            {rows.plugins.map((row) => renderModelRow(row.label, row.model, row.thinking, row.thinkingOptions,
-              (model) => updateRow(row.id, { model }), (thinking) => updateRow(row.id, { thinking }), row.thinkingAutoBehavior))}
+            {rows.plugins.map((row) => renderModelRow(
+              row.id === SKILL_TRIGGER_ANALYSIS_PLUGIN_ID ? t("pluginModels.skillAnalysis") : row.label,
+              row.model,
+              row.thinking,
+              row.thinkingOptions,
+              (model) => updateRow(row.id, { model }),
+              row.id === SKILL_TRIGGER_ANALYSIS_PLUGIN_ID ? undefined : (thinking) => updateRow(row.id, { thinking }),
+              row.thinkingAutoBehavior,
+              row.id === SKILL_TRIGGER_ANALYSIS_PLUGIN_ID ? t("pluginModels.followDefault") : undefined,
+            ))}
             {pluginErrors.map((row) => <div key={row.id} role="alert"><strong>{row.label}</strong>: {row.error}</div>)}
             {pluginLoadError && <ConfigNotice>{t("pluginModels.unavailable")}: {pluginLoadError}</ConfigNotice>}
             <ConfigNotice>{t("pluginModels.scope")}</ConfigNotice>

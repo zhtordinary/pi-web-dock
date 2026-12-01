@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import nodeTest from "node:test";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import ts from "typescript";
+import { createJiti } from "jiti";
 
+const test = (name, fn) => nodeTest(name, { timeout: 5000 }, fn);
+const { promptWritePosition } = await createJiti(import.meta.url, { interopDefault: true }).import("../lib/branch-navigation.ts");
 const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
 const syntax = ts.createSourceFile("useAgentSession.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 function actual(name, context) {
@@ -24,10 +27,14 @@ function deferred() {
   const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
   return { promise, resolve, reject };
 }
+async function within(promise) {
+  let timer;
+  try { return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("fixture operation timed out")), 3000); })]); }
+  finally { clearTimeout(timer); }
+}
 function harness() {
   const ready = deferred(), accepted = deferred(), posting = deferred();
   const messages = [], commands = [], restored = [], actions = [], notices = [], completions = [];
-  let unconfirmed = [];
   const noop = () => {};
   const streamState = { isStreaming: false };
   const context = {
@@ -38,12 +45,13 @@ function harness() {
     pendingHistoryEdits: new Map(), cacheKeyForSession: sid => sid, getDraft: () => null, setEdit: noop,
     sessionStatePendingRef: ref(false), agentRunningRef: ref(false), bashRunningRef: ref(false), activeToolIdsRef: ref(new Set()), toolEventRevisionRef: ref(0),
     isCompacting: false, streamState, streamingStore: { getState: () => streamState }, localCompactionPendingRef: ref(false),
-    promptRunIdRef: ref(0), stateRunRevisionRef: ref(0), rpcPromptPendingRef: ref(false),
+    promptRunIdRef: ref(0), stateRunRevisionRef: ref(0), rpcPromptPendingRef: ref(false), activeOutboxRef: ref(null),
     promptDeliveriesRef: ref(new Map()), promptCompletionDeduperRef: ref({ claim: () => true }),
-    setUnconfirmedPrompts: update => { unconfirmed = update(unconfirmed); }, onAgentEnd: () => completions.push("completed"),
-    sessionHookMountedRef: ref(true), sessionIdRef: ref("session"), branchScopeRef: ref("local:session"),
+    onAgentEnd: () => completions.push("completed"),
+    sessionHookMountedRef: ref(true), sessionIdRef: ref("session"), branchScopeRef: ref("local:session"), openingBootstrapRef: ref(null),
     syncServerUnattendedRef: ref(async () => {}),
-    branchRef: ref({ state: { runtimeLeafId: "old-entry" } }),
+    branchRef: ref({ state: { phase: "current", runtimeLeafId: "old-entry", viewedLeafId: "old-entry", ready: true } }),
+    promptWritePosition,
     remotePeerRef: ref(null), sdkAgentActiveRef: ref(false), currentAgentRunIdRef: ref(null),
     executeBashRef: ref(async (command, excluded) => actions.push(["bash", command, excluded])),
     sessionRunningRef: ref(false), sessionSettlementGenerationRef: ref(0),
@@ -52,16 +60,34 @@ function harness() {
     messagesRef: ref(messages), entryIdsRef: ref([]),
     onRetryContinueStartedRef: ref(noop), latestRetryErrorEntry: () => "failed-entry",
     lastAgentErrorRef: ref(false), lastAgentAbortedRef: ref(false),
-    reader: { reconcileTail: noop }, crypto: { randomUUID: () => "client-message" },
+    reader: { reconcileTail: noop, getState: () => ({ transcript: { loaded: true } }) }, readerRef: ref(null), crypto: { randomUUID: () => "client-message" },
+    sessionViewValidationPendingRef: ref(false), ensuringNewSessionRef: ref(null), newSessionPositionsRef: ref(new Map()),
+    refreshPromptRecoveriesRef: ref(noop), setPromptMissingCwd: noop,
+    newSessionModelOverrideRef: ref(null), thinkingLevelOverrideRef: ref(null), fastModeOverrideRef: ref(null), autoCompactionOverrideRef: ref(null),
+    sessionToolsPinnedRef: ref(false), runtimeSettingsReadGenerationRef: ref(0), setRuntimeSettingsRead: noop,
+    newSessionContextSourceId: null, newSessionSubprojectId: null, newSessionWorktreeBinding: null, toolPreset: "configured",
+    getToolNamesForPreset: () => undefined, applyNewSessionResponse: result => { context.sessionIdRef.current = result.sessionId; },
+    promoteNewSession: async () => {}, promptIntentKey: async () => "fixture-intent",
     withOccurrence: message => message,
     removeMessage: (current, message) => current.filter(item => item !== message),
     appendMessage: message => messages.push(message),
+    appendOptimisticPrompt: (id, message) => messages.push({ role: "user", content: message, __readerClientMessageId: id }),
+    removeOptimisticPrompt: id => {
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        if (messages[index].__readerClientMessageId === id) messages.splice(index, 1);
+      }
+    },
     updateMessages: update => messages.splice(0, messages.length, ...update(messages)),
     restoreSubmission: (...args) => restored.push(args),
     ensureEventsConnected: () => ready.promise,
+    maintainEventsConnected: noop,
     sendAgentCommandR: async (_sid, command) => {
       commands.push(command);
-      if (command.type === "prompt" || command.type === "edit_history" || command.type === "retry_continue") { posting.resolve(); await accepted.promise; }
+      if (command.type === "prompt" || command.type === "edit_history" || command.type === "retry_continue") {
+        posting.resolve();
+        return (await accepted.promise) ?? { accepted: true };
+      }
+      return { accepted: true };
     },
     loadAgentState: async () => ({ running: true, state: { isStreaming: false, isPromptRunning: false } }),
     loadSession: async () => {}, loadTools: noop, refreshSessionCost: async () => {},
@@ -73,16 +99,96 @@ function harness() {
     dispatch: action => actions.push(action.type), addNotice: notice => notices.push(notice),
     isSessionMissingError: error => error?.code === "session_missing",
     isSubprojectAssignmentError: () => false,
+    assertPromptAccepted: result => { if (result?.accepted === false) throw Object.assign(new Error("prompt rejected"), { accepted: false }); },
     isPromptRejectedError: error => error?.accepted === false,
     isBranchPositionError: () => false,
     console: { error: noop }, Map, AbortController, window: { setTimeout, clearTimeout }, apiPath: path => path,
     fetch: async () => ({ ok: true, json: async () => ({ running: true, state: { isPromptRunning: false, isStreaming: false } }) }),
   };
+  let savedPrompt;
+  context.reservePendingPrompt = async prompt => { savedPrompt = prompt; return prompt; };
+  context.updatePendingPrompt = async (_id, update) => { savedPrompt = update(savedPrompt); return true; };
+  context.removePendingPrompt = async () => { savedPrompt = null; };
+  context.submitSavedPrompt = async (_id, options) => {
+    let sid = savedPrompt.sessionId;
+    if (!sid) {
+      sid = options.resolveExisting ? (await options.resolveExisting())?.sessionId : await context.startNewSession();
+      if (!sid) return { status: "pending", reason: "creation" };
+      options.onSession?.({ sessionId: sid, branchPosition: context.newSessionPositionsRef.current.get(sid) ?? { leafId: null, pending: false } });
+    }
+    if (options.isCancelled?.()) return { status: "rejected", reason: "stopped" };
+    options.onDispatch?.();
+    try {
+      const command = { ...savedPrompt.command, expectedLeafId: savedPrompt.expectedLeafId ?? null };
+      const admission = context.session === null && context.sendAgentCommand
+        ? await context.sendAgentCommand(sid, command, savedPrompt.peer)
+        : await context.sendAgentCommandR(sid, command);
+      return admission?.accepted === false ? { status: "rejected", reason: "prompt rejected" } : { status: "confirmed", sessionId: sid };
+    } catch (error) {
+      return context.isPromptRejectedError(error)
+        ? { status: "rejected", sessionId: sid, reason: error.message }
+        : { status: "pending", sessionId: sid, reason: "transport" };
+    }
+  };
   for (const name of ["settleUiStage", "confirmPromptDelivery", "notifyPromptStage", "finishPromptWithoutStream", "waitForPromptSettlement", "restoreLoadedRunState", "reconcileAgentState"]) {
     context[name] = actual(name, context);
   }
-  return { context, ready, accepted, posting, messages, commands, restored, actions, notices, completions, get unconfirmed() { return unconfirmed; } };
+  return { context, ready, accepted, posting, messages, commands, restored, actions, notices, completions, get saved() { return savedPrompt; } };
 }
+
+test("a cold prompt uses the loaded current-history leaf, but never a preview or different scope", async () => {
+  const h = harness(), c = h.context, requests = [];
+  const snapshot = {
+    requestedScope: { sessionId: "session", peer: null },
+    physicalScope: { sessionId: "session", leafId: "persisted-leaf", revision: "rev" },
+    transcript: { loaded: true, after: null },
+  };
+  Object.assign(c, {
+    branchScope: "local:session", isNewSession: false,
+    branchRef: ref({ state: { phase: "current", runtimeLeafId: null, ready: false } }),
+    sessionViewValidationPendingRef: ref(true), readerRef: ref({ getState: () => snapshot }),
+    canWriteBranch: position => position.ready && position.phase === "current",
+    AgentCommandError: class extends Error {},
+    sendAgentCommand: async (sid, command, peer) => { requests.push({ sid, command, peer }); return { accepted: true }; },
+  });
+  const send = actual("sendAgentCommandR", c);
+  await send("session", { type: "prompt", message: "hello" });
+  assert.equal(requests[0].command.expectedLeafId, "persisted-leaf");
+  c.branchRef.current.state = { phase: "current", runtimeLeafId: "confirmed-leaf", viewedLeafId: "confirmed-leaf", ready: true };
+  c.sessionViewValidationPendingRef.current = false;
+  await send("session", { type: "prompt", message: "next" });
+  assert.equal(requests[1].command.expectedLeafId, "confirmed-leaf");
+  c.branchRef.current.state.phase = "preview";
+  await assert.rejects(send("session", { type: "prompt", message: "no" }));
+  c.branchRef.current.state.phase = "current";
+  c.sessionViewValidationPendingRef.current = true;
+  snapshot.requestedScope.peer = "other-peer";
+  await assert.rejects(send("session", { type: "prompt", message: "no" }));
+  assert.equal(requests.length, 2);
+});
+
+test("only confirmed slash prompts schedule settlement polling", async () => {
+  for (const [message, expected] of [["/compact", 1], ["ordinary text", 0]]) {
+    const h = harness(), calls = [];
+    h.context.waitForPromptSettlement = (...args) => calls.push(args);
+    const sending = actual("handleSend", h.context)(message);
+    await within(h.posting.promise, "prompt dispatch");
+    h.accepted.resolve();
+    assert.equal((await sending).status, "confirmed");
+    assert.equal(calls.length, expected);
+    if (expected) assert.equal(calls[0][0], "session");
+  }
+});
+
+test("a storage failure never dispatches a prompt or removes the draft", async () => {
+  const h = harness(), c = h.context;
+  c.reservePendingPrompt = async () => { throw new Error("fixture quota exceeded"); };
+  const result = await actual("handleSend", c)("input", [{ data: "AAAA", mimeType: "image/png" }]);
+  assert.equal(result.status, "rejected");
+  assert.equal(h.commands.length, 0);
+  assert.equal(h.restored.length, 1);
+  assert.equal(h.notices.length, 1);
+});
 
 test("idle connected, restore and reconciliation cannot settle an unaccepted local submission", async () => {
   const h = harness(), c = h.context;
@@ -101,8 +207,8 @@ test("idle connected, restore and reconciliation cannot settle an unaccepted loc
   assert.equal(h.completions.length, 0);
   await send("second input");
   assert.deepEqual(h.restored[0], ["second input", undefined, "draft"]);
-  assert.equal(h.messages.length, 1);
-  h.ready.resolve();
+  assert.equal(h.messages.length, 1, "the submitted prompt is visible while admission is pending");
+  assert.equal(h.messages[0].content, "first input");
   await h.posting.promise;
   assert.equal(h.commands.length, 1);
   assert.equal(owner.requestStarted, true);
@@ -143,9 +249,10 @@ for (const retry of [false, true]) {
   test(`${retry ? "retry" : "send"} cannot dispatch after Stop releases a pending initialization`, async () => {
     const h = harness(), c = h.context;
     const pending = retry ? actual("handleRetryContinue", c)() : actual("handleSend", c)("unsent input");
+    if (!retry) await h.posting.promise;
     await actual("handleAbort", c)();
-    h.ready.resolve(); h.accepted.resolve(); await pending;
-    assert.deepEqual(h.commands.map(command => command.type), ["abort"]);
+    h.ready.resolve(); h.accepted.resolve({ accepted: false }); await pending;
+    assert.deepEqual(h.commands.map(command => command.type), retry ? [] : ["prompt", "abort"]);
     assert.equal(c.rpcPromptPendingRef.current, false);
     assert.equal(c.agentRunningRef.current, false);
     assert.equal(h.completions.length, 0);
@@ -157,13 +264,90 @@ for (const retry of [false, true]) {
   test(`${retry ? "retry" : "send"} cannot dispatch after its peer or session scope changes`, async () => {
     const h = harness(), c = h.context;
     const pending = retry ? actual("handleRetryContinue", c)() : actual("handleSend", c)("old scope input");
+    if (!retry) await h.posting.promise;
     c.remotePeerRef.current = "different-peer";
     c.branchScopeRef.current = "different-peer:session";
     h.ready.resolve(); h.accepted.resolve(); await pending;
-    assert.equal(h.commands.length, 0);
+    assert.equal(h.commands.length, retry ? 0 : 1, "switching the observer must not cancel a dispatched prompt");
     assert.equal(h.completions.length, 0);
   });
 }
+
+test("a new session sends to its original device after its view changes during creation", async () => {
+  const h = harness(), c = h.context, created = deferred(), requests = [];
+  Object.assign(c, {
+    session: null, isNew: true, newSessionCwd: "/fixture", newSessionModel: null,
+    sessionIdRef: ref(null), branchScopeRef: ref("local:new"),
+    ensuringNewSessionRef: ref(null), newSessionPositionsRef: ref(new Map()),
+    startNewSession: () => created.promise,
+    sendAgentCommand: async (sid, command, peer) => { requests.push({ sid, command, peer }); return { accepted: true }; },
+  });
+  const pending = actual("handleSend", c)("new input");
+  c.remotePeerRef.current = "other-peer";
+  c.branchScopeRef.current = "other-peer:other-session";
+  c.newSessionPositionsRef.current.set("new-session", { leafId: null, pending: false });
+  created.resolve("new-session");
+  const result = await pending;
+  assert.equal(result.status, "confirmed");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].sid, "new-session");
+  assert.equal(requests[0].peer, null);
+  assert.equal(requests[0].command.type, "prompt");
+  assert.equal(requests[0].command.expectedLeafId, null);
+});
+
+test("a detached new session keeps its original device and subproject assignment", async () => {
+  const h = harness(), c = h.context, requests = [], published = [];
+  Object.assign(c, {
+    isNew: true, newSessionCwd: "/fixture", newSessionDraftKey: "draft", newSessionSubprojectId: "subproject",
+    newSessionContextSourceId: null, newSessionLifecycleGenerationRef: ref(1), newSessionPromotedRef: ref(false),
+    sessionIdRef: ref("other-session"), remotePeerRef: ref("other-peer"), remotePeer: undefined,
+    opts: {}, onSessionCreated: (...args) => published.push(args),
+    apiPathForPeer: (peer, path) => `${peer ?? "local"}:${path}`,
+    fetch: async (url, options) => { requests.push([url, JSON.parse(options.body)]); return { ok: true }; },
+  });
+  await actual("promoteNewSession", c)(1, "input", { sessionId: "original-session", peer: null });
+  assert.deepEqual(requests, [["local:sessions/original-session/subproject", { subprojectId: "subproject" }]]);
+  assert.deepEqual(published, []);
+});
+
+test("late promotion completion does not publish into a new draft generation", async () => {
+  const h = harness(), c = h.context, pending = deferred(), requested = deferred(), published = [], rekeyed = [];
+  Object.assign(c, {
+    isNew: true, newSessionCwd: "/fixture", newSessionDraftKey: "draft", newSessionSubprojectId: "subproject",
+    newSessionContextSourceId: null, newSessionLifecycleGenerationRef: ref(1), newSessionPromotedRef: ref(false),
+    draftKeyAliasesRef: ref(new Map()), sessionIdRef: ref("original-session"), remotePeerRef: ref(null), remotePeer: undefined,
+    opts: { chatInputRef: ref({ rekeyDraft: (...args) => rekeyed.push(args) }) }, onSessionCreated: (...args) => published.push(args),
+    apiPathForPeer: (peer, path) => `${peer ?? "local"}:${path}`,
+    fetch: async () => { requested.resolve(); return pending.promise; },
+  });
+  const promotion = actual("promoteNewSession", c)(1, "input", { sessionId: "original-session", peer: null });
+  await requested.promise;
+  c.newSessionLifecycleGenerationRef.current += 1;
+  c.sessionIdRef.current = "other-session";
+  pending.resolve({ ok: true });
+  assert.equal(await promotion, true);
+  assert.equal(rekeyed.length, 1);
+  assert.deepEqual(published, []);
+});
+
+test("Stop while a new session is being created prevents its prompt", async () => {
+  const h = harness(), c = h.context, created = deferred(), requests = [];
+  Object.assign(c, {
+    session: null, isNew: true, newSessionCwd: "/fixture", newSessionModel: null,
+    sessionIdRef: ref(null), branchScopeRef: ref("local:new"),
+    ensuringNewSessionRef: ref(null), newSessionPositionsRef: ref(new Map()),
+    startNewSession: () => created.promise,
+    sendAgentCommand: async (...args) => { requests.push(args); return { accepted: true }; },
+  });
+  const pending = actual("handleSend", c)("cancelled input");
+  await actual("handleAbort", c)();
+  c.newSessionPositionsRef.current.set("new-session", { leafId: null, pending: false });
+  created.resolve("new-session");
+  await pending;
+  assert.equal(requests.length, 0);
+  assert.deepEqual(h.restored, [["cancelled input", undefined, "draft"]]);
+});
 
 test("initialization opens read-only observation before waiting for runtime readiness", async () => {
   const h = harness(), c = h.context, calls = [];
@@ -197,34 +381,120 @@ test("an unbound terminal event before a lost POST cannot claim delivery or comp
   assert.equal(h.completions.length, 0);
   h.accepted.reject(new Error("transport lost"));
   await pending;
-  assert.equal(h.unconfirmed.length, 1);
+  assert.equal(c.promptDeliveriesRef.current.size, 1);
   assert.equal(h.restored.length, 0);
   assert.equal(h.messages.length, 1);
   assert.equal(h.commands.length, 1);
   assert.equal(h.completions.length, 0);
   c.remotePeerRef.current = "other-peer";
   assert.equal(c.confirmPromptDelivery("client-message"), null);
-  assert.equal(h.unconfirmed.length, 1);
+  assert.equal(c.promptDeliveriesRef.current.size, 1);
 });
 
-test("Stop fences preparation immediately and its late response cannot settle a newer external run", async () => {
-  const h = harness(), c = h.context, abort = deferred();
-  c.sendAgentCommandR = async (_sid, command) => { h.commands.push(command); await abort.promise; };
+test("Stop fences an in-flight prompt and its late response cannot settle a newer external run", async () => {
+  const h = harness(), c = h.context, prompt = deferred(), abort = deferred();
+  c.sendAgentCommandR = async (_sid, command) => {
+    h.commands.push(command);
+    if (command.type === "prompt") { h.posting.resolve(); return prompt.promise; }
+    return abort.promise;
+  };
   const first = actual("handleSend", c)("cancelled input");
+  await within(h.posting.promise);
   const stopping = actual("handleAbort", c)();
   await actual("handleAbort", c)();
-  assert.equal(c.rpcPromptPendingRef.current.stopping, true, "the pending initializer cannot dispatch after Stop");
+  assert.equal(c.rpcPromptPendingRef.current.stopping, true);
   await c.reconcileAgentState("session");
   c.restoreLoadedRunState("session", { running: false });
   assert.equal(c.agentRunningRef.current, true, "a new local prompt waits until abort has returned");
   await actual("handleSend", c)("too early");
   actual("handleAgentEvent", c)({ type: "agent_start", runId: "new-external-run" });
-  h.ready.resolve(); await first;
+  prompt.resolve({ accepted: false }); await first;
   abort.resolve(); await stopping;
-  assert.deepEqual(h.commands.map(command => command.type), ["abort"]);
+  assert.deepEqual(h.commands.map(command => command.type), ["prompt", "abort"]);
   assert.equal(c.sdkAgentActiveRef.current, true);
   assert.equal(c.agentRunningRef.current, true);
   assert.equal(h.completions.length, 0);
+});
+
+test("persisted client identity resolves an unknown receipt without another submission", async () => {
+  const h = harness(), c = h.context, cleared = [], removed = [];
+  const record = { id: "client-message", peer: null, sessionId: "session", expectedLeafId: "old-entry",
+    command: { type: "prompt", message: "input" }, draft: { value: "input", intentId: "draft-id" }, phase: "unknown" };
+  Object.assign(c, {
+    recoveringPromptsRef: ref(new Set()), readPendingPrompt: async () => record,
+    pendingPromptDraft: () => ({ value: "input", images: [], intentId: "draft-id" }),
+    removePendingPrompt: async id => removed.push(id),
+    submitSavedPrompt: async () => { throw new Error("persisted input must not be sent again"); },
+    setPromptRecoveryError: () => {}, opts: { chatInputRef: ref({ restorePendingDraft: () => false, confirmPendingDraft: draft => { cleared.push(draft.intentId); return true; } }) },
+    reader: { reconcileTail: async () => {}, getState: () => ({ requestedScope: { sessionId: "session" },
+      transcript: { items: new Map([["entry", { clientMessageId: "client-message" }]]) } }) },
+  });
+  await actual("recoverSavedPrompt", c)("client-message");
+  assert.deepEqual(cleared, ["draft-id"]);
+  assert.deepEqual(removed, ["client-message"]);
+});
+
+test("recovery verifies subproject assignment without overwriting another choice", async () => {
+  const h = harness(), c = h.context, removed = [], warnings = [], requests = [];
+  let actualSubproject = "different";
+  const record = { id: "client-message", peer: null, sessionId: "session", expectedLeafId: "old-entry", subprojectId: "target",
+    command: { type: "prompt", message: "input" }, draft: { value: "input", intentId: "draft-id" }, phase: "admitted" };
+  Object.assign(c, {
+    recoveringPromptsRef: ref(new Set()), readPendingPrompt: async () => record,
+    pendingPromptDraft: () => ({ value: "input", images: [], intentId: "draft-id" }),
+    removePendingPrompt: async id => removed.push(id), submitSavedPrompt: async () => { throw new Error("must not replay"); },
+    setPromptRecoveryError: value => warnings.push(value), t: key => key,
+    opts: { chatInputRef: ref({ confirmPendingDraft: () => true }) },
+    apiPathForPeer: (_peer, path) => `/api/${path}`,
+    fetch: async (url, options) => { requests.push([url, options]); return { ok: true, json: async () => ({ sessions: [{ id: "session", subprojectId: actualSubproject }] }) }; },
+    reader: { reconcileTail: async () => {}, getState: () => ({ requestedScope: { sessionId: "session" },
+      transcript: { items: new Map([["entry", { clientMessageId: "client-message" }]]) } }) },
+  });
+  const recover = actual("recoverSavedPrompt", c);
+  await recover("client-message");
+  assert.deepEqual(removed, []);
+  assert.equal(warnings.at(-1), "chat.promptSubprojectNeedsReview");
+  assert.equal(requests[0][1].method, undefined, "recovery must not overwrite a manual subproject choice");
+  actualSubproject = "target";
+  await recover("client-message");
+  assert.deepEqual(removed, ["client-message"]);
+});
+
+test("a rejected image draft remains durable when the current draft cannot be restored", async () => {
+  const h = harness(), c = h.context, removed = [], warnings = [];
+  let durable = false;
+  const record = { id: "client-message", peer: null, sessionId: "session", expectedLeafId: "old-entry",
+    command: { type: "prompt", message: "original" }, draft: { value: "original", intentId: "draft-id" }, phase: "rejected" };
+  Object.assign(c, {
+    recoveringPromptsRef: ref(new Set()), readPendingPrompt: async () => record,
+    pendingPromptDraft: () => ({ value: "original", images: [{ data: "AAAA", mimeType: "image/png" }], intentId: "draft-id" }),
+    removePendingPrompt: async id => removed.push(id), submitSavedPrompt: async () => ({ status: "rejected", reason: "denied" }),
+    setPromptRecoveryError: value => warnings.push(value), t: key => key,
+    opts: { chatInputRef: ref({ restorePendingDraft: () => durable }) },
+    reader: { reconcileTail: async () => {}, getState: () => ({ requestedScope: { sessionId: "session" }, transcript: { items: new Map() } }) },
+  });
+  const recover = actual("recoverSavedPrompt", c);
+  await recover("client-message");
+  assert.deepEqual(removed, []);
+  assert.equal(warnings.at(-1), "chat.promptRestoreNeedsSpace");
+  durable = true;
+  await recover("client-message");
+  assert.deepEqual(removed, ["client-message"]);
+});
+
+test("a failed Stop remains visible in its original session only", async () => {
+  for (const switched of [false, true]) {
+    const h = harness(), c = h.context, result = deferred();
+    c.rpcPromptPendingRef.current = { runId: 1, requestStarted: true, stopping: false };
+    c.promptRunIdRef.current = 1;
+    c.sendAgentCommandR = () => result.promise;
+    const pending = actual("handleAbort", c)();
+    if (switched) c.branchScopeRef.current = "local:other";
+    result.reject(new Error("Stop was not confirmed"));
+    await pending;
+    assert.equal(h.notices.length, switched ? 0 : 1);
+    if (!switched) assert.match(h.notices[0].message, /Stop was not confirmed$/);
+  }
 });
 
 test("an ambiguous POST failure leaves local ownership without replaying the prompt", async () => {
@@ -237,16 +507,30 @@ test("an ambiguous POST failure leaves local ownership without replaying the pro
   assert.equal(h.messages.length, 1);
   assert.equal(h.restored.length, 0);
   assert.equal(h.completions.length, 0);
-  assert.equal(h.unconfirmed.length, 1);
+  assert.equal(c.promptDeliveriesRef.current.size, 1);
   await c.reconcileAgentState("session");
   assert.equal(c.agentRunningRef.current, false);
   assert.equal(h.completions.length, 0, "idle is not positive delivery evidence");
   actual("handleAgentEvent", c)({ type: "prompt_done", clientMessageId: "another-message" });
-  assert.equal(h.unconfirmed.length, 1);
+  assert.equal(c.promptDeliveriesRef.current.size, 1);
   assert.equal(h.completions.length, 0);
   actual("handleAgentEvent", c)({ type: "prompt_done", clientMessageId: "client-message" });
-  assert.equal(h.unconfirmed.length, 0);
+  assert.equal(c.promptDeliveriesRef.current.size, 0);
   assert.equal(h.completions.length, 1);
+});
+
+test("Stop records cancellation even after an ambiguous response released local ownership", async () => {
+  const h = harness(), c = h.context;
+  c.sendAgentCommandR = async (_sid, command) => {
+    if (command.type === "prompt") throw new Error("response lost");
+    return {};
+  };
+  const result = await actual("handleSend", c)("input");
+  assert.equal(result.status, "unknown");
+  assert.equal(c.rpcPromptPendingRef.current, true);
+  await actual("handleAbort", c)();
+  await Promise.resolve();
+  assert.equal(h.saved.cancelRequested, true);
 });
 
 test("a cancelled historical edit reuses its pending identity instead of running shell", async () => {
@@ -270,7 +554,7 @@ test("an ambiguous historical edit keeps the identity without replaying", async 
   assert.equal(h.commands.length, 1);
   assert.equal(h.commands[0].type, "edit_history");
   assert.equal(h.restored.length, 1);
-  assert.equal(h.unconfirmed.length, 1);
+  assert.equal(c.promptDeliveriesRef.current.size, 1);
   assert.equal(c.pendingHistoryEdits.get("session").clientMessageId, "client-message");
 });
 
@@ -316,8 +600,8 @@ test("historical edit aborts when its session or peer scope changes", async () =
   const pending = actual("handleSend", c)("edited input");
   c.remotePeerRef.current = "other-peer";
   c.branchScopeRef.current = "other-peer:session";
-  h.ready.resolve(); await pending;
-  assert.equal(h.commands.length, 0);
+  h.ready.resolve(); h.accepted.resolve(); await pending;
+  assert.equal(h.commands.length, 1, "an in-flight historical edit remains bound to its original session");
   assert.equal(h.completions.length, 0);
 });
 

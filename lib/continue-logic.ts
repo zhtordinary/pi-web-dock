@@ -14,7 +14,7 @@ export type ContinueErrorKind = "transient" | "overflow" | "fatal" | "none";
 
 /** Known upstream/provider failure patterns used for classification and backoff. */
 const TRANSIENT_RE =
-  /500|502|503|504|temporarily unavailable|service unavailable|overloaded|overload|timed out|timeout|connection error|stream_read_error|upstream|busy|rate limit|429|disconnected|stream ended|EOF|internal_server_error|ECONNRESET|socket hang/i;
+  /500|502|503|504|temporarily unavailable|service unavailable|overloaded|overload|timed out|timeout|connection error|stream_read_error|upstream|busy|rate limit|429|disconnected|stream ended|EOF|internal_server_error|ECONNRESET|socket hang|websocket.{0,24}(?:closed|error)|EPIPE|ENOTFOUND|EAI_AGAIN|UND_ERR_/i;
 
 /** Common provider formats that carry an HTTP status in the error text. */
 const HTTP_STATUS_RE =
@@ -143,9 +143,7 @@ function isManualUserTail(messages: AgentMessage[], currentKey?: string | null):
   return lastUserMessageIsManual(messages, CONTINUE_TEXT, currentKey);
 }
 
-function schedulerKey(messages: AgentMessage[]): string | null {
-  const last = lastAssistantClassification(messages);
-  if (!last) return null;
+export function turnSchedulerKey(messages: SessionMessage[]): string | null {
   // Error timestamps change on every retry. Key scheduler to user turn so
   // backoff attempt survives a new transient error in same turn.
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -153,7 +151,14 @@ function schedulerKey(messages: AgentMessage[]): string | null {
     if (message?.role !== "user") continue;
     return `user:${message.timestamp ?? index}:${userMessageText(message)}`;
   }
-  return `assistant:${last.msg.timestamp ?? 0}`;
+  const last = lastAssistantClassification(messages);
+  return last ? `assistant:${last.msg.timestamp ?? 0}` : null;
+}
+
+function schedulerKey(messages: AgentMessage[]): string | null {
+  const last = lastAssistantClassification(messages);
+  if (!last) return null;
+  return turnSchedulerKey(messages);
 }
 
 /**
@@ -191,30 +196,30 @@ export function nextSchedulerState(messages: AgentMessage[], current: SchedulerS
       ? { active: false, reason: "manual", attempt: 0, nextDelayMs: null, errorMessage: current.errorMessage, nextRetryAt: null, key: current.key }
       : null;
   }
-  const key = schedulerKey(messages);
+  const tail = tailAssistantClassification(messages);
+  if (!tail) return null;
+  const key = turnSchedulerKey(messages);
   if (!key) return null;
-  const last = lastAssistantClassification(messages);
-  if (!last) return null;
-  if (last.kind === "none") {
-    const reason = last.msg.stopReason === "aborted" ? "manual" : "idle";
+  if (tail.kind === "none") {
+    const reason = tail.msg.stopReason === "aborted" ? "manual" : "idle";
     return current?.active ? { active: false, reason, attempt: 0, nextDelayMs: null, errorMessage: null, nextRetryAt: null, key: null } : null;
   }
-  if (last.kind === "overflow") {
-    return current?.active ? { active: false, reason: "fatal", attempt: 0, nextDelayMs: null, errorMessage: last.msg.errorMessage ?? null, nextRetryAt: null, key: null } : null;
+  if (tail.kind === "overflow") {
+    return current?.active ? { active: false, reason: "fatal", attempt: 0, nextDelayMs: null, errorMessage: tail.msg.errorMessage ?? null, nextRetryAt: null, key: null } : null;
   }
   // Same error already scheduled: keep the existing timer and attempt count.
   if (current?.active && current.key === key) return null;
   const attempt = current?.key === key ? current.attempt : 0;
   if (attempt >= MAX_AUTO_ATTEMPTS) {
-    return { active: false, reason: "limit", attempt, nextDelayMs: null, errorMessage: last.msg.errorMessage ?? null, nextRetryAt: null, key: null };
+    return { active: false, reason: "limit", attempt, nextDelayMs: null, errorMessage: tail.msg.errorMessage ?? null, nextRetryAt: null, key: null };
   }
-  const delay = nextBackoffDelayMs(attempt, key, last.msg.errorMessage);
+  const delay = nextBackoffDelayMs(attempt, key, tail.msg.errorMessage);
   return {
     active: true,
     reason: "error",
     attempt: attempt + 1,
     nextDelayMs: delay,
-    errorMessage: last.msg.errorMessage ?? null,
+    errorMessage: tail.msg.errorMessage ?? null,
     nextRetryAt: Date.now() + delay,
     key,
   };
@@ -278,12 +283,31 @@ export interface LastAssistant {
 
 /** Last assistant message in the session, classified. Null when none exists. */
 export function lastAssistantClassification(
-  messages: AgentMessage[],
+  messages: SessionMessage[],
 ): LastAssistant | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.role !== "assistant") continue;
     return { kind: classifyAssistantMessage(m as AssistantMessage), msg: m as AssistantMessage };
+  }
+  return null;
+}
+
+/**
+ * Assistant classification for the current unanswered tail only. If a newer user
+ * or toolResult message has not yet received an assistant message, returns null
+ * so an earlier turn's completion or abort never cancels the pending turn.
+ */
+export function tailAssistantClassification(
+  messages: SessionMessage[],
+): LastAssistant | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === "custom" || m.role === "system") continue;
+    if (m.role === "assistant") {
+      return { kind: classifyAssistantMessage(m as AssistantMessage), msg: m as AssistantMessage };
+    }
+    if (m.role === "user" || m.role === "toolResult" || m.role === "bashExecution") return null;
   }
   return null;
 }

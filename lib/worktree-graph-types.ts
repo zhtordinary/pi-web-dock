@@ -129,6 +129,42 @@ export interface RawWorktreeRecord {
   branch: string | null;
   head: string;
   isMain: boolean;
+  /** Optional newest-first `<sha>\t<subject>` branch/HEAD reflog lines. */
+  reflog?: readonly string[];
+}
+
+export function isFastForwardMergedFromReflog(
+  reflogLines: readonly string[] | undefined,
+  mainAnc: ReadonlySet<string>,
+): boolean {
+  if (!reflogLines || reflogLines.length === 0) return false;
+  for (const line of reflogLines) {
+    const tab = line.indexOf("\t");
+    if (tab <= 0) continue;
+    const sha = line.slice(0, tab).trim();
+    const msg = line.slice(tab + 1).trim();
+    if (!sha || !msg) continue;
+    // Fast-forward syncs and no-op rebases only advance the pointer; keep
+    // walking to see whether this branch itself landed commits into main.
+    if (/: Fast-forward$/i.test(msg)) continue;
+    if (msg.startsWith("rebase (finish):")) {
+      const ontoMatch = /\bonto (\S+)$/i.exec(msg);
+      if (ontoMatch) {
+        const onto = ontoMatch[1]!.toLowerCase();
+        const shaLower = sha.toLowerCase();
+        if (onto.length >= 7 ? shaLower.startsWith(onto) : shaLower === onto) continue;
+      }
+      return mainAnc.has(sha);
+    }
+    if (/^(?:commit(?:\s*\([^)]+\))?|cherry-pick|revert|rebase\s*\([^)]+\)):/i.test(msg)) {
+      return mainAnc.has(sha);
+    }
+    if (msg.startsWith("merge ") && !/: Fast-forward$/i.test(msg)) {
+      return mainAnc.has(sha);
+    }
+    return false;
+  }
+  return false;
 }
 
 /** Join batch working-tree status without exposing any status paths. */
@@ -399,7 +435,7 @@ export function computeWorktreeGraphFromDag(
       baseCommit = found.base;
       const absorbed = absorbedBy.get(head) ?? head;
       ahead = Math.max(found.ahead, baseCommit !== head ? 1 : 0);
-      if (baseCommit !== head || ahead > 0) {
+      if (baseCommit !== head || ahead > 0 || isFastForwardMergedFromReflog(wt.reflog, mainAnc)) {
         status = "merged";
         mergedIntoCommit = absorbed;
         counts.merged += 1;

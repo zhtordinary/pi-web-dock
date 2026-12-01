@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import ts from "typescript";
+import * as imageAttachments from "../../../lib/image-attachments.ts";
 
 const commandSource = await readFile(new URL("./[id]/route.ts", import.meta.url), "utf8");
 const eventsSource = await readFile(new URL("./[id]/events/route.ts", import.meta.url), "utf8");
@@ -20,6 +21,7 @@ function fixture({ live = false, trusted = true, startError } = {}) {
     "@/lib/live-agent-events": { redactLiveValue: value => value },
     "@/lib/missing-cwd": { cwdMissingBody: () => ({}), missingCwdFromError: () => undefined },
     "@/lib/agent-event-stream": { createAgentEventStream: (_req, _id, session, file) => { calls.stream++; calls.observedSession = session; calls.observedFile = file; return new ReadableStream({ start(c) { c.close(); } }); } },
+    "@/lib/image-attachments": imageAttachments,
     "@/lib/queue-recall-store": {}, "@/lib/session-tool-selection": {}, "@/lib/branch-navigation": {},
     "@/lib/activity-peers": {}, "@/lib/paths": {}, "@/lib/reader-control-receipts": {},
   };

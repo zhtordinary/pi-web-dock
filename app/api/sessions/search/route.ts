@@ -28,6 +28,7 @@ function isWithinTimeRange(modified: string, days: number | null, nowMs: number)
 }
 
 interface FileMatch {
+  incomplete?: boolean;
   snippets: string[];
   matchCount: number;
   contentMatchCount: number;
@@ -35,15 +36,22 @@ interface FileMatch {
   idMatch: boolean;
 }
 
+interface SearchBatch {
+  sessions: SessionSearchResult[];
+  incomplete: boolean;
+  unavailableDevices: Array<{ id: string; name: string }>;
+}
+
 /** Scan one session file for visible content/titles. */
-async function searchSessionFile(path: string, q: string): Promise<FileMatch | null> {
+async function searchSessionFile(path: string, q: string, signal?: AbortSignal): Promise<FileMatch | null> {
   let result;
   try {
-    result = await countQueryInSessionFile(path, q);
-  } catch {
-    return null;
+    result = await countQueryInSessionFile(path, q, signal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return { incomplete: true, snippets: [], matchCount: 0, contentMatchCount: 0, titleMatchCount: 0, idMatch: false };
   }
-  if (result.matchCount === 0) return null;
+  if (result.matchCount === 0 && !result.incomplete) return null;
   return { ...result, idMatch: false };
 }
 
@@ -60,7 +68,7 @@ function searchActivityTime(session: SessionInfo): string {
   return session.modified;
 }
 
-async function searchLocalSessions(q: string, archived: boolean, scope: CollectionScope, days: number | null): Promise<SessionSearchResult[]> {
+async function searchLocalSessions(q: string, archived: boolean, scope: CollectionScope, days: number | null, signal?: AbortSignal): Promise<SearchBatch> {
   const listed = applySubprojectAssignments(archived ? await listArchivedSessions() : await listAllSessions());
   const categoryState = readSessionCategoryState();
   const favoriteIds = new Set(readFavoriteState().sessions);
@@ -96,6 +104,7 @@ async function searchLocalSessions(q: string, archived: boolean, scope: Collecti
   const scanResults = new Map<string, FileMatch | null>();
   const maxContentMatches = Math.max(0, MAX_RESULTS - surfacedIdMatches.length);
   let contentMatches = 0;
+  let incomplete = false;
   let next = 0;
   const flightHook = (globalThis as { __piSearchScanFlight?: (delta: number) => void }).__piSearchScanFlight;
   const workerCount = Math.min(MAX_PARALLEL, scanCandidates.length);
@@ -103,18 +112,20 @@ async function searchLocalSessions(q: string, archived: boolean, scope: Collecti
   for (let i = 0; i < workerCount; i++) {
     workers.push((async () => {
       while (next < scanCandidates.length) {
+        if (signal?.aborted) throw new Error("Search aborted");
         const candidate = scanCandidates[next++];
         const isIdCandidate = idCandidateIds.has(candidate.session.id);
         if (!isIdCandidate && contentMatches >= maxContentMatches) return;
         flightHook?.(1);
         let found: FileMatch | null;
         try {
-          found = await searchSessionFile(candidate.session.path, q);
+          found = await searchSessionFile(candidate.session.path, q, signal);
         } finally {
           flightHook?.(-1);
         }
         scanResults.set(candidate.session.id, found);
-        if (!isIdCandidate && found) contentMatches += 1;
+        if (found?.incomplete) incomplete = true;
+        if (!isIdCandidate && found?.matchCount) contentMatches += 1;
       }
     })());
   }
@@ -134,7 +145,13 @@ async function searchLocalSessions(q: string, archived: boolean, scope: Collecti
   }
 
   const device = localDeviceIdentity(readActivityConfig(), new Date().toISOString());
-  return sortSearchResults(hits.map((hit) => ({ ...hit, device, favorite: storageScope === "favorites" }))).slice(0, MAX_RESULTS);
+  return {
+    sessions: sortSearchResults(hits
+      .filter((hit) => hit.matchCount > 0 || hit.idMatch)
+      .map((hit) => ({ ...hit, device, favorite: storageScope === "favorites" }))).slice(0, MAX_RESULTS),
+    incomplete,
+    unavailableDevices: [],
+  };
 }
 
 async function searchPeerSessions(
@@ -143,12 +160,15 @@ async function searchPeerSessions(
   archived: boolean,
   scope: CollectionScope,
   days: number | null,
-): Promise<SessionSearchResult[]> {
+  signal?: AbortSignal,
+): Promise<SearchBatch> {
   const controller = new AbortController();
+  const abortFromRequest = () => controller.abort();
+  signal?.addEventListener("abort", abortFromRequest, { once: true });
   const timeout = setTimeout(() => controller.abort(), PEER_TIMEOUT_MS);
   try {
     const target = new URL("/api/sessions/search", peer.url);
-    if (target.protocol !== "http:" && target.protocol !== "https:") return [];
+    if (target.protocol !== "http:" && target.protocol !== "https:") return { sessions: [], incomplete: false, unavailableDevices: [{ id: peer.id, name: peer.name }] };
     target.searchParams.set("q", q);
     target.searchParams.set("archived", archived ? "1" : "0");
     target.searchParams.set("scope", scope);
@@ -162,7 +182,7 @@ async function searchPeerSessions(
       headers: { Accept: "application/json" },
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const payload = await response.json() as { sessions?: unknown };
+    const payload = await response.json() as { sessions?: unknown; incomplete?: unknown };
     if (!Array.isArray(payload.sessions)) throw new Error("invalid response");
     const nowMs = Date.now();
     const device = {
@@ -172,34 +192,47 @@ async function searchPeerSessions(
       online: true,
       lastSeenAt: new Date().toISOString(),
     };
-    return payload.sessions.filter((hit): hit is SessionSearchResult => Boolean(hit && typeof hit === "object"))
-      .filter((hit) => isWithinTimeRange(hit.activityAt ?? hit.modified, days, nowMs))
-      .map((hit) => ({ ...hit, device }));
-  } catch {
-    // A single offline peer must not hide local or other peer results.
-    return [];
+    return {
+      sessions: payload.sessions.filter((hit): hit is SessionSearchResult => Boolean(hit && typeof hit === "object"))
+        .filter((hit) => isWithinTimeRange(hit.activityAt ?? hit.modified, days, nowMs))
+        .map((hit) => ({ ...hit, device })),
+      incomplete: payload.incomplete === true,
+      unavailableDevices: [],
+    };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    // Keep local/other peer results, but report that this online target did not
+    // complete so an empty result is not mistaken for a definite no-match.
+    return { sessions: [], incomplete: false, unavailableDevices: [{ id: peer.id, name: peer.name }] };
   } finally {
+    signal?.removeEventListener("abort", abortFromRequest);
     clearTimeout(timeout);
   }
 }
 
-async function searchAllDevices(q: string, archived: boolean, scope: CollectionScope, days: number | null): Promise<SessionSearchResult[]> {
+async function searchAllDevices(q: string, archived: boolean, scope: CollectionScope, days: number | null, signal?: AbortSignal): Promise<SearchBatch> {
   const config = readActivityConfig();
   const local = localDeviceIdentity(config, new Date().toISOString());
   const peers = configuredPeerList(config, local);
   const [localHits, ...peerHits] = await Promise.all([
-    searchLocalSessions(q, archived, scope, days),
-    ...peers.map((peer) => searchPeerSessions(peer, q, archived, scope, days)),
+    searchLocalSessions(q, archived, scope, days, signal),
+    ...peers.map((peer) => searchPeerSessions(peer, q, archived, scope, days, signal)),
   ]);
-  return sortSearchResults([localHits, ...peerHits].flat()).slice(0, MAX_RESULTS);
+  return {
+    sessions: sortSearchResults([localHits.sessions, ...peerHits.map((batch) => batch.sessions)].flat()).slice(0, MAX_RESULTS),
+    incomplete: localHits.incomplete || peerHits.some((batch) => batch.incomplete),
+    unavailableDevices: peerHits.flatMap((batch) => batch.unavailableDevices),
+  };
 }
 
-async function searchOneDevice(deviceId: string, q: string, archived: boolean, scope: CollectionScope, days: number | null): Promise<SessionSearchResult[]> {
+async function searchOneDevice(deviceId: string, q: string, archived: boolean, scope: CollectionScope, days: number | null, signal?: AbortSignal): Promise<SearchBatch> {
   const config = readActivityConfig();
   const local = localDeviceIdentity(config, new Date().toISOString());
-  if (deviceId === local.id) return searchLocalSessions(q, archived, scope, days);
+  if (deviceId === local.id) return searchLocalSessions(q, archived, scope, days, signal);
   const peer = configuredPeerList(config, local).find((candidate) => candidate.id === deviceId);
-  return peer ? searchPeerSessions(peer, q, archived, scope, days) : [];
+  return peer
+    ? searchPeerSessions(peer, q, archived, scope, days, signal)
+    : { sessions: [], incomplete: true, unavailableDevices: [{ id: deviceId, name: deviceId }] };
 }
 
 export async function GET(req: Request) {
@@ -221,17 +254,23 @@ export async function GET(req: Request) {
   const deviceId = url.searchParams.get("device");
   const localOnly = url.searchParams.get("local") === "1";
   try {
-    const sessions = localOnly
-      ? await searchLocalSessions(q, archived, scope, days)
+    const result = localOnly
+      ? await searchLocalSessions(q, archived, scope, days, req.signal)
       : deviceId && deviceId !== "all"
-        ? await searchOneDevice(deviceId, q, archived, scope, days)
+        ? await searchOneDevice(deviceId, q, archived, scope, days, req.signal)
         : scopeParam === "all"
-          ? await searchAllDevices(q, archived, "local", days)
+          ? await searchAllDevices(q, archived, "local", days, req.signal)
           : isCollection
-            ? await searchAllDevices(q, archived, scope, days)
-            : await searchLocalSessions(q, archived, scope, days);
-    return NextResponse.json({ sessions }, { headers: { "Cache-Control": "no-store" } });
+            ? await searchAllDevices(q, archived, scope, days, req.signal)
+            : await searchLocalSessions(q, archived, scope, days, req.signal);
+    return NextResponse.json({
+      sessions: result.sessions,
+      ...(result.incomplete || result.unavailableDevices.length > 0
+        ? { incomplete: true, unavailableDevices: result.unavailableDevices }
+        : { incomplete: false, unavailableDevices: [] }),
+    }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
+    if (req.signal.aborted) return new NextResponse(null, { status: 499 });
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
 }

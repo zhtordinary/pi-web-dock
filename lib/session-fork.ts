@@ -1,12 +1,15 @@
 import { randomBytes, randomUUID } from "crypto";
-import { existsSync, readFileSync, statSync, writeFileSync } from "fs";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
+import { resolve } from "path";
+import { acquireSessionLifecycleLease } from "../bin/session-lifecycle-lease.cjs";
+import { readSessionId } from "./session-archive";
 import { forkSessionName, sessionDisplayTitle } from "./session-fork-name";
 import { scanSessionFileInfo } from "./session-list-scanner";
 import { readSubagentRun } from "./subagents";
 import { SIDE_BOUNDARY_MESSAGE_TYPE, SIDE_SESSION_NAME } from "./session-family.ts";
 import { appendClearedSessionToolSelection, appendSessionToolSelection, createSessionToolSelectionEntry, readSessionToolSelectionPolicy, TOOL_SELECTION_TYPE, type SessionToolSelectionPolicy } from "./session-tool-selection";
-import { createSideBoundaryEntry, createSideMetadataEntry, readSideRelation, SIDE_META_TYPE } from "./side-session";
+import { createSideBoundaryEntry, createSideMetadataEntry, hasSideMetadata, readSideRelation, SIDE_META_TYPE } from "./side-session";
 import { promptCacheLineageForCopy, PROMPT_CACHE_LINEAGE_HEADER, readPromptCacheLineage } from "./prompt-cache-lineage";
 import type { SessionEntry } from "./types";
 
@@ -17,7 +20,7 @@ import type { SessionEntry } from "./types";
  * named: the source's title plus a short random suffix (session-fork-name.ts).
  */
 
-export type SessionForkRefusal = "not_found" | "unsaved" | "empty" | "subagent" | "side" | "cwd-invalid" | "cwd-exists";
+export type SessionForkRefusal = "not_found" | "unsaved" | "empty" | "subagent" | "side" | "cwd-invalid" | "cwd-exists" | "cleanup-unknown";
 
 export class SessionForkError extends Error {
   constructor(readonly code: SessionForkRefusal, message: string) {
@@ -90,17 +93,28 @@ export function createSideSession(
   liveLeafId?: string | null,
   name: string = SIDE_SESSION_NAME,
 ): { sessionId: string; path: string } {
-  const copy = copySessionBranch(sourcePath, liveLeafId, () => name);
-  const [header, first, ...rest] = readFileSync(copy.path, "utf8").trimEnd().split("\n");
-  const firstEntry = JSON.parse(first) as { parentId?: string | null };
-  const metadata = createSideMetadataEntry(copy.sourceSessionId, `side-${randomUUID()}`, firstEntry.parentId ?? null);
-  firstEntry.parentId = metadata.id;
-  const leaf = JSON.parse(rest.at(-1) ?? first) as { id: string };
-  const pin = copy.toolSelection && createSessionToolSelectionEntry(copy.toolSelection, `side-tools-${randomUUID()}`, leaf.id);
-  const boundary = createSideBoundaryEntry(`side-boundary-${randomUUID()}`, pin?.id ?? leaf.id);
-  const added = [...(pin ? [pin] : []), boundary].map((entry) => JSON.stringify(entry));
-  writeFileSync(copy.path, [header, JSON.stringify(metadata), JSON.stringify(firstEntry), ...rest, ...added].join("\n") + "\n", { encoding: "utf8" });
-  return { sessionId: copy.sessionId, path: copy.path };
+  const parentId = readSessionId(sourcePath);
+  if (!parentId) throw new SessionForkError(liveLeafId !== undefined ? "unsaved" : "not_found", "Session not found or not saved");
+  const release = acquireSessionLifecycleLease(getAgentDir(), parentId, "shared");
+  try {
+    if (readSessionId(sourcePath) !== parentId) throw new SessionForkError("not_found", "Session changed before creating side chat");
+    const copy = copySessionBranch(sourcePath, liveLeafId, () => name);
+    try {
+      const [header, first, ...rest] = readFileSync(copy.path, "utf8").trimEnd().split("\n");
+      const firstEntry = JSON.parse(first) as { parentId?: string | null };
+      const metadata = createSideMetadataEntry(copy.sourceSessionId, `side-${randomUUID()}`, firstEntry.parentId ?? null);
+      firstEntry.parentId = metadata.id;
+      const leaf = JSON.parse(rest.at(-1) ?? first) as { id: string };
+      const pin = copy.toolSelection && createSessionToolSelectionEntry(copy.toolSelection, `side-tools-${randomUUID()}`, leaf.id);
+      const boundary = createSideBoundaryEntry(`side-boundary-${randomUUID()}`, pin?.id ?? leaf.id);
+      const added = [...(pin ? [pin] : []), boundary].map((entry) => JSON.stringify(entry));
+      writeFileSync(copy.path, [header, JSON.stringify(metadata), JSON.stringify(firstEntry), ...rest, ...added].join("\n") + "\n", { encoding: "utf8" });
+      return { sessionId: copy.sessionId, path: copy.path };
+    } catch (error) {
+      removeCreatedSessionFile(copy.path, sourcePath);
+      throw error;
+    }
+  } finally { release(); }
 }
 
 /** Create a visible normal fork from a hidden side session without changing the source. */
@@ -161,7 +175,7 @@ export function forkSessionIntoCwd(sourcePath: string, targetCwd: string): { ses
   if (readSubagentRun(entries, "", sourcePath)) {
     throw new SessionForkError("subagent", "A subagent session cannot be forked");
   }
-  if (readSideRelation(entries)) throw new SessionForkError("side", "A side chat cannot be forked");
+  if (hasSideMetadata(entries)) throw new SessionForkError("side", "A side chat cannot be forked");
   if (!entries.some((entry) => entry.type === "message")) {
     throw new SessionForkError("empty", "Nothing to fork: the session has no messages");
   }
@@ -172,6 +186,16 @@ export function forkSessionIntoCwd(sourcePath: string, targetCwd: string): { ses
   return { sessionId: fork.getSessionId(), path };
 }
 
+function removeCreatedSessionFile(path: string | undefined, sourcePath: string): void {
+  if (!path || resolve(path) === resolve(sourcePath)) return;
+  try {
+    if (existsSync(path)) unlinkSync(path);
+    if (existsSync(path)) throw new Error("created session file still exists after removal");
+  } catch (error) {
+    throw new SessionForkError("cleanup-unknown", `Could not confirm removal of the rejected session file: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 function copySessionBranch(
   sourcePath: string,
   liveLeafId: string | null | undefined,
@@ -179,6 +203,7 @@ function copySessionBranch(
   allowSide = false,
 ): { sessionId: string; path: string; name: string | undefined; sourceSessionId: string; toolSelection: SessionToolSelectionPolicy | undefined } {
   const live = liveLeafId !== undefined;
+  let createdPath: string | undefined;
   // SessionManager.open() of a missing path silently starts an empty session.
   if (!existsSync(sourcePath)) {
     throw live
@@ -197,11 +222,18 @@ function copySessionBranch(
   // A copy carrying a subagent's metadata would be read as that subagent and
   // folded, out of sight, into its parent's family.
   // SAFETY: SessionManager branch entries use the same persisted SessionEntry wire shape as Reader.
-  if (readSubagentRun(branch as unknown as SessionEntry[], "", sourcePath)) {
+  const branchEntries = branch as unknown as SessionEntry[];
+  if (readSubagentRun(branchEntries, "", sourcePath)) {
     throw new SessionForkError("subagent", "A subagent session cannot be forked");
   }
   // SAFETY: SessionManager branch entries use the same persisted SessionEntry wire shape as Reader.
-  const sideRelation = readSideRelation(branch as unknown as SessionEntry[]);
+  // The cast only narrows the SDK's structurally compatible persisted entries.
+  const sideEntries = branch as unknown as SessionEntry[];
+  const hasSide = hasSideMetadata(sideEntries);
+  const sideRelation = readSideRelation(sideEntries);
+  if (hasSide && !sideRelation) {
+    throw new SessionForkError("side", "Invalid side metadata cannot be forked");
+  }
   if (sideRelation && !allowSide) {
     throw new SessionForkError("side", "A side chat can only be promoted to a visible session");
   }
@@ -218,34 +250,48 @@ function copySessionBranch(
   // SAFETY: SessionManager entries use the same persisted SessionEntry wire shape as Reader.
   const sourceHeader = manager.getHeader();
   const promptCacheLineage = promptCacheLineageForCopy(sourceSessionId, sourceHeader);
+  // SAFETY: SessionManager entries use the same persisted SessionEntry wire shape as Reader.
   const toolSelection = readSessionToolSelectionPolicy(manager.getEntries() as unknown as SessionEntry[]);
-  const path = manager.createBranchedSession(leafId);
-  // SessionManager intentionally creates a fresh header for a branch. Keep
-  // the cache lineage while leaving the new runtime/session identity intact.
-  const childHeader = manager.getHeader() as (Record<string, unknown> & { type?: string }) | null;
-  if (childHeader && promptCacheLineage) childHeader[PROMPT_CACHE_LINEAGE_HEADER] = promptCacheLineage;
-  if (path && existsSync(path) && childHeader && promptCacheLineage && readPromptCacheLineage(childHeader) === promptCacheLineage) {
-    const content = [childHeader, ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
-    writeFileSync(path, content, { encoding: "utf8" });
+  let path: string | undefined;
+  try {
+    path = manager.createBranchedSession(leafId);
+    createdPath = path;
+  } catch (error) {
+    removeCreatedSessionFile(manager.getSessionFile(), sourcePath);
+    throw error;
   }
-  // Tool selections are session-wide even when the copied branch predates the latest selection.
-  const branchToolSelection = readSessionToolSelectionPolicy(manager.getEntries() as unknown as SessionEntry[]);
-  if (JSON.stringify(branchToolSelection) !== JSON.stringify(toolSelection)) {
-    if (toolSelection) appendSessionToolSelection(manager, toolSelection.tools, { strict: toolSelection.strict });
-    else appendClearedSessionToolSelection(manager);
-  }
-  // Appended to the copy's file; a shell-only copy keeps it in memory until
-  // it is written below.
-  if (name) manager.appendSessionInfo(name);
-  if (path && !existsSync(path)) {
-    // pi writes the copy only once it has a user or assistant message; a
-    // shell-only branch (pi-web keeps those sessions) is written here.
-    const header = manager.getHeader();
-    if (header) {
-      const content = [header, ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
-      writeFileSync(path, content, { encoding: "utf8", flag: "wx" });
+  try {
+    // SessionManager intentionally creates a fresh header for a branch. Keep
+    // the cache lineage while leaving the new runtime/session identity intact.
+    const childHeader = manager.getHeader() as (Record<string, unknown> & { type?: string }) | null;
+    if (childHeader && promptCacheLineage) childHeader[PROMPT_CACHE_LINEAGE_HEADER] = promptCacheLineage;
+    if (path && existsSync(path) && childHeader && promptCacheLineage && readPromptCacheLineage(childHeader) === promptCacheLineage) {
+      const content = [childHeader, ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+      writeFileSync(path, content, { encoding: "utf8" });
     }
+    // Tool selections are session-wide even when the copied branch predates the latest selection.
+    // SAFETY: SessionManager entries use the same persisted SessionEntry wire shape as Reader.
+    const branchToolSelection = readSessionToolSelectionPolicy(manager.getEntries() as unknown as SessionEntry[]);
+    if (JSON.stringify(branchToolSelection) !== JSON.stringify(toolSelection)) {
+      if (toolSelection) appendSessionToolSelection(manager, toolSelection.tools, { strict: toolSelection.strict });
+      else appendClearedSessionToolSelection(manager);
+    }
+    // Appended to the copy's file; a shell-only copy keeps it in memory until
+    // it is written below.
+    if (name) manager.appendSessionInfo(name);
+    if (path && !existsSync(path)) {
+      // pi writes the copy only once it has a user or assistant message; a
+      // shell-only branch (pi-web keeps those sessions) is written here.
+      const header = manager.getHeader();
+      if (header) {
+        const content = [header, ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+        writeFileSync(path, content, { encoding: "utf8", flag: "wx" });
+      }
+    }
+    if (!path || !existsSync(path)) throw new Error("Failed to fork the session");
+    return { sessionId: manager.getSessionId(), path, name, sourceSessionId, toolSelection };
+  } catch (error) {
+    removeCreatedSessionFile(createdPath, sourcePath);
+    throw error;
   }
-  if (!path || !existsSync(path)) throw new Error("Failed to fork the session");
-  return { sessionId: manager.getSessionId(), path, name, sourceSessionId, toolSelection };
 }

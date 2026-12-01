@@ -1,7 +1,7 @@
 import { installExtensionProcessGuard } from "@/lib/extension-process-guard";
 import { configureHttpDispatcher } from "@/lib/http-dispatcher";
 import { closeAllAgentEventStreams } from "@/lib/agent-event-stream";
-import { initializeSessionWaitRuntime } from "@/lib/session-waits";
+import { closeSessionWaitRuntime, initializeSessionWaitRuntime } from "@/lib/session-waits";
 
 export function registerNodeInstrumentation(): void {
   // First, before any session loads an extension: extensions share this process, and
@@ -16,6 +16,7 @@ export function registerNodeInstrumentation(): void {
   // for every connection to end, without a timeout. SSE streams only end when
   // the client disconnects, so close them here or the process never exits.
   const shutdownStreams = () => {
+    closeSessionWaitRuntime();
     closeAllAgentEventStreams();
   };
   process.on("SIGINT", shutdownStreams);

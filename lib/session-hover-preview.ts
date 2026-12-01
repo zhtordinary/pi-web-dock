@@ -83,8 +83,8 @@ function asTrimmedString(value: unknown): string | undefined {
  * - Restores SDK-expanded skill commands to their slash form
  * - Strips markdown images: ![...](...) and [image: ...]
  * - Discards blank/empty lines (not displayed and not counted towards line limit)
- * - Limits to maxLines non-empty lines (default 5)
- * - Appends "..." if there are additional lines
+ * - Keeps the last maxLines non-empty lines (default 5)
+ * - Prefixes "..." if there are additional lines
  */
 export function formatUserQuestion(raw: string, maxLines = 5): string {
   const displayText = skillExpansionToCommand(raw) ?? raw;
@@ -99,7 +99,7 @@ export function formatUserQuestion(raw: string, maxLines = 5): string {
     .filter((line) => line.length > 0);
   if (lines.length === 0) return "";
   if (lines.length <= maxLines) return lines.join("\n");
-  return `${lines.slice(0, maxLines).join("\n")}...`;
+  return `...${lines.slice(-maxLines).join("\n")}`;
 }
 
 /** Return all non-continuation user questions from one active session branch. */

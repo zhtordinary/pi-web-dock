@@ -11,7 +11,7 @@ import {
   parseDiscoveredModels,
   type DiscoveredModel,
 } from "@/lib/model-discovery";
-import { readModelsJson, writeModelsJson } from "@/lib/models-json-store";
+import { readModelsJson, updateModelsJson } from "@/lib/models-json-store";
 import { ModelsConfigReadError } from "@/lib/models-config-store";
 import { MODEL_RUNTIME_REFRESH_TIMEOUT_MS, refreshRpcSessionModels } from "@/lib/rpc-manager";
 
@@ -88,8 +88,8 @@ function mergeDiscoveredModels(
   discovered: DiscoveredModel[],
   runtime: ModelRuntime,
 ): MergeResult {
-  const document = readModelsJson();
-  const providers = isRecord(document.providers) ? { ...document.providers } : {};
+  return updateModelsJson((document) => {
+    const providers = isRecord(document.providers) ? { ...document.providers } : {};
   const rawProvider = providers[providerName];
   const provider = isRecord(rawProvider) ? { ...rawProvider } : {};
   const currentModels = Array.isArray(provider.models)
@@ -150,12 +150,13 @@ function mergeDiscoveredModels(
     additions.push(discoveredModelToConfig(model));
   }
 
-  if (additions.length === 0 && updatedCount === 0) {
-    return { importedCount: 0, updatedCount: 0, changed: false };
-  }
-  providers[providerName] = { ...provider, models: [...currentModels, ...additions] };
-  writeModelsJson({ ...document, providers });
-  return { importedCount: additions.length, updatedCount, changed: true };
+    if (additions.length === 0 && updatedCount === 0) {
+      return { importedCount: 0, updatedCount: 0, changed: false };
+    }
+    providers[providerName] = { ...provider, models: [...currentModels, ...additions] };
+    document.providers = providers;
+    return { importedCount: additions.length, updatedCount, changed: true };
+  });
 }
 
 export async function POST(req: Request) {

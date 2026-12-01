@@ -45,6 +45,7 @@ export interface GitStatusResponse {
   upstream: string | null;
   ahead: number;
   behind: number;
+  divergenceKnown?: boolean;
   files: GitFileStatus[];
   additions: number;
   deletions: number;

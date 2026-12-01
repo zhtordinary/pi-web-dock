@@ -16,8 +16,17 @@ async function siblingRequest(path: string, method: "GET" | "POST") {
   if (!origin) return null;
   let response: Response;
   try {
+    const password = process.env.PI_WEB_PASSWORD;
+    const authorization = password
+      ? `Basic ${Buffer.from(`pi:${password}`, "utf8").toString("base64")}`
+      : undefined;
     response = await fetch(`${origin}${path}`, {
-      method, headers: { "Content-Type": "application/json", Origin: origin },
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        Origin: origin,
+        ...(authorization ? { Authorization: authorization } : {}),
+      },
       ...(method === "POST" ? { body: "{}" } : {}),
       signal: AbortSignal.timeout(method === "POST" ? 20_000 : 5_000), redirect: "error",
     });

@@ -85,14 +85,35 @@ function readGitRemote(root: string): string | null {
   }
 }
 
+function canonicalizeDarwinPath(projectRoot: string): string {
+  try {
+    return realpathSync.native(projectRoot);
+  } catch {
+    if (process.platform !== "darwin") return projectRoot;
+    const resolved = path.posix.resolve(projectRoot);
+    const tail: string[] = [];
+    let current = resolved;
+    while (current !== path.posix.dirname(current)) {
+      tail.unshift(path.posix.basename(current));
+      current = path.posix.dirname(current);
+      try {
+        return path.posix.join(realpathSync.native(current), ...tail);
+      } catch {
+        // Keep walking up until an existing ancestor provides the filesystem case.
+      }
+    }
+    return projectRoot;
+  }
+}
+
 /**
  * Stable, internal identity for a project path.
  *
  * Keep the original cwd/projectRoot for display and filesystem operations.
  * This key is only for grouping and equality: Windows paths are normalized
  * with win32 rules and case-folded because the default Windows filesystem is
- * case-insensitive. The explicit platform argument keeps those semantics
- * testable on non-Windows CI.
+ * case-insensitive. macOS paths resolve canonical filesystem casing through
+ * the deepest existing ancestor so removed directories still align.
  */
 export function projectIdentityKey(
   projectRoot: string,
@@ -101,9 +122,7 @@ export function projectIdentityKey(
   if (!projectRoot) return projectRoot;
   const pathApi = platform === "win32" ? path.win32 : path.posix;
   const filesystemRoot = platform === "darwin"
-    ? (() => {
-        try { return realpathSync.native(projectRoot); } catch { return projectRoot; }
-      })()
+    ? canonicalizeDarwinPath(projectRoot)
     : projectRoot;
   const normalized = pathApi.normalize(filesystemRoot);
   const rootLength = pathApi.parse(normalized).root.length;

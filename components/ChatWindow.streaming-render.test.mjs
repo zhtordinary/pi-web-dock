@@ -7,6 +7,7 @@ import test from "node:test";
 import * as React from "react";
 import { createRoot } from "react-dom/client";
 import { createJiti } from "jiti";
+import { createPromptOutboxIndexedDb } from "./prompt-outbox-indexeddb.fixture.mjs";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -177,11 +178,15 @@ class ControlledEventSource {
 
 function installDom() {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://reader.test/" });
+  const indexedDB = createPromptOutboxIndexedDb();
+  Object.defineProperty(dom.window, "indexedDB", { configurable: true, value: indexedDB });
+  Object.defineProperty(dom.window.navigator, "locks", { configurable: true, value: { request: async (_name, _options, callback) => callback() } });
   const previous = new Map();
   const globals = {
     window: dom.window,
     document: dom.window.document,
     navigator: dom.window.navigator,
+    indexedDB,
     Node: dom.window.Node,
     Element: dom.window.Element,
     HTMLElement: dom.window.HTMLElement,
@@ -222,6 +227,13 @@ function installDom() {
 
 function tick() {
   return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function bounded(promise, description) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`Timed out: ${description}`)), 5000); })]);
+  } finally { clearTimeout(timer); }
 }
 
 async function waitFor(predicate, message) {
@@ -418,6 +430,141 @@ test("production ChatWindow isolates 100 streaming deltas to StreamingReply in r
   }
 });
 
+test("production ChatWindow asks the scoped Sidekick through the real toolbar producer", async () => {
+  const restoreDom = installDom();
+  const previousFetch = globalThis.fetch;
+  const previousEventSource = globalThis.EventSource;
+  const previousWindowEventSource = window.EventSource;
+  const previousLocks = Object.getOwnPropertyDescriptor(window.navigator, "locks");
+  const locks = { request: async (_name, _options, callback) => callback({ name: _name }) };
+  Object.defineProperty(window.navigator, "locks", { configurable: true, value: locks });
+  globalThis.EventSource = ControlledEventSource;
+  window.EventSource = ControlledEventSource;
+  const { ChatWindow } = await jiti.import("./ChatWindow.tsx");
+  const { SidekickDrawer } = await jiti.import("./SidekickDrawer.tsx");
+  const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+  const sessionA = { ...session, id: "producer-session-a", path: "/tmp/producer-a.jsonl", name: "Producer A" };
+  const sessionB = { ...session, id: "producer-session-b", path: "/tmp/producer-b.jsonl", name: "Producer B" };
+  const userA = "producer-user-a";
+  const pendingSideLists = [];
+  const requests = [];
+  const producerEvents = [];
+  const harnessState = { current: { actionsA: null, openA: false } };
+  const historyFor = (sessionId, entryId, text) => ({
+    ...historyPage,
+    sessionId,
+    firstUserEntryId: entryId,
+    lastUserEntryId: entryId,
+    items: historyPage.items.map((item, index) => index === 0
+      ? { ...item, entryId, turnAnchor: { ...item.turnAnchor, entryId, preview: text }, message: { ...item.message, content: text } }
+      : item),
+  });
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    requests.push({ url, method: init.method ?? "GET" });
+    if (url.includes("/side")) {
+      if (url.includes(encodeURIComponent(sessionA.id))) return new Promise((resolve) => pendingSideLists.push(resolve));
+      return response({ sessions: [] });
+    }
+    if (url.includes(`/sessions/${sessionA.id}/history?`) || url.includes(`/remote/sessions/${sessionA.id}/history?`)) return response(historyFor(sessionA.id, userA, "scoped producer source A"));
+    if (url.includes(`/sessions/${sessionA.id}?`) || url.includes(`/remote/sessions/${sessionA.id}?`)) return response({ ...metadata, sessionId: sessionA.id, filePath: sessionA.path });
+    if (url.includes(`/sessions/${sessionB.id}/history?`) || url.includes(`/remote/sessions/${sessionB.id}/history?`)) return response(historyFor(sessionB.id, "producer-user-b", "scoped producer source B"));
+    if (url.includes(`/sessions/${sessionB.id}?`) || url.includes(`/remote/sessions/${sessionB.id}?`)) return response({ ...metadata, sessionId: sessionB.id, filePath: sessionB.path });
+    if (url.includes("/state")) return response(idleState);
+    if (url.includes("/agent/") && init.method === "POST") return response({ success: true, data: [] });
+    if (url.includes("/agent/")) return response({ running: false, state: idleState.state });
+    if (url.includes("/models")) return response({ models: [] });
+    if (url.includes("/cost")) return response({});
+    return response({});
+  };
+  const selectionActions = { current: null };
+  function ProducerHarness() {
+    const [openA, setOpenA] = React.useState(false);
+    harnessState.current.openA = openA;
+    return React.createElement(React.Fragment, null,
+      React.createElement(ChatWindow, {
+        session: sessionA,
+        sessionRunning: false,
+        newSessionCwd: null,
+        newSessionDraftKey: null,
+        panel: true,
+        remotePeer: "peer-a",
+        sidekickOpen: openA,
+        onToggleSidekick: () => setOpenA(true),
+        quoteSelectionEnabled: true,
+        onSelectionToolbarChange: (actions) => { selectionActions.current = actions; harnessState.current.actionsA = actions; },
+      }),
+      React.createElement(SidekickDrawer, {
+        sessionId: sessionA.id,
+        open: openA,
+        remotePeer: "peer-a",
+        placement: "sidebar",
+        onClose() {},
+        modelList: [{ id: "fixture-model", name: "Fixture model", provider: "fixture" }],
+        defaultModel: { provider: "fixture", modelId: "fixture-model" },
+        defaultThinkingLevel: "low",
+      }),
+      React.createElement(SidekickDrawer, {
+        sessionId: sessionB.id,
+        open: true,
+        remotePeer: "peer-b",
+        placement: "sidebar",
+        onClose() {},
+        modelList: [{ id: "fixture-model", name: "Fixture model", provider: "fixture" }],
+        defaultModel: { provider: "fixture", modelId: "fixture-model" },
+        defaultThinkingLevel: "low",
+      }),
+    );
+  }
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const resolveSideLists = () => { for (const resolve of pendingSideLists.splice(0)) resolve(response({ sessions: [] })); };
+  window.addEventListener("pi-sidekick-quote", (event) => producerEvents.push(event.detail));
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(I18nProvider, { initialLocale: "en" }, React.createElement(ProducerHarness)));
+      await tick();
+      await tick();
+    });
+    await waitFor(() => container.querySelector(`[data-entry-id="${userA}"]`) && pendingSideLists.length > 0, "the real producer fixture did not reach the loading state");
+    const source = container.querySelector(`[data-entry-id="${userA}"]`);
+    const range = document.createRange();
+    range.selectNodeContents(source);
+    Object.defineProperty(range, "getBoundingClientRect", { configurable: true, value: () => ({ bottom: 40, left: 10, width: 200, height: 20 }) });
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+    await waitFor(() => selectionActions.current?.askSidekick, "the real ChatWindow selection toolbar did not open");
+    assert.equal(harnessState.current.openA, false, "A Sidekick must start closed while its list is loading");
+    const sidekickInputs = () => [...container.querySelectorAll("[data-sidekick-composer] textarea")];
+    assert.equal(sidekickInputs().length, 1, "only the isolated B Sidekick should be visible before A opens");
+    assert.equal(sidekickInputs()[0].value, "", "B must start with an empty scoped draft");
+
+    await React.act(async () => { selectionActions.current.askSidekick(); await tick(); });
+    assert.equal(producerEvents.at(-1).sessionId, sessionA.id, "the real producer must carry A's session id");
+    assert.equal(producerEvents.at(-1).remotePeer, "peer-a", "the real producer must carry A's remote peer");
+    assert.equal(harnessState.current.openA, true, "Ask Sidekick must open A's drawer");
+    assert.equal(harnessState.current.actionsA, null, "the selection toolbar must close after handing off to Sidekick");
+    resolveSideLists();
+    await tick();
+    resolveSideLists();
+    await waitFor(() => sidekickInputs().length === 2 && sidekickInputs()[0].value.includes("scoped producer source A"), "the scoped producer quote was lost while A Sidekick was loading");
+    assert.equal(sidekickInputs()[1].value, "", "B's open Sidekick must reject A's scoped quote");
+    assert.equal(requests.filter(({ method, url }) => method === "POST" && url.includes("/side")).length, 0, "the toolbar handoff must not auto-submit a Side question");
+  } finally {
+    resolveSideLists();
+    await React.act(async () => { root.unmount(); await tick(); });
+    globalThis.fetch = previousFetch;
+    globalThis.EventSource = previousEventSource;
+    window.EventSource = previousWindowEventSource;
+    if (previousLocks) Object.defineProperty(window.navigator, "locks", previousLocks);
+    else delete window.navigator.locks;
+    restoreDom();
+  }
+});
+
 test("production ChatWindow probe observes a real prop rerender on the same mounted instance", async () => {
   const restoreDom = installDom();
   const previousFetch = globalThis.fetch;
@@ -512,6 +659,89 @@ test("production ChatWindow probe observes a real prop rerender on the same moun
   }
 });
 
+test("real useAgentSession reports confirmed, rejected, unknown, and early-return prompt outcomes", async () => {
+  const restoreDom = installDom();
+  const previousFetch = globalThis.fetch;
+  const previousEventSource = globalThis.EventSource;
+  const previousWindowEventSource = window.EventSource;
+  globalThis.EventSource = ControlledEventSource;
+  window.EventSource = ControlledEventSource;
+  const { useAgentSession } = await jiti.import("../hooks/useAgentSession.ts");
+  const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+  const runScenario = async (mode) => {
+    let resolvePrompt;
+    const commands = [];
+    globalThis.fetch = async (input, init = {}) => {
+      const url = String(input);
+      if (url.includes(`/sessions/${SESSION_ID}/history?`)) return response(historyPage);
+      if (url.includes(`/sessions/${SESSION_ID}/state`)) return response(idleState);
+      if (url.includes(`/sessions/${SESSION_ID}?`)) return response(metadata);
+      if (url.includes(`/agent/${SESSION_ID}`) && init.method === "POST") {
+        const command = JSON.parse(String(init.body));
+        commands.push(command);
+        if (command.type === "prompt") {
+          if (mode === "reject") return response({ error: "fixture prompt rejected", code: "prompt_rejected", accepted: false }, false, 409);
+          if (mode === "transport" || mode === "unknown") throw new Error("fixture transport failed");
+          if (mode === "busy" || mode === "unmount") return new Promise((resolve) => { resolvePrompt = resolve; });
+        }
+        return response({ success: true, ...(command.type === "prompt" ? { accepted: true, outcome: "accepted" } : {}), data: command.type === "get_tools" ? [] : { accepted: true, branchPosition: { leafId: null, pending: false } } });
+      }
+      if (url.includes(`/agent/${SESSION_ID}`)) return response({ running: false, state: idleState.state });
+      if (url.includes("/models")) return response({ models: [] });
+      if (url.includes("/cost")) return response({});
+      return response({});
+    };
+    const state = { agent: null };
+    const inputRef = { current: { restoreSubmission() {} } };
+    function Harness() {
+      state.agent = useAgentSession({ session, sessionRunning: false, newSessionCwd: null, newSessionDraftKey: null, chatInputRef: inputRef });
+      return null;
+    }
+    const root = createRoot(document.body.appendChild(document.createElement("div")));
+    try {
+      await React.act(async () => { root.render(React.createElement(I18nProvider, { initialLocale: "en" }, React.createElement(Harness))); await tick(); await tick(); });
+      await waitFor(() => !state.agent.sessionStatePending, `${mode} hook did not finish loading`);
+      if (mode === "busy") {
+        const first = state.agent.handleSend("first busy prompt");
+        await waitFor(() => commands.some((command) => command.type === "prompt"), "the busy fixture did not start its first prompt");
+        const second = await state.agent.handleSend("second busy prompt");
+        assert.equal(second.status, "early-return");
+        assert.equal(second.reason, "busy");
+        resolvePrompt(response({ success: true, accepted: true, outcome: "accepted" }));
+        assert.equal((await bounded(first, "busy prompt confirmation")).status, "confirmed");
+        return;
+      }
+      const pending = state.agent.handleSend(`${mode} prompt`);
+      if (mode === "unmount") {
+        await waitFor(() => resolvePrompt, "the unload fixture did not start its prompt");
+        await React.act(async () => { root.unmount(); await tick(); });
+        resolvePrompt(response({ success: true, accepted: true, outcome: "accepted" }));
+        assert.equal((await bounded(pending, "unmounted prompt confirmation")).status, "confirmed");
+        return;
+      }
+      const result = await bounded(pending, `${mode} prompt result`);
+      if (mode === "reject") assert.equal(result.status, "rejected");
+      else if (mode === "transport") assert.equal(result.status, "unknown");
+      else assert.equal(result.status, "confirmed");
+    } finally {
+      if (resolvePrompt) resolvePrompt(response({ success: true, accepted: true, outcome: "accepted" }));
+      if (state.agent) await React.act(async () => { root.unmount(); await tick(); });
+    }
+  };
+  try {
+    await runScenario("reject");
+    await runScenario("transport");
+    await runScenario("success");
+    await runScenario("busy");
+    await runScenario("unmount");
+  } finally {
+    globalThis.fetch = previousFetch;
+    globalThis.EventSource = previousEventSource;
+    window.EventSource = previousWindowEventSource;
+    restoreDom();
+  }
+});
+
 test("accepted draft promotion preserves the in-flight reply until the next delta", async () => {
   const restoreDom = installDom();
   const previousFetch = globalThis.fetch;
@@ -523,7 +753,7 @@ test("accepted draft promotion preserves the in-flight reply until the next delt
   const runtimeState = { ...idleState.state, branchPosition: { leafId: null, pending: false } };
   globalThis.fetch = async (input, init) => {
     const url = String(input);
-    if (url.endsWith("/agent/new")) return response({ sessionId: SESSION_ID, autoCompactionEnabled: true });
+    if (url.endsWith("/agent/new")) return response({ success: true, sessionId: SESSION_ID, autoCompactionEnabled: true, branchPosition: { leafId: null, pending: false } });
     if (url.includes(`/agent/${SESSION_ID}`) && init?.method === "POST") {
       const command = JSON.parse(init.body);
       if (command.type === "prompt") return new Promise((resolve) => { resolvePrompt = resolve; });
@@ -540,12 +770,13 @@ test("accepted draft promotion preserves the in-flight reply until the next delt
   const { useAgentSession } = await jiti.import("../hooks/useAgentSession.ts");
   const { useStreamingSelector, selectStreamingMessage } = await jiti.import("../hooks/useStreamingSelector.ts");
   const { I18nProvider } = await jiti.import("@/hooks/useI18n");
-  const current = { agent: null, promoted: false };
+  const current = { agent: null, promoted: false, renders: 0 };
   function LiveReply({ store }) {
     const message = useStreamingSelector(store, selectStreamingMessage);
     return React.createElement("div", { "data-live-reply": "" }, message?.content?.[0]?.text ?? "");
   }
   function Harness() {
+    if (++current.renders > 100) throw new Error("Prompt recovery caused an unbounded render loop");
     const [selected, setSelected] = React.useState(null);
     const agent = useAgentSession({
       session: selected,
@@ -564,6 +795,7 @@ test("accepted draft promotion preserves the in-flight reply until the next delt
   let send;
   try {
     await React.act(async () => { root.render(render("draft")); await tick(); });
+    assert.ok(current.renders < 100, "an inline promotion callback must not restart recovery on every render");
     await React.act(async () => { send = current.agent.handleSend("hello"); await tick(); });
     await waitFor(() => resolvePrompt, "the real hook did not send its prompt");
     const source = ControlledEventSource.instances.at(-1);
@@ -581,7 +813,7 @@ test("accepted draft promotion preserves the in-flight reply until the next delt
     assert.equal(current.agent.extensionCustomUi?.id, "pending-custom");
     assert.equal(current.agent.activeToolResults.get("tool-before-promotion")?.content[0]?.text, "working");
     const liveStore = current.agent.streamingStore;
-    await React.act(async () => { resolvePrompt(response({ success: true, data: { accepted: true } })); await send; await tick(); });
+    await React.act(async () => { resolvePrompt(response({ success: true, accepted: true, outcome: "accepted" })); await bounded(send, "promotion prompt confirmation"); await tick(); });
     assert.equal(current.promoted, true, "the production promotion callback must run");
     assert.strictEqual(current.agent.streamingStore, liveStore, "promotion must retain the running message's store");
     assert.equal(current.agent.extensionDialog?.id, "pending-dialog", "promotion must preserve an already received blocking dialog");
@@ -597,7 +829,7 @@ test("accepted draft promotion preserves the in-flight reply until the next delt
     assert.equal(current.agent.streamingStore.getState().streamingMessage, null);
     assert.equal(source.closed, true, "unmount must close the previous conversation's stream");
   } finally {
-    if (resolvePrompt) resolvePrompt(response({ success: true, data: { accepted: true } }));
+    if (resolvePrompt) resolvePrompt(response({ success: true, accepted: true, outcome: "accepted" }));
     await React.act(async () => { root.unmount(); await tick(); });
     globalThis.fetch = previousFetch;
     globalThis.EventSource = previousEventSource;
@@ -749,7 +981,7 @@ test("historical edit acknowledgement preserves a reply that started before the 
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     if (url.includes(`/sessions/${SESSION_ID}/history?`)) return response(historyPage);
-    if (url.endsWith(`/sessions/${SESSION_ID}/state`)) return response({ running: true, state: runtimeState });
+    if (url.includes(`/sessions/${SESSION_ID}/state?`)) return response({ running: true, state: runtimeState });
     if (url.includes(`/sessions/${SESSION_ID}?`)) return response(metadata);
     if (url.includes(`/agent/${SESSION_ID}`) && init?.method === "POST") {
       const command = JSON.parse(init.body);

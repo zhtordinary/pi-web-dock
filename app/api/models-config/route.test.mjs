@@ -16,6 +16,7 @@ const jiti = createJiti(import.meta.url, {
 });
 const { GET, PUT } = await jiti.import("./route.ts");
 const routeSource = await readFile(new URL("./route.ts", import.meta.url), "utf8");
+const modelTestRouteSource = await readFile(new URL("./test/route.ts", import.meta.url), "utf8");
 const modelsPath = join(testAgentDir, "models.json");
 
 after(async () => {
@@ -24,10 +25,16 @@ after(async () => {
   await rm(testAgentDir, { recursive: true, force: true });
 });
 
-function put(body) {
+async function put(body) {
+  const current = await GET();
+  const revision = current.headers.get("etag");
   return new Request("http://localhost/api/models-config", {
     method: "PUT",
-    headers: { "Content-Type": "application/json", Host: "localhost" },
+    headers: {
+      "Content-Type": "application/json",
+      Host: "localhost",
+      ...(revision ? { "If-Match": revision } : {}),
+    },
     body: JSON.stringify(body),
   });
 }
@@ -35,6 +42,12 @@ function put(body) {
 test("model-config saves do not create or rewrite enabledModels", () => {
   assert.doesNotMatch(routeSource, /getEnabledModels|setEnabledModels|migrateProviderReferences|detectRemovedModelReferences/);
   assert.match(routeSource, /migrateDefaultProvider/);
+});
+
+test("model connectivity tests use ModelRuntime request preparation and a session identity", () => {
+  assert.match(modelTestRouteSource, /modelRuntime\.completeSimple\(/);
+  assert.match(modelTestRouteSource, /sessionId: `model-test-\$\{randomUUID\(\)\}`/);
+  assert.doesNotMatch(modelTestRouteSource, /import \{ completeSimple/);
 });
 
 test("a models.json with a syntax error is reported instead of read as empty, and a save cannot replace it", async () => {
@@ -45,9 +58,9 @@ test("a models.json with a syntax error is reported instead of read as empty, an
   assert.equal(response.status, 422);
   assert.match((await response.json()).error, /models\.json/);
 
-  response = await PUT(put({ providers: {} }));
+  response = await PUT(await put({ providers: {} }));
   assert.equal(response.status, 409);
-  assert.match((await response.json()).error, /models\.json/);
+  assert.match((await response.json()).error, /models\.json|revision/);
   assert.equal(await readFile(modelsPath, "utf8"), original);
 });
 
@@ -68,20 +81,20 @@ test("a provider entry pi would refuse to load is rejected before anything is wr
   // An unrelated edit still carries the stub the Add-provider form left behind.
   const edited = structuredClone(saved);
   edited.providers.relay.models.push({ id: "b" });
-  let response = await PUT(put(edited));
+  let response = await PUT(await put(edited));
   assert.equal(response.status, 400);
   assert.deepEqual(await response.json(), { error: "Provider new-provider needs a Base URL or at least one model" });
   assert.equal(await readFile(modelsPath, "utf8"), original);
 
   delete edited.providers["new-provider"];
-  assert.equal((await PUT(put(edited))).status, 200);
+  assert.equal((await PUT(await put(edited))).status, 200);
   assert.deepEqual(await (await GET()).json(), edited);
 });
 
 test("an OAuth provider without a Base URL is rejected", async () => {
   await writeFile(modelsPath, JSON.stringify({ providers: {} }));
 
-  const response = await PUT(put({ providers: { oauthless: { oauth: { provider: "acme" }, models: [{ id: "a" }] } } }));
+  const response = await PUT(await put({ providers: { oauthless: { oauth: { provider: "acme" }, models: [{ id: "a" }] } } }));
   assert.equal(response.status, 400);
   assert.deepEqual(await response.json(), { error: "Provider oauthless needs a Base URL" });
   assert.deepEqual(await (await GET()).json(), { providers: {} });
@@ -101,7 +114,7 @@ test("legitimate inherited and overrides-only entries still save", async () => {
   };
   await writeFile(modelsPath, JSON.stringify({ providers: {} }));
 
-  const response = await PUT(put(body));
+  const response = await PUT(await put(body));
   assert.equal(response.status, 200);
   const saved = await (await GET()).json();
   assert.deepEqual(saved.providers.inherited, body.providers.inherited);
@@ -115,7 +128,7 @@ test("invalid image resize limits are rejected without changing the config", asy
   await writeFile(modelsPath, original);
   for (const value of [0, -1, 1.5, "100", Number.MAX_SAFE_INTEGER + 1]) {
     const body = { providers: { relay: { models: [{ id: "vision", inputLimits: { images: { resize: { maxBytes: value } } } }] } } };
-    const response = await PUT(put(body));
+    const response = await PUT(await put(body));
     assert.equal(response.status, 400);
     assert.match((await response.json()).error, /relay\/vision.*positive safe integer/);
     assert.equal(await readFile(modelsPath, "utf8"), original);
@@ -132,7 +145,7 @@ test("model URLs and adaptive overrides round-trip through Pi SDK 1.5", async ()
     ],
   } } };
   await writeFile(modelsPath, JSON.stringify({ providers: {} }));
-  assert.equal((await PUT(put(body))).status, 200);
+  assert.equal((await PUT(await put(body))).status, 200);
   assert.deepEqual(await (await GET()).json(), body);
   const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
   const runtime = await ModelRuntime.create({ modelsPath, authPath: join(testAgentDir, "isolated-auth.json"), refreshOnCreate: false });
@@ -145,7 +158,7 @@ test("model URLs and adaptive overrides round-trip through Pi SDK 1.5", async ()
   assert.equal(runtime.getModel("relay", "override").inputLimits.images.resize.maxWidth, 512);
   delete body.providers.relay.models[1].baseUrl;
   delete body.providers.relay.models[1].compat;
-  assert.equal((await PUT(put(body))).status, 200);
+  assert.equal((await PUT(await put(body))).status, 200);
   await runtime.refresh({ allowModelNetwork: false });
   assert.equal(runtime.getModel("relay", "override").baseUrl, "https://provider.example.test");
   assert.equal(runtime.getModel("relay", "override").compat.forceAdaptiveThinking, true);
@@ -160,16 +173,16 @@ test("a symlinked models.json keeps its link and a dangling one is refused", asy
   await rm(modelsPath, { force: true });
   await symlink(targetPath, modelsPath);
 
-  let response = await PUT(put({ providers: { acme: { models: [{ id: "a" }] } } }));
+  let response = await PUT(await put({ providers: { acme: { models: [{ id: "a" }] } } }));
   assert.equal(response.status, 200);
   assert.equal(await readlink(modelsPath), targetPath);
   assert.deepEqual(JSON.parse(await readFile(targetPath, "utf8")), { providers: { acme: { models: [{ id: "a" }] } } });
 
   await rm(targetPath);
   const before = await readlink(modelsPath);
-  response = await PUT(put({ providers: { acme: { models: [{ id: "b" }] } } }));
+  response = await PUT(await put({ providers: { acme: { models: [{ id: "b" }] } } }));
   assert.equal(response.status, 409);
-  assert.match((await response.json()).error, /models\.json/);
+  assert.match((await response.json()).error, /models\.json|revision/);
   assert.equal(await readlink(modelsPath), before);
   await rm(modelsPath, { force: true });
 });

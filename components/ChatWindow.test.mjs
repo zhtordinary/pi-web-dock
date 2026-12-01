@@ -28,9 +28,26 @@ test("labels the npm release link as upstream rather than the installed Reader v
   }
 });
 
-test("shows unconfirmed delivery as a persistent in-page warning", () => {
-  assert.match(source, /hasUnconfirmedPrompt && \([\s\S]*?role="alert"[\s\S]*?chat\.promptDeliveryUnconfirmed/);
-  assert.match(hookSource, /hasUnconfirmedPrompt: unconfirmedPrompts\.some/);
+test("keeps durable recovery actionable without exposing transient send phases", async () => {
+  assert.doesNotMatch(source, /chat\.promptDeliveryUnconfirmed|hasUnconfirmedPrompt/);
+  assert.match(source, /actionablePromptRecoveries = useMemo\([\s\S]*entry\.phase === "rejected"/);
+  assert.match(source, /actionablePromptRecoveries\.map[\s\S]*?retryPromptRecovery\(entry\.id\)/);
+  assert.match(source, /promptRecoveryError && <div role="alert">/);
+  assert.match(hookSource, /recoverSavedPromptRef\.current = recoverSavedPrompt/);
+  assert.match(hookSource, /listPendingPromptSummaries\(\)[\s\S]*?recoverSavedPromptRef\.current\(entry\.id\)/);
+  assert.match(hookSource, /submitSavedPrompt\(id, \{ retryMissing/);
+  assert.match(hookSource, /appendOptimisticPrompt\(id, promptMessage, promptImages\)/);
+  for (const file of ["en.ts", "zh-CN.ts", "zh-TW.ts"]) {
+    const locale = await readFile(new URL(`../lib/i18n/messages/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(locale, /"chat\.promptSyncing"|"chat\.promptReconciling"|"chat\.promptRetrySame"/);
+  }
+});
+
+test("does not expose the internal reconciliation copy", () => {
+  assert.doesNotMatch(source, /chat\.promptSyncing/);
+  assert.doesNotMatch(source, /entry\.phase !== "admitted" && <span>/);
+  assert.match(source, /entry\.phase === "rejected" && <span>/);
+  assert.match(hookSource, /const next = entries\.filter\(\(entry\) => entry\.phase !== "admitted"[\s\S]*?\.map/);
 });
 
 test("does not play a success sound for stopped, SDK-aborted, or failed tails", () => {

@@ -1,5 +1,5 @@
 import { createAgentEventStream } from "@/lib/agent-event-stream";
-import { getRpcSession, assertRpcSessionRuntimeBinding, subscribeWaitingUserRequests } from "@/lib/rpc-manager";
+import { getRpcSession, assertRpcSessionRuntimeBinding, subscribeRpcSessionLifecycle, subscribeWaitingUserRequests } from "@/lib/rpc-manager";
 import { resolveSessionPathReadOnly } from "@/lib/session-reader";
 
 export const dynamic = "force-dynamic";
@@ -24,11 +24,17 @@ export async function GET(
       if (live?.isAlive() && !live.isShuttingDown()) publish(assertRpcSessionRuntimeBinding(live).then(() => live));
     };
     // Startup UI must be observable before initialize_runtime can finish.
-    const unsubscribe = subscribeWaitingUserRequests((entries) => {
+    const unsubscribeWaiting = subscribeWaitingUserRequests((entries) => {
       if (entries.some((entry) => entry.sessionId === id)) inspect();
     });
+    const unsubscribeLifecycle = subscribeRpcSessionLifecycle((event) => {
+      if (event.type === "registered" && event.sessionId === id) inspect();
+    });
     inspect();
-    return unsubscribe;
+    return () => {
+      unsubscribeWaiting();
+      unsubscribeLifecycle();
+    };
   }, { holder });
 
   return new Response(stream, {

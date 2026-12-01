@@ -455,6 +455,66 @@ function itemKey(item: SessionActivityItem): string {
   return `${item.device.id}:${item.session.id}`;
 }
 
+function alignHiddenRelationActivityProjects(items: readonly SessionActivityItem[]): SessionActivityItem[] {
+  if (items.length === 0) return items as SessionActivityItem[];
+  const byKey = new Map(items.map((item) => [itemKey(item), item]));
+  const rootCache = new Map<string, SessionActivityItem | null>();
+
+  const resolveRootAncestor = (item: SessionActivityItem): SessionActivityItem | null => {
+    const startKey = itemKey(item);
+    if (rootCache.has(startKey)) return rootCache.get(startKey)!;
+    if (!isHiddenRelation(item.session.relation)) {
+      rootCache.set(startKey, item);
+      return item;
+    }
+    const visited = new Set<string>([startKey]);
+    let parentId: string | undefined = item.session.relation.parentSessionId;
+    let depth = 0;
+    let root: SessionActivityItem | null = null;
+    while (parentId && depth < 32) {
+      const parentKey = `${item.device.id}:${parentId}`;
+      if (visited.has(parentKey)) break;
+      visited.add(parentKey);
+      depth += 1;
+      const parent = byKey.get(parentKey);
+      if (!parent) break;
+      if (!isHiddenRelation(parent.session.relation)) {
+        root = parent;
+        break;
+      }
+      parentId = parent.session.relation.parentSessionId;
+    }
+    rootCache.set(startKey, root);
+    return root;
+  };
+
+  let changed = false;
+  const aligned = items.map((item) => {
+    if (!isHiddenRelation(item.session.relation)) return item;
+    const ancestor = resolveRootAncestor(item);
+    if (!ancestor || projectKeysMatch(item.projectKey, ancestor.projectKey)) return item;
+    changed = true;
+    return {
+      ...item,
+      projectKey: ancestor.projectKey,
+      projectLabel: ancestor.projectLabel,
+      projectHidden: ancestor.projectHidden,
+      session: {
+        ...item.session,
+        projectRoot: ancestor.session.projectRoot,
+        projectKey: ancestor.session.projectKey,
+        ...(ancestor.session.isGit !== undefined ? { isGit: ancestor.session.isGit } : {}),
+        ...(ancestor.session.branch ? { branch: ancestor.session.branch } : {}),
+        ...(ancestor.session.worktreePath ? { worktreePath: ancestor.session.worktreePath } : {}),
+        ...(ancestor.session.isWorktree
+          ? { isWorktree: true, ...(ancestor.session.worktreeBranch ? { worktreeBranch: ancestor.session.worktreeBranch } : {}) }
+          : { isWorktree: undefined, worktreeBranch: undefined }),
+      },
+    };
+  });
+  return changed ? aligned : (items as SessionActivityItem[]);
+}
+
 interface ActivitySessionNode {
   item: SessionActivityItem;
   children: ActivitySessionNode[];
@@ -473,10 +533,20 @@ function filterVisibleSubagentItems(items: readonly SessionActivityItem[], visib
   return items.filter((item) => isVisibleSubagentSession(item.session, visibleParentIds, keepSessionId));
 }
 
-function hasSubagentChildren(items: readonly SessionActivityItem[], item: SessionActivityItem): boolean {
-  return items.some((candidate) => candidate.device.id === item.device.id
-    && candidate.session.relation?.kind === "subagent"
-    && candidate.session.relation.parentSessionId === item.session.id);
+function subagentParentDevices(items: readonly SessionActivityItem[]): Map<string, Set<string>> {
+  const parents = new Map<string, Set<string>>();
+  for (const item of items) {
+    const relation = item.session.relation;
+    if (relation?.kind !== "subagent") continue;
+    const devices = parents.get(relation.parentSessionId) ?? new Set<string>();
+    devices.add(item.device.id);
+    parents.set(relation.parentSessionId, devices);
+  }
+  return parents;
+}
+
+function hasSubagentChildren(parents: ReadonlyMap<string, ReadonlySet<string>>, item: SessionActivityItem): boolean {
+  return parents.get(item.session.id)?.has(item.device.id) ?? false;
 }
 
 function hasSubagentChild(items: readonly SessionActivityItem[], parentId: string, deviceId?: string): boolean {
@@ -636,6 +706,11 @@ function statusColor(status: SessionActivityStatus): string {
   if (status === "unknown") return "#7c3aed";
   if (status === "just_completed") return "#2563eb";
   return "var(--text-dim)";
+}
+
+function statusTitle(item: SessionActivityItem, label: string): string {
+  const error = item.latestRun?.error?.trim();
+  return error ? `${label}: ${error}` : label;
 }
 
 function duration(run: SessionRunRecord | null, now: number): string | null {
@@ -1858,10 +1933,16 @@ function useSessionActivityData({
       return next;
     });
   }, []);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const stateKey = `${activityScope}|${filters.archiveView}`;
+  const [snapshotKey, setSnapshotKey] = useState<string | null>(null);
+  const [loadState, setLoadState] = useState<{ key: string; loading: boolean; error: string | null }>({ key: stateKey, loading: true, error: null });
+  const hasCurrentSnapshot = snapshotKey === stateKey;
+  const error = loadState.key === stateKey ? loadState.error : null;
+  const loading = loadState.key !== stateKey || loadState.loading || (!hasCurrentSnapshot && !error);
   const refreshInFlightRef = useRef<string | null>(null);
   const refreshPromiseRef = useRef<Promise<void> | null>(null);
+  const refreshTokenRef = useRef<object | null>(null);
+  const prevRefreshKeyRef = useRef(refreshKey);
   const projectFilterDirtyRef = useRef(false);
   const activityEventTimerRef = useRef<number | null>(null);
   const activityRevisionRef = useRef(0);
@@ -1892,7 +1973,10 @@ function useSessionActivityData({
       if (!waitForCurrent || !refreshPromiseRef.current) return;
       await refreshPromiseRef.current;
     }
+    if (stateKeyRef.current !== stateKey) return;
     refreshInFlightRef.current = stateKey;
+    const token = {};
+    refreshTokenRef.current = token;
     const request = (async () => {
       try {
         const query = filters.archiveView === "archived" ? "&archived=1" : "";
@@ -1907,23 +1991,24 @@ function useSessionActivityData({
         );
         if (!body || !("sessions" in body)) throw new Error("Invalid session activity response");
         // 过期响应丢弃：请求期间 scope/归档视图已切换的旧数据不上屏。
-        if (stateKeyRef.current !== stateKey) return;
+        if (stateKeyRef.current !== stateKey || refreshTokenRef.current !== token) return;
         // SSE 已经先行投影过的事件不能被请求开始前的旧快照覆盖。
         // 事件触发的 waitForCurrent 刷新会在旧请求结束后再取一次。
         if (eventRevisionAtRequest !== activityRevisionRef.current) return;
         setData(body);
+        setSnapshotKey(stateKey);
         if (body.sessions) registerSessionLineage(body.sessions);
         if (body.viewedAt) onViewedAtChange?.(body.viewedAt);
-        setError(null);
+        setLoadState({ key: stateKey, loading: false, error: null });
       } catch (nextError) {
-        if (stateKeyRef.current !== stateKey) return;
-        setError(nextError instanceof Error ? nextError.message : String(nextError));
+        if (stateKeyRef.current !== stateKey || refreshTokenRef.current !== token) return;
+        setLoadState({ key: stateKey, loading: false, error: nextError instanceof Error ? nextError.message : String(nextError) });
       } finally {
-        if (refreshInFlightRef.current === stateKey) {
+        if (refreshTokenRef.current === token) {
           refreshInFlightRef.current = null;
           refreshPromiseRef.current = null;
+          refreshTokenRef.current = null;
         }
-        setLoading(false);
       }
     })();
     refreshPromiseRef.current = request;
@@ -1948,7 +2033,8 @@ function useSessionActivityData({
         subprojectSortSettings: [],
       });
     }
-    setLoading(true);
+    setSnapshotKey(null);
+    setLoadState({ key: `${activityScope}|${filters.archiveView}`, loading: true, error: null });
     void refresh();
     const refreshWhenVisible = () => { if (document.visibilityState === "visible") void refresh(); };
     const refreshOnFocus = () => void refresh();
@@ -1958,7 +2044,7 @@ function useSessionActivityData({
       document.removeEventListener("visibilitychange", refreshWhenVisible);
       window.removeEventListener("focus", refreshOnFocus);
     };
-  }, [refresh, activityScope]);
+  }, [refresh, activityScope, filters.archiveView]);
 
   useEffect(() => {
     const handleKnownProjectsChanged = (event: Event) => {
@@ -2102,7 +2188,8 @@ function useSessionActivityData({
           return result.changed ? result.response : previous;
         });
       }
-      scheduleRefresh(device);
+      const isSnapshotOrReplay = parsed.snapshot === true || parsed.replay === true;
+      if (!isSnapshotOrReplay || refreshInFlightRef.current !== null) scheduleRefresh(device);
     };
     return () => {
       source.close();
@@ -2124,6 +2211,8 @@ function useSessionActivityData({
 
   useEffect(() => {
     if (refreshKey === undefined) return;
+    if (prevRefreshKeyRef.current === refreshKey) return;
+    prevRefreshKeyRef.current = refreshKey;
     // 变更（删除/归档等）后立即刷新：强制绕过 activity 缓存即时下发
     clearSessionActivityCache();
     void refresh(undefined, false, true);
@@ -2175,6 +2264,13 @@ function useSessionActivityData({
     // 客户端保持该顺序，不再按名称字典序重排。
     return [...values.values()];
   }, [data]);
+
+  const unavailableDevices = hasCurrentSnapshot
+    ? (data?.devices ?? []).filter((device) => device.online === false && matchesActivityDevice(device.id, filters.device, activityScope))
+    : [];
+  const incompleteSnapshot = unavailableDevices.length > 0 || (hasCurrentSnapshot && (data?.metadataWarnings ?? []).some(
+    (warning) => matchesActivityDevice(warning.deviceId, filters.device, activityScope),
+  ));
 
   // 隐藏页视图：被隐藏的设备对象（下拉/区块渲染 + 取消隐藏）。
   const hiddenDevices = useMemo(() => {
@@ -2260,10 +2356,17 @@ function useSessionActivityData({
     return ok;
   }, [data, refresh]);
 
+  const alignedSessions = useMemo(
+    () => alignHiddenRelationActivityProjects(data?.sessions ?? []),
+    [data],
+  );
+  const subagentParents = useMemo(() => subagentParentDevices(data?.sessions ?? []), [data?.sessions]);
+
   const projects = useMemo(() => {
     const deviceNames = new Map(devices.map((device) => [device.id, deviceLabel(device.name)]));
     const values = new Map<string, ActivityProjectInfo>();
-    for (const item of data?.sessions ?? []) {
+    for (const item of alignedSessions) {
+      if (isHiddenRelation(item.session.relation)) continue;
       if (!matchesActivityDevice(item.device.id, filters.device, activityScope)) continue;
       values.set(activityProjectFilterKey(item.projectKey, item.device.id), projectInfoFromSession(item));
     }
@@ -2287,19 +2390,19 @@ function useSessionActivityData({
       });
     }
     return [...values.entries()].sort((a, b) => a[1].label.localeCompare(b[1].label));
-  }, [activityScope, data, devices, filters.device]);
+  }, [activityScope, alignedSessions, data, devices, filters.device]);
 
   useEffect(() => {
     // A collection scope can remove projects that remain in shared filters.
     // Reconcile only after matching-scope data arrives, so a scope switch does
     // not clear a valid selection while its replacement snapshot is loading.
-    if (!data || data.scope !== activityScope || filters.project.length === 0) return;
+    if (!hasCurrentSnapshot || incompleteSnapshot || !data || data.scope !== activityScope || filters.project.length === 0) return;
     const next = filters.project.filter((value) => projects.some(([key, info]) => key === value || projectKeysMatch(value, info.projectKey)));
     if (next.length !== filters.project.length) onFilterChange({ project: next });
-  }, [activityScope, data, filters.project, onFilterChange, projects]);
+  }, [activityScope, data, filters.project, hasCurrentSnapshot, incompleteSnapshot, onFilterChange, projects]);
 
   const projectBuckets = useMemo(() => {
-    const allItems = data?.sessions ?? [];
+    const allItems = alignedSessions;
     const allSubprojects = data?.subprojects ?? [];
     const buckets = new Map<string, ActivityProjectBucket>();
     for (const [key, info] of projects) {
@@ -2309,14 +2412,14 @@ function useSessionActivityData({
       });
     }
     return buckets;
-  }, [data, projects]);
+  }, [alignedSessions, data, projects]);
 
   const timeFiltered = useMemo(() => {
-    return (data?.sessions ?? [])
+    return alignedSessions
       .map((item) => ({ ...item, status: effectiveStatus(item, viewedAtBySession) }))
       .filter((item) => matchesActivityDevice(item.device.id, filters.device, activityScope))
       .filter((item) => isWithinActivityTimeRange(item.lastActivityAt, filters.days, nowMs));
-  }, [activityScope, data, filters.days, filters.device, nowMs, viewedAtBySession]);
+  }, [activityScope, alignedSessions, filters.days, filters.device, nowMs, viewedAtBySession]);
 
   const filtered = useMemo(() => {
     return timeFiltered
@@ -2332,9 +2435,15 @@ function useSessionActivityData({
 
   const groups = useMemo<ActivityGroup[]>(() => {
     if (filters.group === "none") return [["", filtered]];
+    const isProjectGroup = filters.group === "project" || filters.group === "worktree";
+    const projectKeysInScope = isProjectGroup
+      ? new Set(projects.map(([, info]) => `${info.projectKey}:${info.deviceId}`))
+      : null;
     const grouped = new Map<string, SessionActivityItem[]>();
     for (const item of filtered) {
-      const key = (filters.group === "project" || filters.group === "worktree") ? `${item.projectKey}:${item.device.id}` : item.device.id;
+      const key = isProjectGroup ? `${item.projectKey}:${item.device.id}` : item.device.id;
+      // Hidden child sessions never create standalone ownerless project groups.
+      if (isProjectGroup && isHiddenRelation(item.session.relation) && !projectKeysInScope?.has(key)) continue;
       const current = grouped.get(key) ?? [];
       current.push(item);
       grouped.set(key, current);
@@ -2347,10 +2456,11 @@ function useSessionActivityData({
       }
     }
     return [...grouped.entries()].map(([key, items]) => {
-      const project = (filters.group === "project" || filters.group === "worktree")
-        ? items.length > 0
-          ? projects.find(([, info]) => info.deviceId === items[0]?.device.id && projectKeysMatch(info.projectKey, items[0]?.projectKey))?.[1]
-          : projects.find(([, info]) => `${info.projectKey}:${info.deviceId}` === key)?.[1]
+      const project = isProjectGroup
+        ? projects.find(([, info]) => `${info.projectKey}:${info.deviceId}` === key)?.[1]
+          ?? (items.length > 0
+            ? projects.find(([, info]) => info.deviceId === items[0]?.device.id && projectKeysMatch(info.projectKey, items[0]?.projectKey))?.[1]
+            : undefined)
         : undefined;
       return [`${filters.group}:${key}`, items, project];
     });
@@ -2557,7 +2667,7 @@ function useSessionActivityData({
   }, [data?.device.id, refresh]);
 
   return {
-    data, loading, error, refresh, devices, projects, timeFiltered, filtered, groups,
+    data, loading, error, hasCurrentSnapshot, incompleteSnapshot, unavailableDevices, refresh, devices, projects, timeFiltered, filtered, subagentParents, groups: hasCurrentSnapshot ? groups : [],
     showProjectDeviceGroups, projectFilterLabel, formatTime, formatDuration, statusLabel,
     handleDeleteKnownProject,
     projectBuckets,
@@ -2849,7 +2959,7 @@ export function SessionActivityPanel({
     const key = itemKey(item);
     const expanded = state.expanded.includes(key);
     const isBranchCollapsed = collapsedBranchKeys.has(key);
-    return <SessionActivityRow key={key} item={item} highlighted={item.session.id === highlightedSessionId} forked={Boolean(item.session.parentSessionId)} contextInjected={Boolean(item.session.contextSourceSessionId)} expanded={expanded} contextLabel={rowContextLabel(item, state.group, activityScope, state.device === "all")} t={t} formatTime={activity.formatTime} formatDuration={activity.formatDuration} statusLabel={activity.statusLabel} timeValue={itemTime(item, state.sort)} timeLabel={timeLabel} onToggle={() => toggleExpanded(key)} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleBranch(key) : undefined} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} recapPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onHide={activityScope !== "hidden" ? () => void activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={activityScope === "hidden" ? () => void activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.data?.sessions ?? [], item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} />;
+    return <SessionActivityRow key={key} item={item} highlighted={item.session.id === highlightedSessionId} forked={Boolean(item.session.parentSessionId)} contextInjected={Boolean(item.session.contextSourceSessionId)} expanded={expanded} contextLabel={rowContextLabel(item, state.group, activityScope, state.device === "all")} t={t} formatTime={activity.formatTime} formatDuration={activity.formatDuration} statusLabel={activity.statusLabel} timeValue={itemTime(item, state.sort)} timeLabel={timeLabel} onToggle={() => toggleExpanded(key)} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleBranch(key) : undefined} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} recapPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onHide={activityScope !== "hidden" ? () => activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={activityScope === "hidden" ? () => activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.subagentParents, item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} />;
   };
 
   return (
@@ -2987,13 +3097,14 @@ export function SessionActivityPanel({
       </div>
 
       <div ref={scrollRef} onScroll={(event) => updateState({ scrollTop: event.currentTarget.scrollTop })} style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
-        {activity.loading && (!activity.data || activity.data.sessions.length === 0) && <div style={emptyStyle}>{t("sessionActivity.loading")}</div>}
+        {activity.loading && (!activity.hasCurrentSnapshot || !activity.data || activity.data.sessions.length === 0) && <div style={emptyStyle}>{t("sessionActivity.loading")}</div>}
         {(activity.data?.metadataWarnings?.length ?? 0) > 0 && <div role="status" style={{ ...emptyStyle, color: "var(--warning, #a16207)" }}>
           {t(activity.data!.metadataWarnings!.some(warning => warning.domain === "hidden") ? "sessionActivity.visibilityUnavailable" : "sessionActivity.metadataUnavailable")}
           {" "}{activity.data!.metadataWarnings!.map(warning => `${warning.deviceId}: ${warning.domain}`).join(", ")}
           <button type="button" onClick={() => void activity.refresh()} style={iconButtonStyle}>{t("sessionActivity.refresh")}</button>
         </div>}
-        {!activity.loading && activity.error && !activity.data && <div style={{ ...emptyStyle, color: "#dc2626" }}>{t("sessionActivity.loadFailed")}: {activity.error}</div>}
+        {!activity.loading && activity.error && !activity.hasCurrentSnapshot && <div style={{ ...emptyStyle, color: "#dc2626" }}>{t("sessionActivity.loadFailed")}: {activity.error}</div>}
+        {activity.unavailableDevices.length > 0 && <div role="status" style={emptyStyle}>{t("sessionActivity.loadFailed")}: {activity.unavailableDevices.map((device) => `${deviceLabel(device.name)} (${t("sessionActivity.offline")})`).join(", ")}</div>}
         {/* Offline state is surfaced in the device filter selector labels, not as a separate banner row. */}
         {searchQuery.trim().length > 0 && (
           <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 14px 4px", color: "var(--text-muted)", fontSize: 11 }}>
@@ -3049,8 +3160,8 @@ export function SessionActivityPanel({
               onInjectContext={onInjectContext}
               onCopySessionInfo={onCopySessionInfo}
               onChanged={() => setSearchNonce((n) => n + 1)}
-              onHide={activityScope !== "hidden" ? () => void activity.setHidden("session", hit.id, true, hit.device?.id) : undefined}
-              onUnhide={activityScope === "hidden" ? () => void activity.setHidden("session", hit.id, false, hit.device?.id) : undefined}
+              onHide={activityScope !== "hidden" ? () => activity.setHidden("session", hit.id, true, hit.device?.id) : undefined}
+              onUnhide={activityScope === "hidden" ? () => activity.setHidden("session", hit.id, false, hit.device?.id) : undefined}
               onFavorite={() => activity.setFavorite(hit.id, true, hit.device?.id)}
               onUnfavorite={() => activity.setFavorite(hit.id, false, hit.device?.id)}
               onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)}
@@ -3059,7 +3170,7 @@ export function SessionActivityPanel({
             />
           ))
         )}
-        {searchQuery.trim().length === 0 && !activity.loading && activity.data && activity.groups.length === 0 && (
+        {searchQuery.trim().length === 0 && !activity.loading && activity.hasCurrentSnapshot && !activity.incompleteSnapshot && activity.groups.length === 0 && (
           <div style={emptyStyle}>
             <div>{t("sessionActivity.empty")}</div>
 
@@ -3924,7 +4035,7 @@ function SessionActivityRow({
   /** 正常视图：隐藏会话（写入数据所属设备）。 */
   onHide?: () => void;
   /** 隐藏页视图：取消隐藏会话。 */
-  onUnhide?: () => void;
+  onUnhide?: () => Promise<boolean> | void;
   /** 变更成功后从列表移除；归档/恢复请求期间保留行以显示忙碌或错误。 */
   onRemoved?: (sessionId: string) => void;
   onRestoreRemoved?: (sessionId: string) => void;
@@ -3977,24 +4088,31 @@ function SessionActivityRow({
   const mutateTitle = canMutate ? null : canRemote ? t("sessionActivity.remoteActionViaDevice") : t("sessionActivity.remoteActionUnavailable");
   const lifecycleManagedByParent = item.session.relation?.kind === "subagent";
   const lifecycleTitle = lifecycleManagedByParent ? t("sessionActivity.subagentLifecycleRequiresParent") : undefined;
+  const restoresToNormal = Boolean(onUnhide || (item.favorite && onUnfavorite) || (item.category && onSetCategory));
 
   const archive = async () => {
     if (!canMutateAny || busy || lifecycleManagedByParent) return;
     setArchiveError(null);
     setBusy(true);
     try {
-      let ok: boolean;
-      if (canMutate) {
+      let ok: boolean | void;
+      if (onUnhide) {
+        ok = await onUnhide();
+      } else if (item.favorite && onUnfavorite) {
+        ok = await onUnfavorite();
+      } else if (item.category && onSetCategory) {
+        ok = await onSetCategory(item.session.id, null, item.device.id);
+      } else if (canMutate) {
         const response = await fetch(`/api/sessions/${encodeURIComponent(item.session.id)}/archive`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ archived: !item.session.archived }) });
         await assertSessionMutationOk(response);
         ok = true;
       } else {
         ok = await onRemoteMutate!(item.device, item.session.archived ? "unarchive" : "archive", item.session.id);
       }
-      if (!ok) throw new Error(t("sessionActivity.archiveFailed"));
+      if (ok === false) throw new Error(t(restoresToNormal ? "sessionActivity.restoreNormalFailed" : "sessionActivity.archiveFailed"));
       clearSessionActivityCache();
       onRemoved?.(item.session.id);
-      onSessionDeleted?.(item.session.id);
+      if (!restoresToNormal) onSessionDeleted?.(item.session.id);
       onChanged();
     } catch (error) {
       setArchiveError(error instanceof Error ? error.message : String(error));
@@ -4150,7 +4268,14 @@ function SessionActivityRow({
                 </div>
               </div>
               <div className="activity-session-meta" style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, width: "100%", overflow: "hidden", color: "var(--text-dim)", fontSize: 10, lineHeight: 1.35, whiteSpace: "nowrap" }}>
-                <span className="activity-session-status" style={{ color: statusColor(item.status), flexShrink: 0 }}>{statusLabel(item.status)}</span>
+                <span
+                  className="activity-session-status"
+                  title={statusTitle(item, statusLabel(item.status))}
+                  aria-label={statusTitle(item, statusLabel(item.status))}
+                  style={{ color: statusColor(item.status), flexShrink: 0 }}
+                >
+                  {statusLabel(item.status)}
+                </span>
                 {item.category && (
                   <>
                     <MetaSeparator />
@@ -4196,7 +4321,7 @@ function SessionActivityRow({
                 <ActivityActionButton title={mutateTitle ?? t("sessionActivity.rename")} disabled={!canMutateAny || busy} onClick={() => { setName(item.session.name ?? ""); setEditing(true); }}>
                   <Pencil size={12} strokeWidth={2} />
                 </ActivityActionButton>
-                <ActivityActionButton title={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive")))} disabled={!canMutateAny || busy || lifecycleManagedByParent} onClick={() => void archive()}>
+                <ActivityActionButton title={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))))} disabled={!canMutateAny || busy || lifecycleManagedByParent} onClick={() => void archive()}>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="21 8 21 21 3 21 3 8" /><rect x="1" y="3" width="22" height="5" /><line x1="10" y1="12" x2="14" y2="12" /></svg>
                 </ActivityActionButton>
                 <ActivityActionButton title={lifecycleTitle ?? mutateTitle ?? t("sessionActivity.delete")} disabled={!canMutateAny || busy || lifecycleManagedByParent} onClick={requestDelete} danger>
@@ -4226,7 +4351,7 @@ function SessionActivityRow({
               onRename={() => { setName(item.session.name ?? ""); setEditing(true); }}
               onArchive={() => void archive()}
               archiveDisabled={!canMutateAny || busy || lifecycleManagedByParent}
-              archiveTitle={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive")))}
+              archiveTitle={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))))}
               onDelete={requestDelete}
               deleteDisabled={!canMutateAny || busy || lifecycleManagedByParent}
               deleteTitle={lifecycleTitle ?? mutateTitle ?? t("sessionActivity.delete")}
@@ -4729,7 +4854,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
     const item = node.item;
     const key = itemKey(item);
     const isBranchCollapsed = collapsedSidebarBranchKeys.has(key);
-    return <SessionActivitySidebarRow key={key} item={item} sort={filters.sort} forked={Boolean(item.session.parentSessionId)} contextInjected={Boolean(item.session.contextSourceSessionId)} selected={selectedSessionKey ? key === selectedSessionKey : item.session.id === selectedSessionId} highlighted={item.session.id === highlightedSessionId} statusLabel={activity.statusLabel} formatTime={activity.formatTime} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} contextLabel={rowContextLabel(item, filters.group, activityScope, filters.device === "all")} costPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onHide={!hidden ? () => void activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={hidden ? () => void activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.data?.sessions ?? [], item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} t={t} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleSidebarBranch(key) : undefined} />;
+    return <SessionActivitySidebarRow key={key} item={item} sort={filters.sort} forked={Boolean(item.session.parentSessionId)} contextInjected={Boolean(item.session.contextSourceSessionId)} selected={selectedSessionKey ? key === selectedSessionKey : item.session.id === selectedSessionId} highlighted={item.session.id === highlightedSessionId} statusLabel={activity.statusLabel} formatTime={activity.formatTime} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} contextLabel={rowContextLabel(item, filters.group, activityScope, filters.device === "all")} costPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onHide={!hidden ? () => activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={hidden ? () => activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.subagentParents, item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} t={t} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleSidebarBranch(key) : undefined} />;
   };
 
   return (
@@ -4882,7 +5007,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
                 <EyeOff size={13} strokeWidth={1.8} aria-hidden="true" style={{ color: "var(--text-dim)", flexShrink: 0 }} />
                 <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text)", fontSize: 12 }}>{deviceLabel(device.name)}</span>
                 <span style={{ color: "var(--text-dim)", fontSize: 10, flexShrink: 0 }}>{device.online === false ? t("sessionActivity.offline") : ""}</span>
-                <ActivityActionButton title={t("sessionActivity.unhideDevice")} disabled={false} color="var(--text-dim)" onClick={() => void activity.setHidden("device", device.id, false, device.id)}>
+                <ActivityActionButton title={t("sessionActivity.unhideDevice")} disabled={false} color="var(--text-dim)" onClick={() => activity.setHidden("device", device.id, false, device.id)}>
                   <EyeOff size={12} strokeWidth={2} />
                 </ActivityActionButton>
               </div>
@@ -4941,8 +5066,8 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
               onInjectContext={onInjectContext}
               onCopySessionInfo={onCopySessionInfo}
               onChanged={() => setSearchNonce((n) => n + 1)}
-              onHide={activityScope !== "hidden" ? () => void activity.setHidden("session", hit.id, true, hit.device?.id) : undefined}
-              onUnhide={activityScope === "hidden" ? () => void activity.setHidden("session", hit.id, false, hit.device?.id) : undefined}
+              onHide={activityScope !== "hidden" ? () => activity.setHidden("session", hit.id, true, hit.device?.id) : undefined}
+              onUnhide={activityScope === "hidden" ? () => activity.setHidden("session", hit.id, false, hit.device?.id) : undefined}
               onFavorite={() => activity.setFavorite(hit.id, true, hit.device?.id)}
               onUnfavorite={() => activity.setFavorite(hit.id, false, hit.device?.id)}
               onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)}
@@ -4951,13 +5076,14 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
             />
           ))
         )}
-        {searchQuery.trim().length === 0 && activity.loading && (!activity.data || activity.data.sessions.length === 0) && <div style={emptyStyle}>{t("sessionActivity.loading")}</div>}
+        {searchQuery.trim().length === 0 && activity.loading && (!activity.hasCurrentSnapshot || !activity.data || activity.data.sessions.length === 0) && <div style={emptyStyle}>{t("sessionActivity.loading")}</div>}
         {(activity.data?.metadataWarnings?.length ?? 0) > 0 && <div role="status" style={emptyStyle}>
           {t(activity.data!.metadataWarnings!.some(warning => warning.domain === "hidden") ? "sessionActivity.visibilityUnavailable" : "sessionActivity.metadataUnavailable")}
           <button type="button" onClick={() => void activity.refresh()} style={iconButtonStyle}>{t("sessionActivity.refresh")}</button>
         </div>}
-        {searchQuery.trim().length === 0 && !activity.loading && activity.error && !activity.data && <div style={{ ...emptyStyle, color: "#dc2626" }}>{t("sessionActivity.loadFailed")}</div>}
-        {searchQuery.trim().length === 0 && !activity.loading && activity.data && activity.groups.length === 0 && (
+        {searchQuery.trim().length === 0 && !activity.loading && activity.error && !activity.hasCurrentSnapshot && <div style={{ ...emptyStyle, color: "#dc2626" }}>{t("sessionActivity.loadFailed")}</div>}
+        {activity.unavailableDevices.length > 0 && <div role="status" style={emptyStyle}>{t("sessionActivity.loadFailed")}: {activity.unavailableDevices.map((device) => `${deviceLabel(device.name)} (${t("sessionActivity.offline")})`).join(", ")}</div>}
+        {searchQuery.trim().length === 0 && !activity.loading && activity.hasCurrentSnapshot && !activity.incompleteSnapshot && activity.groups.length === 0 && (
           <div style={emptyStyle}>
             <div>{hidden ? t("sessionActivity.noHidden") : favorites ? t("sessionActivity.noFavorites") : toDiscuss ? t("sessionActivity.noToDiscuss") : toRevise ? t("sessionActivity.noToRevise") : completed ? t("sessionActivity.noCompleted") : filters.archiveView === "archived" ? t("sessionActivity.noArchived") : t("sessionActivity.empty")}</div>
 
@@ -5251,7 +5377,7 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
   /** 正常视图：隐藏会话（写入数据所属设备）。 */
   onHide?: () => void;
   /** 隐藏页视图：取消隐藏会话。 */
-  onUnhide?: () => void;
+  onUnhide?: () => Promise<boolean> | void;
   /** 变更成功后从列表移除；归档/恢复请求期间保留行以显示忙碌或错误。 */
   onRemoved?: (sessionId: string) => void;
   onRestoreRemoved?: (sessionId: string) => void;
@@ -5304,6 +5430,7 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
   const mutateTitle = canMutate ? null : canRemote ? t("sessionActivity.remoteActionViaDevice") : t("sessionActivity.remoteActionUnavailable");
   const lifecycleManagedByParent = item.session.relation?.kind === "subagent";
   const lifecycleTitle = lifecycleManagedByParent ? t("sessionActivity.subagentLifecycleRequiresParent") : undefined;
+  const restoresToNormal = Boolean(onUnhide || (item.favorite && onUnfavorite) || (item.category && onSetCategory));
   const cardActionProjectRoot = item.session.projectRoot?.trim() || item.session.cwd?.trim() || "";
   const hasFooterActions = Boolean(
     (onOpenTalkMapForSession && cardActionProjectRoot)
@@ -5331,18 +5458,24 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
     setArchiveError(null);
     setBusy(true);
     try {
-      let ok: boolean;
-      if (canMutate) {
+      let ok: boolean | void;
+      if (onUnhide) {
+        ok = await onUnhide();
+      } else if (item.favorite && onUnfavorite) {
+        ok = await onUnfavorite();
+      } else if (item.category && onSetCategory) {
+        ok = await onSetCategory(item.session.id, null, item.device.id);
+      } else if (canMutate) {
         const response = await fetch(`/api/sessions/${encodeURIComponent(item.session.id)}/archive`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ archived: !item.session.archived }) });
         await assertSessionMutationOk(response);
         ok = true;
       } else {
         ok = await onRemoteMutate!(item.device, item.session.archived ? "unarchive" : "archive", item.session.id);
       }
-      if (!ok) throw new Error(t("sessionActivity.archiveFailed"));
+      if (ok === false) throw new Error(t(restoresToNormal ? "sessionActivity.restoreNormalFailed" : "sessionActivity.archiveFailed"));
       clearSessionActivityCache();
       onRemoved?.(item.session.id);
-      onSessionDeleted?.(item.session.id);
+      if (!restoresToNormal) onSessionDeleted?.(item.session.id);
       onChanged();
     } catch (error) {
       setArchiveError(error instanceof Error ? error.message : String(error));
@@ -5470,7 +5603,13 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
                 {searchLabels && searchLabels.length > 0 && <span title={searchLabels.join(" · ")} style={{ alignSelf: "flex-start", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", padding: "1px 4px", border: "1px solid var(--border)", borderRadius: 3, color: "var(--accent)", fontSize: 9, lineHeight: 1.15 }}>{searchLabels.join(" · ")}</span>}
                 {archiveError && <span role="alert" title={archiveError} aria-label={archiveError} style={{ color: "#dc2626", fontSize: 11, fontWeight: 700, flexShrink: 0, cursor: "help" }}>!</span>}
                 <span className="activity-session-meta" style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 10, lineHeight: 1.35, whiteSpace: "nowrap" }}>
-                  <span style={{ color: statusColor(status) }}>{statusLabel(status)}</span>
+                  <span
+                    title={statusTitle(item, statusLabel(status))}
+                    aria-label={statusTitle(item, statusLabel(status))}
+                    style={{ color: statusColor(status) }}
+                  >
+                    {statusLabel(status)}
+                  </span>
                   {item.category && (
                     <>
                       <span aria-hidden="true" style={{ color: "var(--text-dim)" }}>·</span>
@@ -5515,7 +5654,7 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
                 <Pencil size={12} strokeWidth={2} />
               </ActivityActionButton>
               <ActivityActionButton
-                title={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive")))}
+                title={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))))}
                 disabled={!canMutateAny || busy || lifecycleManagedByParent}
                 onClick={() => void archive()}
               >
@@ -5552,7 +5691,7 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
               onRename={() => { setName(item.session.name ?? ""); setEditing(true); }}
               onArchive={() => void archive()}
               archiveDisabled={!canMutateAny || busy || lifecycleManagedByParent}
-              archiveTitle={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive")))}
+              archiveTitle={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))))}
               onDelete={requestDelete}
               deleteDisabled={!canMutateAny || busy || lifecycleManagedByParent}
               deleteTitle={lifecycleTitle ?? mutateTitle ?? t("sessionActivity.delete")}
@@ -5838,7 +5977,7 @@ function ActivitySearchHitRow({
   onCopySessionInfo?: SessionActivityCardAction;
   onChanged: () => void;
   onHide?: () => void;
-  onUnhide?: () => void;
+  onUnhide?: () => Promise<boolean> | void;
   onFavorite?: () => Promise<boolean> | void;
   onUnfavorite?: () => Promise<boolean> | void;
   onSetCategory?: (sessionId: string, category: SessionStorageCategory | null, deviceId?: string) => Promise<boolean> | void;

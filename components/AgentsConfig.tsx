@@ -294,7 +294,7 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
       return;
     }
     const controller = new AbortController();
-    fetch(apiPathForPeer(remotePeer, `sessions/${encodeURIComponent(sessionId)}/state`), { cache: "no-store", signal: controller.signal })
+    fetch(apiPathForPeer(remotePeer, `sessions/${encodeURIComponent(sessionId)}/state?systemPrompt=0`), { cache: "no-store", signal: controller.signal })
       .then((res) => res.ok ? res.json() : null)
       .then((data) => {
         if (controller.signal.aborted) return;

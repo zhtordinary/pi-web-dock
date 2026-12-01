@@ -36,6 +36,7 @@ function workspaceOwnerResolver() {
 function harness({ mobile = false, cwd = "/project", embedded = false, parentReady = true, parentSessionListOpen = true } = {}) {
   const state = {
     readerMode: false,
+    localSessionLookups: new Map(),
     undefined,
     embeddedReaderUrl: embedded ? "https://device.test/" : null,
     embeddedResourceSession: null,
@@ -57,6 +58,8 @@ function harness({ mobile = false, cwd = "/project", embedded = false, parentRea
     embeddedSessionRequestTimerRef: { current: null },
     activeNewSessionDraftKeyRef: { current: null },
     remoteNewSessionDraftKeyRef: { current: null },
+    newSessionDraftInstanceRef: { current: 1 },
+    advanceNewDraftInstance: ref => ++ref.current,
     EMBEDDED_LAYOUT_STATE_EVENT: "pi-web:layout-state",
     EMBEDDED_PARENT_SIDEBAR_TOGGLE_EVENT: "pi-web:parent-sidebar-toggle",
     EMBEDDED_PARENT_SIDEBAR_REQUEST_EVENT: "pi-web:parent-sidebar-request",
@@ -1533,14 +1536,14 @@ test("navigation: local device link restores active and archived sessions in the
     const calls = [];
     s.fetch = async (url) => {
       calls.push(url);
-      return { ok: true, json: async () => ({ sessions: archived && !url.includes("archived") ? [] : [localItem().session] }) };
+      return { ok: true, json: async () => ({ sessions: [localItem().session] }) };
     };
     await s.restoreFromParams(new URLSearchParams({ device: "device-1", session: "local-session", scope: "all", hl: "needle" }), localItem().device.url);
     assert.equal(s.selectedSession.id, "local-session");
     assert.equal(s.remoteSession, null);
     assert.equal(s.embeddedReaderUrl, null);
     assert.equal(s.highlightTerm, "needle");
-    assert.deepEqual(calls, archived ? ["/api/sessions", "/api/sessions?archived=1"] : ["/api/sessions"]);
+    assert.deepEqual(calls, ["/api/sessions?sessionId=local-session"]);
   }
 });
 
@@ -1596,7 +1599,7 @@ test("navigation: local forwarding reports lookup failure without pretending the
     s.fetch = async () => ({ ok: missing, status: 503, json: async () => ({ sessions: [] }) });
     s.openRemoteSession(localItem().device, "missing-session");
     await new Promise(setImmediate);
-    assert.deepEqual(s.alerts, [missing ? "Session not found" : "Session list HTTP 503"]);
+    assert.deepEqual(s.alerts, [missing ? "Session not found" : "Session lookup HTTP 503"]);
     assert.equal(s.selectedSession.id, "current-session");
     assert.equal(s.embeddedReaderUrl, null);
   }
@@ -1702,4 +1705,28 @@ test("restoring the same session/project twice preserves the mounted ChatWindow 
   assert.equal(s.selectedSession, null);
   assert.equal(s.newSessionCwd, "/fresh");
   assert.equal(s.sessionKey, 5, "new drafts still have a new mount key");
+});
+
+test("URL and list restore share one in-flight direct session lookup", async () => {
+  const node = find(app, (candidate) => ts.isFunctionDeclaration(candidate) && candidate.name?.text === "loadLocalSession");
+  assert.ok(node, "loadLocalSession must remain a callable restore seam");
+  const loadLocalSession = evaluate(`(${node.getText(app)})`, { localSessionLookups: new Map() });
+  const previousFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (input) => {
+    calls += 1;
+    assert.equal(String(input), "/api/sessions?sessionId=restore-session");
+    await new Promise(resolve => setImmediate(resolve));
+    return { ok: true, async json() { return { sessions: [{ id: "restore-session", cwd: "/fixture" }] }; } };
+  };
+  try {
+    const [fromUrl, fromList] = await Promise.all([
+      loadLocalSession("restore-session"),
+      loadLocalSession("restore-session"),
+    ]);
+    assert.equal(calls, 1, "concurrent direct URL/list restore must not duplicate the lookup");
+    assert.deepEqual(fromUrl, fromList);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
 });

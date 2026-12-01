@@ -33,13 +33,13 @@ function request(body) {
   });
 }
 
-function installRunningSubagent(t) {
+function installRunningSubagent(t, { metadata = true } = {}) {
   const previousRegistry = globalThis.__piSessions;
   const previousRuns = globalThis.__piSubagentRuns;
   let running = true;
   const steered = [];
   let aborts = 0;
-  const entries = [{
+  const entries = metadata ? [{
     type: "custom",
     customType: "pi-web:subagent",
     id: "meta",
@@ -56,7 +56,7 @@ function installRunningSubagent(t) {
       runInBackground: true,
       createdAt: "2026-01-01T00:00:00.000Z",
     },
-  }];
+  }] : [];
   globalThis.__piSubagentRuns = new Map();
   globalThis.__piSessions = new Map([[id, {
     isAlive: () => true,
@@ -95,6 +95,14 @@ test("subagent route reads live state and accepts steer and abort actions", asyn
   const abortResponse = await POST(request({ action: "abort" }), context);
   assert.equal(abortResponse.status, 200);
   assert.equal(state.aborts, 1);
+});
+
+test("subagent route refuses to abort an ordinary running session", async (t) => {
+  const state = installRunningSubagent(t, { metadata: false });
+  const response = await POST(request({ action: "abort" }), context);
+  assert.equal(response.status, 500);
+  assert.match((await response.json()).error, /Subagent not found/);
+  assert.equal(state.aborts, 0);
 });
 
 test("subagent route rejects malformed parent selectors before reaching RPC", async (t) => {

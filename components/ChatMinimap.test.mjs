@@ -84,6 +84,14 @@ test("indexed nodes keep a folded short window navigable before the rail ref exi
   assert.match(source, /\[measureNodes, scrollContainer, updateVisibility, visible\]/);
 });
 
+test("keeps the tail of long user previews", () => {
+  assert.match(source, /formatUserQuestion\(text, 4\)/);
+  assert.match(source, /className=\{styles\.userText\}><span>/);
+  assert.match(styles, /\.userText \{[\s\S]*?flex-direction: column-reverse;/);
+  assert.match(styles, /\.userText \{[\s\S]*?max-height: 72px;/);
+  assert.doesNotMatch(styles, /-webkit-line-clamp/);
+});
+
 test("keeps semantic question, answer, and compaction colors", () => {
   assert.match(styles, /\.user \{[\s\S]*?color: var\(--accent\);/);
   assert.match(styles, /\.compaction \{[\s\S]*?color: color-mix\(in srgb, #16a34a 80%, var\(--text\)\);/);

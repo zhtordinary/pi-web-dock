@@ -23,8 +23,7 @@ creation marker for a supplied first question. `source=initialization`/`messageK
 identifies the durable record when no question was supplied; neither custom
 record is itself the user transcript message.
 
-Idempotency is scoped by the caller's native session id and canonical cwd. An
-explicit key is preferred; the Reader tool derives a fallback from its real
+Idempotency is scoped by the caller's native session id and canonical target cwd. The host may create an independent top-level session in a cwd different from the caller; the caller id scopes audit and replay only and is not persisted as `parentSession`. An explicit key is preferred; the Reader tool derives a fallback from its real
 tool call id. A retry is reusable after the native marker, exact message
 digest, and native session-list entry have been read back. Runtime setup
 failure is reported with the persisted/list-visible facts and is never called

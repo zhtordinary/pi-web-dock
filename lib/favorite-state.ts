@@ -1,6 +1,8 @@
-import { withStateFileTransaction } from "./state-file-transaction.ts";
+import { withStateFilesTransaction } from "./state-file-transaction.ts";
+import { FAVORITES_FILE, SESSION_CATEGORIES_FILE } from "./session-storage-files.ts";
+export { FAVORITES_FILE } from "./session-storage-files.ts";
 import { mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { writePrivateFileAtomicSync } from "./atomic-file.ts";
 import { emitActivityEvent } from "./activity-events.ts";
 
@@ -11,9 +13,6 @@ import { emitActivityEvent } from "./activity-events.ts";
 export interface FavoriteState {
   sessions: string[];
 }
-
-export const FAVORITES_FILE = process.env.PI_WEB_FAVORITES_FILE
-  ?? join(process.env.HOME ?? ".", ".config", "pi-web-reader", "favorites.json");
 
 const EMPTY: FavoriteState = { sessions: [] };
 
@@ -42,9 +41,9 @@ function load(): FavoriteState {
   return next;
 }
 
-function persist(next: FavoriteState): void {
-    mkdirSync(dirname(FAVORITES_FILE), { recursive: true });
-    writePrivateFileAtomicSync(FAVORITES_FILE, `${JSON.stringify({ schemaVersion: 1, ...next }, null, 2)}\n`);
+export function replaceFavoriteState(next: FavoriteState): void {
+  mkdirSync(dirname(FAVORITES_FILE), { recursive: true });
+  writePrivateFileAtomicSync(FAVORITES_FILE, `${JSON.stringify({ schemaVersion: 1, ...next }, null, 2)}\n`);
   globalThis.__piFavoriteStateCache = next;
 }
 
@@ -57,7 +56,7 @@ export function isFavorite(sessionId: string): boolean {
 }
 
 export function setFavorite(sessionId: string, favorite: boolean): FavoriteState {
-  return withStateFileTransaction(FAVORITES_FILE, () => {
+  return withStateFilesTransaction([FAVORITES_FILE, SESSION_CATEGORIES_FILE], () => {
   const id = sessionId.trim();
   if (!id) return load();
   const state = load();
@@ -65,7 +64,7 @@ export function setFavorite(sessionId: string, favorite: boolean): FavoriteState
   const sessions = favorite
     ? [...state.sessions, id]
     : state.sessions.filter((value) => value !== id);
-  persist({ sessions });
+  replaceFavoriteState({ sessions });
   emitActivityEvent({ kind: "session", sessionId: id });
   return load();
   });

@@ -12,8 +12,10 @@ npm run test:e2e
 The script starts and stops its own Turbopack dev server on an available
 loopback port. Run it in a checkout without an active dev server; Next.js
 shares `.next/dev/lock` within a checkout. All fixtures are created before
-startup in a temporary `PI_CODING_AGENT_DIR` and removed on completion.
-No model credentials or existing Pi sessions are needed.
+startup in a temporary `PI_CODING_AGENT_DIR`, HOME, XDG state roots, and
+session-activity file, then removed on completion. No model credentials or
+existing Pi sessions are needed; the server never inherits the caller's
+Reader activity state.
 
 CI runs lint, type checking, and unit tests in one job. A separate job builds
 the application in a clean checkout and runs the same browser tests with
@@ -55,8 +57,14 @@ removed before Reader starts. The test records the independent package version.
 `e2e/idle-session-send.test.mjs` uses the same independent package source and checks
 a cold historical session with startup confirmation UI and a held auxiliary model.
 The first input must be admitted and persisted exactly once, remain after reload,
-and never require a warm resubmission. Run these two opt-in fixtures separately:
-both own a Next dev process and must not compete for one checkout’s dev lock.
+and never require a warm resubmission. Run the two opt-in fixtures sequentially with:
+
+```sh
+PI_PROMPT_SUGGESTER_PACKAGE=/absolute/path/to/reviewed/pi-prompt-suggester npm run test:e2e:opt-in
+```
+
+The command stops at the first failure; each fixture owns its Next dev process, so
+they do not compete for one checkout’s dev lock.
 
 Model prompts, live model streaming, and agent execution are outside the main suite.
 Failures save a screenshot, Playwright trace, and server log under

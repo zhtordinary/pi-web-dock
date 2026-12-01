@@ -99,12 +99,6 @@ test("creation history reads visible project sessions without executing or expos
   assert.deepEqual(reboundBody.bindings.filter((record) => record.sessionId === "visible-session").map((record) => record.relation).sort(), ["creator", "task-root"]);
   assert.equal(JSON.stringify(body).includes("must-not-run"), false);
   await assert.rejects(stat(marker), { code: "ENOENT" });
-  const removal = await DELETE(new Request("http://localhost/api/worktrees", {
-    method: "DELETE", headers: { Host: "localhost", "Content-Type": "application/json" },
-    body: JSON.stringify({ cwd: repo, path: linked, force: true }),
-  }));
-  assert.equal(removal.status, 409, "a recorded creator or binding prevents removal even with force");
-  assert.equal((await stat(linked)).isDirectory(), true);
 
   const guardedCommand = `p='${repo}'; w='${linked}'; test "$(git -C "$p" rev-parse refs/remotes/origin/reader)" = ${"a".repeat(40)} || exit 1; git -C "$p" worktree add -b feat/task "$w" main; touch '${marker}'`;
   await writeSession("large-session", true, guardedCommand);
@@ -159,6 +153,127 @@ test("creation history reads visible project sessions without executing or expos
 
   const missing = await GET(new Request("http://localhost/api/worktrees?cwd=%2Fnot-allowed&creationHistory=1"));
   assert.equal(missing.status, 400);
+
+  const removal = await DELETE(new Request("http://localhost/api/worktrees", {
+    method: "DELETE", headers: { Host: "localhost", "Content-Type": "application/json" },
+    body: JSON.stringify({ cwd: repo, path: linked }),
+  }));
+  assert.equal(removal.status, 200, "inactive historical creators, bindings, and >64 MiB sessions no longer block clean merged removal");
+  await assert.rejects(stat(linked), { code: "ENOENT" });
+});
+
+test("recent managed creator is visible before a large session finishes scanning", async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pi-web-managed-fast-")));
+  const previous = { agent: process.env.PI_CODING_AGENT_DIR, hidden: process.env.PI_WEB_HIDDEN_FILE, cache: process.env.XDG_CACHE_HOME };
+  t.after(async () => {
+    for (const [name, value] of [["PI_CODING_AGENT_DIR", previous.agent], ["PI_WEB_HIDDEN_FILE", previous.hidden], ["XDG_CACHE_HOME", previous.cache]]) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
+  process.env.PI_WEB_HIDDEN_FILE = path.join(root, "hidden.json");
+  process.env.XDG_CACHE_HOME = path.join(root, "cache");
+  const repo = path.join(root, "repo"), linked = path.join(root, "linked");
+  await execFileAsync("git", ["init", "-b", "main", repo]);
+  for (const [key, value] of [["user.name", "Test"], ["user.email", "test@example.invalid"]]) await execFileAsync("git", ["-C", repo, "config", key, value]);
+  await writeFile(path.join(repo, "README.md"), "fixture\n");
+  await execFileAsync("git", ["-C", repo, "add", "README.md"]);
+  await execFileAsync("git", ["-C", repo, "commit", "-qm", "initial"]);
+  await execFileAsync("git", ["-C", repo, "worktree", "add", "-b", "feature", linked]);
+  const dir = path.join(process.env.PI_CODING_AGENT_DIR, "sessions", "project");
+  await mkdir(dir, { recursive: true });
+  const sessionFile = path.join(dir, "managed.jsonl");
+  const stamp = "2026-01-01T00:00:00.000Z";
+  const line = (entry) => JSON.stringify(entry) + "\n";
+  const file = await open(sessionFile, "w");
+  try {
+    await file.writeFile(line({ type: "session", version: 3, id: "managed", timestamp: stamp, cwd: repo }));
+    const filler = line({ type: "message", timestamp: stamp, message: { role: "user", content: [{ type: "text", text: "x".repeat(1024 * 1024) }] } });
+    for (let index = 0; index < 68; index++) await file.writeFile(filler);
+    const event = (action) => ({ type: "custom", timestamp: stamp, customType: "pi-web:worktree-creation", data: { version: 1, action, operationId: "one", projectRoot: repo, worktreePath: linked } });
+    await file.writeFile(line(event("begin")) + line({ type: "custom", timestamp: stamp, customType: "pi-web:worktree-binding", data: { version: 1, action: "bind", relation: "creator", projectRoot: repo, worktreePath: linked } }) + line(event("settled")));
+  } finally { await file.close(); }
+  const { GET } = await createJiti(import.meta.url, { tsconfigPaths: true }).import("./route.ts");
+  const response = await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&creationHistory=1&sessionId=managed`));
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.partial, true, "the fast positive must not claim the legacy scan is complete");
+  assert.deepEqual(result.bindings.map((binding) => [binding.sessionId, binding.worktreePath, binding.source]), [["managed", linked, "structured"]]);
+});
+
+test("an unresolved managed creation reports unknown history without locking clean merged cleanup, while live active sessions block removal", async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pi-web-managed-unknown-")));
+  const previous = {
+    agent: process.env.PI_CODING_AGENT_DIR,
+    hidden: process.env.PI_WEB_HIDDEN_FILE,
+    cache: process.env.XDG_CACHE_HOME,
+    sessions: globalThis.__piSessions,
+    starting: globalThis.__piStartingSessionCwds,
+  };
+  t.after(async () => {
+    for (const [name, value] of [["PI_CODING_AGENT_DIR", previous.agent], ["PI_WEB_HIDDEN_FILE", previous.hidden], ["XDG_CACHE_HOME", previous.cache]]) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    globalThis.__piSessions = previous.sessions;
+    globalThis.__piStartingSessionCwds = previous.starting;
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
+  process.env.PI_WEB_HIDDEN_FILE = path.join(root, "hidden.json");
+  process.env.XDG_CACHE_HOME = path.join(root, "cache");
+  const repo = path.join(root, "repo"), linked = path.join(root, "linked");
+  await execFileAsync("git", ["init", "-b", "main", repo]);
+  for (const [key, value] of [["user.name", "Test"], ["user.email", "test@example.invalid"]]) await execFileAsync("git", ["-C", repo, "config", key, value]);
+  await writeFile(path.join(repo, "README.md"), "fixture\n");
+  await execFileAsync("git", ["-C", repo, "add", "README.md"]);
+  await execFileAsync("git", ["-C", repo, "commit", "-qm", "initial"]);
+  await execFileAsync("git", ["-C", repo, "worktree", "add", "-b", "feature", linked]);
+  const dir = path.join(process.env.PI_CODING_AGENT_DIR, "sessions", "project");
+  await mkdir(dir, { recursive: true });
+  const stamp = "2026-01-01T00:00:00.000Z";
+  await writeFile(path.join(dir, "pending.jsonl"), [
+    { type: "session", version: 3, id: "pending", timestamp: stamp, cwd: repo },
+    { type: "custom", id: "begin", timestamp: stamp, customType: "pi-web:worktree-creation", data: { version: 1, action: "begin", operationId: "one", projectRoot: repo, worktreePath: linked } },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  const { GET, DELETE } = await createJiti(import.meta.url, { tsconfigPaths: true }).import("./route.ts");
+  const history = await (await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&creationHistory=1`))).json();
+  assert.equal(history.unknown, true);
+
+  let running = true;
+  const fakeManager = {
+    getHeader: () => ({ id: "live-session", timestamp: stamp, cwd: linked }),
+    getEntries: () => [],
+    getSessionFile: () => null,
+    getSessionId: () => "live-session",
+    getSessionName: () => "Live",
+  };
+  globalThis.__piSessions = new Map([["live-session", {
+    sessionId: "live-session",
+    sessionFile: null,
+    cwd: linked,
+    isAlive: () => true,
+    isRunning: () => running,
+    isPromptRunning: false,
+    isStreaming: false,
+    hasPendingUserInteraction: () => false,
+    getExecutionState: () => ({ parentActive: running, retrying: false, unattended: false, backgroundRunIds: [], queuedCount: 0, active: running }),
+    inner: { sessionManager: fakeManager, isStreaming: running, isBashRunning: false, isCompacting: false },
+  }]]);
+  const liveBlocked = await DELETE(new Request("http://localhost/api/worktrees", { method: "DELETE", headers: { Host: "localhost", "Content-Type": "application/json" }, body: JSON.stringify({ cwd: repo, path: linked }) }));
+  assert.equal(liveBlocked.status, 409, "an active live runtime must block worktree removal");
+  assert.match((await liveBlocked.json()).error, /active session/);
+  assert.equal((await stat(linked)).isDirectory(), true);
+
+  running = false;
+  globalThis.__piStartingSessionCwds = new Map([[linked, 1]]);
+  const startingBlocked = await DELETE(new Request("http://localhost/api/worktrees", { method: "DELETE", headers: { Host: "localhost", "Content-Type": "application/json" }, body: JSON.stringify({ cwd: repo, path: linked }) }));
+  assert.equal(startingBlocked.status, 409, "a starting runtime must block worktree removal");
+  globalThis.__piStartingSessionCwds = new Map();
+
+  const idleAllowed = await DELETE(new Request("http://localhost/api/worktrees", { method: "DELETE", headers: { Host: "localhost", "Content-Type": "application/json" }, body: JSON.stringify({ cwd: repo, path: linked }) }));
+  assert.equal(idleAllowed.status, 200, "idle cached runtime and unresolved history no longer block clean merged removal");
+  await assert.rejects(stat(linked), { code: "ENOENT" });
 });
 
 test("worktree removal ignores pi-subagents artifact JSONL", async (t) => {
@@ -257,7 +372,7 @@ test("grouped scans yield and never publish a binding rewritten between slices",
       assert.ok(++requests < 20);
     } while (history.progress.running);
     assert.equal(rewritten, true, "other work must run between grouped slices");
-    assert.equal(history.partial, false);
+    assert.equal(history.state, "unknown", "a malformed binding is not a verified absence");
     appendFileSync(sessionPath, row({ type: "custom", id: "rebind", timestamp: "2026-01-01T00:00:04.000Z", customType: "pi-web:worktree-binding", data: { version: 1, action: "bind", relation: "task-root", projectRoot: repo, worktreePath: linked } }));
     requests = 0;
     do {
@@ -266,7 +381,7 @@ test("grouped scans yield and never publish a binding rewritten between slices",
       history = await response.json();
       assert.ok(++requests < 20);
     } while (history.progress.running);
-    assert.equal(history.partial, false);
+    assert.equal(history.state, "unknown");
     assert.equal(history.bindings.length, 1, "a valid later binding must still be found");
   } finally { globalThis.setImmediate = originalImmediate; }
 });
@@ -318,31 +433,6 @@ test("an unindexed session leaves verified associations available but removal fa
   assert.equal(result.partial, true, "an unreadable session cannot produce a complete association list");
   assert.equal(result.failure, "unavailable");
   assert.deepEqual(result.bindings.map((binding) => binding.sessionId), ["valid"], "independently verified associations remain visible");
-  const response = await DELETE(new Request("http://localhost/api/worktrees", {
-    method: "DELETE", headers: { Host: "localhost", "Content-Type": "application/json" },
-    body: JSON.stringify({ cwd: repo, path: linked }),
-  }));
-  assert.equal(response.status, 409);
-  assert.match((await response.json()).error, /session inventory is incomplete/);
-  assert.equal((await stat(linked)).isDirectory(), true);
-  await rm(path.join(sessionsDir, "unreadable-session.jsonl"));
-  await rm(path.join(sessionsDir, "valid.jsonl"));
-  globalThis.__piWorktreeAssociationScans?.delete(repo);
-  const uncertainResponse = await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&creationHistory=1`));
-  assert.equal(uncertainResponse.status, 200);
-  const uncertain = await uncertainResponse.json();
-  assert.equal(uncertain.partial, true);
-  assert.equal(uncertain.unknown, true);
-  assert.equal(uncertain.state, "unknown");
-  assert.deepEqual(uncertain.records, []);
-  const uncertainDelete = await DELETE(new Request("http://localhost/api/worktrees", {
-    method: "DELETE", headers: { Host: "localhost", "Content-Type": "application/json" },
-    body: JSON.stringify({ cwd: repo, path: linked }),
-  }));
-  assert.equal(uncertainDelete.status, 409);
-  assert.match((await uncertainDelete.json()).error, /worktree creation history is incomplete/);
-  await rm(path.join(sessionsDir, "ambiguous.jsonl"));
-  globalThis.__piWorktreeAssociationScans?.delete(repo);
   const deletedDir = path.join(process.env.PI_CODING_AGENT_DIR, "deleted_sessions", "project");
   await mkdir(deletedDir, { recursive: true });
   await writeFile(path.join(deletedDir, "recoverable.jsonl"), JSON.stringify({ type: "session", id: "recoverable", cwd: linked, timestamp: "2026-01-01T00:00:00Z" }) + "\n");
@@ -350,7 +440,6 @@ test("an unindexed session leaves verified associations available but removal fa
     method: "DELETE", headers: { Host: "localhost", "Content-Type": "application/json" },
     body: JSON.stringify({ cwd: repo, path: linked }),
   }));
-  assert.equal(deletedReference.status, 409, "recoverable deleted sessions are not treated as absent");
-  assert.match((await deletedReference.json()).error, /session uses this directory/);
-  assert.equal((await stat(linked)).isDirectory(), true);
+  assert.equal(deletedReference.status, 200, "inactive deleted session files no longer block clean removal");
+  await assert.rejects(stat(linked), { code: "ENOENT" });
 });

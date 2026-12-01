@@ -15,7 +15,7 @@ const security = compile(await readFile(new URL("../../../lib/request-security.t
 const pathModule = await import("node:path");
 const fsModule = await import("node:fs");
 const { sessionMutationRequest } = compile(await readFile(new URL("../../../lib/session-mutation-command.ts", import.meta.url), "utf8"), {});
-function fixture({ background = [], busy = false, queued = 0, siblingError, siblingHadRuntime = false, recent = false, conflict = false, closingOwner = false, already = false, child = false } = {}) {
+function fixture({ background = [], busy = false, queued = 0, siblingError, siblingHadRuntime = false, recent = false, conflict = false, lifecycleConflict = false, closingOwner = false, already = false, child = false } = {}) {
   const calls = [], rpc = {
     sessionFile: "/active/session.jsonl", isAlive: () => true, isRunning: () => busy,
     getExecutionState: () => ({ active: busy, queuedCount: queued }),
@@ -35,16 +35,17 @@ function fixture({ background = [], busy = false, queued = 0, siblingError, sibl
         calls.push(["resolve", options.archived]);
         return already ? options.archived ? "/archive/session.jsonl" : null : options.archived ? "/archive/session.jsonl" : "/active/session.jsonl";
       },
-      SessionPathConflictError: class extends Error {}, updateSessionListCachesForMove: () => calls.push("cache"),
+      SessionPathConflictError: class extends Error {}, updateSessionListCachesForMove: () => calls.push("cache"), invalidateSessionListCache: () => calls.push("invalidate"),
     },
     "@/lib/session-child-tree": { resolvePiSubagentBundleRoot: path => child ? "/active/parent.jsonl" : path },
-    "@/lib/session-archive": { getPiSessionRoots: () => ({ sessionsDir: "/active", archivedSessionsDir: "/archive" }), isSessionFileRecentlyChanged: () => recent,
-      sessionArchiveFiles: path => [path],
+    "@/lib/session-archive": { getPiSessionRoots: () => ({ agentDir: "/agent", sessionsDir: "/active", archivedSessionsDir: "/archive" }), isSessionFileRecentlyChanged: () => recent, listSideSessionFiles: () => [],
+      sessionArchiveFiles: path => [path], readSessionId: () => "fixture",
       movePiSessionFile: () => { calls.push("move"); return "/archive/session.jsonl"; }, verifySessionMove: () => calls.push("verify"),
       SessionArchiveConflictError: class extends Error {}, setTokenMonitorArchivedFlag: () => calls.push("monitor"),
     },
     "@/lib/session-channel-control": { controlSiblingSession: async () => { calls.push("sibling"); if (siblingError) throw new Error(siblingError); return { ok: true, hadRuntime: siblingHadRuntime }; } },
     "@/lib/state-file-transaction": { acquireStateWriteLock: () => { calls.push("lock"); if (conflict) throw Object.assign(new Error("owned"), { code: "ELOCKED" }); return () => calls.push("unlock"); } },
+    "@/bin/session-lifecycle-lease.cjs": { acquireSessionLifecycleLease: () => { calls.push("family-lock"); if (lifecycleConflict) throw Object.assign(new Error("owned"), { code: "ELOCKED" }); return () => calls.push("family-unlock"); } },
     "@/lib/activity-events": { emitActivityEvent: () => calls.push("event") },
     "@/lib/session-caches": { clearSessionCaches: () => calls.push("clear") },
   };
@@ -99,7 +100,7 @@ test("archive closes both channels then exclusively moves and verifies history",
   assert.ok(indices.every((value, index) => value >= 0 && (index === 0 || value > indices[index - 1])));
 });
 test("unknown sibling closure and a competing runtime both prevent a successful archive", async () => {
-  for (const values of [{ siblingError: "timeout" }, { conflict: true }]) {
+  for (const values of [{ siblingError: "timeout" }, { conflict: true }, { lifecycleConflict: true }]) {
     const f = fixture(values); assert.ok((await f.archive()).status >= 400); assert.ok(!f.calls.includes("move"));
   }
 });

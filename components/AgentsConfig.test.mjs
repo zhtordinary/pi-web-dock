@@ -95,7 +95,7 @@ test("saving profiles marks the active session for a subagent reload", () => {
 test("AgentsConfig accepts remotePeer and routes settings and profiles through apiPathForPeer", () => {
   assert.ok(source.includes("remotePeer?: string"));
   assert.match(source, /apiPathForPeer\(remotePeer, `models\?cwd=/);
-  assert.match(source, /apiPathForPeer\(remotePeer, `sessions\/\${encodeURIComponent\(sessionId\)\}\/state`\)/);
+  assert.match(source, /apiPathForPeer\(remotePeer, `sessions\/\${encodeURIComponent\(sessionId\)\}\/state\?systemPrompt=0`\)/);
   assert.match(source, /apiPathForPeer\(remotePeer, "subagents\/settings"\)/);
   assert.match(source, /apiPathForPeer\(remotePeer, `subagents\/profiles/);
 });

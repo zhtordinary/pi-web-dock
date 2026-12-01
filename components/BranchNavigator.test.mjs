@@ -266,6 +266,11 @@ test("a locked navigator keeps the tree readable but offers no branch to switch 
   assert.equal((locked.match(/cursor:default/g) ?? []).length, 3);
 });
 
+test("keeps a failed branch switch visible instead of closing the panel", () => {
+  assert.match(branchNavigatorSource, /Promise\.resolve\(onLeafChange\(id\)\)/);
+  assert.match(branchNavigatorSource, /if \(changed !== false\) onToggle\?\.\(\)/);
+});
+
 test("active leaf is rendered with a current branch badge while ancestors and other branches are not", () => {
   const tree = [node(msg("u1", "user", "root question"), [
     node(msg("a1", "assistant", "first answer"), [

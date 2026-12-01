@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync } from "fs";
 import { join } from "path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { ModelsConfigReadError, readModelsConfig, writeModelsConfig } from "@/lib/models-config-store";
+import { ModelsConfigReadError, readModelsConfig, updateModelsConfig } from "@/lib/models-config-store";
 
 export interface ModelsJsonDocument {
   providers?: Record<string, unknown>;
@@ -10,6 +10,21 @@ export interface ModelsJsonDocument {
 
 export function getModelsPath(): string {
   return join(getAgentDir(), "models.json");
+}
+
+function validateModelsJsonDocument(document: Record<string, unknown>, path = getModelsPath()): ModelsJsonDocument {
+  if (document.providers !== undefined && !isRecord(document.providers)) {
+    throw new ModelsConfigReadError(`Failed to read ${path}: expected providers to be an object`);
+  }
+  for (const [providerName, provider] of Object.entries(document.providers ?? {})) {
+    if (!isRecord(provider)) {
+      throw new ModelsConfigReadError(`Failed to read ${path}: provider "${providerName}" must be an object`);
+    }
+    if (provider.models !== undefined && !Array.isArray(provider.models)) {
+      throw new ModelsConfigReadError(`Failed to read ${path}: provider "${providerName}" models must be an array`);
+    }
+  }
+  return document as ModelsJsonDocument;
 }
 
 export function readModelsJson(): ModelsJsonDocument {
@@ -39,27 +54,11 @@ export function readModelsJson(): ModelsJsonDocument {
     );
   }
 
-  if (document.providers !== undefined && !isRecord(document.providers)) {
-    throw new ModelsConfigReadError(`Failed to read ${path}: expected providers to be an object`);
-  }
-  for (const [providerName, provider] of Object.entries(document.providers ?? {})) {
-    if (!isRecord(provider)) {
-      throw new ModelsConfigReadError(`Failed to read ${path}: provider "${providerName}" must be an object`);
-    }
-    if (provider.models !== undefined && !Array.isArray(provider.models)) {
-      throw new ModelsConfigReadError(`Failed to read ${path}: provider "${providerName}" models must be an array`);
-    }
-  }
-  return document as ModelsJsonDocument;
+  return validateModelsJsonDocument(document, path);
 }
 
-export function writeModelsJson(data: ModelsJsonDocument): void {
-  const path = getModelsPath();
-  // Re-read immediately before writing. writeModelsConfig performs the same
-  // atomic save and cache/runtime invalidation as the regular editor; this
-  // guard keeps a damaged or unreadable existing file byte-for-byte intact.
-  readModelsJson();
-  writeModelsConfig(data, path);
+export function updateModelsJson<T>(edit: (document: ModelsJsonDocument) => T): T {
+  return updateModelsConfig((document) => edit(validateModelsJsonDocument(document)), getModelsPath());
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

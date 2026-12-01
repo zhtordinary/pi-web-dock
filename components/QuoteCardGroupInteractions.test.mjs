@@ -7,7 +7,7 @@ import ts from "typescript";
 
 const require = createRequire(import.meta.url);
 
-test("number-only quote chips expose one header delete action through hover and keyboard focus", async () => {
+test("number-only quote chips expose one labeled footer delete action through hover and keyboard focus", async () => {
   const source = await readFile(new URL("./QuoteCardGroup.tsx", import.meta.url), "utf8");
   const states = [];
   const timers = new Map();
@@ -70,12 +70,14 @@ test("number-only quote chips expose one header delete action through hover and 
   assert.equal(timers.size, 1, "leaving the preview schedules dismissal");
 
   const deleteButtons = nodes.filter(node => node.props.className === "quote-delete-button");
-  const header = nodes.find(node => node.props.className === "quote-preview-actions");
-  assert.equal(deleteButtons.length, 1, "deletion lives only in the open preview header");
-  assert.equal(header.props.style.width, "max-content");
-  assert.equal(header.props.style.gap, 2);
-  assert.equal(deleteButtons[0].props.style.width, 28);
-  assert.equal(deleteButtons[0].props.style.boxSizing, "border-box");
+  const actions = nodes.find(node => node.props.className === "quote-preview-actions");
+  const editButton = nodes.find(node => node.props.className === "quote-edit-button");
+  assert.equal(deleteButtons.length, 1, "deletion lives only in the open preview footer");
+  assert.ok(actions, "preview actions render in a dedicated footer row");
+  assert.ok(editButton, "editing renders in the same footer row");
+  assert.ok(actions.props.children.includes(editButton));
+  assert.equal(deleteButtons[0].props.children[1].props.children, "i18n.delete");
+  assert.equal(editButton.props.children[1].props.children, "quote.reEdit");
   deleteButtons[0].props.onClick({ stopPropagation() {} });
   assert.deepEqual(removed, ["first"], "only the selected quote is removed");
   nodes.find(node => node.props.title === "quote.reEdit").props.onClick({ stopPropagation() {} });
@@ -88,13 +90,15 @@ test("number-only quote chips expose one header delete action through hover and 
   assert.equal(label.type, "span");
   assert.equal(label.props.children, "Reply:");
   const content = nodes.find(node => node.props.className === "quote-preview-content");
-  const popover = nodes.find(node => Array.isArray(node.props.children) && node.props.children.includes(header));
-  assert.ok(popover.props.children.includes(content), "fixed actions and scrollable content are siblings");
+  const popover = nodes.find(node => Array.isArray(node.props.children) && node.props.children.includes(actions));
+  assert.ok(popover.props.children.includes(content), "footer actions and scrollable content are siblings");
+  assert.equal(popover.props.className, "quote-preview-surface");
   assert.equal(popover.props.style.maxHeight, "var(--quote-preview-max-height, calc(100dvh - 24px))");
-  assert.equal(popover.props.style.overflowY, "auto");
+  assert.equal(popover.props.style.overflow, "hidden");
   assert.equal(popover.props.style.overflowX, "hidden");
   assert.equal(popover.props.style.flexDirection, "column");
-  assert.ok(header.props.children.includes(deleteButtons[0]), "delete action stays in the fixed header");
+  assert.ok(popover.props.children.indexOf(content) < popover.props.children.indexOf(actions), "footer actions follow the scrollable content");
+  assert.ok(actions.props.children.includes(deleteButtons[0]), "delete action stays in the bottom footer");
 });
 
 test("all quote deletion surfaces share red default, hover and keyboard-focus styling", async () => {

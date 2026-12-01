@@ -26,6 +26,8 @@ export interface TurnToolSource {
 
 export interface TurnResources {
   tools: TurnResourceCount[];
+  /** Total outer calls, including process rows whose bodies are still deferred. */
+  toolCallCount?: number;
   nestedTools: TurnResourceCount[];
   omittedNestedCalls: number;
   skills: TurnSkillCount[];
@@ -38,6 +40,7 @@ export function summarizeTurnResources(
   start = 0,
   end = messages.length,
   toolSources: readonly TurnToolSource[] = [],
+  persistedToolCallCounts?: readonly (number | undefined)[],
 ): TurnResources {
   const tools = new Map<string, TurnResourceCount>();
   const nestedTools = new Map<string, TurnResourceCount>();
@@ -46,7 +49,9 @@ export function summarizeTurnResources(
   const toolSourceByName = new Map(toolSources.map((tool) => [tool.name, tool.sourceInfo]));
   const results = new Map<string, ToolResultMessage>();
   let omittedNestedCalls = 0;
-  const turn = messages.slice(Math.max(0, start), Math.min(end, messages.length));
+  let toolCallCount = 0;
+  const rangeStart = Math.max(0, start);
+  const turn = messages.slice(rangeStart, Math.min(end, messages.length));
   for (const message of turn) {
     if (message.role === "toolResult") results.set(message.toolCallId, message);
   }
@@ -92,7 +97,7 @@ export function summarizeTurnResources(
     if (match) countSkill(match[1], path);
   };
 
-  for (const message of turn) {
+  for (const [turnIndex, message] of turn.entries()) {
     if (message.role === "user") {
       const text = typeof message.content === "string" ? message.content : message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
       if (skillExpansionToCommand(text)) {
@@ -101,8 +106,10 @@ export function summarizeTurnResources(
       }
     }
     if (message.role !== "assistant") continue;
+    let messageToolCallCount = 0;
     for (const block of message.content ?? []) {
       if (block.type !== "toolCall") continue;
+      messageToolCallCount += 1;
       countTool(tools, block.toolName);
       countPlugin(block.toolName);
       const result = results.get(block.toolCallId);
@@ -124,8 +131,21 @@ export function summarizeTurnResources(
         countReadSkill(call.name, input);
       }
     }
+    toolCallCount += messageToolCallCount;
+    const persistedCount = persistedToolCallCounts?.[rangeStart + turnIndex];
+    // Process messages are deliberately represented by empty placeholders until
+    // the user expands their details. Keep the persisted row count visible
+    // without inventing tool names that have not been loaded.
+    if (messageToolCallCount === 0 && typeof persistedCount === "number" && Number.isSafeInteger(persistedCount) && persistedCount > 0) toolCallCount += persistedCount;
   }
-  return { tools: [...tools.values()], nestedTools: [...nestedTools.values()], omittedNestedCalls, skills: [...skills.values()], plugins: [...plugins.values()] };
+  return {
+    tools: [...tools.values()],
+    ...(persistedToolCallCounts ? { toolCallCount } : {}),
+    nestedTools: [...nestedTools.values()],
+    omittedNestedCalls,
+    skills: [...skills.values()],
+    plugins: [...plugins.values()],
+  };
 }
 
 /** A measured zero is distinct from a request that reports no prompt tokens. */

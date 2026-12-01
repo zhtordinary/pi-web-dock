@@ -79,7 +79,7 @@ test("worktree buckets and the composer's continue controls render English copy"
     items: sessions, sessionOf: (item) => item, mainLabel: en("sessionActivity.worktreeMain"), worktreeLabel: en("sessionActivity.worktreeLinked"),
     showProjectPath: true, onNewSession() {}, renderItems: (rows) => rows.map((row) => React.createElement("span", { key: row.id }, row.id)),
   }), "worktree buckets");
-  const composer = { onSend() {}, onAbort() {}, isStreaming: false, onContinue() {}, onUnattendedChange() {}, onStopContinue() {} };
+  const composer = { onSend() {}, onAbort() {}, isStreaming: false, onContinue() {}, onUnattendedChange() {} };
   for (const continueUi of [
     { kind: "stopped", reason: "fatal", errorText: "invalid api key" },
     { kind: "stopped", reason: "limit", errorText: null },

@@ -42,6 +42,8 @@ export async function PUT(req: Request) {
     const settings = readSettings();
     settings.setCompactionEnabled(body.enabled);
     await settings.flush();
+    const errors = settings.drainErrors();
+    if (errors.length) throw errors[0].error;
     return NextResponse.json({ enabled: readGlobalCompactionEnabled(settings) });
   } catch (error) {
     return NextResponse.json(

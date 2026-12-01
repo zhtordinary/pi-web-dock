@@ -114,7 +114,7 @@ export function useContinueController({
       // time already spent away from this page.
       clearTimer();
       setUi((current) => current.kind === "running"
-        ? { ...current, attempt: state.attempt, nextDelayMs: state.nextDelayMs }
+        ? { ...current, errorText: state.errorMessage ?? current.errorText, attempt: state.attempt, nextDelayMs: state.nextDelayMs }
         : {
             kind: "running",
             errorText: state.errorMessage,
@@ -186,7 +186,7 @@ export function useContinueController({
   }, [clearTimer, messages]);
 
   /**
-   * "停止自动继续": cancel the pending auto-retry countdown and switch
+   * "停止无人值守": cancel the pending auto-retry countdown and switch
    * unattended off. Turning the mode off also clears the server scheduler
    * (useAgentSession syncs set_unattended(false)), so the retry stops even
    * when this page was closed during the wait. The error tail stays visible

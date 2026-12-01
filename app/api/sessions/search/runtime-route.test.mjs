@@ -125,6 +125,29 @@ test("local search excludes categorized sessions while category and favorite sco
   assert.equal((await favoriteResponse.json()).sessions.some((hit) => hit.id === "title-only-001"), true);
 });
 
+test("GET reports incomplete results when a file disappears or a device is unknown", async () => {
+  invalidateSessionListCache();
+  assert.equal((await search("id-only-001")).length, 1);
+  const filePath = join(sessionsDir, "id-only-001.jsonl");
+  await rm(filePath);
+  await mkdir(filePath);
+  try {
+    const missingFileResponse = await GET(new Request("http://localhost/api/sessions/search?q=id-only-001&scope=local&local=1"));
+    assert.equal(missingFileResponse.status, 200);
+    assert.equal((await missingFileResponse.json()).incomplete, true);
+
+    const unknownDeviceResponse = await GET(new Request("http://localhost/api/sessions/search?q=dual&scope=local&device=unknown-device"));
+    assert.equal(unknownDeviceResponse.status, 200);
+    const unknownDeviceBody = await unknownDeviceResponse.json();
+    assert.equal(unknownDeviceBody.incomplete, true);
+    assert.deepEqual(unknownDeviceBody.unavailableDevices, [{ id: "unknown-device", name: "unknown-device" }]);
+  } finally {
+    await rm(filePath, { recursive: true, force: true });
+    await writeSession({ id: "id-only-001", name: "unrelated title", body: "unrelated body" });
+    invalidateSessionListCache();
+  }
+});
+
 test("aggregate GET keeps local identity when a configured peer is offline", async (t) => {
   const previousFetch = globalThis.fetch;
   const calls = [];

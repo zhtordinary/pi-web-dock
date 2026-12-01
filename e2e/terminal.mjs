@@ -14,6 +14,9 @@ assert.ok(!existsSync(join(root, ".next/dev/lock")), "Run in a checkout without 
 const artifacts = mkdtempSync(join(tmpdir(), "pi-web-terminal-e2e-"));
 console.log(`Artifacts: ${artifacts}`);
 const agentDir = join(artifacts, "agent");
+const fixtureHome = join(artifacts, "home");
+const activityFile = join(artifacts, "session-activity.json");
+mkdirSync(fixtureHome, { recursive: true });
 const workspace = join(artifacts, "workspace-a");
 const otherWorkspace = join(artifacts, "workspace-b");
 mkdirSync(join(agentDir, "sessions", "test"), { recursive: true });
@@ -42,7 +45,22 @@ const base = `http://127.0.0.1:${port}`;
 const log = createWriteStream(join(artifacts, "server.log"));
 const server = spawn(process.execPath, [join(root, "node_modules/next/dist/bin/next"), "dev", "-H", "127.0.0.1", "-p", String(port)], {
   cwd: root,
-  env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_WEB_PASSWORD: "", NEXT_TELEMETRY_DISABLED: "1", HISTFILE: process.platform === "win32" ? "NUL" : "/dev/null", BASH_SILENCE_DEPRECATION_WARNING: "1", SHELL: process.platform === "win32" ? process.env.SHELL : "/bin/bash" },
+  env: {
+    ...process.env,
+    HOME: fixtureHome,
+    USERPROFILE: fixtureHome,
+    XDG_CONFIG_HOME: join(fixtureHome, ".config"),
+    XDG_STATE_HOME: join(fixtureHome, ".local", "state"),
+    XDG_CACHE_HOME: join(fixtureHome, ".cache"),
+    PI_CODING_AGENT_DIR: agentDir,
+    PI_WEB_SESSION_ACTIVITY_FILE: activityFile,
+    PI_WEB_SESSION_ACTIVITY_CONFIG: JSON.stringify({ device: { id: "terminal-fixture", name: "Terminal fixture" }, peers: [] }),
+    PI_WEB_PASSWORD: "",
+    NEXT_TELEMETRY_DISABLED: "1",
+    HISTFILE: process.platform === "win32" ? "NUL" : "/dev/null",
+    BASH_SILENCE_DEPRECATION_WARNING: "1",
+    SHELL: process.platform === "win32" ? process.env.SHELL : "/bin/bash",
+  },
   stdio: ["ignore", "pipe", "pipe"],
 });
 server.stdout.pipe(log, { end: false });

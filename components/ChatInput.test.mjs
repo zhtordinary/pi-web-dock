@@ -19,7 +19,7 @@ const { ChatInput, ModelErrorBanner, ModelScopeWarningBanner, canRestoreUserMess
 const { getMarkdownListContinuation: getMarkdownListEdit } = await jiti.import("../lib/markdown-list-continuation.ts");
 const { isBareMcpCommand } = await jiti.import("../lib/mcp-command.ts");
 const { buildAtInsertText, extractAtQuery } = await jiti.import("../lib/file-fuzzy.ts");
-const { clearDraft, getDraft, mergeRestoredSubmissionDraft, mergeRestoredSubmissionText, rekeyDraft, setDraft } = await jiti.import("@/lib/draft-store");
+const { clearDraft, getDraft, mergeRestoredSubmissionDraft, mergeRestoredSubmissionText, rekeyDraft, sameDraftKey, sessionDraftKey, setDraft } = await jiti.import("@/lib/draft-store");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 const chatInputSource = await readFile(new URL("./ChatInput.tsx", import.meta.url), "utf8");
 const draftPromptSource = await readFile(new URL("./chat-input-draft-prompts.ts", import.meta.url), "utf8");
@@ -430,13 +430,21 @@ test("offers insert terms beside the extracted terminology", () => {
   assert.match(chatInputSource, /appendTermsToDraft\(valueRef\.current, terms\)/);
 });
 
-test("keeps Fast mode independent from the reasoning-level control", () => {
-  assert.match(chatInputSource, /fastMode && \(fastMode\.supported \|\| fastMode\.mode/);
+test("keeps Fast mode as a compact Standard/Fast control at the top of the reasoning menu", () => {
+  assert.match(chatInputSource, /showFastModeSetting/);
   assert.match(chatInputSource, /onFastModeChange/);
-  assert.match(chatInputSource, /chat-fast-mode/);
-  assert.doesNotMatch(chatInputSource, /chat\.(?:fastModeDefaultDesc|fastModeDesc|standardModeDesc)/);
-  assert.match(chatInputSource, /chat\.standardMode/);
-  assert.match(chatInputSource, /<Zap/);
+  assert.doesNotMatch(chatInputSource, /chat-fast-mode/);
+  assert.match(chatInputSource, /role="group"[\s\S]*aria-label=\{t\("chat\.responseSpeed"\)\}/);
+  assert.match(chatInputSource, /display: "flex"/);
+  assert.match(chatInputSource, /\["standard", "fast"\]/);
+  assert.match(chatInputSource, /aria-pressed=\{isActive\}/);
+  assert.match(chatInputSource, /onFastModeChange\(mode === defaultMode \? "default" : mode\)/);
+  assert.match(chatInputSource, /canResetToDefault = isActive && fastMode\.mode !== "default" && mode === defaultMode/);
+  assert.match(chatInputSource, /disabled=\{disabled\}/);
+  const speedMenuStart = chatInputSource.indexOf('aria-label={t("chat.responseSpeed")}');
+  const thinkingChoicesStart = chatInputSource.indexOf("{getThinkingChoices(availableThinkingLevels)");
+  assert.ok(speedMenuStart >= 0 && speedMenuStart < thinkingChoicesStart, "speed control stays at the top of the menu");
+  assert.doesNotMatch(chatInputSource, /\["default", "standard", "fast"\]/);
   assert.doesNotMatch(chatInputSource, /THINKING_LEVELS[^\n]*fast/);
 });
 
@@ -445,18 +453,19 @@ test("shares the 12px ChatInput trigger while keeping each selector menu behavio
   assert.match(chatInputSource, /fontSize: 12/);
   assert.match(chatInputSource, /renderTrigger=\{\(\{ triggerRef, open, disabled, onToggle \}\)/);
   assert.match(chatInputSource, /<ChatInputSelectTrigger[\s\S]*onToggle=\{\(\) => \{[\s\S]*announceReaderMenuOpen\("chat-model"\)/);
-  assert.match(chatInputSource, /<ChatInputSelectTrigger[\s\S]*onToggle=\{\(\) => \{[\s\S]*announceReaderMenuOpen\("chat-fast-mode"\)/);
-  assert.match(chatInputSource, /<SelectorRow[\s\S]*disabled=\{mode === "fast" && !fastMode\.supported\}/);
-  assert.match(chatInputSource, /<span style=\{\{ flex: 1 \}\}>\{mode\}<\/span>/);
-  assert.match(chatInputSource, /<span aria-hidden="true" style=\{\{ width: 10, flexShrink: 0 \}\} \/>/);
+  assert.match(chatInputSource, /<ChatInputSelectTrigger[\s\S]*onToggle=\{\(\) => \{[\s\S]*announceReaderMenuOpen\("chat-thinking"\)/);
+  assert.doesNotMatch(chatInputSource, /announceReaderMenuOpen\("chat-fast-mode"\)/);
+  assert.match(chatInputSource, /aria-pressed=\{isActive\}/);
+  assert.match(chatInputSource, /t\("chat\.responseSpeed"\)/);
   assert.match(chatInputSource, /<SelectorRow[\s\S]*onToolPresetChange\(preset\)/);
 });
-test("keeps reasoning and Fast mode visible while streaming", () => {
-  assert.match(chatInputSource, /fastMode && \(fastMode\.supported \|\| fastMode\.mode !== "default"\) && onFastModeChange/);
+test("keeps reasoning and Fast mode available from the combined settings menu while streaming", () => {
+  assert.match(chatInputSource, /showFastModeSetting && fastMode && onFastModeChange/);
   assert.match(chatInputSource, /onThinkingLevelChange &&/);
   assert.match(chatInputSource, /mobileControlsVisible \? "flex" : "none"/);
   assert.match(chatInputSource, /showLabel=\{!isMobile \|\| controlsMenuOpen \|\| isStreaming\}/);
-  assert.match(chatInputSource, /setFastModeDropdownOpen\(false\);\s*setThinkingDropdownOpen\(false\);/);
+  assert.match(chatInputSource, /setThinkingDropdownOpen\(false\);/);
+  assert.doesNotMatch(chatInputSource, /setFastModeDropdownOpen/);
 });
 
 test("keeps mobile editable controls at iOS-safe size and expanded controls in flow", () => {
@@ -753,8 +762,11 @@ test("generation-option writes do not block ordinary prompt admission", async ()
   const sent = [];
   const handleSend = chatInputCallback("handleSend", {
     value: "发布",
+    valueRef: { current: "发布" },
     attachedImages: [],
+    attachedImagesRef: { current: [] },
     quotes: [],
+    quotesRef: { current: [] },
     withQuoteContext,
     onAudioUnlock() {},
     isStreaming: false,
@@ -775,6 +787,87 @@ test("generation-option writes do not block ordinary prompt admission", async ()
   assert.deepEqual(sent, ["发布"]);
   gate.resolve();
   await sending;
+});
+
+test("every submitted prompt clears the composer before admission settles", async () => {
+  for (const [result, expectedClears] of [
+    [{ status: "confirmed" }, 1],
+    [{ status: "rejected", reason: "server-rejected" }, 1],
+    [{ status: "unknown", reason: "transport" }, 1],
+    [{ status: "early-return", reason: "busy" }, 1],
+    [false, 1],
+  ]) {
+    const images = [], quotes = [];
+    let clears = 0;
+    const handleSend = chatInputCallback("handleSend", {
+      value: "draft", valueRef: { current: "draft" },
+      attachedImages: images, attachedImagesRef: { current: images },
+      quotes, quotesRef: { current: quotes }, setQuotes() {},
+      withQuoteContext, onAudioUnlock() {}, isStreaming: false, statePending: false,
+      builtinCommandPendingRef: { current: false }, draftAnalysis: { status: "idle" },
+      draftAnalysisQuestionRef: { current: null }, draftRewrite: { status: "idle" },
+      offersBuiltinSlashCommandWhileStreaming, runBuiltinCommand: async () => false,
+      clearInput: () => { clears += 1; }, onSend: async () => result,
+    });
+    await handleSend();
+    assert.equal(clears, expectedClears, JSON.stringify(result));
+  }
+});
+
+test("admission confirmation does not clear a changed composer a second time", async () => {
+  for (const mode of ["detached", "switched", "promoted"]) {
+    const images = [], quotes = [], mounted = { current: true }, key = { current: "new:/fixture:instance:1" };
+    let resolve, notifyStarted, clears = 0;
+    const response = new Promise(done => { resolve = done; });
+    const started = new Promise(done => { notifyStarted = done; });
+    const handleSend = chatInputCallback("handleSend", {
+      value: "draft", valueRef: { current: "draft" }, attachedImages: images, attachedImagesRef: { current: images },
+      quotes, quotesRef: { current: quotes }, setQuotes() {}, withQuoteContext, onAudioUnlock() {},
+      isStreaming: false, statePending: false, builtinCommandPendingRef: { current: false },
+      draftAnalysis: { status: "idle" }, draftAnalysisQuestionRef: { current: null }, draftRewrite: { status: "idle" },
+      offersBuiltinSlashCommandWhileStreaming, runBuiltinCommand: async () => false,
+      composerMountedRef: mounted, draftKeyRef: key, clearInput: () => { clears++; }, onSend: () => { notifyStarted(); return response; },
+    });
+    const pending = handleSend();
+    await started;
+    assert.equal(clears, 1, `${mode} clears before admission settles`);
+    if (mode === "detached") mounted.current = false;
+    if (mode === "switched") key.current = sessionDraftKey("different-session");
+    if (mode === "promoted") key.current = sessionDraftKey("created-session");
+    resolve({ status: "confirmed", sessionId: "created-session" });
+    await pending;
+    assert.equal(clears, 1, mode);
+  }
+});
+
+test("accepted quote submissions clear only the quote that was sent", async () => {
+  const run = async (result, replacementQuotes) => {
+    const images = [];
+    const submittedQuotes = [{ id: "quote-1", text: "selected text" }];
+    const quotesRef = { current: submittedQuotes };
+    let clearedQuotes;
+    let context;
+    context = {
+      value: "ask about this", valueRef: { current: "ask about this" },
+      attachedImages: images, attachedImagesRef: { current: images }, quotes: submittedQuotes, quotesRef,
+      setQuotes(value) { clearedQuotes = value; },
+      formatQuoteItemsToMarkdown(items) { assert.equal(items, submittedQuotes); return "> selected text"; },
+      t: en, withQuoteContext, onAudioUnlock() {}, isStreaming: false, statePending: false,
+      builtinCommandPendingRef: { current: false }, draftAnalysis: { status: "idle" },
+      draftAnalysisQuestionRef: { current: null }, draftRewrite: { status: "idle" },
+      offersBuiltinSlashCommandWhileStreaming, runBuiltinCommand: async () => false,
+      clearInput() {}, onSend: async () => {
+        if (replacementQuotes) quotesRef.current = replacementQuotes;
+        return result;
+      },
+    };
+    await chatInputCallback("handleSend", context)();
+    return clearedQuotes === undefined ? undefined : Array.from(clearedQuotes);
+  };
+
+  assert.deepEqual(await run({ status: "confirmed" }), []);
+  assert.equal(await run({ status: "rejected", reason: "server-rejected" }), undefined);
+  assert.equal(await run({ status: "confirmed" }, [{ id: "quote-2", text: "new draft quote" }]), undefined);
 });
 
 test("persists only explicit generation options into each session", () => {
@@ -1039,7 +1132,9 @@ function chatInputCallback(name, context) {
   }
   return new Script(ts.transpileModule(findCallback(source).getText(source), {
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
-  }).outputText).runInNewContext(context);
+  }).outputText).runInNewContext({ composerMountedRef: { current: true }, draftKeyRef: { current: undefined }, draftIntentRef: { current: "draft-intent" },
+    imageToDraftImage: ({ data, mimeType }) => ({ data, mimeType }), setDraft: () => true, removePendingPrompt: async () => {},
+    sameDraftKey, sessionDraftKey, remotePeer: undefined, ...context });
 }
 
 test("while a run streams, a bare /mcp opens Settings or is queued as before", async () => {
@@ -1087,8 +1182,11 @@ test("handleSend lets a handled /mcp through while streaming and sends an unowne
     const calls = { builtin: [], sent: [] };
     const handleSend = chatInputCallback("handleSend", {
       value,
+      valueRef: { current: value },
       attachedImages: [],
+      attachedImagesRef: { current: [] },
       quotes: [],
+      quotesRef: { current: [] },
       withQuoteContext,
       onAudioUnlock() {},
       isStreaming,
@@ -1340,7 +1438,7 @@ test("renders compact errors above the input as a wrapping alert", () => {
   assert.ok(html.indexOf('role="alert"') < html.indexOf("<textarea"));
 });
 
-test("explains when an automatic retry stopped and awaits the user", () => {
+test("explains when unattended recovery stopped and awaits the user", () => {
   const html = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -1356,9 +1454,32 @@ test("explains when an automatic retry stopped and awaits the user", () => {
     ),
   );
 
-  assert.match(html, /role="status"/);
-  assert.ok(html.includes(markupText(en("chat.autoRetryStopped"))));
+  assert.match(html, /role="alert"/);
+  assert.ok(html.includes("invalid api key"));
   assert.ok(html.includes(markupText(en("chat.continueManual"))));
+});
+
+test("keeps the failure reason and single session auto-continue toggle visible while awaiting Continue without exposing the global request-retry toggle", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ChatInput, {
+        onSend() {},
+        onAbort() {},
+        isStreaming: false,
+        continueUi: { kind: "awaiting", errorText: "CPA GPT 503: overloaded" },
+        unattended: true,
+        onUnattendedChange() {},
+        onContinue() {},
+      }),
+    ),
+  );
+
+  assert.match(html, /CPA GPT 503: overloaded/);
+  assert.equal(html.includes("Request retry"), false);
+  assert.ok(html.includes(markupText(en("chat.unattendedOn"))));
+  assert.ok(html.includes(markupText(en("chat.continueAction"))));
 });
 
 test("turns visible capability fallbacks into persisted generation options", () => {
@@ -1432,20 +1553,31 @@ test("runtime settings control adapts to its label and keeps a visible retry", (
   }
 });
 
-test("streaming model reasoning and Fast controls remain enabled until a configuration write", () => {
+test("session state uncertainty uses a weaker retry label than a settings failure", () => {
+  const html = composerMarkup({
+    onCompact() {},
+    onAutoCompactionChange() {},
+    onRetryRuntimeSettings() {},
+    autoCompactionEnabled: null,
+    runtimeSettingsRead: { status: "error", kind: "session", error: "Session runtime state is unavailable" },
+  });
+  assert.match(html, /Automatic compaction state unavailable|暂时无法确认自动压缩状态/);
+  assert.doesNotMatch(html, /Settings unavailable|设置读取失败/);
+});
+
+test("streaming model reasoning and Fast settings remain enabled until a configuration write", () => {
   const props = { isStreaming: true, model: { provider: "test", modelId: "gpt-test" }, modelList: [{ id: "gpt-test", name: "Test model", provider: "test" }], onModelChange() {}, onThinkingLevelChange() {}, fastMode: { supported: true, enabled: false, mode: "standard" }, onFastModeChange() {}, onToolPresetChange() {} };
   const html = composerMarkup(props);
-  for (const labels of [["Change reasoning level", "更改推理级别"], ["Change Fast mode", "更改 Fast mode"]]) {
-    const label = labels.find((value) => html.includes(`aria-label="${value}"`));
-    assert.ok(label);
-    const index = html.indexOf(`aria-label="${label}"`);
-    assert.ok(index > 0);
-    const tag = html.slice(html.lastIndexOf("<button", index), html.indexOf(">", index));
-    assert.doesNotMatch(tag, /disabled/);
-    const pending = composerMarkup({ ...props, runtimeSettingsUpdating: true });
-    const pi = pending.indexOf(`aria-label="${label}"`);
-    assert.match(pending.slice(pending.lastIndexOf("<button", pi), pending.indexOf(">", pi)), /disabled/);
-  }
+  const label = ["Change reasoning level", "更改推理级别"].find((value) => html.includes(`aria-label="${value}"`));
+  assert.ok(label);
+  const index = html.indexOf(`aria-label="${label}"`);
+  assert.ok(index > 0);
+  const tag = html.slice(html.lastIndexOf("<button", index), html.indexOf(">", index));
+  assert.doesNotMatch(tag, /disabled/);
+  const pending = composerMarkup({ ...props, runtimeSettingsUpdating: true });
+  const pi = pending.indexOf(`aria-label="${label}"`);
+  assert.match(pending.slice(pending.lastIndexOf("<button", pi), pending.indexOf(">", pi)), /disabled/);
+  assert.doesNotMatch(html, /aria-label="Change Fast mode"/);
   assert.doesNotMatch(html, /aria-label="Change tool preset"/);
 });
 

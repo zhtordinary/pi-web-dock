@@ -4,11 +4,12 @@ import test from "node:test";
 
 const route = await readFile(new URL("./route.ts", import.meta.url), "utf8");
 const reader = await readFile(new URL("../../../../../lib/reader-safe-history.ts", import.meta.url), "utf8");
+const http = await readFile(new URL("../../../../../lib/safe-history-http.ts", import.meta.url), "utf8");
 
 test("safe history uses the read-only Reader path and never rehydrates a runtime", () => {
-  assert.match(route, /readSafeSessionHistory/);
-  assert.match(route, /runtimeStartAttempted: false/);
-  assert.match(route, /writeSideEffects: false/);
+  assert.match(route, /safeHistoryResponse/);
+  assert.match(http, /runtimeStartAttempted: false/);
+  assert.match(http, /writeSideEffects: false/);
   assert.doesNotMatch(route, /startRpcSession/);
   assert.doesNotMatch(reader, /ensureQuestionAnalysisJobsForSession/);
   assert.doesNotMatch(reader, /startRpcSession/);
@@ -26,7 +27,7 @@ test("safe history uses the read-only Reader path and never rehydrates a runtime
 });
 
 test("safe history is bounded and redacted", () => {
-  assert.match(route, /maxBytes/);
+  assert.match(http, /maxBytes/);
   assert.match(reader, /MAX_BYTES/);
   assert.match(reader, /fitMessageToByteBudget/);
   assert.match(reader, /truncated \|\| messages\.length/);

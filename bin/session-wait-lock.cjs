@@ -7,7 +7,11 @@ function startIdentity(pid, platform = process.platform, runPs = childProcess.ex
   if (platform === "darwin") { try { return `darwin:${runPs("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8" }).trim()}`; } catch { return null; } }
   return null;
 }
-function isAlive(pid, token, platform = process.platform, current = (value) => startIdentity(value, platform)) {
-  if (!Number.isInteger(pid) || pid <= 0) return false; try { process.kill(pid, 0); } catch (error) { return error?.code === "EPERM"; } const now = current(pid); return !token || !now || now === token;
+function isAlive(pid, token, platform = process.platform, current = (value) => startIdentity(value, platform), kill = (value, signal) => process.kill(value, signal)) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { kill(pid, 0); } catch (error) { return error?.code === "EPERM"; }
+  if (!token) return true;
+  const now = current(pid);
+  return typeof now === "string" && now.length > 0 && now === token;
 }
 module.exports = { startIdentity, isAlive };

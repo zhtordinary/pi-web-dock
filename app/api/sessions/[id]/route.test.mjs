@@ -42,6 +42,28 @@ test("delete refuses direct lifecycle mutation of a persisted subagent", () => {
   assert.match(routeSource, /delete the parent session instead/);
 });
 
+test("delete refuses a bundle with a recently changed transcript", () => {
+  assert.match(routeSource, /sessionArchiveFiles\(persistedPath\)/);
+  assert.match(routeSource, /isSessionFileRecentlyChanged\(path\)/);
+  assert.match(routeSource, /Session file changed recently/);
+  assert.match(routeSource, /code: error\.code/);
+});
+
+test("delete closes only idle runtimes and locks the session family before moving", () => {
+  assert.match(routeSource, /closeIdleSession\(id, filePath\)/);
+  assert.match(routeSource, /closeIdleSession\(sideId, sidePath\)/);
+  assert.match(routeSource, /acquireSessionLifecycleLease\(roots\.agentDir, id, "exclusive"\)/);
+  assert.match(routeSource, /Side session family changed/);
+  assert.match(routeSource, /acquireStateWriteLock\(file\)/);
+  assert.match(routeSource, /A child session changed/);
+  assert.match(routeSource, /for \(const sessionId of deletedFamilyIds\) clearSessionCaches\(sessionId\)/);
+});
+
+test("delete confirms the paired Reader before moving the bundle", () => {
+  assert.match(routeSource, /controlSiblingSession\(id, "shutdown"\)/);
+  assert.match(routeSource, /session_cross_process_control_unconfirmed/);
+});
+
 test("delete moves the complete session bundle into TokenMonitor deleted_sessions", () => {
   assert.match(routeSource, /movePiSessionToDeleted\(persistedPath, reparentedChildren\)/);
   assert.match(routeSource, /setTokenMonitorDeletedFlag\(deletedPath, true\)/);
@@ -51,6 +73,12 @@ test("delete moves the complete session bundle into TokenMonitor deleted_session
   assert.match(routeSource, /nextContent: lines\.join/);
 });
 
+
+test("delete keeps side sessions in the parent lifecycle instead of reparenting them", () => {
+  assert.match(routeSource, /listSideSessionFiles\(filePath\)/);
+  assert.match(routeSource, /sideSessionPathKeys/);
+  assert.match(routeSource, /if \(sideSessionPathKeys\.has\(sessionPathKey\(childPath\)\)\) continue/);
+});
 
 test("session deletion writes its assignment cleanup locally", () => {
   assert.match(routeSource, /mutateSessionAssignment/);

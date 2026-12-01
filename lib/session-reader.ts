@@ -7,7 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from "fs";
 import { readdir } from "fs/promises";
-import { isAbsolute, join, normalize as normalizePath, relative, resolve as resolvePath, sep } from "path";
+import { basename, isAbsolute, join, normalize as normalizePath, relative, resolve as resolvePath, sep } from "path";
 import { getPiSessionRoots } from "./session-archive";
 import { pruneOrphanedSubprojectAssignments } from "./subproject-state";
 import type { AgentMessage, ImageContent, SessionEntry, SessionHeader, SessionInfo, SessionContext, SessionHistoryInfo, SubagentSessionStatus, TextContent } from "./types";
@@ -17,9 +17,15 @@ import { getThinkingPreview } from "./message-display";
 import { projectIdentityKey } from "./project-identity";
 import { sessionPathKey } from "./session-path";
 import { readSubagentRun, SUBAGENT_META_TYPE } from "./subagents";
-import { listSessionsIncremental, type ScannedSessionInfo } from "./session-list-scanner";
-import { isPiSubagentSessionPath, findPiSubagentSessionPaths } from "./session-child-tree";
-import { listWorktrees, resolveProject, type ProjectInfo } from "./worktree";
+import { listSessionsIncremental, readScannedSessionActivityMetadata, recordScannedSessionActivityMetadata, type ScannedSessionInfo } from "./session-list-scanner";
+import {
+  isPiSubagentSessionPath,
+  findPiSubagentSessionPaths,
+  matchesPiSubagentSessionPath,
+  inferPiSubagentParentPathFromPath,
+} from "./session-child-tree";
+import { isHiddenRelation } from "./session-family";
+import { listWorktrees, resolveProject, canonicalizeCaseOnlyPath, type ProjectInfo } from "./worktree";
 import { samePath } from "./paths";
 import { draftViewByTarget, latestQuestionAnalysisJobs, toQuestionAnalysisJobView, type QuestionAnalysisJobView, type QuestionDraftView } from "./question-analysis-jobs";
 import { MAX_TOOL_RESULT_IMAGE_BYTES, TOOL_RESULT_IMAGE_MIMES } from "./tool-result-images";
@@ -29,6 +35,8 @@ import { sessionControlDisplayText } from "./session-control-display";
 import { readSideRelation, sideFirstMessageEntryId, sideUserMessageCount } from "./side-session";
 
 export { readSideRelation, sideFirstMessageEntryId, sideUserMessageCount };
+export { readSubagentRun };
+export { readScannedSessionActivityMetadata, recordScannedSessionActivityMetadata };
 
 export { getAgentDir };
 
@@ -147,29 +155,197 @@ export function readLatestSessionEntryId(filePath: string | undefined): string |
   return undefined;
 }
 
+export function resolveEffectiveParentSessionPath(
+  filePath: string,
+  explicitParentPath?: string,
+): string | undefined {
+  return explicitParentPath || inferPiSubagentParentPathFromPath(filePath, getPiSessionRoots());
+}
+
+interface ExternalParentInfo {
+  cwd?: string;
+  parentId?: string;
+  path: string;
+}
+
+function resolveCandidateParentPath(parentId: string, childPath?: string): string | undefined {
+  const cached = getCachedSessionPath(parentId);
+  if (cached) return cached;
+  if (!childPath) return undefined;
+  let parentHeaderPath: string | undefined;
+  try {
+    const childHeader = readSessionHeader(childPath);
+    const explicitParentPath = typeof childHeader?.parentSession === "string" && isAbsolute(childHeader.parentSession)
+      ? childHeader.parentSession
+      : undefined;
+    parentHeaderPath = resolveEffectiveParentSessionPath(childPath, explicitParentPath);
+  } catch {
+    parentHeaderPath = resolveEffectiveParentSessionPath(childPath, undefined);
+  }
+  if (!parentHeaderPath) return undefined;
+  const candidates = [parentHeaderPath, counterpartSessionPath(parentHeaderPath)]
+    .filter((candidate): candidate is string => Boolean(candidate));
+  for (const candidate of candidates) {
+    if (!sessionPathScope(candidate) || !existsSync(candidate)) continue;
+    try {
+      if (readSessionHeader(candidate)?.id === parentId) {
+        cacheSessionPath(parentId, candidate);
+        return candidate;
+      }
+    } catch { /* Ignore unreadable parent candidate and continue. */ }
+  }
+  return undefined;
+}
+
+function readExternalParentInfo(parentPath: string): ExternalParentInfo | null {
+  let header: SessionHeader | null = null;
+  try {
+    header = readSessionHeader(parentPath);
+  } catch {
+    return null;
+  }
+  if (!header) return null;
+
+  let nextParentId: string | undefined;
+  try {
+    const entries = readSessionRelationEntries(parentPath);
+    const subagent = readSubagentRun(entries, header.id, parentPath);
+    if (subagent) {
+      nextParentId = subagent.parentSessionId;
+    } else {
+      const side = readSideRelation(entries);
+      if (side) {
+        nextParentId = side.parentSessionId;
+      } else {
+        const effectiveParentPath = resolveEffectiveParentSessionPath(
+          parentPath,
+          typeof header.parentSession === "string" ? header.parentSession : undefined,
+        );
+        if (effectiveParentPath && matchesPiSubagentSessionPath(effectiveParentPath, parentPath, getPiSessionRoots())) {
+          nextParentId = resolveParentSessionIdReadOnly(effectiveParentPath);
+        }
+      }
+    }
+  } catch { /* Ignore unreadable relation entries and keep header cwd. */ }
+
+  return {
+    cwd: header.cwd || undefined,
+    parentId: nextParentId,
+    path: parentPath,
+  };
+}
+
+function projectMetadataFields(project: ProjectInfo | undefined): Partial<SessionInfo> {
+  if (!project) return {};
+  return {
+    ...(project ? { isGit: project.isGit } : {}),
+    ...(project?.branch ? { branch: project.branch } : {}),
+    ...(project?.worktreePath ? { worktreePath: project.worktreePath } : {}),
+    ...(project?.isWorktree
+      ? {
+          isWorktree: true,
+          ...(project.branch ? { worktreeBranch: project.branch } : {}),
+        }
+      : {}),
+  };
+}
+
 export async function attachSessionProjectInfo(sessions: SessionInfo[], projectSessionIds?: ReadonlySet<string>): Promise<SessionInfo[]> {
-  const uniqueCwds = [...new Set(sessions.filter((s) => !projectSessionIds || projectSessionIds.has(s.id)).map((s) => s.cwd).filter(Boolean))];
+  const targetSessions = projectSessionIds
+    ? sessions.filter((session) => projectSessionIds.has(session.id))
+    : sessions;
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const externalParents = new Map<string, ExternalParentInfo | null>();
+
+  const lookupExternalParent = async (parentId: string, childPath?: string): Promise<ExternalParentInfo | null> => {
+    if (externalParents.has(parentId)) return externalParents.get(parentId)!;
+    let parentPath: string | undefined;
+    try {
+      parentPath = resolveCandidateParentPath(parentId, childPath)
+        ?? (await resolveSessionPathReadOnly(parentId))
+        ?? undefined;
+    } catch {
+      parentPath = undefined;
+    }
+    const info = parentPath ? readExternalParentInfo(parentPath) : null;
+    externalParents.set(parentId, info);
+    return info;
+  };
+
+  const resolveHiddenAncestorCwd = async (session: SessionInfo): Promise<string | undefined> => {
+    if (!isHiddenRelation(session.relation)) return undefined;
+    let currentId: string | undefined = session.relation.parentSessionId;
+    let currentChildPath: string | undefined = session.path;
+    const visited = new Set<string>([session.id]);
+    let depth = 0;
+    let lastCwd: string | undefined;
+
+    while (currentId && depth < 32) {
+      if (visited.has(currentId)) return undefined;
+      visited.add(currentId);
+      depth += 1;
+
+      const inList = byId.get(currentId);
+      if (inList) {
+        if (inList.cwd) lastCwd = inList.cwd;
+        if (!isHiddenRelation(inList.relation)) return inList.cwd || lastCwd;
+        currentChildPath = inList.path;
+        currentId = inList.relation.parentSessionId;
+        continue;
+      }
+
+      const external = await lookupExternalParent(currentId, currentChildPath);
+      if (!external) return lastCwd;
+      if (external.cwd) lastCwd = external.cwd;
+      if (!external.parentId) return external.cwd || lastCwd;
+      currentChildPath = external.path;
+      currentId = external.parentId;
+    }
+    return lastCwd;
+  };
+
+  const ancestorCwdEntries = await Promise.all(
+    targetSessions
+      .filter((session) => isHiddenRelation(session.relation))
+      .map(async (session) => [session.id, await resolveHiddenAncestorCwd(session)] as const),
+  );
+  const ancestorCwdBySessionId = new Map<string, string>();
+  for (const [id, cwd] of ancestorCwdEntries) {
+    if (cwd) ancestorCwdBySessionId.set(id, cwd);
+  }
+
+  const uniqueCwds = [...new Set([
+    ...targetSessions.map((session) => session.cwd).filter(Boolean),
+    ...ancestorCwdBySessionId.values(),
+  ])];
   const projectEntries = await Promise.all(uniqueCwds.map(async (cwd) => {
     return [cwd, await resolveProject(cwd)] as const;
   }));
   const projectByCwd = new Map<string, ProjectInfo>(projectEntries);
 
   return sessions.map((session) => {
-    const project = session.cwd ? projectByCwd.get(session.cwd) : undefined;
-    const projectRoot = project?.projectRoot ?? session.cwd;
+    const isTarget = !projectSessionIds || projectSessionIds.has(session.id);
+    const ownProject = isTarget && session.cwd ? projectByCwd.get(session.cwd) : undefined;
+    const ancestorCwd = isTarget ? ancestorCwdBySessionId.get(session.id) : undefined;
+    const ancestorProject = ancestorCwd ? projectByCwd.get(ancestorCwd) : undefined;
+    if (ancestorCwd) {
+      const projectRoot = ancestorProject?.projectRoot ?? ancestorCwd;
+      const projectKey = projectIdentityKey(projectRoot);
+      const sameProjectAsAncestor = Boolean(ownProject && projectIdentityKey(ownProject.projectRoot) === projectKey);
+      return {
+        ...session,
+        projectRoot,
+        projectKey,
+        ...projectMetadataFields(sameProjectAsAncestor ? ownProject : ancestorProject),
+      };
+    }
+
+    const projectRoot = ownProject?.projectRoot ?? session.cwd;
     return {
       ...session,
       projectRoot,
       projectKey: projectIdentityKey(projectRoot),
-      ...(project ? { isGit: project.isGit } : {}),
-      ...(project?.branch ? { branch: project.branch } : {}),
-      ...(project?.worktreePath ? { worktreePath: project.worktreePath } : {}),
-      ...(project?.isWorktree
-        ? {
-            isWorktree: true,
-            ...(project.branch ? { worktreeBranch: project.branch } : {}),
-          }
-        : {}),
+      ...projectMetadataFields(ownProject),
     };
   });
 }
@@ -351,13 +527,17 @@ async function loadAllSessionsFromSdk(projectSessionIds?: ReadonlySet<string>): 
   const piSessions: PiSessionInfo[] = await SessionManager.listAll();
   const pathToId = new Map<string, string>();
   for (const s of piSessions) pathToId.set(sessionPathKey(s.path), s.id);
+  const parentLookupCache = new Map<string, string | null>();
 
   const sessions = piSessions
     .map((s) => {
     cacheSessionPath(s.id, s.path);
     const displayInfo = sessionListDisplayInfo(s.path, s.firstMessage || "(no messages)");
-    const parentSessionId = s.parentSessionPath ? pathToId.get(sessionPathKey(s.parentSessionPath)) : undefined;
-    const relation = relationForListedSession(s.path, s.id, parentSessionId);
+    const effectiveParentPath = resolveEffectiveParentSessionPath(s.path, s.parentSessionPath);
+    const parentSessionId = effectiveParentPath
+      ? resolveParentSessionIdReadOnly(effectiveParentPath, pathToId, parentLookupCache)
+      : undefined;
+    const relation = relationForListedSession(s.path, s.id, parentSessionId, effectiveParentPath, displayInfo.message);
     return {
       path: s.path,
       id: s.id,
@@ -381,7 +561,13 @@ function sessionDirectoryForCwd(cwd: string): string {
   return join(getPiSessionRoots().sessionsDir, safePath);
 }
 
-function relationForListedSession(filePath: string, sessionId: string, parentSessionId?: string): SessionInfo["relation"] | undefined {
+function relationForListedSession(
+  filePath: string,
+  sessionId: string,
+  parentSessionId?: string,
+  parentSessionPath?: string,
+  firstMessage?: string,
+): SessionInfo["relation"] | undefined {
   try {
     const entries = readSessionRelationEntries(filePath);
     const subagent = readSubagentRun(entries, sessionId, filePath);
@@ -395,11 +581,14 @@ function relationForListedSession(filePath: string, sessionId: string, parentSes
         status: subagent.status,
       };
     }
+    const piSubagent = piSubagentRelation(filePath, firstMessage, parentSessionPath, parentSessionId);
+    if (piSubagent) return piSubagent;
     const side = readSideRelation(entries);
     if (side) return { kind: "side", ...side };
     return parentSessionId ? { kind: "fork", originSessionId: parentSessionId } : undefined;
   } catch {
-    return parentSessionId ? { kind: "fork", originSessionId: parentSessionId } : undefined;
+    return piSubagentRelation(filePath, firstMessage, parentSessionPath, parentSessionId)
+      ?? (parentSessionId ? { kind: "fork", originSessionId: parentSessionId } : undefined);
   }
 }
 
@@ -431,12 +620,16 @@ export async function listProjectSessions(
     projectCwds.map((cwd) => SessionManager.list(cwd, sessionDirectoryForCwd(cwd))),
   )).flat();
   const pathToId = new Map(piSessions.map((session) => [sessionPathKey(session.path), session.id]));
+  const parentLookupCache = new Map<string, string | null>();
   const sessions = piSessions
     .map((session) => {
       cacheSessionPath(session.id, session.path);
       const displayInfo = sessionListDisplayInfo(session.path, session.firstMessage || "(no messages)");
-      const parentSessionId = session.parentSessionPath ? pathToId.get(sessionPathKey(session.parentSessionPath)) : undefined;
-      const relation = relationForListedSession(session.path, session.id, parentSessionId);
+      const effectiveParentPath = resolveEffectiveParentSessionPath(session.path, session.parentSessionPath);
+      const parentSessionId = effectiveParentPath
+        ? resolveParentSessionIdReadOnly(effectiveParentPath, pathToId, parentLookupCache)
+        : undefined;
+      const relation = relationForListedSession(session.path, session.id, parentSessionId, effectiveParentPath, displayInfo.message);
       return {
         path: session.path,
         id: session.id,
@@ -454,10 +647,12 @@ export async function listProjectSessions(
     });
   const attachedSessions = await attachSessionProjectInfo(sessions);
   const persistedSessions = filterCurrentPersistedSessions(attachedSessions, false)
-    .filter((session) => session.projectRoot === project.projectRoot);
-  const runtimeSessions = await attachSessionProjectInfo(
-    supplementalSessions.filter((session) => session.cwd && projectCwds.some((cwd) => samePath(cwd, session.cwd))),
-  );
+    .filter((session) => samePath(session.projectRoot ?? "", project.projectRoot));
+  const candidateRuntimeSessions = supplementalSessions.filter((session) =>
+    isHiddenRelation(session.relation)
+    || Boolean(session.cwd && projectCwds.some((cwd) => samePath(cwd, session.cwd))));
+  const runtimeSessions = (await attachSessionProjectInfo(candidateRuntimeSessions))
+    .filter((session) => samePath(session.projectRoot ?? "", project.projectRoot));
   return mergeSessionLists(persistedSessions, runtimeSessions);
 }
 
@@ -465,14 +660,9 @@ type ScannedSubagent = NonNullable<ReturnType<typeof readSubagentRun>>;
 
 const PI_SUBAGENT_TAIL_PROBE_MAX_BYTES = 64 * 1024;
 
-function inferPiSubagentStatus(filePath: string): SubagentSessionStatus {
-  let lines: string[];
-  try { lines = readBoundedTailLines(filePath, PI_SUBAGENT_TAIL_PROBE_MAX_BYTES); }
-  catch { return "interrupted"; }
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    let entry: SessionEntry;
-    try { entry = JSON.parse(lines[index]) as SessionEntry; }
-    catch { continue; }
+export function inferPiSubagentStatusFromEntries(entries: readonly SessionEntry[]): SubagentSessionStatus {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
     if (entry.type !== "message" || entry.message.role !== "assistant") continue;
     if (entry.message.stopReason === "aborted") return "aborted";
     if (entry.message.stopReason === "error") return "failed";
@@ -482,34 +672,66 @@ function inferPiSubagentStatus(filePath: string): SubagentSessionStatus {
   return "starting";
 }
 
-function piSubagentRelation(item: ScannedSessionInfo, parentSessionId: string | undefined): SessionInfo["relation"] | undefined {
-  if (!parentSessionId || !item.parentSessionPath || !isPiSubagentSessionPath(item.parentSessionPath, item.path)) return undefined;
+function inferPiSubagentStatus(filePath: string): SubagentSessionStatus {
+  let lines: string[];
+  try { lines = readBoundedTailLines(filePath, PI_SUBAGENT_TAIL_PROBE_MAX_BYTES); }
+  catch { return "interrupted"; }
+  return inferPiSubagentStatusFromEntries(parseSessionEntries(lines));
+}
+
+function inferParentSessionIdFromPath(parentSessionPath: string): string {
+  const base = basename(parentSessionPath, ".jsonl");
+  const underscore = base.lastIndexOf("_");
+  return underscore >= 0 && underscore + 1 < base.length ? base.slice(underscore + 1) : base;
+}
+
+export function detectPiSubagentRelation(
+  childPath: string,
+  firstMessage: string | undefined,
+  parentSessionPath: string | undefined,
+  parentSessionId: string | undefined,
+  entries?: readonly SessionEntry[],
+): SessionInfo["relation"] | undefined {
+  if (!parentSessionPath || !matchesPiSubagentSessionPath(parentSessionPath, childPath, getPiSessionRoots())) return undefined;
   return {
     kind: "subagent",
-    parentSessionId,
+    parentSessionId: parentSessionId || inferParentSessionIdFromPath(parentSessionPath),
     profile: "pi-subagents",
-    description: item.firstMessage || "Subagent",
-    status: inferPiSubagentStatus(item.path),
+    description: firstMessage || "Subagent",
+    status: entries ? inferPiSubagentStatusFromEntries(entries) : inferPiSubagentStatus(childPath),
   };
+}
+
+function piSubagentRelation(
+  childPath: string,
+  firstMessage: string | undefined,
+  parentSessionPath: string | undefined,
+  parentSessionId: string | undefined,
+): SessionInfo["relation"] | undefined {
+  return detectPiSubagentRelation(childPath, firstMessage, parentSessionPath, parentSessionId);
 }
 
 function buildScannedSessionList(scanned: ScannedSessionInfo[], archived = false, projectSessionIds?: ReadonlySet<string>): Promise<SessionInfo[]> {
   const pathToId = new Map<string, string>();
   for (const session of scanned) pathToId.set(sessionPathKey(session.path), session.id);
+  const parentLookupCache = new Map<string, string | null>();
   const sessions = scanned
     .map((item) => {
     cacheSessionPath(item.id, item.path);
-    const parentSessionId = item.parentSessionPath ? pathToId.get(sessionPathKey(item.parentSessionPath)) : undefined;
+    const effectiveParentPath = resolveEffectiveParentSessionPath(item.path, item.parentSessionPath);
+    const parentSessionId = effectiveParentPath
+      ? resolveParentSessionIdReadOnly(effectiveParentPath, pathToId, parentLookupCache)
+      : undefined;
     let subagent: ScannedSubagent | null = null;
     let side: { parentSessionId: string } | null = null;
-    if (item.parentSessionPath) {
+    if (effectiveParentPath) {
       try {
         const relationEntries = readSessionRelationEntries(item.path);
         subagent = readSubagentRun(relationEntries, item.id, item.path);
         side = subagent ? null : readSideRelation(relationEntries);
       } catch { /* Concurrent removal or malformed session. */ }
     }
-    const piSubagent = subagent ? undefined : piSubagentRelation(item, parentSessionId);
+    const piSubagent = subagent ? undefined : piSubagentRelation(item.path, item.firstMessage, effectiveParentPath, parentSessionId);
     return {
       path: item.path,
       id: item.id,
@@ -642,6 +864,7 @@ async function loadArchivedSessionsFromSdk(projectSessionIds?: ReadonlySet<strin
 
   const pathToId = new Map<string, string>();
   for (const s of piSessions) pathToId.set(sessionPathKey(s.path), s.id);
+  const parentLookupCache = new Map<string, string | null>();
 
   const sessions = piSessions
     .map((s) => {
@@ -649,8 +872,11 @@ async function loadArchivedSessionsFromSdk(projectSessionIds?: ReadonlySet<strin
     // can find archived sessions (view/rename/delete/unarchive all rely on it).
     cacheSessionPath(s.id, s.path);
     const displayInfo = sessionListDisplayInfo(s.path, s.firstMessage || "(no messages)");
-    const parentSessionId = s.parentSessionPath ? pathToId.get(sessionPathKey(s.parentSessionPath)) : undefined;
-    const relation = relationForListedSession(s.path, s.id, parentSessionId);
+    const effectiveParentPath = resolveEffectiveParentSessionPath(s.path, s.parentSessionPath);
+    const parentSessionId = effectiveParentPath
+      ? resolveParentSessionIdReadOnly(effectiveParentPath, pathToId, parentLookupCache)
+      : undefined;
+    const relation = relationForListedSession(s.path, s.id, parentSessionId, effectiveParentPath, displayInfo.message);
     return {
       path: s.path,
       id: s.id,
@@ -909,7 +1135,7 @@ function resolvePathWithinDefaultSessions(
   sessionsDir = resolvePath(defaultSessionsDir()),
 ): string | null {
   const candidatePath = resolvePath(filePath);
-  const relativePath = relative(sessionsDir, candidatePath);
+  const relativePath = relative(sessionPathKey(sessionsDir), sessionPathKey(candidatePath));
   return relativePath !== ""
     && relativePath !== ".."
     && !relativePath.startsWith(`..${sep}`)
@@ -931,18 +1157,33 @@ function getPathStateCache(): Map<string, Partial<Record<SessionPathScope, strin
   return globalThis.__piSessionPathStateCache;
 }
 
-function currentCachedPath(path: string | undefined, expectedScope?: SessionPathScope): string | undefined {
+function currentCachedPath(
+  path: string | undefined,
+  expectedScope: SessionPathScope | undefined,
+  expectedSessionId: string,
+): string | undefined {
   if (!path) return undefined;
   const scope = sessionPathScope(path);
   if (expectedScope && scope !== expectedScope) return undefined;
   // A late list scan must not resurrect a path after archive/delete moved it.
-  return scope && !existsSync(path) ? undefined : path;
+  if (scope && !existsSync(path)) return undefined;
+  // Runtime-owned paths outside Reader's storage roots are not eligible for
+  // active/archive duplicate resolution; preserve the SDK's pre-flush path
+  // cache even when its custom file has not exposed a readable header yet.
+  if (!scope) return path;
+  // A path cache is only an index. Re-read the header before trusting it so a
+  // replaced file cannot inherit another session's cached identity.
+  try {
+    return readSessionHeader(path)?.id === expectedSessionId ? path : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function getCachedSessionPath(sessionId: string, archived?: boolean): string | undefined {
   const scoped = getPathStateCache().get(sessionId);
-  const activePath = currentCachedPath(scoped?.active, "active");
-  const archivedPath = currentCachedPath(scoped?.archived, "archived");
+  const activePath = currentCachedPath(scoped?.active, "active", sessionId);
+  const archivedPath = currentCachedPath(scoped?.archived, "archived", sessionId);
   if (archived === undefined && activePath && archivedPath) {
     throw new SessionPathConflictError(sessionId);
   }
@@ -952,7 +1193,7 @@ function getCachedSessionPath(sessionId: string, archived?: boolean): string | u
   if (archived === undefined && activePath) return activePath;
   if (archived === undefined && archivedPath) return archivedPath;
 
-  return currentCachedPath(getPathCache().get(sessionId), scope);
+  return currentCachedPath(getPathCache().get(sessionId), scope, sessionId);
 }
 
 async function findSessionPathById(sessionId: string, archived: boolean): Promise<string | null> {
@@ -968,13 +1209,18 @@ async function findSessionPathById(sessionId: string, archived: boolean): Promis
   }
 
   const suffix = `_${sessionId}.jsonl`;
-  const projects: Array<{ path: string; files: string[] }> = [];
+  const projects: Array<{ path: string; files: string[]; dirs: string[] }> = [];
   for (const projectDir of projectDirs) {
     if (!projectDir.isDirectory() && !projectDir.isSymbolicLink()) continue;
     const projectPath = resolvePathWithinDefaultSessions(join(sessionsDir, projectDir.name), sessionsDir);
     if (!projectPath) continue;
     try {
-      projects.push({ path: projectPath, files: await readdir(projectPath) });
+      const entries = await readdir(projectPath, { withFileTypes: true });
+      projects.push({
+        path: projectPath,
+        files: entries.filter((entry) => entry.name.endsWith(".jsonl")).map((entry) => entry.name),
+        dirs: entries.filter((entry) => entry.isDirectory() && entry.name !== "subagent-artifacts").map((entry) => entry.name),
+      });
     } catch {
       // A project directory can disappear while the session list is changing.
     }
@@ -1003,9 +1249,10 @@ async function findSessionPathById(sessionId: string, archived: boolean): Promis
   };
 
   let match = inspectTopLevel(true) ?? inspectTopLevel(false);
-  const parentPaths = projects.flatMap((project) => project.files
-    .filter((file) => file.endsWith(".jsonl"))
-    .map((file) => join(project.path, file)));
+  const parentPaths = [...new Set(projects.flatMap((project) => [
+    ...project.files.filter((file) => file.endsWith(".jsonl")).map((file) => join(project.path, file)),
+    ...project.dirs.map((dir) => join(project.path, `${dir}.jsonl`)),
+  ]))];
   const childPaths = (await Promise.all(parentPaths.map((parentPath) => findPiSubagentSessionPaths(parentPath)))).flat();
   for (const childPath of childPaths) {
     const candidate = resolvePathWithinDefaultSessions(childPath, sessionsDir);
@@ -1019,6 +1266,48 @@ async function findSessionPathById(sessionId: string, archived: boolean): Promis
     match = candidate;
   }
   return match ?? null;
+}
+
+function counterpartSessionPath(filePath: string): string | undefined {
+  if (!filePath.endsWith(".jsonl")) return undefined;
+  const scope = sessionPathScope(filePath);
+  if (!scope) return undefined;
+  const { sessionsDir, archivedSessionsDir } = getPiSessionRoots();
+  const sourceRoot = canonicalizeCaseOnlyPath(resolvePath(scope === "archived" ? archivedSessionsDir : sessionsDir));
+  const targetRoot = resolvePath(scope === "archived" ? sessionsDir : archivedSessionsDir);
+  const resolvedFile = canonicalizeCaseOnlyPath(resolvePath(filePath));
+  const rel = relative(sourceRoot, resolvedFile);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+  return resolvePathWithinDefaultSessions(join(targetRoot, rel), targetRoot) ?? undefined;
+}
+
+export function resolveParentSessionIdReadOnly(
+  parentSessionPath: string,
+  pathToId?: ReadonlyMap<string, string>,
+  lookupCache?: Map<string, string | null>,
+): string | undefined {
+  const key = sessionPathKey(parentSessionPath);
+  if (lookupCache?.has(key)) return lookupCache.get(key) ?? undefined;
+
+  const resolveCandidate = (candidate: string): string | undefined => {
+    const candidateKey = sessionPathKey(candidate);
+    const matchesHeader = (sessionId: string): boolean => {
+      try { return readSessionHeader(candidate)?.id === sessionId; } catch { return false; }
+    };
+    const listed = pathToId?.get(candidateKey);
+    if (listed && matchesHeader(listed)) return listed;
+    const cached = getPathToIdCache().get(candidateKey);
+    if (cached && (!sessionPathScope(candidate) || existsSync(candidate)) && matchesHeader(cached)) return cached;
+    return findSessionIdByPath(candidate);
+  };
+
+  let resolved = resolveCandidate(parentSessionPath);
+  if (!resolved) {
+    const counterpart = counterpartSessionPath(parentSessionPath);
+    if (counterpart) resolved = resolveCandidate(counterpart);
+  }
+  lookupCache?.set(key, resolved ?? null);
+  return resolved;
 }
 
 function findSessionIdByPath(filePath: string): string | undefined {
@@ -1046,10 +1335,11 @@ export async function resolveSessionPath(
   options: ResolveSessionPathOptions = {},
 ): Promise<string | null> {
   const requestedArchived = options.archived;
-  const cached = getCachedSessionPath(sessionId, requestedArchived);
-  if (cached) return cached;
 
   if (requestedArchived !== undefined) {
+    const cached = getCachedSessionPath(sessionId, requestedArchived);
+    if (cached) return cached;
+
     const targetedPath = await findSessionPathById(sessionId, requestedArchived);
     if (targetedPath) {
       cacheSessionPath(sessionId, targetedPath);
@@ -1061,6 +1351,12 @@ export async function resolveSessionPath(
     else await listAllSessions();
     return getCachedSessionPath(sessionId, requestedArchived) ?? null;
   }
+
+  // Runtime-owned paths outside Reader's storage roots may be cached before
+  // their first flush. Keep that compatibility path, but always rescan the
+  // controlled roots so active/archive duplicates cannot hide behind a cache.
+  const cachedRuntimePath = getCachedSessionPath(sessionId);
+  if (cachedRuntimePath && !sessionPathScope(cachedRuntimePath)) return cachedRuntimePath;
 
   // No state supplied: resolve both roots on a cache miss, then refuse to
   // guess if the same id exists in both. Stateful mutations pass `archived`.
@@ -1092,8 +1388,8 @@ export async function resolveSessionPath(
  * missing runtime must remain a pure filesystem observation.
  */
 export async function resolveSessionPathReadOnly(sessionId: string): Promise<string | null> {
-  const cached = getCachedSessionPath(sessionId);
-  if (cached) return cached;
+  // Unscoped reads must inspect both roots so a newly-created counterpart
+  // cannot stay hidden behind an older path cache entry.
   const active = await findSessionPathById(sessionId, false);
   const archived = await findSessionPathById(sessionId, true);
   if (active && archived) throw new SessionPathConflictError(sessionId);
@@ -1105,7 +1401,9 @@ export async function resolveSessionIdByPath(filePath: string): Promise<string |
   const cached = getPathToIdCache().get(pathKey);
   if (cached) {
     const scope = sessionPathScope(filePath);
-    if (!scope || existsSync(filePath)) return cached;
+    if ((!scope || existsSync(filePath)) && (() => {
+      try { return readSessionHeader(filePath)?.id === cached; } catch { return false; }
+    })()) return cached;
     getPathToIdCache().delete(pathKey);
   }
 
@@ -1212,6 +1510,46 @@ export function readSessionHeader(filePath: string): SessionHeader | null {
   } finally {
     closeSync(fd);
   }
+}
+
+/**
+ * Resolve one explicitly requested session without scanning active or archived
+ * session directories. The returned row is intentionally bounded metadata;
+ * the detail route remains the authority for complete stats and relationships.
+ */
+export async function readSessionInfoReadOnly(sessionId: string): Promise<SessionInfo | null> {
+  const filePath = await resolveSessionPathReadOnly(sessionId);
+  if (!filePath) return null;
+  let header: SessionHeader | null;
+  let fileStat: ReturnType<typeof statSync>;
+  try {
+    header = readSessionHeader(filePath);
+    fileStat = statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!header || header.id !== sessionId) return null;
+  const displayInfo = sessionListDisplayInfo(filePath, "(no messages)");
+  const projectRoot = header.cwd || "";
+  const effectiveParentPath = resolveEffectiveParentSessionPath(filePath, header.parentSession);
+  const relation = relationForListedSession(filePath, sessionId, undefined, effectiveParentPath, displayInfo.message);
+  const headerName = (header as SessionHeader & { name?: unknown }).name;
+  return {
+    path: filePath,
+    id: sessionId,
+    cwd: header.cwd || "",
+    name: typeof headerName === "string" ? headerName : undefined,
+    created: safeIsoDate(header.timestamp),
+    modified: fileStat.mtime.toISOString(),
+    messageCount: 0,
+    firstMessage: displayInfo.message,
+    ...(relation ? { relation } : {}),
+    ...(displayInfo.contextSourceSessionId ? { contextSourceSessionId: displayInfo.contextSourceSessionId } : {}),
+    ...(sessionPathScope(filePath) === "archived" ? { archived: true } : {}),
+    projectRoot,
+    projectKey: projectIdentityKey(projectRoot),
+    transient: false,
+  };
 }
 
 interface SmCacheEntry { sm: SessionManager; fingerprint: string; bytes: number }
@@ -1413,18 +1751,22 @@ export function sliceActiveBranch(
   }
   chain.reverse();
 
-  // Keep the newest logical turn intact. A raw entry tail can start at an
-  // assistant/tool result and otherwise prevents ChatWindow from grouping its
-  // process messages under the preceding user prompt.
-  if (chain.length > 0 && !isTurnAnchorEntry(chain[0], byId)) {
+  // Keep the newest logical turn anchored without allowing one giant turn to
+  // defeat the caller's bound. If the anchor is older than the requested page,
+  // retain it and the newest tail - 1 entries.
+  if (tail > 1 && chain.length > 0 && !isTurnAnchorEntry(chain[0], byId)) {
     let parentId = chain[0].parentId;
+    let anchor: SessionEntry | undefined;
     while (parentId) {
       const parent = byId.get(parentId);
       if (!parent) break;
-      chain.unshift(parent);
-      if (isTurnAnchorEntry(parent, byId)) break;
+      if (isTurnAnchorEntry(parent, byId)) {
+        anchor = parent;
+        break;
+      }
       parentId = parent.parentId;
     }
+    if (anchor) chain.splice(0, chain.length, anchor, ...chain.slice(-(tail - 1)));
   }
 
   return chain;
@@ -1515,10 +1857,14 @@ export interface SessionBranchSettings {
 }
 
 /** Read branch settings without building or returning the transcript message projection. */
-export function getSessionBranchSettings(entries: SessionEntry[], leafId?: string | null): SessionBranchSettings {
+export function getSessionBranchSettings(
+  entries: SessionEntry[],
+  leafId?: string | null,
+  branchEntries?: readonly SessionEntry[],
+): SessionBranchSettings {
   let thinkingLevel = "auto";
   let model: SessionBranchSettings["model"] = null;
-  for (const entry of getSessionBranchEntries(entries, leafId)) {
+  for (const entry of branchEntries ?? getSessionBranchEntries(entries, leafId)) {
     if (entry.type === "thinking_level_change") thinkingLevel = entry.thinkingLevel;
     else if (entry.type === "model_change") model = { provider: entry.provider, modelId: entry.modelId };
   }
@@ -1532,8 +1878,9 @@ export function getSessionBranchSettings(entries: SessionEntry[], leafId?: strin
 export function getQuestionAnalysisJobsForBranch(
   entries: SessionEntry[],
   leafId?: string | null,
+  branchEntries?: readonly SessionEntry[],
 ): QuestionAnalysisJobView[] {
-  const targetEntryIds = new Set(getSessionBranchEntries(entries, leafId).map((entry) => entry.id));
+  const targetEntryIds = new Set((branchEntries ?? getSessionBranchEntries(entries, leafId)).map((entry) => entry.id));
   return latestQuestionAnalysisJobs(entries, targetEntryIds).map(toQuestionAnalysisJobView);
 }
 
@@ -1544,8 +1891,9 @@ export function getQuestionAnalysisJobsForBranch(
 export function getQuestionDraftViewsForBranch(
   entries: SessionEntry[],
   leafId?: string | null,
+  branchEntries?: readonly SessionEntry[],
 ): Map<string, QuestionDraftView> {
-  const targetEntryIds = new Set(getSessionBranchEntries(entries, leafId).map((entry) => entry.id));
+  const targetEntryIds = new Set((branchEntries ?? getSessionBranchEntries(entries, leafId)).map((entry) => entry.id));
   return draftViewByTarget(entries, targetEntryIds);
 }
 

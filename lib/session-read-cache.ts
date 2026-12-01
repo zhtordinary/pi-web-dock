@@ -1,8 +1,10 @@
-import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, statSync, promises as fsPromises, type Stats } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { resolve } from "node:path";
 import { SessionManager, buildSessionContext as piBuildSessionContext } from "@earendil-works/pi-coding-agent";
+import { invalidateSessionTailReadCache } from "./session-tail-reader";
 import type { SessionEntry, SessionHeader } from "./types";
 
 /** Entry types that represent real conversation content. */
@@ -40,19 +42,72 @@ interface CachedSessionRead {
   parsed: ParsedSessionFile;
   estimatedBytes: number;
   lastUsedAt: number;
+  oversized?: boolean;
+  expiresAt?: number;
 }
 
 declare global {
   var __piSessionReadCache: Map<string, CachedSessionRead> | undefined;
+  var __piSessionReadInFlight: Map<string, Promise<SessionReadSnapshot>> | undefined;
+  var __piSessionReadAsyncBytes: number | undefined;
+  var __piSessionReadCacheExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 }
 
 const MAX_CACHE_ENTRIES = 4;
 const MAX_CACHE_BYTES = 128 * 1024 * 1024;
 const MAX_CACHED_FILE_BYTES = 64 * 1024 * 1024;
+/**
+ * Sessions above the normal 128 MiB resident cache budget still receive burst
+ * requests during open, scrolling, process expansion, metadata/cost reads, and
+ * streaming appends. Keep at most one active oversized session cached with an
+ * idle TTL so concurrent/follow-up reads reuse its parsed snapshot and
+ * incremental prefix without permanently retaining hundreds of megabytes.
+ */
+const MAX_OVERSIZED_CACHED_FILE_BYTES = 512 * 1024 * 1024;
+export const OVERSIZED_SESSION_CACHE_TTL_MS = 60_000;
 
 function cache(): Map<string, CachedSessionRead> {
   globalThis.__piSessionReadCache ??= new Map();
   return globalThis.__piSessionReadCache;
+}
+
+function scheduleOversizedExpiry(): void {
+  if (globalThis.__piSessionReadCacheExpiryTimer !== undefined) {
+    clearTimeout(globalThis.__piSessionReadCacheExpiryTimer);
+    globalThis.__piSessionReadCacheExpiryTimer = undefined;
+  }
+  const map = globalThis.__piSessionReadCache;
+  if (!map || map.size === 0) return;
+  let earliest = Infinity;
+  for (const entry of map.values()) {
+    if (entry.expiresAt !== undefined && entry.expiresAt < earliest) {
+      earliest = entry.expiresAt;
+    }
+  }
+  if (!Number.isFinite(earliest)) return;
+  const timer = setTimeout(() => {
+    pruneExpiredSessionReadCache();
+  }, Math.max(1, earliest - Date.now()));
+  (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
+  globalThis.__piSessionReadCacheExpiryTimer = timer;
+}
+
+/** Evict idle oversized snapshots whose TTL has elapsed. */
+export function pruneExpiredSessionReadCache(now = Date.now()): number {
+  const map = globalThis.__piSessionReadCache;
+  if (!map) {
+    scheduleOversizedExpiry();
+    return 0;
+  }
+  let removed = 0;
+  for (const [key, entry] of map) {
+    if (entry.expiresAt !== undefined && entry.expiresAt <= now) {
+      map.delete(key);
+      removed += 1;
+    }
+  }
+  scheduleOversizedExpiry();
+  return removed;
 }
 
 function sessionName(entries: readonly SessionEntry[]): string | undefined {
@@ -64,33 +119,63 @@ function sessionName(entries: readonly SessionEntry[]): string | undefined {
   return undefined;
 }
 
-function estimatedCacheBytes(map: Map<string, CachedSessionRead>): number {
+function normalEstimatedCacheBytes(map: Map<string, CachedSessionRead>): number {
   let total = 0;
-  for (const entry of map.values()) total += entry.estimatedBytes;
+  for (const entry of map.values()) {
+    if (!entry.oversized) total += entry.estimatedBytes;
+  }
   return total;
 }
 
-function evictOldest(map: Map<string, CachedSessionRead>): void {
+function evictOldest(map: Map<string, CachedSessionRead>, predicate?: (entry: CachedSessionRead) => boolean): boolean {
   let oldestKey: string | undefined;
   let oldestAt = Infinity;
   for (const [key, entry] of map) {
+    if (predicate && !predicate(entry)) continue;
     if (entry.lastUsedAt < oldestAt) {
       oldestKey = key;
       oldestAt = entry.lastUsedAt;
     }
   }
-  if (oldestKey) map.delete(oldestKey);
+  if (!oldestKey) return false;
+  map.delete(oldestKey);
+  return true;
 }
 
 function cacheSnapshot(key: string, snapshot: SessionReadSnapshot, parsed: ParsedSessionFile): void {
   const estimatedBytes = Math.max(1024, snapshot.fileSize * 3);
-  if (snapshot.fileSize > MAX_CACHED_FILE_BYTES || estimatedBytes > MAX_CACHE_BYTES) return;
+  const oversized = snapshot.fileSize > MAX_CACHED_FILE_BYTES || estimatedBytes > MAX_CACHE_BYTES;
+  if (oversized && snapshot.fileSize > MAX_OVERSIZED_CACHED_FILE_BYTES) return;
 
   const map = cache();
-  map.set(key, { snapshot, parsed, estimatedBytes, lastUsedAt: Date.now() });
-  while (map.size > MAX_CACHE_ENTRIES || estimatedCacheBytes(map) > MAX_CACHE_BYTES) {
-    evictOldest(map);
+  const now = Date.now();
+  if (oversized) {
+    for (const [existingKey, existing] of map) {
+      if (existing.oversized) map.delete(existingKey);
+    }
+    map.set(key, {
+      snapshot,
+      parsed,
+      estimatedBytes,
+      lastUsedAt: now,
+      oversized: true,
+      expiresAt: now + OVERSIZED_SESSION_CACHE_TTL_MS,
+    });
+    while (map.size > MAX_CACHE_ENTRIES) {
+      if (!evictOldest(map, (entry) => !entry.oversized)) break;
+    }
+    scheduleOversizedExpiry();
+    return;
   }
+
+  map.set(key, { snapshot, parsed, estimatedBytes, lastUsedAt: now });
+  while (normalEstimatedCacheBytes(map) > MAX_CACHE_BYTES) {
+    if (!evictOldest(map, (entry) => !entry.oversized)) break;
+  }
+  while (map.size > MAX_CACHE_ENTRIES) {
+    if (!evictOldest(map)) break;
+  }
+  scheduleOversizedExpiry();
 }
 
 /**
@@ -241,8 +326,11 @@ interface ParsedSessionFile {
   incremental: boolean;
 }
 
+const READ_SYNC_CHUNK_BYTES = 64 * 1024;
+const READ_ASYNC_CHUNK_BYTES = 1024 * 1024;
+
 function parseSessionFile(fd: number, size: number, previous?: ParsedSessionFile): ParsedSessionFile {
-  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const buffer = Buffer.allocUnsafe(READ_SYNC_CHUNK_BYTES);
   let hash = createHash("sha256");
   let offset = 0;
   let records: SdkFileEntry[] = [];
@@ -264,7 +352,10 @@ function parseSessionFile(fd: number, size: number, previous?: ParsedSessionFile
   }
   let completeOffset = offset;
   let completeRecords = records.length;
-  let prefixSha256 = hash.copy().digest("hex");
+  // Hash only newline-terminated bytes immediately and hold bytes after the
+  // last newline in `trailing`, so `prefixSha256` needs at most one `hash.copy()`
+  // at EOF instead of copying the digest state on every 64 KiB read chunk.
+  let trailing: Buffer[] = [];
   const appendLine = (line: string): void => {
     if (!line.length) return;
     try {
@@ -285,42 +376,165 @@ function parseSessionFile(fd: number, size: number, previous?: ParsedSessionFile
     const text = decoder.write(chunk);
     let start = 0;
     for (let newline = text.indexOf("\n"); newline !== -1; newline = text.indexOf("\n", start)) {
-      pending.push(text.slice(start, newline));
-      appendLine(pending.join(""));
-      pending = [];
+      if (pending.length === 0) {
+        appendLine(text.slice(start, newline));
+      } else {
+        pending.push(text.slice(start, newline));
+        appendLine(pending.join(""));
+        pending = [];
+      }
       start = newline + 1;
     }
     if (start < text.length) pending.push(text.slice(start));
     const completeBytes = chunk.lastIndexOf(10) + 1;
     if (completeBytes > 0) {
+      for (const previousChunk of trailing) hash.update(previousChunk);
+      trailing = [];
       hash.update(chunk.subarray(0, completeBytes));
       completeOffset = offset + completeBytes;
       completeRecords = records.length;
-      prefixSha256 = hash.copy().digest("hex");
+      if (completeBytes < count) trailing.push(Buffer.from(chunk.subarray(completeBytes)));
+    } else {
+      trailing.push(Buffer.from(chunk));
     }
-    hash.update(chunk.subarray(completeBytes));
     offset += count;
   }
-  pending.push(decoder.end());
-  appendLine(pending.join(""));
+  const tail = decoder.end();
+  if (pending.length === 0) {
+    appendLine(tail);
+  } else {
+    if (tail.length) pending.push(tail);
+    appendLine(pending.join(""));
+  }
   const header = records[0];
   if (!header || header.type !== "session" || typeof header.id !== "string") throw new Error("Invalid session header");
+  let prefixSha256: string;
+  let consumedSha256: string;
+  if (trailing.length === 0) {
+    prefixSha256 = hash.digest("hex");
+    consumedSha256 = prefixSha256;
+  } else {
+    prefixSha256 = hash.copy().digest("hex");
+    for (const previousChunk of trailing) hash.update(previousChunk);
+    consumedSha256 = hash.digest("hex");
+  }
   return {
-    records, completeRecords, offset: completeOffset, prefixSha256, consumedSha256: hash.digest("hex"),
+    records, completeRecords, offset: completeOffset, prefixSha256, consumedSha256,
     // SDK migration mutates legacy records (v1 also assigns ids); never mix
     // already-normalized entries with newly appended legacy rows.
     incremental: header.version === 3,
   };
 }
 
+async function parseSessionFileAsync(fd: FileHandle, size: number, previous?: ParsedSessionFile): Promise<ParsedSessionFile> {
+  const buffer = Buffer.allocUnsafe(READ_ASYNC_CHUNK_BYTES);
+  let hash = createHash("sha256");
+  let offset = 0;
+  let records: SdkFileEntry[] = [];
+  if (previous?.incremental && previous.offset <= size) {
+    while (offset < previous.offset) {
+      const { bytesRead } = await fd.read(buffer, 0, Math.min(buffer.length, previous.offset - offset), offset);
+      if (!bytesRead) throw new Error("Session file truncated while reading");
+      if (typeof globalThis.__piSessionReadAsyncBytes === "number") globalThis.__piSessionReadAsyncBytes += bytesRead;
+      hash.update(buffer.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+    if (hash.copy().digest("hex") === previous.prefixSha256) {
+      records = previous.records.slice(0, previous.completeRecords);
+    } else {
+      offset = 0;
+      hash = createHash("sha256");
+    }
+  }
+  let completeOffset = offset;
+  let completeRecords = records.length;
+  let trailing: Buffer[] = [];
+  const decoder = new StringDecoder("utf8");
+  let pending: string[] = [];
+  const appendLine = (line: string): void => {
+    if (!line.length) return;
+    try {
+      const value: unknown = JSON.parse(line);
+      if (value === null || typeof value !== "object" || Array.isArray(value) || !("type" in value)) return;
+      records.push(value as SdkFileEntry);
+    } catch {
+      // Match SDK recovery without repairing or exposing malformed rows.
+    }
+  };
+  while (offset < size) {
+    const { bytesRead } = await fd.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
+    if (!bytesRead) throw new Error("Session file truncated while reading");
+    if (typeof globalThis.__piSessionReadAsyncBytes === "number") globalThis.__piSessionReadAsyncBytes += bytesRead;
+    const chunk = buffer.subarray(0, bytesRead);
+    const text = decoder.write(chunk);
+    let start = 0;
+    for (let newline = text.indexOf("\n"); newline !== -1; newline = text.indexOf("\n", start)) {
+      if (pending.length === 0) appendLine(text.slice(start, newline));
+      else {
+        pending.push(text.slice(start, newline));
+        appendLine(pending.join(""));
+        pending = [];
+      }
+      start = newline + 1;
+    }
+    if (start < text.length) pending.push(text.slice(start));
+    const completeBytes = chunk.lastIndexOf(10) + 1;
+    if (completeBytes > 0) {
+      for (const previousChunk of trailing) hash.update(previousChunk);
+      trailing = [];
+      hash.update(chunk.subarray(0, completeBytes));
+      completeOffset = offset + completeBytes;
+      completeRecords = records.length;
+      if (completeBytes < bytesRead) trailing.push(Buffer.from(chunk.subarray(completeBytes)));
+    } else {
+      trailing.push(Buffer.from(chunk));
+    }
+    offset += bytesRead;
+  }
+  const tail = decoder.end();
+  if (pending.length === 0) appendLine(tail);
+  else {
+    if (tail.length) pending.push(tail);
+    appendLine(pending.join(""));
+  }
+  const header = records[0];
+  if (!header || header.type !== "session" || typeof header.id !== "string") throw new Error("Invalid session header");
+  let prefixSha256: string;
+  let consumedSha256: string;
+  if (trailing.length === 0) {
+    prefixSha256 = hash.digest("hex");
+    consumedSha256 = prefixSha256;
+  } else {
+    prefixSha256 = hash.copy().digest("hex");
+    for (const previousChunk of trailing) hash.update(previousChunk);
+    consumedSha256 = hash.digest("hex");
+  }
+  return {
+    records, completeRecords, offset: completeOffset, prefixSha256, consumedSha256,
+    incremental: header.version === 3,
+  };
+}
+
 function matchesConsumedPrefix(fd: number, size: number, expectedSha256: string): boolean {
   const hash = createHash("sha256");
-  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const buffer = Buffer.allocUnsafe(READ_SYNC_CHUNK_BYTES);
   for (let offset = 0; offset < size;) {
     const count = readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
     if (!count) return false;
     hash.update(buffer.subarray(0, count));
     offset += count;
+  }
+  return hash.digest("hex") === expectedSha256;
+}
+
+async function matchesConsumedPrefixAsync(fd: FileHandle, size: number, expectedSha256: string): Promise<boolean> {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(READ_ASYNC_CHUNK_BYTES);
+  for (let offset = 0; offset < size;) {
+    const { bytesRead } = await fd.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
+    if (!bytesRead) return false;
+    hash.update(buffer.subarray(0, bytesRead));
+    offset += bytesRead;
   }
   return hash.digest("hex") === expectedSha256;
 }
@@ -337,20 +551,28 @@ function containsConsumedRange(before: Stats, after: Stats): boolean {
 export function getSessionReadSnapshot(filePath: string): SessionReadSnapshot {
   const path = resolve(filePath);
   const map = cache();
+  pruneExpiredSessionReadCache();
   let file: Stats;
   try {
     file = statSync(path);
   } catch (error) {
     map.delete(path);
+    scheduleOversizedExpiry();
     throw error;
   }
   const cached = map.get(path);
   if (cached && sameSnapshotVersion(cached.snapshot, file)) {
-    cached.lastUsedAt = Date.now();
+    const now = Date.now();
+    cached.lastUsedAt = now;
+    if (cached.oversized) {
+      cached.expiresAt = now + OVERSIZED_SESSION_CACHE_TTL_MS;
+      scheduleOversizedExpiry();
+    }
     return cached.snapshot;
   }
 
   map.delete(path);
+  scheduleOversizedExpiry();
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const fd = openSync(path, "r");
     try {
@@ -402,6 +624,96 @@ export function getSessionReadSnapshot(filePath: string): SessionReadSnapshot {
   throw new Error("Session file changed repeatedly while reading");
 }
 
+function asyncSessionReadInFlight(): Map<string, Promise<SessionReadSnapshot>> {
+  globalThis.__piSessionReadInFlight ??= new Map();
+  return globalThis.__piSessionReadInFlight;
+}
+
+async function loadSessionReadSnapshotAsync(path: string): Promise<SessionReadSnapshot> {
+  const map = cache();
+  pruneExpiredSessionReadCache();
+  let file: Stats;
+  try {
+    file = await fsPromises.stat(path);
+  } catch (error) {
+    map.delete(path);
+    scheduleOversizedExpiry();
+    throw error;
+  }
+  const cached = map.get(path);
+  if (cached && sameSnapshotVersion(cached.snapshot, file)) {
+    const now = Date.now();
+    cached.lastUsedAt = now;
+    if (cached.oversized) {
+      cached.expiresAt = now + OVERSIZED_SESSION_CACHE_TTL_MS;
+      scheduleOversizedExpiry();
+    }
+    return cached.snapshot;
+  }
+
+  map.delete(path);
+  scheduleOversizedExpiry();
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const fd = await fsPromises.open(path, "r");
+    try {
+      const before = await fd.stat();
+      const previous = cached && cached.snapshot.fileDev === before.dev
+        && cached.snapshot.fileIno === before.ino && before.size >= cached.snapshot.fileSize
+        ? cached.parsed : undefined;
+      let parsed: ParsedSessionFile;
+      try {
+        parsed = await parseSessionFileAsync(fd, before.size, previous);
+      } catch (error) {
+        if (!sameFileVersion(before, await fd.stat())) continue;
+        throw error;
+      }
+      const after = await fd.stat();
+      const named = await fsPromises.stat(path);
+      if (!sameFileVersion(before, after) || !sameFileVersion(before, named)) {
+        if (!containsConsumedRange(before, after) || !containsConsumedRange(before, named)
+          || !await matchesConsumedPrefixAsync(fd, before.size, parsed.consumedSha256)) continue;
+        if (!containsConsumedRange(before, await fd.stat()) || !containsConsumedRange(before, await fsPromises.stat(path))) continue;
+      }
+      const header = parsed.records[0] as SessionHeader;
+      const manager = SessionManager.inMemory(header.cwd, undefined, parsed.records);
+      // SAFETY: SDK and Reader mirror the persisted entry shape; their message unions differ.
+      const entries = manager.getEntries() as unknown as SessionEntry[];
+      const snapshot: SessionReadSnapshot = {
+        path,
+        fileMtimeMs: before.mtimeMs,
+        fileCtimeMs: before.ctimeMs,
+        fileSize: before.size,
+        fileDev: before.dev,
+        fileIno: before.ino,
+        manager,
+        entries,
+        header: manager.getHeader() as SessionHeader | null,
+        leafId: resolveEffectiveLeafId(manager.getLeafId(), entries),
+        name: sessionName(entries),
+      };
+      cacheSnapshot(path, snapshot, parsed);
+      return snapshot;
+    } finally {
+      await fd.close();
+    }
+  }
+  throw new Error("Session file changed repeatedly while reading");
+}
+
+/** Async counterpart for secondary metadata/state reads; it shares the same snapshot cache. */
+export function getSessionReadSnapshotAsync(filePath: string): Promise<SessionReadSnapshot> {
+  const path = resolve(filePath);
+  const inFlight = asyncSessionReadInFlight();
+  const existing = inFlight.get(path);
+  if (existing) return existing;
+  const promise = loadSessionReadSnapshotAsync(path);
+  inFlight.set(path, promise);
+  void promise.finally(() => {
+    if (inFlight.get(path) === promise) inFlight.delete(path);
+  }).catch(() => {});
+  return promise;
+}
+
 function sameSnapshotVersion(snapshot: SessionReadSnapshot, file: Stats): boolean {
   return snapshot.fileSize === file.size
     && snapshot.fileMtimeMs === file.mtimeMs
@@ -446,4 +758,6 @@ export function getSessionReadAgentContext(snapshot: SessionReadSnapshot): Agent
 export function invalidateSessionReadCache(filePath?: string): void {
   if (filePath === undefined) globalThis.__piSessionReadCache?.clear();
   else if (filePath) globalThis.__piSessionReadCache?.delete(resolve(filePath));
+  invalidateSessionTailReadCache(filePath);
+  scheduleOversizedExpiry();
 }

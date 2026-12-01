@@ -11,20 +11,33 @@ const { isSessionStorageCategory, sessionStorageScopeFor } = await createJiti(im
   .import("../../../../lib/session-storage-scope.ts");
 import {readCatalogMetadata} from "../../../../lib/catalog-metadata.ts";
 import {projectSessionRuns} from "../../../../lib/session-run-projection.ts";
+import { isHiddenRelation } from "../../../../lib/session-family.ts";
 const { isHiddenInState } = await createJiti(import.meta.url).import("../../../../lib/hidden-state.ts");
 
 const base = new URL("../../session-runs/route.ts", import.meta.url);
 const source = await readFile(base, "utf8");
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
 
-function fixture({ versioned = false, failedMetadata, withProject = false, sessions = [], hiddenSessions = [], hiddenProjects = [], favoriteSessions = [], peerSessions = [], categories = { to_discuss: [], to_revise: [], completed: [] }, siblingExecution = { execution: {}, complete: true } } = {}) {
+function fixture({ versioned = false, failedMetadata, withProject = false, sessions = [], hiddenSessions = [], hiddenProjects = [], favoriteSessions = [], peerSessions = [], categories = { to_discuss: [], to_revise: [], completed: [] }, siblingExecution = { execution: {}, complete: true }, peerUrl = "http://peer", boundPort, onListAll, onFetch } = {}) {
   let runtimeSeq = 0;
   let restores = 0;
   const listOptions = [];
   const fetches = [];
   let peerSafe = true;
   let peerCompletionView = true;
+  let peerId = "peer";
   const emptyState = () => ({ sessions: [], projects: [], devices: [], visibleSessions: [] });
+  const peerUrlForChannel = (baseUrl, requestUrl, headers) => {
+    try {
+      const request = new URL(requestUrl);
+      const forwardedPort = headers?.get("x-forwarded-port")?.split(",", 1)[0]?.trim();
+      const requestPort = forwardedPort || request.port;
+      const previewChannel = requestPort === "30144" || fakeProcess.env.PI_WEB_BOUND_PORT === "30142";
+      const target = new URL(baseUrl);
+      if (previewChannel && target.port === "30143") target.port = "30144";
+      return target.toString().replace(/\/$/u, "");
+    } catch { return baseUrl; }
+  };
   const dependencies = {
     "@/lib/catalog-metadata": {readCatalogMetadata},
     "@/lib/session-channel-control": { readSiblingExecution: async () => siblingExecution },
@@ -34,23 +47,29 @@ function fixture({ versioned = false, failedMetadata, withProject = false, sessi
     "node:path": { join: (...parts) => parts.join("/") },
     "next/server": { NextResponse: { json: Response.json } },
     "@/lib/session-run-projection": {projectSessionRuns},
-    "@/lib/activity-peers": { readActivityConfig: () => ({device:{id:"local"},peers:[{id:"peer",name:"peer",url:"http://peer"}]}), localDeviceIdentity: () => ({id:"local",name:"local",online:true}), configuredPeerList: config => config.peers },
+    "@/lib/activity-peers": { readActivityConfig: () => ({device:{id:"local"},peers:[{id:"peer",name:"peer",url:peerUrl}]}), localDeviceIdentity: () => ({id:"local",name:"local",online:true}), configuredPeerList: config => config.peers, peerUrlForChannel },
+    "@/lib/session-tail-reader": { readSessionTailEntries: () => [] },
     "@/lib/session-reader": {
-      listAllSessions: async (options) => { listOptions.push(options); if (versioned) { await Promise.resolve(); runtimeSeq = 3; } return sessions; },
+      listAllSessions: async (options) => { listOptions.push(options); if (onListAll) await onListAll(); if (versioned) { await Promise.resolve(); runtimeSeq = 3; } return sessions; },
       listArchivedSessions: async (options) => { listOptions.push(options); if (versioned) { await Promise.resolve(); runtimeSeq = 3; } return sessions; },
       getSessionListVersion: () => 0,
+      attachSessionProjectInfo: async (items) => items,
+      mergeSessionLists: (persisted, runtime) => [...new Map([...runtime, ...persisted].map((session) => [session.id, session])).values()],
       resolveSessionPath: async () => undefined,
       readSessionHeader: () => null,
       resolveSessionIdByPath: async () => undefined,
+      readScannedSessionActivityMetadata: () => undefined,
+      recordScannedSessionActivityMetadata: () => {},
     },
     "@/lib/session-lineage": {
       lineageParentId: () => undefined,
       resolveNearestLineageAncestorAsync: async () => undefined,
     },
+    "@/lib/session-family": { isHiddenRelation },
     "@/lib/rpc-manager": { restorePersistedQuestionAnalysisJobs: () => { restores += 1; },
-      getRpcSession: () => undefined, getRunningRpcSessionIds: () => [], getWaitingForUserRpcSessionIds: () => [], getWaitingForUserRequests: () => [] },
+      getRpcSession: () => undefined, getRpcSessionInfos: () => [], getRunningRpcSessionIds: () => [], getWaitingForUserRpcSessionIds: () => [], getWaitingForUserRequests: () => [] },
     "@/lib/project-identity": {projectIdentityKey:p=>p, getProjectIdentity:p=>({key:p,label:p})}, "@/lib/worktree": { peekProject: () => ({ isGit: false }) }, "@/lib/known-projects": { listKnownProjects: () => withProject ? [{path:"/private",addedAt:"fixture"}] : [] },
-    "@/lib/session-activity": { getSessionRunRecords: () => [], getPersistedUnattendedState: () => undefined }, "@/lib/session-activity-status": { shouldShowRetryingStatus: () => false },
+    "@/lib/session-activity": { getSessionRunRecords: () => [], listPersistedUnattendedStates: () => [] }, "@/lib/session-activity-status": { shouldShowRetryingStatus: () => false },
     "@/lib/subagent-activity": { getSubagentActivityForSessions: () => new Map() },
     "@/lib/hidden-state": { isHiddenInState, readHiddenState: () => {if(failedMetadata === "hidden")throw new Error("corrupt hidden");return {...emptyState(), sessions: hiddenSessions, projects: hiddenProjects}} }, "@/lib/favorite-state": { readFavoriteState: () => {if(failedMetadata === "favorites")throw new Error("corrupt favorites");return {...emptyState(), sessions: favoriteSessions}} },
     "@/lib/viewed-state": { readViewedState: () => ({}) },
@@ -60,18 +79,19 @@ function fixture({ versioned = false, failedMetadata, withProject = false, sessi
     "@/lib/session-recap": {}, "@/lib/user-question": {}, "@/lib/perf": { startServerPerf: () => null }, "@/lib/session-caches": { readSessionMetadata: () => ({ fetchedAt: Date.now() }) },
   };
   const fixtureModule = { exports: {} };
-  const fakeFetch = async (url) => {
+  const fakeFetch = async (url, init) => {
     fetches.push(url);
+    if (onFetch) return onFetch(url, init);
     if (versioned) runtimeSeq = 99;
-    return Response.json({ schemaVersion: 1, sessions: peerSessions, ...(new URL(url).searchParams.get("view") === "completion" && peerCompletionView ? { view: "completion" } : {}), ...(versioned ? { device: {id: "peer"}, snapshotVersions: {peer: {runtime: {bootId:"peer-boot",seq:7},domains:{catalog:"peer-catalog"}}} } : {}), ...(peerSafe ? { observation: {
+    return Response.json({ schemaVersion: 1, ...(peerId ? { device: { id: peerId } } : {}), sessions: peerSessions, ...(new URL(url).searchParams.get("view") === "completion" && peerCompletionView ? { view: "completion" } : {}), ...(versioned ? { snapshotVersions: {peer: {runtime: {bootId:"peer-boot",seq:7},domains:{catalog:"peer-catalog"}}} } : {}), ...(peerSafe ? { observation: {
       schemaVersion: 1, readOnly: true, runtimeStartAttempted: false, writeSideEffects: false,
     } } : {}) });
   };
-  const fakeProcess = { env: { PI_WEB_SESSION_ACTIVITY_CONFIG: JSON.stringify({ device: { id: "local" }, peers: [{ id: "peer", name: "peer", url: "http://peer" }] }) } };
+  const fakeProcess = { env: { PI_WEB_SESSION_ACTIVITY_CONFIG: JSON.stringify({ device: { id: "local" }, peers: [{ id: "peer", name: "peer", url: peerUrl }] }), ...(boundPort ? { PI_WEB_BOUND_PORT: boundPort } : {}) } };
   new Function("require", "module", "exports", "fetch", "process", compiled)((name) => {
     assert.ok(Object.hasOwn(dependencies, name), name); return dependencies[name];
   }, fixtureModule, fixtureModule.exports, fakeFetch, fakeProcess);
-  return { GET: fixtureModule.exports.GET, restores: () => restores, fetches, listOptions, unsafePeer: () => { peerSafe = false; }, legacyCompletionPeer: () => { peerCompletionView = false; } };
+  return { GET: fixtureModule.exports.GET, restores: () => restores, fetches, listOptions, unsafePeer: () => { peerSafe = false; }, legacyCompletionPeer: () => { peerCompletionView = false; }, setPeerId: (id) => { peerId = id; } };
 }
 
 test("owner-scoped project hiding includes newly discovered sessions and distinguishes individual hides", async () => {
@@ -125,6 +145,17 @@ test("legacy peer contract is incomplete and never retried through the unsafe ro
   assert.equal(body.devices.find((d) => d.id === "peer").online, false);
   assert.equal(f.fetches.length, 1);
   assert.equal(f.restores(), 0);
+});
+test("catalog rejects peer responses with a missing or mismatched device identity", async () => {
+  for (const peerId of [null, "other"]) {
+    const f = fixture();
+    f.setPeerId(peerId);
+    const response = await f.GET(new Request("http://localhost/api/session-runs?observeOnly=1"));
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.devices.find((device) => device.id === "peer").online, false);
+    assert.deepEqual(body.sessions, []);
+  }
 });
 test("incomplete sibling execution keeps the catalog available and reports the unknown boundary", async () => {
   const f = fixture({ siblingExecution: { execution: {}, complete: false } });
@@ -231,4 +262,59 @@ test("completion view forwards its read-only proof to peers and refuses older in
   assert.equal(legacy.devices.find(device => device.id === "peer").online, false);
   assert.deepEqual(legacy.sessions, []);
   assert.equal(f.fetches.length, 2, "no fallback to a mutating or category-filtered route");
+});
+
+test("session-runs overlaps peer fetches with local assembly, shares in-flight peer probes, and cools down failures", async () => {
+  let releaseLocal;
+  let localGate = new Promise((resolve) => { releaseLocal = resolve; });
+  let releasePeer;
+  let peerStartedBeforeLocalResolved = false;
+  let localDone = false;
+  let failPeer = false;
+  const f = fixture({
+    peerUrl: "https://peer.tail.ts.net:30143",
+    boundPort: "30142",
+    onListAll: async () => {
+      if (localGate) await localGate;
+      localDone = true;
+    },
+    onFetch: async () => {
+      if (!localDone) peerStartedBeforeLocalResolved = true;
+      if (releasePeer) await releasePeer;
+      if (failPeer) throw Object.assign(new Error("timed out"), { name: "AbortError" });
+      return Response.json({ schemaVersion: 1, device: { id: "peer" }, sessions: [] });
+    },
+  });
+  let finishPeer;
+  releasePeer = new Promise((resolve) => { finishPeer = resolve; });
+  const firstReq = f.GET(new Request("http://127.0.0.1:30142/api/session-runs?scope=all"));
+  const secondReq = f.GET(new Request("http://127.0.0.1:30142/api/session-runs?scope=all"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(peerStartedBeforeLocalResolved, true, "peer fetch must start before local assembly completes");
+  assert.equal(f.fetches.length, 1, "concurrent callers must share one in-flight peer fetch");
+  assert.match(f.fetches[0], /^https:\/\/peer\.tail\.ts\.net:30144\/api\/session-runs\?/, "preview channel must query peer preview :30144");
+  releaseLocal();
+  localGate = null;
+  finishPeer();
+  const [r1, r2] = await Promise.all([firstReq, secondReq]);
+  const b1 = await r1.json();
+  assert.equal(r2.status, 200);
+  assert.equal(b1.devices.find((d) => d.id === "peer").url, "https://peer.tail.ts.net:30143", "response keeps configured peer url");
+
+  // Failure cooldown prevents generic refresh=1 polls from re-stalling, while force=1 or targeted refresh=<peer> re-probes.
+  releasePeer = null;
+  failPeer = true;
+  const failed = await (await f.GET(new Request("http://127.0.0.1:30142/api/session-runs?scope=all&refresh=1"))).json();
+  assert.equal(failed.devices.find((d) => d.id === "peer").online, false);
+  assert.equal(failed.devices.find((d) => d.id === "peer").error, "timeout");
+  assert.equal(f.fetches.length, 2);
+
+  const cooled = await (await f.GET(new Request("http://127.0.0.1:30142/api/session-runs?scope=all&refresh=1"))).json();
+  assert.equal(cooled.devices.find((d) => d.id === "peer").online, false);
+  assert.equal(f.fetches.length, 2, "generic refresh=1 keeps recent peer timeout cooled down");
+
+  failPeer = false;
+  const targeted = await (await f.GET(new Request("http://127.0.0.1:30142/api/session-runs?scope=all&refresh=peer"))).json();
+  assert.equal(targeted.devices.find((d) => d.id === "peer").online, true);
+  assert.equal(f.fetches.length, 3, "targeted refresh=<peerId> immediately re-probes");
 });

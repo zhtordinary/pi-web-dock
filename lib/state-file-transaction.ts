@@ -9,12 +9,21 @@ export { acquireStateWriteLock };
 const STATE_FILE_TRANSACTION_WAIT_MS = 5_000;
 
 /** Read the latest domain file inside the crash-released writer transaction. */
-export function withStateFileTransaction<T>(file: string, mutate: () => T): T {
-  const release = acquireStateWriteLock(file, STATE_FILE_TRANSACTION_WAIT_MS);
+export function withStateFilesTransaction<T>(files: readonly string[], mutate: () => T): T {
+  const ordered = [...new Set(files)].sort();
+  const releases: Array<() => void> = [];
   try {
-    // A pre-upgrade proper-lockfile writer has no kernel-lock participation.
-    // Fail closed rather than stealing its lock during a mixed-version rollout.
-    assertNoLegacyStateWriterLock(file);
+    for (const file of ordered) {
+      const release = acquireStateWriteLock(file, STATE_FILE_TRANSACTION_WAIT_MS);
+      releases.push(release);
+      assertNoLegacyStateWriterLock(file);
+    }
     return mutate();
-  } finally { release(); }
+  } finally {
+    for (const release of releases.reverse()) release();
+  }
+}
+
+export function withStateFileTransaction<T>(file: string, mutate: () => T): T {
+  return withStateFilesTransaction([file], mutate);
 }

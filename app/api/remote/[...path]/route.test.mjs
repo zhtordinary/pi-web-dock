@@ -112,6 +112,30 @@ test("remote proxy turns peer connection failures into structured JSON", async (
   }
 });
 
+test("atomic Side creation relay receives time for first-message admission", async () => {
+  const originalTimeout = AbortSignal.timeout;
+  const observedTimeouts = [];
+  AbortSignal.timeout = (milliseconds) => {
+    observedTimeouts.push(milliseconds);
+    return new AbortController().signal;
+  };
+  const mock = mockFetch(() => jsonResponse({ sessionId: "side-1" }));
+  try {
+    const response = await POST(new Request("http://x/api/remote/sessions/parent/side?peer=debian", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-reader-side-recovery-key": "recovery-key-1" },
+      body: JSON.stringify({ message: "first question" }),
+    }), { params: Promise.resolve({ path: ["sessions", "parent", "side"] }) });
+    assert.equal(response.status, 200);
+    assert.deepEqual(observedTimeouts, [40_000]);
+    assert.equal(mock.calls[0].url, "http://debian.local:30141/api/sessions/parent/side");
+    assert.equal(mock.calls[0].init.headers.get("x-reader-side-recovery-key"), "recovery-key-1");
+  } finally {
+    AbortSignal.timeout = originalTimeout;
+    mock.restore();
+  }
+});
+
 test("model config relay requests receive time for their 20 second upstream budget", async () => {
   const originalTimeout = AbortSignal.timeout;
   const observedTimeouts = [];
@@ -127,6 +151,22 @@ test("model config relay requests receive time for their 20 second upstream budg
       body: JSON.stringify({}),
     }), { params: Promise.resolve({ path: ["models-config", "test"] }) });
     assert.deepEqual(observedTimeouts, [30_000]);
+  } finally {
+    AbortSignal.timeout = originalTimeout;
+    mock.restore();
+  }
+});
+
+test("Git, skill, and question-analysis relays receive a long upstream deadline", async () => {
+  const originalTimeout = AbortSignal.timeout;
+  const observedTimeouts = [];
+  AbortSignal.timeout = (milliseconds) => { observedTimeouts.push(milliseconds); return new AbortController().signal; };
+  const mock = mockFetch(() => jsonResponse({ ok: true }));
+  try {
+    await POST(new Request("http://x/api/remote/git/write?peer=debian", { method: "POST", body: "{}" }), { params: Promise.resolve({ path: ["git", "write"] }) });
+    await POST(new Request("http://x/api/remote/skills/install?peer=debian", { method: "POST", body: "{}" }), { params: Promise.resolve({ path: ["skills", "install"] }) });
+    await POST(new Request("http://x/api/remote/sessions/session-1/question-analysis?peer=debian", { method: "POST", body: "{}" }), { params: Promise.resolve({ path: ["sessions", "session-1", "question-analysis"] }) });
+    assert.deepEqual(observedTimeouts, [120_000, 120_000, 120_000]);
   } finally {
     AbortSignal.timeout = originalTimeout;
     mock.restore();
@@ -165,7 +205,7 @@ test("GET forwards Range and preserves 206 file metadata without a short timeout
   });
   try {
     const request = new Request("http://x/api/remote/files/video.mp4?peer=debian&type=download", {
-      headers: { Range: "bytes=0-9", "If-Range": "etag-1" },
+      headers: { Range: "bytes=0-9", "If-Range": "etag-1", "Last-Event-ID": "event-9" },
     });
     const res = await GET(request, {
       params: Promise.resolve({ path: ["files", "video.mp4"] }),
@@ -174,6 +214,7 @@ test("GET forwards Range and preserves 206 file metadata without a short timeout
     assert.equal(captured.init && captured.init.signal, request.signal);
     assert.equal(captured.init && captured.init.headers.get("range"), "bytes=0-9");
     assert.equal(captured.init && captured.init.headers.get("if-range"), "etag-1");
+    assert.equal(captured.init && captured.init.headers.get("last-event-id"), "event-9");
     assert.equal(res.headers.get("content-length"), "10");
     assert.equal(res.headers.get("content-range"), "bytes 0-9/100");
     assert.equal(res.headers.get("accept-ranges"), "bytes");
@@ -233,6 +274,7 @@ test("GET preserves peer response security headers for remote content", async ()
   const mock = mockFetch(() => new Response("<svg></svg>", {
     headers: {
       "content-type": "image/svg+xml",
+      "content-disposition": "attachment; filename=\"remote.svg\"",
       "content-security-policy": "default-src 'none'",
       "x-content-type-options": "nosniff",
       "referrer-policy": "no-referrer",
@@ -244,6 +286,7 @@ test("GET preserves peer response security headers for remote content", async ()
     });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("content-security-policy"), "default-src 'none'");
+    assert.equal(res.headers.get("content-disposition"), "attachment; filename=\"remote.svg\"");
     assert.equal(res.headers.get("x-content-type-options"), "nosniff");
     assert.equal(res.headers.get("referrer-policy"), "no-referrer");
   } finally {

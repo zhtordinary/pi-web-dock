@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { getGitHead, getGitStatus } from "./git-changes";
+import { projectGitEnvironment } from "./git-environment";
 import type { GitFileStatus, GitStatusResponse } from "./git-types";
 
 const execFileAsync = promisify(execFile);
@@ -51,8 +52,7 @@ async function runGit(repositoryRoot: string, args: string[]): Promise<void> {
       timeout: GIT_WRITE_TIMEOUT_MS,
       maxBuffer: 2 * 1024 * 1024,
       env: {
-        ...process.env,
-        LC_ALL: "C",
+        ...projectGitEnvironment(),
         GIT_TERMINAL_PROMPT: "0",
         GCM_INTERACTIVE: "Never",
       },
@@ -77,6 +77,10 @@ function physicalPath(filePath: string): string {
 
 function relativePath(repositoryRoot: string, filePath: string): string {
   return path.relative(repositoryRoot, filePath).split(path.sep).join("/");
+}
+
+function literalPathspec(filePath: string): string {
+  return `:(literal)${filePath}`;
 }
 
 function assertRepository(status: GitStatusResponse): asserts status is GitStatusResponse & { repositoryRoot: string } {
@@ -165,7 +169,7 @@ export async function runGitWrite(
 
   if (action === "stage") {
     const selected = resolveChangedPaths(target, cwd, options.paths ?? []);
-    await runGit(repositoryRoot, ["add", "--", ...selected.gitPaths]);
+    await runGit(repositoryRoot, ["add", "--", ...selected.gitPaths.map(literalPathspec)]);
     const after = await getGitStatus(cwd);
     assertRepository(after);
     return resultFor(action, after, repositoryRoot, selected.gitPaths, await getGitHead(cwd));
@@ -176,8 +180,11 @@ export async function runGitWrite(
     if (selected.files.some((file) => file.indexStatus === " " || file.indexStatus === "?")) {
       throw new GitWriteError("paths_not_staged", 409, "All selected paths must be staged first");
     }
+    if (selected.files.some((file) => file.worktreeStatus !== " ")) {
+      throw new GitWriteError("paths_changed_after_stage", 409, "Selected paths changed after staging; stage them again before committing");
+    }
     const message = validateMessage(options.message);
-    await runGit(repositoryRoot, ["commit", "-m", message, "--", ...selected.gitPaths]);
+    await runGit(repositoryRoot, ["commit", "-m", message, "--", ...selected.gitPaths.map(literalPathspec)]);
     const after = await getGitStatus(cwd);
     assertRepository(after);
     return resultFor(action, after, repositoryRoot, selected.gitPaths, await getGitHead(cwd));
@@ -185,7 +192,13 @@ export async function runGitWrite(
 
   if (action === "push") {
     if (!status.branch || !status.upstream) throw new GitWriteError("no_upstream", 409, "Current branch has no upstream");
-    await runGit(repositoryRoot, ["push"]);
+    const separator = status.upstream.indexOf("/");
+    if (separator <= 0 || separator === status.upstream.length - 1) {
+      throw new GitWriteError("upstream_unknown", 409, "The configured upstream ref is unavailable");
+    }
+    const remote = status.upstream.slice(0, separator);
+    const upstreamBranch = status.upstream.slice(separator + 1);
+    await runGit(repositoryRoot, ["push", remote, `HEAD:refs/heads/${upstreamBranch}`]);
     const after = await getGitStatus(cwd);
     assertRepository(after);
     return resultFor(action, after, repositoryRoot, [], await getGitHead(cwd));

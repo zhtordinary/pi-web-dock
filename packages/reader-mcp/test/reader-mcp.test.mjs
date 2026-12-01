@@ -2832,8 +2832,9 @@ async function safeHistoryRouteFixture() {
   const historySource = await fs.readFile(path.join(repoRoot, "lib/reader-safe-history.ts"), "utf8");
   const boundedSafeHistoryInteger = vm.runInNewContext(`${runtimeCode(historySource)}\nboundedInteger;`, { Error });
   const observed = [];
+  const httpSource = await fs.readFile(path.join(repoRoot, "lib/safe-history-http.ts"), "utf8");
   const routeSource = await fs.readFile(path.join(repoRoot, "app/api/sessions/[id]/safe-history/route.ts"), "utf8");
-  const GET = vm.runInNewContext(`${runtimeCode(routeSource)}\nGET;`, {
+  const GET = vm.runInNewContext(`${runtimeCode(httpSource)}\n${runtimeCode(routeSource)}\nGET;`, {
     URL, Error,
     NextResponse: { json: (value, init) => Response.json(value, init) },
     boundedSafeHistoryInteger,
@@ -2842,7 +2843,7 @@ async function safeHistoryRouteFixture() {
       return {
         source: "reader-safe-history", sessionId: input.sessionId,
         entries: [{ role: "assistant", text: "synthetic route-boundary history" }],
-        runtimeStatus: "not_live", durableOnly: true, bytesRead: 70,
+        runtimeStatus: "live", durableOnly: false, bytesRead: 70,
         runtimeStartAttempted: false, writeSideEffects: false,
         sessionFilePath: null, truncated: false,
       };

@@ -76,7 +76,46 @@ export function newestPersistedEntryId(state: Transcript): string | null { retur
 export function mergeTranscriptPage(current: Transcript, page: HistoryWindowPage, operation: 'reset' | 'prepend' | 'append' | 'expand' | 'reconcile'): Transcript {
   const state = operation === 'reset' ? emptyTranscript() : current;
   const items = new Map(state.items);
-  let next: Transcript = { ...state, items };
+  let messages: AgentMessage[] = state.messages;
+  let entryIds: string[] = state.entryIds;
+  let mutated = false;
+  let indexByEntryId: Map<string, number> | null = null;
+  let indexByClientId: Map<string, number> | null = null;
+  let indexByOccurrence: Map<string, number> | null = null;
+  let optimisticCount = 0;
+  const ensureMutable = () => {
+    if (mutated) return;
+    mutated = true;
+    messages = [...state.messages];
+    entryIds = [...state.entryIds];
+    indexByEntryId = new Map();
+    indexByClientId = new Map();
+    indexByOccurrence = new Map();
+    for (let i = 0; i < messages.length; i++) {
+      const eid = entryIds[i];
+      if (eid) { if (!indexByEntryId.has(eid)) indexByEntryId.set(eid, i); }
+      else optimisticCount += 1;
+      const cid = clientMessageId(messages[i]);
+      if (cid && !indexByClientId.has(cid)) indexByClientId.set(cid, i);
+      const oid = occurrenceId(messages[i]);
+      if (oid && !indexByOccurrence.has(oid)) indexByOccurrence.set(oid, i);
+    }
+  };
+  const rebuildIndexes = () => {
+    indexByEntryId!.clear();
+    indexByClientId!.clear();
+    indexByOccurrence!.clear();
+    optimisticCount = 0;
+    for (let i = 0; i < messages.length; i++) {
+      const eid = entryIds[i];
+      if (eid) { if (!indexByEntryId!.has(eid)) indexByEntryId!.set(eid, i); }
+      else optimisticCount += 1;
+      const cid = clientMessageId(messages[i]);
+      if (cid && !indexByClientId!.has(cid)) indexByClientId!.set(cid, i);
+      const oid = occurrenceId(messages[i]);
+      if (oid && !indexByOccurrence!.has(oid)) indexByOccurrence!.set(oid, i);
+    }
+  };
   const rank = { placeholder: 0, answer: 1, full: 2 };
   for (const item of page.items) {
     const previous = items.get(item.entryId);
@@ -84,16 +123,59 @@ export function mergeTranscriptPage(current: Transcript, page: HistoryWindowPage
     const merged = keepBody ? { ...item, message: previous.message, contentState: previous.contentState, deferred: previous.deferred } : item;
     if (previous && JSON.stringify(previous) === JSON.stringify(merged)) continue;
     items.set(item.entryId, merged);
-    next = upsertMessage(next, displayMessage(merged), item.entryId);
+    ensureMutable();
+    const message = displayMessage(merged);
+    const entryId = item.entryId;
+    const clientId = clientMessageId(message);
+    const occurrence = occurrenceId(message);
+    let index = entryId ? (indexByEntryId!.get(entryId) ?? -1) : -1;
+    if (index < 0 && clientId) index = indexByClientId!.get(clientId) ?? -1;
+    if (index < 0 && occurrence) index = indexByOccurrence!.get(occurrence) ?? -1;
+    if (index < 0) {
+      const stored = occurrence || entryId ? message : withOccurrence(message);
+      index = messages.length;
+      messages.push(stored);
+      entryIds.push(entryId);
+      if (entryId) indexByEntryId!.set(entryId, index);
+      else optimisticCount += 1;
+      const storedCid = clientMessageId(stored);
+      if (storedCid && !indexByClientId!.has(storedCid)) indexByClientId!.set(storedCid, index);
+      const storedOid = occurrenceId(stored);
+      if (storedOid && !indexByOccurrence!.has(storedOid)) indexByOccurrence!.set(storedOid, index);
+    } else {
+      const hadEntryId = Boolean(entryIds[index]);
+      const retained = occurrenceId(messages[index]) ?? occurrence;
+      const nextCid = clientId ?? clientMessageId(messages[index]);
+      const stored = retained ? withOccurrence(message, retained, nextCid) : message;
+      messages[index] = stored;
+      if (entryId) {
+        if (!hadEntryId) optimisticCount = Math.max(0, optimisticCount - 1);
+        entryIds[index] = entryId;
+        if (!indexByEntryId!.has(entryId)) indexByEntryId!.set(entryId, index);
+      }
+      if (nextCid && !indexByClientId!.has(nextCid)) indexByClientId!.set(nextCid, index);
+      if (retained && !indexByOccurrence!.has(retained)) indexByOccurrence!.set(retained, index);
+    }
+    if (clientId && entryId && optimisticCount > 0) {
+      let removed = false;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (i !== index && !entryIds[i] && clientMessageId(messages[i]) === clientId) {
+          messages.splice(i, 1);
+          entryIds.splice(i, 1);
+          removed = true;
+        }
+      }
+      if (removed) rebuildIndexes();
+    }
   }
   const metadata = { loaded: true,
     before: state.loaded && (operation === 'append' || operation === 'expand' || operation === 'reconcile') ? state.before : page.before,
     after: operation === 'prepend' || operation === 'expand' || operation === 'reconcile' ? state.after : page.after,
     firstUserEntryId: page.firstUserEntryId, nodeCount: page.nodeCount,
     historyCursor: operation === 'expand' || operation === 'prepend' ? state.historyCursor : page.items.at(-1)?.entryId ?? state.historyCursor };
-  if (next.messages === current.messages && Object.entries(metadata).every(([key, value]) => current[key as keyof Transcript] === value)) return current;
-  const result = { ...next, ...metadata, items: next.messages === state.messages ? state.items : items };
-  return next.messages === state.messages ? result : ordered(result);
+  if (messages === current.messages && Object.entries(metadata).every(([key, value]) => current[key as keyof Transcript] === value)) return current;
+  const result = { ...state, messages, entryIds, ...metadata, items: messages === state.messages ? state.items : items };
+  return messages === state.messages ? result : ordered(result);
 }
 export interface TranscriptView extends TranscriptMessages { messageIndexByEntryId: Map<string, number> }
 export function transcriptView(state: Transcript): TranscriptView {

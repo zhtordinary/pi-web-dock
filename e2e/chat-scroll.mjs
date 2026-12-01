@@ -43,7 +43,7 @@ for (const [id, prefix] of [["scroll-mixed", "m"], ["scroll-reading", "p"], ["sc
       const controls = id === "scroll-live" ? "" : `# Reading ${i}\n\n[Reading link ${i}](#reading-fixture)\n\n`;
       const code = id === "scroll-reading" && i === 381 ? "```text\nKeyboard fixture\n```\n\n" : "";
       const diagram = id === "scroll-nested" && i === 381 ? tallDiagram + "\n\n" : "";
-      message = i % 2 ? answer(controls + code + diagram + paragraphs(`Reading ${i}`, 4)) : { role: "user", content: id === "scroll-reading" && i === 0 ? "History reading source" : `Question ${i}` };
+      message = i % 2 ? answer(controls + code + diagram + paragraphs(`Reading ${i}`, id === "scroll-opening" && i === 11 ? 30 : 4)) : { role: "user", content: id === "scroll-reading" && i === 0 ? "History reading source" : `Question ${i}` };
     }
     else if (!["scroll-folded", "scroll-tail"].includes(id) && (id === "scroll-map" ? [0, 220] : [0, 220, 390]).includes(i)) message = { role: "user", content: `Mixed question ${i}` };
     else if (!["scroll-folded", "scroll-tail"].includes(id) && (i === 365 || i === 399)) message = answer(paragraphs(`Mixed answer ${i}`, 18));
@@ -165,8 +165,9 @@ async function open(id, viewport, preference = "answer-bottom") {
       const sample = () => {
         const c = document.querySelector('.chat-transcript');
         const row = c?.querySelector('[data-chat-message-row]');
-        if (row && getComputedStyle(row).visibility !== 'hidden') {
-          window.__openingDisplay.push({ top: c.scrollTop, bottomGap: c.scrollHeight - c.clientHeight - c.scrollTop });
+        const content = c?.firstElementChild?.firstElementChild;
+        if (row && content) {
+          window.__openingDisplay.push({ top: c.scrollTop, bottomGap: c.scrollHeight - c.clientHeight - c.scrollTop, hidden: getComputedStyle(content).visibility === 'hidden' });
         }
         if (window.__openingDisplay.length < 10) requestAnimationFrame(sample);
       }; requestAnimationFrame(sample);
@@ -565,9 +566,26 @@ try {
         const { context, page } = await open("scroll-opening", viewport);
         try {
           const samples = await page.evaluate(() => window.__openingDisplay);
-          assert.ok(samples.length > 0, "the frame probe must observe visible transcript rows");
+          assert.ok(samples.length > 0, "the frame probe must observe transcript rows");
+          assert.ok(samples.every(sample => !sample.hidden),
+            `the opening transcript must remain visible while history catches up: ${JSON.stringify(samples)}`);
           assert.ok(samples.every(sample => sample.top > 0 && Math.abs(sample.bottomGap) < 2),
             `the first painted content must already occupy the opening target: ${JSON.stringify(samples)}`);
+          console.log(JSON.stringify({ name, width: viewport.width, result: "passed" }));
+        } finally { await context.close(); }
+      }],
+      ["last-question opening lands directly on the newest question without flashing to the physical bottom", async (name) => {
+        const { context, page } = await open("scroll-opening", viewport, "last-question");
+        try {
+          const samples = await page.evaluate(() => window.__openingDisplay);
+          assert.ok(samples.length > 0, "the frame probe must observe transcript rows");
+          assert.ok(samples.every(sample => !sample.hidden),
+            `last-question opening must keep transcript rows visible: ${JSON.stringify(samples)}`);
+          assert.ok(samples.every(sample => sample.top > 0 && sample.bottomGap > 40),
+            `last-question opening must never flash at the physical bottom: ${JSON.stringify(samples)}`);
+          const target = page.locator('.chat-transcript [data-chat-message-row][data-entry-id="o10"]');
+          const offset = await target.evaluate(row => row.getBoundingClientRect().top - row.closest('.chat-transcript').getBoundingClientRect().top);
+          assert.ok(offset >= -2 && offset < 80, `the latest question must land near the viewport top: ${offset}`);
           console.log(JSON.stringify({ name, width: viewport.width, result: "passed" }));
         } finally { await context.close(); }
       }],

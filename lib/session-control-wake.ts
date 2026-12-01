@@ -13,6 +13,10 @@ export type AuthorizedWakeInput = {
   authorizedScope?: string[];
   continuation?: { message?: string; prompt?: string; target?: { deviceId?: string; sessionId?: string; sessionFile?: string | null }; authorizedScope?: string[]; taskId?: string } | null;
   messageId?: string;
+  scheduleId?: string;
+  fireId?: string;
+  scheduledFor?: string;
+  mode?: string;
   onAccepted?: () => void | Promise<void>;
   beforeSubmit?: () => boolean;
 };
@@ -30,7 +34,7 @@ function continuationMessage(input: AuthorizedWakeInput): string {
   if (continuation.target?.sessionFile && input.sessionFile && !samePath(continuation.target.sessionFile, input.sessionFile)) throw new Error("continuation target session file mismatch");
   return String(continuation.message ?? continuation.prompt).trim();
 }
-type WakeSession = { sessionId?: string; sessionFile?: string | null; isAlive?: () => boolean; isRunning?: () => boolean; inner?: { isBashRunning?: boolean; isCompacting?: boolean }; hasPendingUserInteraction?: () => boolean; sendNativePeerMessage?: (message: SessionPeerMessage, options?: { triggerTurn?: boolean; beforeSubmit?: () => boolean }) => Promise<unknown> };
+type WakeSession = { sessionId?: string; sessionFile?: string | null; isAlive?: () => boolean; isRunning?: () => boolean; isStopRequested?: () => boolean; inner?: { isBashRunning?: boolean; isCompacting?: boolean }; hasPendingUserInteraction?: () => boolean; sendNativePeerMessage?: (message: SessionPeerMessage, options?: { triggerTurn?: boolean; beforeSubmit?: () => boolean }) => Promise<unknown> };
 export function createAuthorizedWakePeerMessage(session: WakeSession, input: AuthorizedWakeInput, message: string): SessionPeerMessage {
   const messageId = input.messageId || `wake:${createHash("sha256").update(JSON.stringify({
     sessionId: input.sessionId,
@@ -51,23 +55,32 @@ export function createAuthorizedWakePeerMessage(session: WakeSession, input: Aut
       authorizedScope: input.authorizedScope?.length ? [...input.authorizedScope] : ["resume_prior_work"],
       ...(input.continuation?.target ? { target: input.continuation.target } : {}),
       ...(input.continuation?.taskId ? { taskId: input.continuation.taskId } : {}),
+      ...(input.scheduleId ? { scheduleId: input.scheduleId } : {}),
+      ...(input.fireId ? { fireId: input.fireId } : {}),
+      ...(input.scheduledFor ? { scheduledFor: input.scheduledFor } : {}),
+      ...(input.mode ? { mode: input.mode } : {}),
     },
   };
 }
 async function submitContinuation(session: WakeSession, input: AuthorizedWakeInput, message: string, onAccepted?: () => void | Promise<void>, beforeSubmit?: () => boolean) {
   if (beforeSubmit && !beforeSubmit()) return { status: "blocked", reason: "notification_no_longer_pending" };
   if (!session?.isAlive?.()) return { status: "blocked", reason: "session_not_alive" };
+  if (session.isStopRequested?.()) return { status: "blocked", reason: "owner_stop_requested" };
   if (session.isRunning?.() || session.inner?.isBashRunning || session.inner?.isCompacting || session.hasPendingUserInteraction?.()) {
     return { status: "queued_busy", reason: "target_busy_or_waiting_user" };
   }
   if (typeof session.sendNativePeerMessage !== "function") return { status: "blocked", reason: "native peer delivery unavailable" };
   try {
     await session.sendNativePeerMessage(createAuthorizedWakePeerMessage(session, input, message), { triggerTurn: true, ...(beforeSubmit ? { beforeSubmit } : {}) });
-    await onAccepted?.();
-    return { status: "submitted", resumed: true, nextAction: "authorized continuation accepted at the native peer admission boundary" };
   } catch (error) {
     return { status: "blocked", reason: error instanceof Error ? error.message : String(error) };
   }
+  try {
+    await onAccepted?.();
+  } catch (error) {
+    return { status: "unknown", reason: error instanceof Error ? error.message : String(error) };
+  }
+  return { status: "submitted", resumed: true, nextAction: "authorized continuation accepted at the native peer admission boundary" };
 }
 
 /** Restore the exact active session and submit only the previously authorized continuation. */

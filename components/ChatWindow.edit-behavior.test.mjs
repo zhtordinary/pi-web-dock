@@ -7,6 +7,7 @@ import {createJiti} from 'jiti';
 const jiti=createJiti(import.meta.url);
 const {readHistoryEditMessage}=await jiti.import('../lib/history-edit-message.ts');
 const {createHistoryProjection,readHistoryContent}=await jiti.import('../lib/session-history.ts');
+const {HISTORY_CONTENT_CHARACTERS}=await jiti.import('../lib/session-history-types.ts');
 const source=readFileSync(new URL('./ChatWindow.tsx',import.meta.url),'utf8');
 const tree=ts.createSourceFile('ChatWindow.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
 function callback(name,context){
@@ -16,7 +17,7 @@ function callback(name,context){
 }
 function harness({accept=true,readError=false}={}){
   const original={role:'user',content:[{type:'text',text:'expanded text'},{type:'image',data:'aW1hZ2U=',mimeType:'image/png'}]};
-  const input=' /original **command** '+ 'argument '.repeat(6000);
+  const input=' /original **command** '+ 'argument '.repeat(Math.ceil((HISTORY_CONTENT_CHARACTERS + 1024) / 9));
   const projection=createHistoryProjection([{type:'message',id:'u',parentId:null,timestamp:'2026-10-19T00:00:00Z',message:original},{type:'custom',id:'meta',parentId:'u',timestamp:'2026-10-19T00:00:00Z',customType:'pi-web:display-input',data:{targetEntryId:'u',input}}],{sessionId:'s'});
   const scope={sessionId:'s',peer:null,leafId:'meta'};
   const state={physicalScope:projection,requestedScope:scope,window:{current:{}}};

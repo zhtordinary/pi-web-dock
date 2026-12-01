@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { open as realOpen, readFile, stat as realStat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve as realResolve } from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 const routeSource = await readFile(new URL("./route.ts", import.meta.url), "utf8");
 
-function harness() {
+function harness({ useRealFs = false } = {}) {
   const files = { "/agent/image-generation.json": { providers: { fixture: { baseUrl: "https://api.apimart.ai/v1", apiKey: "never-return-fixture-key", models: ["fixture-model"] } } } };
   let sessionConfig = {};
+  let liveSession = true;
   let unavailable = false;
+  const ownership = [];
   const calls = [];
   const fields = { size: "genSize", resolution: "genResolution", quality: "genQuality", version: "genVersion" };
   const contract = {
@@ -30,20 +35,36 @@ function harness() {
     },
   };
   const executable = stripTypeScriptTypes(routeSource.replace(/^import .*;\n/gm, "").replace(/^export /gm, ""));
-  const route = new Function("deps", `const { getAgentDir, readFileSync, writePrivateFileAtomicSync, join, resolve, dirname, mkdirSync, rmSync, stat, getAllowedFileRoots, isExistingFilePathAllowed, getRpcSessionByFile, loadImageGenerationPackage, imageGenerationQuote } = deps;\n${executable}\nreturn { GET, POST };`)({
-    getAgentDir: () => "/agent", join: (...parts) => parts.join("/"), resolve: (path) => path, dirname: (path) => path.slice(0, path.lastIndexOf("/")),
-    mkdirSync() {}, rmSync: (path) => { delete files[path]; }, stat: async (path) => { if (path === "/missing") throw new Error("missing"); return { isDirectory: () => true }; },
+  const route = new Function("deps", `const { getAgentDir, SessionManager, readFileSync, writePrivateFileAtomicSync, join, resolve, dirname, mkdirSync, rmSync, open, stat, getAllowedFileRoots, isExistingFilePathAllowed, getRpcSessionByFile, acquireSessionRuntimeOwnership, loadImageGenerationPackage, imageGenerationQuote } = deps;\n${executable}\nreturn { GET, POST };`)({
+    getAgentDir: () => "/agent", join: (...parts) => parts.join("/"),
+    resolve: useRealFs ? realResolve : (path) => path,
+    dirname: (path) => path.slice(0, path.lastIndexOf("/")),
+    mkdirSync() {}, rmSync: (path) => { delete files[path]; },
+    open: useRealFs ? (...args) => { calls.push("fs-open"); return realOpen(...args); } : undefined,
+    stat: useRealFs ? realStat : async (path) => { if (path === "/missing") throw new Error("missing"); return { isDirectory: () => true }; },
     getAllowedFileRoots: async () => new Set(["/project"]), isExistingFilePathAllowed: (path) => path === "/project",
-    readFileSync: (path) => JSON.stringify(files[path] ?? {}), writePrivateFileAtomicSync: (path, value) => { files[path] = JSON.parse(value); },
+    readFileSync: (path) => typeof files[path] === "string" ? files[path] : JSON.stringify(files[path] ?? {}), writePrivateFileAtomicSync: (path, value) => { files[path] = JSON.parse(value); },
     loadImageGenerationPackage: () => { if (unavailable) throw new Error("image package unavailable"); return contract; },
-    getRpcSessionByFile: () => ({ assertSessionWriteAllowed() { calls.push("write-admission"); }, inner: { sessionManager: {
+    SessionManager: { open: () => { calls.push("sdk-open"); return { getEntries: () => [{ type: "custom", customType: "image-generation-config", data: sessionConfig }], appendCustomEntry: (_type, data) => { sessionConfig = data; } }; } },
+    getRpcSessionByFile: () => liveSession ? ({ assertSessionWriteAllowed() { calls.push("write-admission"); }, inner: { sessionManager: {
       getEntries: () => [{ type: "custom", customType: "image-generation-config", data: sessionConfig }], appendCustomEntry: (_type, data) => { sessionConfig = data; },
-    } } }),
+    } } }) : null,
+    acquireSessionRuntimeOwnership: () => ({ release() { ownership.push("released"); } }),
     imageGenerationQuote: async (...args) => { calls.push({ quote: args }); return { status: "available", model: args[1], rows: [] }; },
   });
-  return { route, files, calls, contract, get sessionConfig() { return sessionConfig; }, set unavailable(value) { unavailable = value; } };
+  return { route, files, calls, contract, ownership, get sessionConfig() { return sessionConfig; }, set unavailable(value) { unavailable = value; }, set liveSession(value) { liveSession = value; } };
 }
 function post(route, body) { return route.POST(new Request("https://reader.test/api/image-gen", { method: "POST", body: JSON.stringify(body) })); }
+
+test("corrupt generation configuration refuses provider writes", async () => {
+  const h = harness();
+  h.files["/agent/image-generation.json"] = "{";
+  await assert.rejects(
+    h.route.POST(new Request("https://reader.test/api/image-gen", { method: "POST", body: JSON.stringify({ action: "saveGenProvider", providerName: "fixture", provider: { models: ["new-model"] } }) })),
+    /Invalid image-generation configuration/,
+  );
+  assert.equal(h.files["/agent/image-generation.json"], "{");
+});
 
 test("GET returns stored provider keys only when the settings editor requests them", async () => {
   const h = harness();
@@ -150,8 +171,17 @@ test("an unavailable package fails honestly without writing settings or inventin
   assert.deepEqual(h.files, original);
 });
 
+test("cold session writes acquire the cross-Reader runtime ownership lock", async () => {
+  const h = harness();
+  h.liveSession = false;
+  assert.equal((await post(h.route, { action: "setGenOptions", sessionFile: "session.jsonl", quality: "max" })).status, 200);
+  assert.deepEqual(h.sessionConfig, { genQuality: "max", genOptionsUnset: [] });
+  assert.deepEqual(h.ownership, ["released"]);
+});
+
 test("Reader retains session write admission while delegating all capability interpretation", () => {
   assert.match(routeSource, /live\.assertSessionWriteAllowed\(\)/);
+  assert.match(routeSource, /acquireSessionRuntimeOwnership\(sessionFile\)/);
   assert.match(routeSource, /generation\.resolveEffectiveConfig/);
   assert.match(routeSource, /generation\.generationPanelCapabilities/);
   assert.doesNotMatch(routeSource, /const eff = \{ \.\.\.fileCfg/);
@@ -178,4 +208,43 @@ test("global provider edits preserve canonical defaults and model choices update
   assert.equal(h.files["/agent/image-generation.json"].defaultModelId, "fixture-model");
   assert.equal(h.files["/agent/image-generation.json"].defaultBackend, "sync");
   assert.equal(h.files["/agent/image-generation.json"].customPolicy, true);
+});
+
+test("persisted GET scans asynchronously across chunk boundaries, caches repeats, and invalidates on append", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "reader-image-gen-scan-"));
+  const sessionFile = join(dir, "session.jsonl");
+  t.after(() => {
+    delete globalThis.__piImageGenSessionConfigCache;
+    delete globalThis.__piImageGenSessionConfigInFlight;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const header = JSON.stringify({ type: "session", version: 3, id: "img-scan", timestamp: "2026-01-01T00:00:00Z", cwd: dir }) + "\n";
+  // Place a config entry crossing the 1 MiB chunk boundary so overlap scanning is exercised.
+  const filler = JSON.stringify({ type: "message", id: "m0", parentId: null, timestamp: "2026-01-01T00:00:01Z", message: { role: "assistant", content: "a".repeat(1024 * 1024 - 160) } }) + "\n";
+  const cfg1 = JSON.stringify({ type: "custom", id: "c1", parentId: "m0", timestamp: "2026-01-01T00:00:02Z", customType: "vision-proxy-config", data: { genQuality: "high", genOptionsUnset: ["size"] } }) + "\n";
+  writeFileSync(sessionFile, header + filler + cfg1);
+
+  const h = harness({ useRealFs: true });
+  h.liveSession = false;
+  const req = () => new Request(`https://reader.test/api/image-gen?sessionFile=${encodeURIComponent(sessionFile)}`);
+
+  const first = await h.route.GET(req());
+  assert.equal(first.status, 200);
+  const firstJson = await first.json();
+  assert.deepEqual(firstJson.genOptionsUnset, ["size"]);
+  assert.equal(h.calls.includes("sdk-open"), false, "persisted read must not call SessionManager.open");
+  assert.equal(h.calls.filter((c) => c === "fs-open").length, 1);
+  assert.equal(h.calls.find((c) => c.entries)?.entries?.[0]?.data?.genQuality, "high");
+
+  const second = await h.route.GET(req());
+  assert.equal(second.status, 200);
+  assert.equal(h.calls.filter((c) => c === "fs-open").length, 1, "unchanged file version must hit config cache");
+
+  appendFileSync(sessionFile, JSON.stringify({ type: "custom", id: "c2", parentId: "c1", timestamp: "2026-01-01T00:00:03Z", customType: "image-generation-config", data: { genQuality: "max", genOptionsUnset: [] } }) + "\n");
+  const third = await h.route.GET(req());
+  assert.equal(third.status, 200);
+  const thirdJson = await third.json();
+  assert.deepEqual(thirdJson.genOptionsUnset, []);
+  assert.equal(h.calls.filter((c) => c === "fs-open").length, 2, "appended file must rescan");
+  assert.equal(h.calls.filter((c) => c.entries).at(-1).entries[0].data.genQuality, "max");
 });

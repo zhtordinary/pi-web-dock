@@ -348,6 +348,7 @@ export function WorktreeSessionBuckets<T>({ items, sessionOf, deviceOf, renderIt
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
+  const [deletingIgnoredKey, setDeletingIgnoredKey] = useState<string | null>(null);
   const [mutationBusy, setMutationBusy] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
 
@@ -393,7 +394,7 @@ export function WorktreeSessionBuckets<T>({ items, sessionOf, deviceOf, renderIt
 
   // Mutations go to the device that owns the inventory, with its project root as cwd.
   const canManage = Boolean(inventoryUrl || inventoryProjectRoot);
-  const runMutation = async (method: "PATCH" | "DELETE", body: Record<string, unknown>): Promise<boolean> => {
+  const runMutation = async (method: "PATCH" | "DELETE", body: Record<string, unknown>): Promise<"ok" | "ignored" | "error"> => {
     setMutationBusy(true);
     setMutationError(null);
     try {
@@ -409,16 +410,18 @@ export function WorktreeSessionBuckets<T>({ items, sessionOf, deviceOf, renderIt
         throw error;
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => null) as { error?: string; dirty?: boolean } | null;
+        const err = await res.json().catch(() => null) as { error?: string; dirty?: boolean; ignored?: boolean; unmerged?: boolean } | null;
         if (method === "DELETE" && (res.status === 502 || res.status === 504)) throw new Error(t("worktreeGraph.cleanupResultUnknown"));
         if (err?.dirty === true) throw new Error(t("worktreeBuckets.deleteDirtyBlocked"));
+        if (err?.unmerged === true) throw new Error(t("worktreeBuckets.deleteUnmergedBlocked"));
+        if (method === "DELETE" && err?.ignored === true && body.allowIgnored !== true) return "ignored";
         throw new Error(err?.error || `HTTP ${res.status}`);
       }
       window.dispatchEvent(new CustomEvent("pi-web:worktree-management-changed"));
-      return true;
+      return "ok";
     } catch (err) {
       setMutationError(err instanceof Error ? err.message : t("worktreeBuckets.actionFailed"));
-      return false;
+      return "error";
     } finally {
       setMutationBusy(false);
     }
@@ -430,15 +433,24 @@ export function WorktreeSessionBuckets<T>({ items, sessionOf, deviceOf, renderIt
       setRenamingKey(null);
       return;
     }
-    if (await runMutation("PATCH", { path: group.path, branch: next })) setRenamingKey(null);
+    if (await runMutation("PATCH", { path: group.path, branch: next }) === "ok") setRenamingKey(null);
   };
 
-  const handleDelete = async (group: WorktreeSessionGroup) => {
-    if (await runMutation("DELETE", { path: group.path })) setDeletingKey(null);
+  const handleDelete = async (group: WorktreeSessionGroup, allowIgnored = false) => {
+    const result = await runMutation("DELETE", allowIgnored ? { path: group.path, allowIgnored: true } : { path: group.path });
+    if (result === "ok") {
+      setDeletingKey(null);
+      setDeletingIgnoredKey(null);
+    } else if (result === "ignored") {
+      setDeletingIgnoredKey(group.key);
+    } else {
+      setDeletingIgnoredKey(null);
+    }
   };
 
   const cancelDelete = () => {
     setDeletingKey(null);
+    setDeletingIgnoredKey(null);
     setMutationError(null);
   };
 
@@ -450,17 +462,21 @@ export function WorktreeSessionBuckets<T>({ items, sessionOf, deviceOf, renderIt
     } : undefined,
     remove: canManage && group.kind === "worktree" ? () => {
       setMutationError(null);
+      setDeletingIgnoredKey(null);
       setDeletingKey(group.key);
     } : undefined,
   });
 
-  const renderDeleteConfirm = (group: WorktreeSessionGroup) => (
-    <div className="activity-subproject-delete-confirm" role="alert" style={{ padding: "4px 10px" }}>
-      <span>{t("worktreeBuckets.deleteConfirm", { label: group.label })}</span>
-      <button type="button" disabled={mutationBusy} onClick={() => void handleDelete(group)}>{t("chat.confirm")}</button>
-      <button type="button" disabled={mutationBusy} onClick={cancelDelete}>{t("i18n.cancel")}</button>
-    </div>
-  );
+  const renderDeleteConfirm = (group: WorktreeSessionGroup) => {
+    const confirmingIgnored = deletingIgnoredKey === group.key;
+    return (
+      <div className="activity-subproject-delete-confirm" role="alert" style={{ padding: "4px 10px" }}>
+        <span>{t(confirmingIgnored ? "worktreeBuckets.deleteIgnoredConfirm" : "worktreeBuckets.deleteConfirm", { label: group.label })}</span>
+        <button type="button" disabled={mutationBusy} onClick={() => void handleDelete(group, confirmingIgnored)}>{t("chat.confirm")}</button>
+        <button type="button" disabled={mutationBusy} onClick={cancelDelete}>{t("i18n.cancel")}</button>
+      </div>
+    );
+  };
 
   useEffect(() => {
     const id = renamingKey ?? deletingKey;

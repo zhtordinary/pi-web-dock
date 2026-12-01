@@ -26,20 +26,29 @@ export function getExplorerFilterStorePath(): string {
 type StoredExplorerFilters = Record<string, ExplorerFilterSettings>;
 
 function readAll(): StoredExplorerFilters {
+  let raw: string;
   try {
-    const raw = readFileSync(getExplorerFilterStorePath(), "utf8");
-    const parsed = JSON.parse(raw) as { projects?: unknown };
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const projects: StoredExplorerFilters = {};
-    for (const [key, value] of Object.entries(parsed.projects ?? {})) {
-      if (value && typeof value === "object" && !Array.isArray(value)) {
-        projects[key] = normalizeExplorerFilter(value as Partial<ExplorerFilterSettings>);
-      }
-    }
-    return projects;
-  } catch {
-    return {};
+    raw = readFileSync(getExplorerFilterStorePath(), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new Error("Failed to read explorer filter settings");
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error("Invalid explorer filter settings");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid explorer filter settings");
+  }
+  const projects: StoredExplorerFilters = {};
+  for (const [key, value] of Object.entries((parsed as { projects?: unknown }).projects ?? {})) {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      projects[key] = normalizeExplorerFilter(value as Partial<ExplorerFilterSettings>);
+    }
+  }
+  return projects;
 }
 
 function writeAll(projects: StoredExplorerFilters): void {

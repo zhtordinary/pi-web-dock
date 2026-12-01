@@ -13,6 +13,7 @@ const hidden = await import("../../../lib/hidden-state.ts");
 const { projectIdentityKey } = await import("../../../lib/project-identity.ts");
 const favorites = await import("../../../lib/favorite-state.ts");
 const categories = await import("../../../lib/session-category-state.ts");
+const storageState = await import("../../../lib/session-storage-state.ts");
 const { sessionStorageScopeFor } = await import("../../../lib/session-storage-scope.ts");
 
 function compile(source, dependencies) {
@@ -35,6 +36,8 @@ const { POST, DELETE } = compile(await readFile(new URL("./route.ts", import.met
   "@/lib/hidden-state": hidden,
   "@/lib/favorite-state": favorites,
   "@/lib/session-category-state": categories,
+  "@/lib/session-storage-state": storageState,
+  "@/lib/activity-peers": { localDeviceId: () => "local", readActivityConfig: () => ({}) },
   "@/lib/session-reader": {
     listAllSessions: async (options) => { scans += 1; scanOptions.push(options); if (failScan) throw new Error("scan failed"); return activeSessions; },
     listArchivedSessions: async (options) => { scans += 1; scanOptions.push(options); return archivedSessions; },

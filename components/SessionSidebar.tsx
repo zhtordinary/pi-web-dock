@@ -171,8 +171,9 @@ function watchUnreadSessionIds(onChange: (ids: Set<string>) => void): () => void
  * main repo) sorted by most recent session activity.
  */
 function getRecentProjects(sessions: SessionInfo[]): string[] {
-  const latestByRoot = new Map<string, string>(); // projectRoot -> most recent modified
+  const latestByRoot = new Map<string, string>(); // projectRoot -> most recent visible session modified
   for (const s of sessions) {
+    if (isHiddenRelation(s.relation)) continue;
     const root = s.projectRoot ?? s.cwd;
     if (!root) continue;
     const prev = latestByRoot.get(root);
@@ -926,14 +927,18 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
   /** Resolve the project root for a cwd from the freshest data available */
   const projectRootFor = useCallback((cwd: string | null): string | null => {
     if (!cwd) return null;
+    if (selectedSessionInfo && isHiddenRelation(selectedSessionInfo.relation) && selectedSessionInfo.cwd === cwd && selectedSessionInfo.projectRoot) {
+      return selectedSessionInfo.projectRoot;
+    }
     if (worktreeState && worktreeState.forCwd === cwd) return worktreeState.projectRoot;
     if (validatedProject?.cwd === cwd) return validatedProject.root;
     // Any path in the loaded worktree list belongs to that project — covers
     // worktrees without sessions, so switching to them keeps the row mounted.
     if (worktreeState?.worktrees.some((w) => w.path === cwd)) return worktreeState.projectRoot;
-    const match = allSessions.find((s) => s.cwd === cwd);
+    const match = allSessions.find((s) => s.cwd === cwd && !isHiddenRelation(s.relation))
+      ?? allSessions.find((s) => s.cwd === cwd);
     return match?.projectRoot ?? cwd;
-  }, [allSessions, validatedProject, worktreeState]);
+  }, [allSessions, selectedSessionInfo, validatedProject, worktreeState]);
 
   // Notify parent only when the effective cwd actually changes (not when
   // projectRootFor identity changes due to session/worktree refreshes).
@@ -1195,7 +1200,7 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
       }
       if (Array.isArray(data.projects)) setKnownProjects(data.projects);
       // A saved-only project that was selected disappears; drop the stale cwd.
-      if (selectedCwd === project && !sessionsForDisplay.some((s) => (s.projectRoot ?? s.cwd) === project)) {
+      if (selectedCwd === project && !sessionsForDisplay.some((s) => !isHiddenRelation(s.relation) && (s.projectRoot ?? s.cwd) === project)) {
         setSelectedCwd(null);
       }
       setProjectDeleteConfirm(null);
@@ -1208,7 +1213,11 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
   }, [projectDeleteBusy, selectedCwd, sessionsForDisplay, t]);
   const recentProjects = mergeProjectList(sessionsForDisplay, knownProjects);
   const showProjectFilter = recentProjects.length > 8;
-  const sessionProjectSet = new Set(sessionsForDisplay.map((s) => s.projectRoot ?? s.cwd));
+  const sessionProjectSet = new Set(
+    sessionsForDisplay
+      .filter((s) => !isHiddenRelation(s.relation))
+      .map((s) => s.projectRoot ?? s.cwd),
+  );
   const knownProjectPaths = new Set(knownProjects.map((project) => project.path));
   const visibleProjects = projectFilter.trim()
     ? recentProjects.filter((p) => p.toLowerCase().includes(projectFilter.trim().toLowerCase()))
@@ -1221,6 +1230,7 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
   const projectActivity = useMemo(() => {
     const counts = new Map<string, { running: number; unread: number }>();
     for (const s of allSessions) {
+      if (isHiddenRelation(s.relation)) continue;
       const key = s.projectRoot ?? s.cwd;
       if (!key) continue;
       let entry = counts.get(key);

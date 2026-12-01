@@ -8,7 +8,7 @@ import {
   normalizeDisplayMath,
 } from "@/lib/markdown";
 import { splitFinalAssistantBlocks } from "@/lib/message-display";
-import { isSubagentWakeMessage, stripHiddenUserQuestion } from "@/lib/session-hover-preview";
+import { formatUserQuestion, isSubagentWakeMessage } from "@/lib/session-hover-preview";
 import type { AgentMessage, AssistantMessage, CustomMessage, TextContent, UserMessage } from "@/lib/types";
 import type { HistoryNode } from "@/lib/session-history-types";
 import type { StreamingStore } from "@/lib/streaming-message";
@@ -25,7 +25,7 @@ function getUserPreview(message: UserMessage): string {
   const text = typeof message.content === "string"
     ? message.content.trim()
     : message.content.filter((block): block is TextContent => block.type === "text").map((block) => block.text).join("\n").trim();
-  return stripHiddenUserQuestion(text);
+  return formatUserQuestion(text, 4);
 }
 
 function getAssistantAnswerMarkdown(message: AgentMessage | Partial<AgentMessage>): string {
@@ -491,7 +491,7 @@ export const ChatMinimap = memo(function ChatMinimap({
                     <button type="button" className={styles.compaction} data-minimap-preview-compaction={node.nodeIndex} aria-label={t("chat.compactionSummary")} title={t("chat.compactionSummary")} onClick={() => scrollToNode(node)}>{t("chat.compactionSummary")}</button>
                   ) : (
                     <>
-                      <button type="button" className={styles.user} data-minimap-preview-user={node.nodeIndex} onClick={() => scrollToNode(node)}><span className={styles.userText}>{getUserPreview(node.targetTurn.userMessage)}</span></button>
+                      <button type="button" className={styles.user} data-minimap-preview-user={node.nodeIndex} onClick={() => scrollToNode(node)}><span className={styles.userText}><span>{getUserPreview(node.targetTurn.userMessage)}</span></span></button>
                       {node.targetTurn.assistantPreviews.map((assistant, assistantIndex) => (
                         <div key={assistantIndex} className={styles.assistant}>
                           <button type="button" className={styles.assistantJump} data-minimap-preview-assistant={`${node.nodeIndex}-${assistantIndex}`} onClick={() => scrollToAssistant(node, assistantIndex)} aria-label={t("chatMinimap.locateAssistant")} title={t("chatMinimap.locateAssistant")}>A</button>

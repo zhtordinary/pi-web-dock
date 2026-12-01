@@ -100,9 +100,11 @@ function beginVerification(file: FileScan, stat: Stats): void {
 }
 
 function foldLine(file: FileScan, session: Session, bytes: Buffer): void {
-  if (!bytes.length || !bytes.toString("utf8").trim()) return;
+  if (!bytes.length) return;
+  const line = bytes.toString("utf8");
+  if (!line.trim()) return;
   let value: unknown;
-  try { value = JSON.parse(bytes.toString("utf8")); } catch { throw new Error("Invalid session entry"); }
+  try { value = JSON.parse(line); } catch { throw new Error("Invalid session entry"); }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid session entry");
   const record = value as Record<string, unknown>;
   if (!file.headerSeen) {
@@ -128,13 +130,20 @@ function addPart(file: FileScan, bytes: Buffer): void {
 function consume(file: FileScan, session: Session, bytes: Buffer): void {
   let start = 0;
   for (let end = bytes.indexOf(10); end !== -1; end = bytes.indexOf(10, start)) {
-    addPart(file, bytes.subarray(start, end));
-    foldLine(file, session, Buffer.concat(file.parts, file.lineBytes));
-    file.parts = [];
-    file.lineBytes = 0;
+    const part = bytes.subarray(start, end);
+    if (file.parts.length === 0) {
+      if (part.length > MAX_LINE_BYTES) throw new EntryTooLarge("Session entry exceeds the scan limit");
+      foldLine(file, session, part);
+    } else {
+      addPart(file, part);
+      foldLine(file, session, Buffer.concat(file.parts, file.lineBytes));
+      file.parts = [];
+      file.lineBytes = 0;
+    }
     start = end + 1;
   }
-  addPart(file, bytes.subarray(start));
+  // The caller reuses its read buffer; retain only the unfinished line.
+  if (start < bytes.length) addPart(file, Buffer.from(bytes.subarray(start)));
 }
 
 function currentStat(path: string, fd: number): Stats {
@@ -200,8 +209,7 @@ function advance(file: FileScan, session: Session, budget: number): number {
         file.verifyOffset += count;
       } else {
         file.hash.update(bytes);
-        // A copy is needed because the read buffer is reused while a line spans blocks.
-        consume(file, session, Buffer.from(bytes));
+        consume(file, session, bytes);
         file.offset += count;
       }
       consumed += count;
@@ -314,14 +322,15 @@ export function scanWorktreeAssociations(
     else {
       const name = file.nameSeen ? file.name : session.name;
       const evidence = file.creation.evidence();
-      uncertain ||= evidence.uncertain;
+      const bindingEvidence = file.bindings.evidence(paths);
+      uncertain ||= evidence.uncertain || bindingEvidence.uncertain;
       records.push(...evidence.records.filter((record) => selectedPaths.has(normalize(record.worktreePath))).map((record: WorktreeCreationRecord) => ({
         ...record,
         worktreePath: selectedPaths.get(normalize(record.worktreePath))!,
         ...(name ? { sessionName: name } : {}),
         source: "history" as const,
       })));
-      bindings.push(...file.bindings.records().filter((record) => selectedPaths.has(normalize(record.worktreePath))).map((record: WorktreeBindingRecord) => ({
+      bindings.push(...bindingEvidence.records.filter((record) => selectedPaths.has(normalize(record.worktreePath))).map((record: WorktreeBindingRecord) => ({
         ...record,
         ...(name ? { sessionName: name } : {}),
         source: "structured" as const,

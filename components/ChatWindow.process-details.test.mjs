@@ -80,6 +80,18 @@ test("uses ephemeral partial results while preserving the final transcript resul
   assert.match(source, /<MessageView[\s\S]*message=\{searchableMessage\}[\s\S]*toolResults=\{toolResults\}/);
 });
 
+test("passes persisted row tool counts to turn resource summaries", () => {
+  assert.match(source, /const persistedToolCallCounts = messages\.map\(\(_, index\) => transcript\.items\.get\(entryIds\[index\]\)\?\.toolCallCount\)/);
+  assert.match(source, /summarizeTurnResources\(messages, anchorIndex, endIndex, systemTools \?\? \[\], persistedToolCallCounts\)/);
+});
+
+test("resource details load process bodies without opening the process groups", () => {
+  assert.match(source, /const resourceProcessRanges = processSegments/);
+  assert.match(source, /readHistoryProcess\(range, false\)/);
+  assert.match(source, /onTurnResourcesExpand: loadTurnResourceDetails/);
+  assert.match(source, /onTurnResourcesExpand=\{options\.onTurnResourcesExpand\}/);
+});
+
 test("splits interleaved process messages around a session-control card", () => {
   const firstProcess = { role: "assistant", content: [{ type: "text", text: "process A" }] };
   const sessionControl = {

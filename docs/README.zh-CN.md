@@ -87,7 +87,7 @@ PI_WEB_PASSWORD='a-long-random-password' pi-web-dock --hostname 0.0.0.0
 ## 数据与访问范围
 
 - 会话就是 pi 自己在 `<agent 目录>/sessions/` 下的 JSONL 文件，Pi Web Dock 通过 pi SDK 读写。
-- 文件界面的读写路径分别配置，在**设置 → 常规 → 文件访问权限**中管理。首次使用时，默认包括已知的项目和会话根目录、已配置的 agent 和自定义提示文件位置，以及 `~/.pi`、`~/Sync`、`~/.agents/skills`。配置默认保存在 `~/.config/pi-web-reader/file-permissions.json`。此配置不是操作系统沙箱，不限制 agent 工具、终端、扩展或外部应用。
+- 文件界面遵循 Pi Web 进程的操作系统权限，不再维护独立的读写根目录列表。旧版 `file-permissions.json` 及初始化标记为兼容回滚保留，旧设置接口返回 `410`。这条边界不是操作系统沙箱，不限制 agent 工具、终端、扩展或外部应用。
 - 收藏、隐藏、对端等界面状态保存在 `~/.config/pi-web-reader/` 和 pi agent 目录下的小型 JSON 文件中。
 
 ## 开发

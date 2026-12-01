@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import { fetchSessionActivity, clearSessionActivityCache } from "@/lib/session-activity-fetch.ts";
+import { fetchSessionActivity, clearSessionActivityCache } from "@/lib/session-activity-fetch";
 import { openReaderEventSource } from "@/lib/reader-events-client.ts";
 import type { SessionActivityItem, SessionActivityResponse } from "@/lib/session-activity-types.ts";
 import {
@@ -76,7 +76,13 @@ export function BatchContinueButton({ onContinued }: BatchContinueButtonProps) {
 
     const source = openReaderEventSource(["activity", "running", "peer_state"]);
     source.onopen = () => { void refreshContinuableSessions(); };
-    source.onmessage = () => {
+    source.onmessage = (event: MessageEvent<string>) => {
+      try {
+        const parsed = JSON.parse(event.data) as { snapshot?: unknown; replay?: unknown } | null;
+        if (parsed?.snapshot === true || parsed?.replay === true) return;
+      } catch {
+        // Ignore parse failures and keep normal debounced refresh.
+      }
       if (refreshTimerRef.current !== null) return;
       refreshTimerRef.current = window.setTimeout(() => {
         refreshTimerRef.current = null;

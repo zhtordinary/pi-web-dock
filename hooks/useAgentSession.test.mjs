@@ -145,6 +145,8 @@ function installRuntimeState(ctx) {
   ctx.canWriteBranch ??= canWriteBranch;
   ctx.crypto ??= globalThis.crypto;
   ctx.AbortSignal ??= AbortSignal;
+  ctx.RUNTIME_SETTINGS_RETRY_DELAYS_MS ??= [0, 0];
+  ctx.delay ??= async () => {};
   ctx.CONFIGURED_TOOL_PRESET = CONFIGURED_TOOL_PRESET;
   ctx.getPresetFromToolNames = getPresetFromToolNames;
   ctx.sessionToolsPinnedRef ??= { current: false };
@@ -162,6 +164,7 @@ function installRuntimeState(ctx) {
   ctx.entryIdsRef ??= { current: [] };
   ctx.runtimeInvalidations ??= [];
   ctx.runtimeAvailableRef ??= { current: false };
+  ctx.openingBootstrapRef ??= { current: null };
   ctx.activeToolIdsRef ??= { current: new Set() };
   ctx.toolEventRevisionRef ??= { current: 0 };
   ctx.setActiveToolResults ??= () => {};
@@ -181,7 +184,7 @@ function installRuntimeState(ctx) {
   };
   if (!ctx.appendMessage) {
     const helpers = source.slice(source.indexOf("  const appendMessage = useCallback"), source.indexOf("  const cacheKeyForSession"));
-    vm.runInNewContext(stripTypeScriptTypes(helpers + "\nObject.assign(globalThis, { appendMessage, updateMessages });"), ctx);
+    vm.runInNewContext(stripTypeScriptTypes(helpers + "\nObject.assign(globalThis, { appendMessage });"), ctx);
   }
   if (!ctx.syncLiveModel) {
     const helper = source.slice(source.indexOf("function asConcreteThinkingLevel"), source.indexOf("const SESSION_LEASE_RENEW_INTERVAL_MS"));
@@ -1114,7 +1117,7 @@ test("keeps the session event stream open through the idle grace window", () => 
   assert.match(promptDoneSource, /scheduleEventStreamClose\(sid\)/);
   assert.match(sendSource, /const definitivelyRejected = !submission\.requestStarted/);
   // 快速 prompt 结算恢复仅用于非流式斜杠命令；普通 prompt 发送由 SSE 驱动。
-  assert.match(sendSource, /if \(isSlashCommandPrompt && sentSessionId\) \{\s+void waitForPromptSettlement\(sentSessionId, promptRunId\);/);
+  assert.match(sendSource, /if \(isSlashCommandPrompt\) void waitForPromptSettlement\(result\.sessionId, promptRunId\)/);
   assert.doesNotMatch(sendSource, /waitForBashSettlement/);
   assert.match(sendSource, /restoreSubmission\(message, images, composerDraftKey\);[\s\S]*?if \(sentSessionId\) \{[\s\S]*?reconcileAgentState\(sentSessionId\);[\s\S]*?return;[\s\S]*?\}[\s\S]*?closeEvents\(\)/);
   assert.match(sendSource, /if \(submission\.requestStarted\) \{[\s\S]*?rpcPromptPendingRef\.current = true;[\s\S]*?return;/);
@@ -1167,6 +1170,8 @@ test("lets get_state clear an activity-seeded idle session", () => {
 
   assert.match(mountSource, /const loadSettlementGeneration = sessionSettlementGenerationRef\.current/);
   assert.match(mountSource, /const loadRunRevision = stateRunRevisionRef\.current/);
+  assert.match(mountSource, /const runtimeReady = opts\.background[\s\S]*?ensureEventsConnected\(session\.id(?:, false)?\)/);
+  assert.match(mountSource, /runtimeReady\.then\(\(\) => \{[\s\S]*?loadAgentState\(session\.id\)/);
   assert.match(mountSource, /restoreLoadedRunState\(session\.id, agentState, loadSettlementGeneration, loadRunRevision\)/);
   assert.match(source, /expectedRunRevision !== undefined && stateRunRevisionRef\.current !== expectedRunRevision/);
   assert.match(source, /sessionRunningRef\.current = serverBusy/);
@@ -1542,8 +1547,9 @@ test("new-session promotion drops late completion after hook generation changes"
   );
   assert.match(source, /newSessionLifecycleGenerationRef/);
   assert.match(promoteSource, /const promotionGeneration = newSessionLifecycleGenerationRef\.current/);
-  assert.match(promoteSource, /promotionGeneration !== newSessionLifecycleGenerationRef\.current/);
-  assert.match(promoteSource, /sessionIdRef\.current !== sid/);
+  assert.match(promoteSource, /promotionGeneration === newSessionLifecycleGenerationRef\.current/);
+  assert.match(promoteSource, /sessionIdRef\.current === sid/);
+  assert.match(promoteSource, /if \(!isCurrent\(\)\) \{[\s\S]*?return true;/);
 });
 
 test("new-session promotion rekeys drafts before publishing the real session", () => {
@@ -1552,7 +1558,7 @@ test("new-session promotion rekeys drafts before publishing the real session", (
     source.indexOf("  const ensureNewSession = useCallback"),
   );
 
-  assert.match(promoteSource, /const ownedDraftKey = sessionDraftKey\(sid, remotePeer\)/);
+  assert.match(promoteSource, /const ownedDraftKey = sessionDraftKey\(sid, promotionPeer\)/);
   assert.match(promoteSource, /draftKeyAliasesRef\.current\.set\(provisionalDraftKey, ownedDraftKey\)/);
   assert.match(promoteSource, /for \(let attempt = 0; attempt < 3; attempt \+= 1\)/);
   assert.match(promoteSource, /transient_session_assignment_forbidden/);
@@ -1579,16 +1585,18 @@ test("new-session promotion leaves pending client identity in the transcript own
 });
 
 test("new sessions pass explicit Talk Map context source metadata to the device API", () => {
-  const ensureSource = source.slice(
-    source.indexOf("  const ensureNewSession = useCallback"),
-    source.indexOf("  // Opening the System panel", source.indexOf("  const ensureNewSession = useCallback")),
+  const createSource = source.slice(
+    source.indexOf("  const requestNewSession = useCallback"),
+    source.indexOf("  const startNewSession = useCallback"),
   );
-  assert.match(ensureSource, /contextSourceSessionId: newSessionContextSourceId/);
+  const startSource = source.slice(source.indexOf("  const startNewSession = useCallback"), source.indexOf("  const ensureNewSession = useCallback"));
+  assert.match(createSource, /\.\.\.command/);
+  assert.match(startSource, /requestNewSession\(\{[\s\S]*contextSourceSessionId: newSessionContextSourceId/);
   assert.match(source, /contextSourceSessionId: newSessionContextSourceId \?\? undefined/);
   assert.match(chatWindowSource, /newSessionContextSourceId/);
 });
 
-test("fresh prompt recovery recreates a draft only for definitive session-missing", () => {
+test("prompt recovery uses one saved identity while tool recreation updates its session", () => {
   const sendSource = source.slice(
     source.indexOf("  const handleSend = useCallback"),
     source.indexOf("  const executeBash = useCallback"),
@@ -1598,10 +1606,9 @@ test("fresh prompt recovery recreates a draft only for definitive session-missin
     source.indexOf("  const scrollUserMsgToTop"),
   );
 
-  assert.match(sendSource, /isSessionMissingError\(error\)/);
-  assert.match(sendSource, /sessionIdRef\.current = null;[\s\S]*?const recoveredSid = await ensureNewSession\(\)/);
-  assert.match(sendSource, /await sendAgentCommandR\(recoveredSid, promptCommand\)/);
-  assert.match(sendSource, /Generic 4xx\/5xx and transport failures never enter this/);
+  assert.match(sendSource, /reservePendingPrompt\(candidate\)[\s\S]*?submitSavedPrompt\(clientId/);
+  assert.match(sendSource, /retryMissing: saved\.id !== candidate\.id/);
+  assert.doesNotMatch(sendSource, /sessionIdRef\.current = null;[\s\S]*?ensureNewSession\(\)/);
   assert.match(sendSource, /void reconcileAgentState\(sentSessionId\)/);
   assert.match(toolsSource, /const activeSessionId = result\?\.sessionId \?\? sid/);
   assert.match(toolsSource, /activeSessionId !== sid \|\| result\?\.recreated/);
@@ -1670,7 +1677,7 @@ test("stale fresh-session completion cannot replace the active composer", () => 
     appShellSource.indexOf("  const handleAgentEnd = useCallback"),
   );
 
-  assert.match(newSessionSource, /const draftKey = buildNewSessionDraftKey\(cwd, nextSubprojectId\)/);
+  assert.match(newSessionSource, /const draftKey = buildNewSessionDraftKey\(cwd, nextSubprojectId[^;]*\)/);
   assert.match(newSessionSource, /setNewSessionSubprojectId\(nextSubprojectId\)/);
   assert.match(newSessionSource, /activeNewSessionDraftKeyRef\.current = draftKey/);
   assert.match(createdSource, /activeNewSessionDraftKeyRef\.current !== sourceDraftKey/);
@@ -1722,7 +1729,7 @@ test("streaming submissions cannot be stranded in an idle direct queue", () => {
 
   assert.match(queueSource, /type: "prompt"/);
   assert.match(queueSource, /streamingBehavior: behavior/);
-  assert.match(queueSource, /if \(isPromptRejectedError\(e\)\) restore\(\)/);
+  assert.match(queueSource, /restore\(\);/);
   assert.doesNotMatch(queueSource, /type: "steer"/);
   assert.doesNotMatch(queueSource, /type: "follow_up"/);
 });
@@ -1850,12 +1857,12 @@ test("queue recall restores images without touching transcript messages", async 
 });
 
 for (const rejected of [true, false]) {
-  test("streaming prompt failure restores only a definitive rejection: " + rejected, async () => {
+  test("streaming prompt failure preserves the submission: " + rejected, async () => {
     const h = createQueueHarness({ command: async () => { throw Object.assign(new Error("failed"), { rejected }); } });
     const before = h.messages;
     await h.ctx.send("queued next", "steer");
     assert.equal(h.messages, before);
-    assert.equal(h.restored.length, rejected ? 1 : 0);
+    assert.equal(h.restored.length, 1);
   });
 }
 
@@ -1930,7 +1937,7 @@ test("keeps run state separate from transcript generation and unknown results", 
   assert.ok(stateSource.length > 0);
   assert.doesNotMatch(stateSource, /sessionLoadGenerationRef/);
   assert.match(stateSource, /stateLoadGenerationRef/);
-  assert.match(source, /Promise\.all\(\[loadSession\(session\.id, true\), loadAgentState\(session\.id\)\]\)/);
+  assert.match(source, /Promise\.all\(\[[\s\S]*?loadSession\(session\.id, false\)[\s\S]*?runtimeReady\.then\(/);
   assert.match(source, /if \(!agentState \|\| sessionIdRef\.current !== sid/);
   assert.match(source, /stateRunRevisionRef\.current !== runRevision/);
   assert.match(source, /sessionStatePendingRef\.current/);
@@ -2345,13 +2352,17 @@ test("wires the current-session automatic compaction toggle", () => {
 
 test("idle settings use a read-only route and fresh-session hydration keeps identity guards", () => {
   const stateSource = source.slice(source.indexOf("  const loadAgentState = useCallback"), source.indexOf("  const loadSession = useCallback"));
-  assert.match(stateSource, /sessions\/\$\{encodeURIComponent\(sid\)\}\/state/);
+  assert.match(stateSource, /sessions\/\$\{encodeURIComponent\(sid\)\}\/state\?systemPrompt=0/);
   assert.match(stateSource, /typeof liveState\?\.autoCompactionEnabled === "boolean"/);
   assert.match(stateSource, /settingsGeneration === runtimeSettingsReadGenerationRef\.current/);
   assert.match(stateSource, /stateLoadInFlightRef/);
   assert.doesNotMatch(stateSource, /sendAgentCommandR.*get_state/);
-  assert.match(source, /const realId = applyNewSessionResponse[\s\S]*?sendAgentCommandR<AgentStateResponse>\(realId/);
-  assert.match(source, /if \(!isCurrent\(\) \|\| sessionIdRef\.current !== realId\) return null/);
+  const createSource = source.slice(source.indexOf("  const requestNewSession = useCallback"), source.indexOf("  const startNewSession = useCallback"));
+  assert.match(createSource, /const realId = result\.sessionId/);
+  assert.match(createSource, /if \(!isCurrent\(\)\) return realId/);
+  assert.match(createSource, /applyNewSessionResponse\(result/);
+  assert.match(createSource, /typeof result\.autoCompactionEnabled !== "boolean"/);
+  assert.doesNotMatch(createSource, /sendAgentCommandR<AgentStateResponse>\(realId/);
 });
 
 test("a persisted runtime message resumes tail following only on the selected current branch", () => {
@@ -2376,7 +2387,7 @@ test("branch navigation rejects writes until the viewed and runtime leaves are c
   assert.match(source, /sessionViewValidationPendingRef\.current/);
   assert.match(source, /writesContext && !isNewSession && \(sessionViewValidationPendingRef\.current \|\| !canWriteBranch\(position\)\)/);
   assert.match(source, /canWriteBranch\(position\)/);
-  assert.match(source, /expectedLeafId: position\.runtimeLeafId/);
+  assert.match(source, /expectedLeafId = promptPosition \? promptPosition\.leafId : position\.runtimeLeafId/);
   assert.match(source, /sessionHookMountedRef\.current/);
   assert.match(source, /transcriptMutationRevisionRef/);
   assert.doesNotMatch(chatWindow, /navigateTree/);

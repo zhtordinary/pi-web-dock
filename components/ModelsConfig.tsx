@@ -17,6 +17,12 @@ function apiFor(peer: string | undefined, path: string): string {
   return `/api/remote/${route}?${query ? query + "&" : ""}peer=${peer}`;
 }
 
+function responseRevision(response: Response): string | null {
+  const raw = response.headers.get("etag")?.trim() ?? "";
+  const revision = raw.startsWith("\"") && raw.endsWith("\"") ? raw.slice(1, -1) : raw;
+  return /^[a-f0-9]{64}$/.test(revision) ? revision : null;
+}
+
 function sanitizeExternalUrl(target: string | undefined): string | null {
   if (!target) return null;
   try {
@@ -53,6 +59,7 @@ import {
   isCollapsedProvidersLoaded,
   normalizeCollapsedProviderNames,
   readCollapsedProviderNames,
+  setCollapsedProvidersRevision,
   writeCollapsedProviderNames,
 } from "@/lib/model-visibility-preference";
 
@@ -2034,6 +2041,16 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
   const [providerNameDraft, setProviderNameDraft] = useState<{ provider: string; name: string } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [config, setConfig] = useState<ModelsJson>({ providers: {} });
+  const modelsConfigRevisionRef = useRef<string | null>(null);
+  const hiddenModelsPersistRef = useRef<Promise<string | null> | null>(null);
+  const collapsedProvidersPersistRef = useRef<Promise<string | null> | null>(null);
+  const collapsedProvidersDirtyRef = useRef(false);
+  const collapsedProvidersConflictRef = useRef(false);
+  const persistCollapsedProviders = useCallback((names: readonly string[]) => {
+    const promise = writeCollapsedProviderNames(names);
+    if (!remotePeer) collapsedProvidersPersistRef.current = promise;
+    return promise;
+  }, [remotePeer]);
   const [thinkingLevels, setThinkingLevels] = useState<Record<string, string[]>>({});
   const [availableModels, setAvailableModels] = useState<NonNullable<ModelsDiscoveryResponse["modelList"]>>([]);
   const [loading, setLoading] = useState(true);
@@ -2081,17 +2098,28 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     const next = toggleHiddenModelReference(previous, { provider: providerName, id: modelId });
     hiddenModelsRef.current = next;
     setConfig((prev) => ({ ...prev, hiddenModels: next }));
-    void fetch(api("models-config/hidden-models"), {
+    const persistence = fetch(api("models-config/hidden-models"), {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(modelsConfigRevisionRef.current ? { "If-Match": `\"${modelsConfigRevisionRef.current}\"` } : {}),
+      },
       body: JSON.stringify({ hiddenModels: next }),
     }).then((res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const revision = responseRevision(res);
+      if (!revision) throw new Error("Models configuration revision is unavailable");
+      modelsConfigRevisionRef.current = revision;
+      if (!remotePeer) setCollapsedProvidersRevision(revision);
+      return revision;
     }).catch(() => {
-      if (hiddenModelsRef.current !== next) return;
-      hiddenModelsRef.current = previous;
-      setConfig((prev) => ({ ...prev, hiddenModels: previous }));
+      if (hiddenModelsRef.current === next) {
+        hiddenModelsRef.current = previous;
+        setConfig((prev) => ({ ...prev, hiddenModels: previous }));
+      }
+      return null;
     });
+    hiddenModelsPersistRef.current = persistence;
   }, []);
   const parentSyncPendingRef = useRef(false);
   const suppressNextCollapsedBroadcastRef = useRef(false);
@@ -2117,13 +2145,13 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       const names = data.providers.filter((name): name is string => typeof name === "string" && name.trim().length > 0);
       parentSyncPendingRef.current = false;
       suppressNextCollapsedBroadcastRef.current = true;
-      writeCollapsedProviderNames(names);
+      persistCollapsedProviders(names);
       setCollapsedProviders(new Set(names));
       window.dispatchEvent(new Event(COLLAPSED_PROVIDERS_CHANGED_EVENT));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, []);
+  }, [persistCollapsedProviders]);
 
   // 折叠状态三机同步：监听模块缓存（models.json 镜像）变化事件，预取完成或
   // 其他窗口/设备更新后刷新面板折叠态。比较引用避免与下方写回 effect 成环。
@@ -2147,12 +2175,12 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       suppressNextCollapsedBroadcastRef.current = false;
       return;
     }
-    writeCollapsedProviderNames([...collapsedProviders]);
+    persistCollapsedProviders([...collapsedProviders]);
     if (window.parent !== window) {
       window.parent.postMessage({ type: COLLAPSED_PROVIDERS_SYNC_EVENT, providers: [...collapsedProviders] }, "*");
     }
     window.dispatchEvent(new Event(COLLAPSED_PROVIDERS_CHANGED_EVENT));
-  }, [collapsedProviders, collapsedProvidersReady]);
+  }, [collapsedProviders, collapsedProvidersReady, persistCollapsedProviders]);
 
   const loadAuthProviders = useCallback(async () => {
     let hasCombinedApiKeyList = false;
@@ -2225,6 +2253,11 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     setShowHiddenModels(false);
     setShowHiddenProviders(false);
     setConfig({ providers: {}, hiddenModels: [] });
+    modelsConfigRevisionRef.current = null;
+    hiddenModelsPersistRef.current = null;
+    collapsedProvidersPersistRef.current = null;
+    collapsedProvidersDirtyRef.current = false;
+    collapsedProvidersConflictRef.current = false;
     setSelection(null);
     setOauthProviders([]);
     setApiKeyProviders([]);
@@ -2232,10 +2265,14 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       .then(async (response) => {
         const data = await readApiJson<ModelsJson & { error?: string }>(response);
         if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
-        return data;
+        const revision = responseRevision(response);
+        if (!revision) throw new Error("Models configuration revision is unavailable");
+        return { data, revision };
       })
-      .then((d: ModelsJson) => {
+      .then(({ data: d, revision }: { data: ModelsJson; revision: string }) => {
         if (cancelled) return;
+        modelsConfigRevisionRef.current = revision;
+        if (!remotePeer) setCollapsedProvidersRevision(revision);
         const normalized = d.providers ? d : { ...d, providers: {} };
         savedProvidersRef.current = JSON.parse(JSON.stringify(normalized.providers ?? {}));
         setConfig({
@@ -2295,6 +2332,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
   }, []);
 
   const toggleProviderModels = useCallback((providerName: string) => {
+    collapsedProvidersDirtyRef.current = true;
     setCollapsedProviders((prev) => {
       const next = new Set(prev);
       if (next.has(providerName)) next.delete(providerName);
@@ -2311,6 +2349,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     if (!next) return null;
     setConfig(next);
     setProviderNameDraft(null);
+    if (collapsedProviders.has(oldName)) collapsedProvidersDirtyRef.current = true;
     setCollapsedProviders((prev) => {
       if (!prev.has(oldName)) return prev;
       const next = new Set(prev);
@@ -2339,6 +2378,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       delete providers[name];
       return { ...prev, providers };
     });
+    if (collapsedProviders.has(name)) collapsedProvidersDirtyRef.current = true;
     setCollapsedProviders((prev) => {
       if (!prev.has(name)) return prev;
       const next = new Set(prev);
@@ -2588,12 +2628,41 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       return false;
     }
     try {
+      // Hidden-model and provider-visibility writes share models.json's revision with this full save.
+      if (hiddenModelsPersistRef.current) {
+        const pending = hiddenModelsPersistRef.current;
+        const revision = await pending;
+        if (!revision) {
+          setSaveError("Models configuration changed; reload before saving");
+          return false;
+        }
+        if (hiddenModelsPersistRef.current === pending) hiddenModelsPersistRef.current = null;
+        modelsConfigRevisionRef.current = revision;
+      }
+      if (!remotePeer && collapsedProvidersDirtyRef.current) {
+        if (collapsedProvidersConflictRef.current) {
+          setSaveError("Models configuration changed; reload before saving");
+          return false;
+        }
+        const pending = collapsedProvidersPersistRef.current ?? persistCollapsedProviders([...collapsedProviders]);
+        const revision = await pending;
+        collapsedProvidersPersistRef.current = null;
+        if (!revision) {
+          collapsedProvidersConflictRef.current = true;
+          setSaveError("Models configuration changed; reload before saving");
+          return false;
+        }
+        modelsConfigRevisionRef.current = revision;
+      }
       draft = normalizeContextWindowOverrides(draft);
       checkProviderEntries(draft);
       checkModelImageLimits(draft);
       const res = await fetch(apiFor(remotePeer, "models-config"), {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(modelsConfigRevisionRef.current ? { "If-Match": `\"${modelsConfigRevisionRef.current}\"` } : {}),
+        },
         body: JSON.stringify(draft),
       });
       const d = await readApiJson<{
@@ -2608,6 +2677,14 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
         setSaveError(d.error ?? (res.ok ? "Save response did not confirm success" : `HTTP ${res.status}`));
         return false;
       }
+      const revision = responseRevision(res);
+      if (!revision) {
+        setSaveError("Save response did not include a models configuration revision");
+        return false;
+      }
+      modelsConfigRevisionRef.current = revision;
+      if (!remotePeer) setCollapsedProvidersRevision(revision);
+      collapsedProvidersConflictRef.current = false;
       const refreshIssues = [
         ...(d.runtimeRefresh?.failedSessionIds ?? []),
         ...(d.runtimeRefresh?.timedOutSessionIds ?? []),
@@ -2616,6 +2693,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
         setSaveWarning(t("models.savedWithRefreshWarning", { count: refreshIssues.length }));
       }
       savedProvidersRef.current = JSON.parse(JSON.stringify(draft.providers ?? {}));
+      collapsedProvidersDirtyRef.current = false;
       refreshEnabledModels();
       setSavedOk(true);
       setTimeout(() => setSavedOk(false), 2000);
@@ -2635,13 +2713,13 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     } finally {
       setSaving(false);
     }
-  }, [applyProviderRename, collapsedProviders, config, loadError, loading, providerNameDraft, refreshEnabledModels, remotePeer, t]);
+  }, [applyProviderRename, collapsedProviders, config, loadError, loading, persistCollapsedProviders, providerNameDraft, refreshEnabledModels, remotePeer, t]);
 
   const isMainDirty = useCallback(() => {
     if (!savedProvidersRef.current) return false;
     if (providerNameDraft?.name.trim() && providerNameDraft.name.trim() !== providerNameDraft.provider) return true;
     return JSON.stringify(config.providers ?? {}) !== JSON.stringify(savedProvidersRef.current);
-  }, [config.providers]);
+  }, [config.providers, providerNameDraft]);
 
   const discardMain = useCallback(() => {
     if (!savedProvidersRef.current) return;

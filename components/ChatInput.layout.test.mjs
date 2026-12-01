@@ -61,3 +61,12 @@ test("placeholder geometry updates before paint when mobile metrics or placehold
     assert.ok(dependencies.includes(name), `${name} affects textarea content or geometry`);
   }
 });
+
+test("prewarms a new draft and clears the composer before admission waits", () => {
+  const sendStart = source.indexOf("const handleSend = useCallback");
+  const sendEnd = source.indexOf("const slashCommandCandidates", sendStart);
+  const sendBlock = source.slice(sendStart, sendEnd);
+  assert.ok(sendStart >= 0 && sendEnd > sendStart);
+  assert.ok(sendBlock.indexOf("clearInput();") < sendBlock.indexOf("await onSend"), "the submitted draft must leave the composer immediately");
+  assert.match(source, /void onEnsureSession\(\)\.catch/);
+});

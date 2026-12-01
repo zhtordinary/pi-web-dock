@@ -1,15 +1,17 @@
 import { readCatalogMetadata } from "@/lib/catalog-metadata";
 import { projectSessionRuns } from "@/lib/session-run-projection";
-import { readActivityConfig, localDeviceIdentity, configuredPeerList } from "@/lib/activity-peers";
+import { readActivityConfig, localDeviceIdentity, configuredPeerList, peerUrlForChannel } from "@/lib/activity-peers";
 import { statSync } from "node:fs";
 import { NextResponse } from "next/server";
-import { attachSessionProjectInfo, listAllSessions, listArchivedSessions, getSessionEntries, getSessionListVersion, resolveSessionPath, readSessionHeader, resolveSessionIdByPath } from "@/lib/session-reader";
+import { attachSessionProjectInfo, listAllSessions, listArchivedSessions, getSessionListVersion, mergeSessionLists, resolveSessionPath, readSessionHeader, resolveSessionIdByPath, readScannedSessionActivityMetadata, recordScannedSessionActivityMetadata } from "@/lib/session-reader";
+import { readSessionTailEntries } from "@/lib/session-tail-reader";
 import { lineageParentId, resolveNearestLineageAncestorAsync } from "@/lib/session-lineage";
-import { getRpcSession, getWaitingForUserRpcSessionIds, getWaitingForUserRequests, getRunningRpcSessionIds, restorePersistedQuestionAnalysisJobs } from "@/lib/rpc-manager";
+import { isHiddenRelation } from "@/lib/session-family";
+import { getRpcSession, getRpcSessionInfos, getWaitingForUserRpcSessionIds, getWaitingForUserRequests, getRunningRpcSessionIds, restorePersistedQuestionAnalysisJobs } from "@/lib/rpc-manager";
 import { getProjectIdentity, projectIdentityKey } from "@/lib/project-identity";
 import { peekProject } from "@/lib/worktree";
 import { listKnownProjects } from "@/lib/known-projects";
-import { getSessionRunRecords, getPersistedUnattendedState } from "@/lib/session-activity";
+import { getSessionRunRecords, listPersistedUnattendedStates } from "@/lib/session-activity";
 import { shouldShowRetryingStatus } from "@/lib/session-activity-status";
 import { readSiblingExecution } from "@/lib/session-channel-control";
 import type { SessionExecutionState } from "@/lib/session-execution";
@@ -83,12 +85,21 @@ type SessionEntryWithMetadata = {
 };
 
 
-async function sessionMetadata(session: SessionInfo): Promise<{ modelName?: string; lastUserMessage?: string; lastAskedAt?: string; lastRecap?: SessionRecapSummary; hasErrorTail?: boolean }> {
+async function sessionMetadata(session: SessionInfo, persist = true): Promise<{ modelName?: string; lastUserMessage?: string; lastAskedAt?: string; lastRecap?: SessionRecapSummary; hasErrorTail?: boolean }> {
   // The session list's `modified` only advances on user/assistant message
   // timestamps; recap entries and other custom entries never move it. Key the
-  // cache on the file mtime too so a freshly generated recap is picked up.
+  // cache on the file stat too so a freshly generated recap is picked up.
   let fileMtimeMs = 0;
-  try { fileMtimeMs = statSync(session.path).mtimeMs; } catch { /* session may vanish between list and read */ }
+  let fileSize = -1;
+  try {
+    const fileStat = statSync(session.path);
+    fileMtimeMs = fileStat.mtimeMs;
+    fileSize = fileStat.size;
+  } catch { /* session may vanish between list and read */ }
+  if (fileSize >= 0) {
+    const scanned = readScannedSessionActivityMetadata(session.path, fileSize, fileMtimeMs);
+    if (scanned) return scanned;
+  }
   const cached = readSessionMetadata(session.id);
   if (cached && (Date.now() - cached.fetchedAt < SESSION_METADATA_CACHE_TTL_MS || (cached.modified === session.modified && cached.fileMtimeMs === fileMtimeMs))) return cached;
 
@@ -98,8 +109,10 @@ async function sessionMetadata(session: SessionInfo): Promise<{ modelName?: stri
   let lastRecap: SessionRecapSummary | undefined;
   let newestMessageRole: string | undefined;
   let hasErrorTail = false;
+  let tailReadSucceeded = false;
   try {
-    const entries = getSessionEntries(session.path);
+    const entries = readSessionTailEntries(session.path);
+    tailReadSucceeded = true;
     for (let index = entries.length - 1; index >= 0; index -= 1) {
       const entry = entries[index] as SessionEntryWithMetadata;
       if (!modelName && entry.type === "message" && entry.message?.role === "assistant") {
@@ -138,6 +151,9 @@ async function sessionMetadata(session: SessionInfo): Promise<{ modelName?: stri
   }
   const metadata = { modified: session.modified, fileMtimeMs, modelName, lastUserMessage, lastAskedAt, lastRecap, hasErrorTail, fetchedAt: Date.now() };
   cacheSessionMetadata(session.id, metadata);
+  if (persist && tailReadSucceeded && fileSize >= 0) {
+    recordScannedSessionActivityMetadata(session.path, fileSize, fileMtimeMs, { modelName, lastUserMessage, lastAskedAt, lastRecap, hasErrorTail });
+  }
   return metadata;
 }
 
@@ -153,12 +169,12 @@ function sessionActivity(
   favoriteSessionIds: ReadonlySet<string>,
   categoryBySessionId: ReadonlyMap<string, SessionStorageCategory>,
   metadata: Awaited<ReturnType<typeof sessionMetadata>>,
-  siblingExecution?: SessionExecutionState,
+  siblingExecution: SessionExecutionState | undefined,
+  unattendedSessionIds: ReadonlySet<string>,
 ): SessionActivityItem {
   const projectRoot = session.projectRoot || session.cwd;
   const project = getProjectIdentity(projectRoot);
   const rpc = getRpcSession(session.id);
-  const persistedUnattended = getPersistedUnattendedState(session.id);
   const execution = rpc?.getExecutionState() ?? siblingExecution;
   const persistedSubagentStatus = session.relation?.kind === "subagent" ? session.relation.status : undefined;
   // A terminal runtime observation is newer evidence than a stale relation status
@@ -221,7 +237,7 @@ function sessionActivity(
 
   const unattended = execution?.unattended ?? (rpc?.getUnattendedConfigured()
     ? rpc.getUnattendedEnabled()
-    : Boolean(persistedUnattended?.enabled));
+    : unattendedSessionIds.has(session.id));
   return {
     device,
     session,
@@ -291,7 +307,11 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   const listOptions = { force, ...(observeOnly ? { readOnly: true } : {}), ...(preliminaryFavorites ? { projectSessionIds: preliminaryFavorites } : {}) };
   const listing = includeArchived ? listArchivedSessions(listOptions) : listAllSessions(listOptions);
   const listVersion = getSessionListVersion();
-  const sessions = applySubprojectAssignments(await listing);
+  const [persistedSessions, runtimeSessions] = await Promise.all([
+    listing,
+    includeArchived ? Promise.resolve([]) : attachSessionProjectInfo(getRpcSessionInfos(), preliminaryFavorites ?? undefined),
+  ]);
+  const sessions = applySubprojectAssignments(mergeSessionLists(persistedSessions, runtimeSessions, { includeArchived }));
 
   // Reparent orphaned active sessions to their nearest active ancestor if the
   // direct parent was archived or removed, preserving session hierarchy.
@@ -318,7 +338,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   }
   // Favorites are the only sessions that can appear in this view.
   const metadataSessions = preliminaryFavorites ? sessions.filter((session) => preliminaryFavorites.has(session.id)) : sessions;
-  const metadataById = new Map(await Promise.all(metadataSessions.map(async session => [session.id, await sessionMetadata(session)] as const)));
+  const metadataById = new Map(await Promise.all(metadataSessions.map(async session => [session.id, await sessionMetadata(session, !observeOnly)] as const)));
   let siblingObservation = await readSiblingExecution();
   const metadata = readCatalogMetadata(device.id, {hidden:readHiddenState, favorites:readFavoriteState, categories:readSessionCategoryState, viewed:readViewedState});
   const visibilityAvailable = metadata.hidden !== null;
@@ -332,7 +352,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
       for (let index = 0; index < sessions.length; index += 1) {
         sessions[index] = enrichedById.get(sessions[index].id) ?? sessions[index];
       }
-      await Promise.all(enriched.map(async (session) => metadataById.set(session.id, await sessionMetadata(session))));
+      await Promise.all(enriched.map(async (session) => metadataById.set(session.id, await sessionMetadata(session, !observeOnly))));
       siblingObservation = await readSiblingExecution();
     }
   }
@@ -373,6 +393,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   if (!observeOnly && !includeArchived) void restorePersistedQuestionAnalysisJobs(scopedSessions.map(session => ({ id: session.id, path: session.path })));
   const deviceHidden = hidden.devices.includes(device.id);
   const records = getSessionRunRecords();
+  const unattendedSessionIds = new Set(listPersistedUnattendedStates().map(({ sessionId }) => sessionId));
   const runningSessionIds = new Set(getRunningRpcSessionIds());
   const waitingForUserSessionIds = new Set(getWaitingForUserRpcSessionIds());
   const waitingRequestIdsBySession = new Map(getWaitingForUserRequests().map((entry) => [entry.sessionId, entry.requestIds]));
@@ -383,7 +404,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   // scope=to_discuss / to_revise / completed 返回对应收纳分类会话。
   const activitySessions = preliminaryFavorites ? scopedSessions.filter((session) => favoriteSessionIds.has(session.id)) : scopedSessions;
   const activities = activitySessions.map((session) => {
-    const item = sessionActivity(session, device, records, runningSessionIds, waitingForUserSessionIds, waitingRequestIdsBySession, subagentActivityBySession.get(session.id), nowMs, favoriteSessionIds, categoryBySessionId, metadataById.get(session.id)!, siblingExecution[session.id]);
+    const item = sessionActivity(session, device, records, runningSessionIds, waitingForUserSessionIds, waitingRequestIdsBySession, subagentActivityBySession.get(session.id), nowMs, favoriteSessionIds, categoryBySessionId, metadataById.get(session.id)!, siblingExecution[session.id], unattendedSessionIds);
     const classification = sessionStorageScopeFor({
       category: item.category,
       favorite: item.favorite === true,
@@ -400,7 +421,11 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
     }))
     .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
 
-  const scopedProjectKeys = new Set(activities.map((item) => item.projectKey));
+  const scopedProjectKeys = new Set(
+    activities
+      .filter((item) => !isHiddenRelation(item.session.relation))
+      .map((item) => item.projectKey),
+  );
   const visibleKnownProjects = listKnownProjects().filter((project) => {
     if (!visibilityAvailable) return false;
     const key = projectIdentityKey(project.path);
@@ -446,76 +471,95 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
 
 // Peers are fetched on demand by activity events and the visible-page snapshot
 // fallback; each live fetch waits for the slowest peer. A short TTL keeps
-// concurrent panels bounded without hiding an event-targeted refresh.
-const peerResultCache = new Map<string, { fetchedAt: number; result: PeerResult }>();
+// concurrent panels bounded without hiding an event-targeted refresh, while a
+// brief failure cooldown prevents unreachable peers from stalling every poll.
+const peerResultCache = new Map<string, { fetchedAt: number; result: PeerResult; failed?: boolean }>();
+const peerInFlight = new Map<string, Promise<PeerResult>>();
 const PEER_RESULT_CACHE_TTL_MS = 4_000;
+const PEER_FAILURE_COOLDOWN_MS = 15_000;
 
-async function fetchPeer(peer: { id: string; name: string; url: string }, scope: LocalActivityScope = "local", includeArchived = false, force = false, observeOnly = false, completionView = false): Promise<PeerResult> {
-  const cacheKey = `${peer.id}:${scope}:${includeArchived ? "archived" : "active"}:${observeOnly ? "observe" : "activity"}:${completionView ? "completion" : "list"}`;
+async function fetchPeer(peer: { id: string; name: string; url: string }, fetchUrl: string, scope: LocalActivityScope = "local", includeArchived = false, force = false, observeOnly = false, completionView = false): Promise<PeerResult> {
+  const baseUrl = fetchUrl.replace(/\/$/, "");
+  const cacheKey = `${peer.id}:${baseUrl}:${scope}:${includeArchived ? "archived" : "active"}:${observeOnly ? "observe" : "activity"}:${completionView ? "completion" : "list"}`;
   const cachedPeer = peerResultCache.get(cacheKey);
-  if (!force && cachedPeer && Date.now() - cachedPeer.fetchedAt < PEER_RESULT_CACHE_TTL_MS) return cachedPeer.result;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), PEER_TIMEOUT_MS);
-  const device: SessionActivityDevice = { id: peer.id, name: peer.name, url: peer.url };
-  try {
-    const baseUrl = peer.url.replace(/\/$/, "");
-    // 对端永远返回本机视角，不继续聚合；否则请求会递归拉 peers。
-    const scopeQuery = scope === "hidden"
-      ? "hidden&local=1"
-      : scope === "favorites"
-        ? "favorites&local=1"
-        : scope === "to_discuss"
-          ? "to_discuss&local=1"
-          : scope === "to_revise"
-            ? "to_revise&local=1"
-            : scope === "completed"
-              ? "completed&local=1"
-              : "local";
-    // Older peers cannot prove the observe-only contract. Do not fall back to
-    // session-runs: that endpoint may resume pending analysis jobs.
-    const route = observeOnly ? "/api/reader/session-catalog" : "/api/session-runs";
-    const response = await fetch(`${baseUrl}${route}?scope=${scopeQuery}${includeArchived ? "&archived=1" : ""}${force ? "&force=1" : ""}${completionView ? "&view=completion" : ""}`, {
-      cache: "no-store",
-      signal: controller.signal,
-      headers: { Accept: "application/json" },
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const payload = await response.json() as Partial<SessionActivityResponse> & {
-      observation?: { schemaVersion?: number; readOnly?: boolean; runtimeStartAttempted?: boolean; writeSideEffects?: boolean };
-    };
-    if (payload.schemaVersion !== 1 || !Array.isArray(payload.sessions)) throw new Error("invalid response");
-    if (completionView && payload.view !== "completion") throw new Error("peer completion view unavailable");
-    if (observeOnly && (payload.observation?.schemaVersion !== 1 || payload.observation.readOnly !== true
-      || payload.observation.runtimeStartAttempted !== false || payload.observation.writeSideEffects !== false)) {
-      throw new Error("peer observe-only contract unavailable");
+  const cacheTtl = cachedPeer?.failed ? PEER_FAILURE_COOLDOWN_MS : PEER_RESULT_CACHE_TTL_MS;
+  if (!force && cachedPeer && Date.now() - cachedPeer.fetchedAt < cacheTtl) return cachedPeer.result;
+  if (!force) {
+    const existing = peerInFlight.get(cacheKey);
+    if (existing) return existing;
+  }
+  const request = (async (): Promise<PeerResult> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), PEER_TIMEOUT_MS);
+    const device: SessionActivityDevice = { id: peer.id, name: peer.name, url: peer.url };
+    try {
+      // 对端永远返回本机视角，不继续聚合；否则请求会递归拉 peers。
+      const scopeQuery = scope === "hidden"
+        ? "hidden&local=1"
+        : scope === "favorites"
+          ? "favorites&local=1"
+          : scope === "to_discuss"
+            ? "to_discuss&local=1"
+            : scope === "to_revise"
+              ? "to_revise&local=1"
+              : scope === "completed"
+                ? "completed&local=1"
+                : "local";
+      // Older peers cannot prove the observe-only contract. Do not fall back to
+      // session-runs: that endpoint may resume pending analysis jobs.
+      const route = observeOnly ? "/api/reader/session-catalog" : "/api/session-runs";
+      const response = await fetch(`${baseUrl}${route}?scope=${scopeQuery}${includeArchived ? "&archived=1" : ""}${force ? "&force=1" : ""}${completionView ? "&view=completion" : ""}`, {
+        cache: "no-store",
+        signal: controller.signal,
+        headers: { Accept: "application/json" },
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload = await response.json() as Partial<SessionActivityResponse> & {
+        observation?: { schemaVersion?: number; readOnly?: boolean; runtimeStartAttempted?: boolean; writeSideEffects?: boolean };
+      };
+      if (payload.schemaVersion !== 1 || !Array.isArray(payload.sessions)) throw new Error("invalid response");
+      if (!payload.device || payload.device.id !== peer.id) throw new Error("peer identity mismatch");
+      if (completionView && payload.view !== "completion") throw new Error("peer completion view unavailable");
+      if (observeOnly && (payload.observation?.schemaVersion !== 1 || payload.observation.readOnly !== true
+        || payload.observation.runtimeStartAttempted !== false || payload.observation.writeSideEffects !== false)) {
+        throw new Error("peer observe-only contract unavailable");
+      }
+      const onlineDevice = { ...device, online: true, lastSeenAt: new Date().toISOString() };
+      const result: PeerResult = {
+        device: onlineDevice,
+        metadataWarnings: (payload.metadataWarnings ?? []).filter(warning => warning.deviceId === peer.id),
+        sessions: payload.sessions.map((item) => ({ ...item, device: onlineDevice })),
+        knownProjects: (payload.knownProjects ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
+        subprojects: (payload.subprojects ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
+        subprojectSortSettings: (payload.subprojectSortSettings ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
+        hidden: payload.hidden,
+      };
+      peerResultCache.set(cacheKey, { fetchedAt: Date.now(), result });
+      return result;
+    } catch (error) {
+      const result: PeerResult = {
+        device: {
+          ...device,
+          online: false,
+          error: error instanceof Error && error.name === "AbortError" ? "timeout" : "offline",
+        },
+        sessions: [],
+        knownProjects: [],
+        subprojects: [],
+        subprojectSortSettings: [],
+        hidden: { sessions: [], projects: [], devices: [], visibleSessions: [] },
+      };
+      peerResultCache.set(cacheKey, { fetchedAt: Date.now(), result, failed: true });
+      return result;
+    } finally {
+      clearTimeout(timeout);
     }
-    const onlineDevice = { ...device, online: true, lastSeenAt: new Date().toISOString() };
-    const result: PeerResult = {
-      device: onlineDevice,
-      metadataWarnings: (payload.metadataWarnings ?? []).filter(warning => warning.deviceId === peer.id),
-      sessions: payload.sessions.map((item) => ({ ...item, device: onlineDevice })),
-      knownProjects: (payload.knownProjects ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
-      subprojects: (payload.subprojects ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
-      subprojectSortSettings: (payload.subprojectSortSettings ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
-      hidden: payload.hidden,
-    };
-    peerResultCache.set(cacheKey, { fetchedAt: Date.now(), result });
-    return result;
-  } catch (error) {
-    return {
-      device: {
-        ...device,
-        online: false,
-        error: error instanceof Error && error.name === "AbortError" ? "timeout" : "offline",
-      },
-      sessions: [],
-      knownProjects: [],
-      subprojects: [],
-      subprojectSortSettings: [],
-      hidden: { sessions: [], projects: [], devices: [], visibleSessions: [] },
-    };
+  })();
+  if (!force) peerInFlight.set(cacheKey, request);
+  try {
+    return await request;
   } finally {
-    clearTimeout(timeout);
+    if (peerInFlight.get(cacheKey) === request) peerInFlight.delete(cacheKey);
   }
 }
 
@@ -537,12 +581,15 @@ export async function GET(req: Request) {
     const params = url.searchParams;
     const includeArchived = params.get("archived") === "1";
     const force = params.get("force") === "1";
-    // 事件驱动刷新带 &refresh=<deviceId>：只绕过**变更设备**的 peer 4s TTL，
-    // 其余 peer 走缓存（全量 bust 会让每次变更/事件都等待所有 peer 重建列表）。
+    // 事件驱动刷新带 &refresh=<deviceId>：只绕过**变更设备**的 peer 缓存；
+    // 通用 &refresh=1 刷新在线对端，保留近期超时/离线冷却，避免轮询反复卡死。
     const refreshPeer = params.get("refresh");
     if (refreshPeer) {
       if (refreshPeer === "1") {
-        peerResultCache.clear();
+        for (const [key, entry] of [...peerResultCache.entries()]) {
+          if (entry.failed) continue;
+          if (!completionView || key.endsWith(":completion")) peerResultCache.delete(key);
+        }
       } else {
         const peerId = decodeURIComponent(refreshPeer);
         for (const key of [...peerResultCache.keys()]) {
@@ -556,6 +603,23 @@ export async function GET(req: Request) {
     const hiddenScope = scope === "hidden";
     const collectionScope = hiddenScope || scope === "favorites" || scope === "to_discuss" || scope === "to_revise" || scope === "completed";
     const localScope: LocalActivityScope = hiddenScope ? "hidden" : collectionScope ? (scope as LocalActivityScope) : "local";
+    const localOnly = params.get("local") === "1";
+    const aggregatePeers = scope !== "local" && !localOnly;
+    const config = aggregatePeers ? readConfig() : null;
+    const peers = config ? configuredPeers(config, localDevice(config, new Date().toISOString())) : [];
+    const refreshedPeerId = refreshPeer && refreshPeer !== "1" ? decodeURIComponent(refreshPeer) : null;
+    // Start peer requests alongside local assembly so remote round-trips overlap local work.
+    const peerPromise = aggregatePeers
+      ? Promise.allSettled(peers.map((peer) => fetchPeer(
+        peer,
+        peerUrlForChannel(peer.url, req.url, req.headers),
+        collectionScope ? localScope : "local",
+        includeArchived,
+        force && (!refreshPeer || refreshPeer === "1" || peer.id === refreshedPeerId),
+        observeOnly,
+        completionView,
+      )))
+      : null;
     const local = {
       ...await buildLocalResponse(includeArchived, localScope, force, observeOnly, completionView),
       ...(observation ? { observation } : {}),
@@ -567,24 +631,13 @@ export async function GET(req: Request) {
       return perf?.attach(response) ?? response;
     }
     // 对端视角请求（fetchPeer 带 &local=1）：只回本机数据，不聚合 peers。
-    const localOnly = params.get("local") === "1";
-    if (localOnly) {
+    if (localOnly || !peerPromise || !config) {
       const response = NextResponse.json(local, { headers: { "Cache-Control": "no-store" } });
       perf?.span("assemble");
       return perf?.attach(response) ?? response;
     }
 
-    const config = readConfig();
-    const peers = configuredPeers(config, local.device);
-    const refreshedPeerId = refreshPeer && refreshPeer !== "1" ? decodeURIComponent(refreshPeer) : null;
-    const peerResults = await Promise.allSettled(peers.map((peer) => fetchPeer(
-      peer,
-      collectionScope ? localScope : "local",
-      includeArchived,
-      force && (!refreshPeer || refreshPeer === "1" || peer.id === refreshedPeerId),
-      observeOnly,
-      completionView,
-    )));
+    const peerResults = await peerPromise;
     perf?.span("peer-fetch");
     const normalizedPeerResults: PeerResult[] = peerResults.map((result, index) => {
       if (result.status === "fulfilled") return result.value;

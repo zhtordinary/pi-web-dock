@@ -169,27 +169,72 @@ test("POST, PATCH and DELETE /api/worktrees manage plain Git worktrees and keep 
   await writeFile(path.join(ignored, "keep.txt"), "ignored data\n");
   const ignoredResponse = await DELETE(jsonRequest("DELETE", { cwd: repo, path: worktree.path, force: true }));
   assert.equal(ignoredResponse.status, 409, "ignored files must not be silently discarded");
+  const ignoredPayload = await ignoredResponse.json();
+  assert.equal(ignoredPayload.ignored, true);
   assert.equal(await readFile(path.join(ignored, "keep.txt"), "utf8"), "ignored data\n");
-  await rm(ignored, { recursive: true });
+
+  await writeFile(path.join(worktree.path, "uncommitted.txt"), "keep uncommitted\n");
+  const dirtyWithAllowIgnored = await DELETE(jsonRequest("DELETE", { cwd: repo, path: worktree.path, force: true, allowIgnored: true }));
+  assert.equal(dirtyWithAllowIgnored.status, 409, "uncommitted files must stay protected even when allowIgnored is set");
+  assert.equal((await dirtyWithAllowIgnored.json()).dirty, true);
+  await rm(path.join(worktree.path, "uncommitted.txt"));
+
+  const unmerged = await POST(jsonRequest("POST", { cwd: repo, branch: "unmerged-topic" }));
+  assert.equal(unmerged.status, 200);
+  const unmergedWorktree = await unmerged.json();
+  await writeFile(path.join(unmergedWorktree.path, "topic.txt"), "commit me\n");
+  await git(unmergedWorktree.path, ["add", "topic.txt"]);
+  await git(unmergedWorktree.path, ["commit", "-m", "unmerged work"]);
+  const unmergedDelete = await DELETE(jsonRequest("DELETE", { cwd: repo, path: unmergedWorktree.path, allowIgnored: true }));
+  assert.equal(unmergedDelete.status, 409, "unmerged commits must stay protected");
+  assert.equal((await unmergedDelete.json()).unmerged, true);
+  await git(repo, ["merge", "--ff-only", "unmerged-topic"]);
+  const graphAfterFf = await (await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1&refresh=1`))).json();
+  const ffRow = graphAfterFf.graph.worktrees.find((row) => row.path === unmergedWorktree.path);
+  assert.equal(ffRow?.status, "merged");
 
   const child = spawn(process.execPath, ["-e", "process.stdout.write('ready'); setInterval(() => {}, 1000)"], { cwd: worktree.path, stdio: ["ignore", "pipe", "ignore"] });
   t.after(() => { if (child.exitCode === null) child.kill(); });
   await once(child.stdout, "data");
-  const busy = await DELETE(jsonRequest("DELETE", { cwd: repo, path: worktree.path }));
+  const busy = await DELETE(jsonRequest("DELETE", { cwd: repo, path: worktree.path, allowIgnored: true }));
   assert.equal(busy.status, 409, "a process using the worktree prevents removal");
   child.kill();
   await once(child, "exit");
-  const removed = await DELETE(jsonRequest("DELETE", { cwd: repo, path: worktree.path }));
+  const removed = await DELETE(jsonRequest("DELETE", { cwd: repo, path: worktree.path, allowIgnored: true }));
   if (process.platform === "win32") {
     assert.equal(removed.status, 409, "unsupported process inspection must fail closed");
     assert.match((await removed.json()).error, /process inspection is unavailable/);
     return;
   }
   assert.equal(removed.status, 200);
+  const removedMerged = await DELETE(jsonRequest("DELETE", { cwd: repo, path: unmergedWorktree.path }));
+  assert.equal(removedMerged.status, 200);
   const after = await (await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}`))).json();
   assert.equal(after.worktrees.length, 1);
   const { stdout } = await execFileAsync("git", ["-C", repo, "branch", "--list", "side-ask"]);
   assert.match(stdout, /side-ask/);
+});
+
+test("GET falls back to the project root for a removed linked worktree", async (t) => {
+  const tempRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), "pi-web-wt-removed-")));
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const repo = path.join(tempRoot, "repo");
+  const removed = path.join(repo, ".worktrees", "feature");
+  await execFileAsync("git", ["init", "-b", "main", repo]);
+  await git(repo, ["config", "user.name", "Route Test"]);
+  await git(repo, ["config", "user.email", "route-test@example.invalid"]);
+  await writeFile(path.join(repo, "README.md"), "# main\n");
+  await git(repo, ["add", "README.md"]);
+  await git(repo, ["commit", "-m", "initial"]);
+  await mkdir(path.dirname(removed), { recursive: true });
+  await git(repo, ["worktree", "add", "-b", "feature", removed]);
+  await git(repo, ["worktree", "remove", "--force", removed]);
+  const response = await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(removed)}`));
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.projectRoot, repo);
+  assert.equal(data.worktrees.length, 1);
+  assert.equal(data.currentWorktreePath, null);
 });
 
 test("worktree mutations require JSON and an existing directory", async () => {

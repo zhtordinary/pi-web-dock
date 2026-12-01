@@ -28,6 +28,8 @@ test("the batch button shares candidate helpers, live events and activity refres
   assert.match(source, /filterContinuableSessions\(data\?\.sessions\)/);
   assert.match(source, /continueAllSessions\(sessions, localDeviceId\)/);
   assert.match(source, /openReaderEventSource\(\["activity", "running", "peer_state"\]\)/);
+  assert.match(source, /from "@\/lib\/session-activity-fetch"/);
+  assert.match(source, /if \(parsed\?\.snapshot === true \|\| parsed\?\.replay === true\) return;/);
   assert.match(source, /reader:refresh-activity/);
   assert.match(source, /data-action="batch-continue"/);
   assert.match(source, /shouldShowBatchContinue\(count\) \|\| isContinuing/);

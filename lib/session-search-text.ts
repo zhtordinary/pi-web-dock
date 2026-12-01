@@ -8,11 +8,39 @@ import { skillExpansionToCommand } from "./slash-display";
 
 export const MAX_SEARCHABLE_MARKDOWN_CHARS = 100_000;
 const BLOCK_SEPARATOR = "\u0000";
+// Fast path: plain prose without CommonMark/GFM/Frontmatter/Math characters,
+// leading/trailing line spaces, or blank-line breaks parses identically to itself.
+const MARKDOWN_SYNTAX_OR_SPACE_RE = /[*_`~<>\\$&|\[\]()#+\-=!:.\r\t]|\n[ \t]*\n| +\n|^ | +$/m;
 const parser = unified()
   .use(remarkParse)
   .use(remarkGfm, { singleTilde: false })
   .use(remarkFrontmatter)
   .use(remarkMath, { singleDollarTextMath: true });
+
+/** Split terms without treating punctuation or regex operators specially. */
+export function parseSessionSearchTerms(query: string): string[] {
+  const terms: string[] = [];
+  let current = "";
+  let quoted = false;
+  for (const char of query.trim()) {
+    if (char === '"' && (quoted || !current)) {
+      if (quoted && current) terms.push(current);
+      if (quoted) current = "";
+      quoted = !quoted;
+    } else if (!quoted && /\s/u.test(char)) {
+      if (current) terms.push(current);
+      current = "";
+    } else {
+      current += char;
+    }
+  }
+  if (current) terms.push(current);
+  return [...new Set(terms)];
+}
+
+export function escapeSearchRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 /**
  * Convert one Markdown message block to the text surface used by the transcript
@@ -26,6 +54,7 @@ export function visibleMarkdownText(text: string, options: { collapseSkill?: boo
     if (compactSkill) return compactSkill;
   }
   if (text.length > MAX_SEARCHABLE_MARKDOWN_CHARS) return "";
+  if (!MARKDOWN_SYNTAX_OR_SPACE_RE.test(text)) return text;
   const tree = parser.parse(normalizeDisplayMath(stripDangerousHtmlOutsideCode(text))) as MarkdownNode;
   return visit(tree);
 }

@@ -597,24 +597,6 @@ function childSessionRoots(filePath: string): string[] {
  * active and archived storage. Shared subagent artifacts and sessions elsewhere
  * on disk are intentionally outside this cost relationship.
  */
-async function isCanonicalSessionFile(filePath: string): Promise<boolean> {
-  const file = await open(filePath, "r").catch(() => null);
-  if (!file) return false;
-  try {
-    const buffer = Buffer.alloc(16 * 1024);
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-    const text = buffer.toString("utf8", 0, bytesRead);
-    const newline = text.indexOf("\n");
-    if (newline < 0 && bytesRead === buffer.length) return false;
-    const first: unknown = JSON.parse(newline < 0 ? text : text.slice(0, newline));
-    return isRecord(first) && first.type === "session" && typeof first.id === "string" && !!first.id.trim();
-  } catch {
-    return false;
-  } finally {
-    await file.close();
-  }
-}
-
 function fileSignature(info: Stats): string {
   return `${info.dev}\0${info.ino}\0${info.ctimeMs}\0${info.mtimeMs}\0${info.size}`;
 }
@@ -635,8 +617,9 @@ export async function findChildSessionPaths(filePath: string): Promise<string[]>
       if (entry.name === "subagent-artifacts") continue;
       const entryPath = join(directory, entry.name);
       if (entry.isDirectory()) await walk(entryPath);
-      else if (entry.isFile() && entry.name.endsWith(".jsonl") && await isCanonicalSessionFile(entryPath)) {
+      else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
         const info = await stat(entryPath).catch(() => null);
+        // sessionHeader validates canonical session headers and caches by file signature.
         const header = info ? await sessionHeader(entryPath, info) : undefined;
         if (!header || seenSessionIds.has(header.id)) continue;
         seenSessionIds.add(header.id);
@@ -834,17 +817,82 @@ function billingServiceTier(...sources: unknown[]): string {
   return observedResponseServiceTier(...sources);
 }
 
-async function* readAccountingEntries(filePath: string): AsyncGenerator<Record<string, unknown>> {
+/** Keep only accounting-relevant fields while buffering a session file so large transcripts do not pin message/tool bodies in heap. */
+function projectAccountingEntry(
+  value: Record<string, unknown>,
+  legacyCustomTypes: ReadonlySet<string>,
+): Record<string, unknown> | null {
+  const entryType = typeof value.type === "string" ? value.type : "";
+  if (entryType === "session" || entryType === "model_change") return value;
+  if (entryType === "compaction" || entryType === "branch_summary") {
+    const rest = { ...value };
+    delete rest.summary;
+    return rest;
+  }
+  if (entryType === "message") {
+    const message = isRecord(value.message) ? value.message : undefined;
+    if (!message) return null;
+    if (message.role === "assistant") {
+      const restMessage = { ...message };
+      delete restMessage.content;
+      return { ...value, message: restMessage };
+    }
+    if (message.role === "toolResult" && message.isError !== true && typeof message.toolName === "string") {
+      const isGenerationTask = message.toolName === "generation_task" && isRecord(message.details) && isRecord(message.details.task);
+      const isImageTool = typeof message.toolCallId === "string"
+        && imageGenerationOutputFromTool(message.toolCallId, message.toolName, message.details) !== undefined;
+      if (isGenerationTask || isImageTool) {
+        const restMessage = { ...message };
+        delete restMessage.content;
+        return { ...value, message: restMessage };
+      }
+    }
+    return null;
+  }
+  if (entryType === "custom") {
+    const customType = typeof value.customType === "string" ? value.customType : "";
+    if (
+      customType === SIDE_META_TYPE
+      || customType === EXTENSION_USAGE_ENTRY
+      || customType === "image-generation-output"
+      || customType === "image-generation-task"
+      || customType === "image-generation-usage"
+      || legacyCustomTypes.has(customType)
+      || value.usage !== undefined
+      || (isRecord(value.data) && value.data.usage !== undefined)
+    ) {
+      return value;
+    }
+    return null;
+  }
+  return null;
+}
+
+async function* readAccountingEntries(
+  filePath: string,
+  legacyCustomTypes: ReadonlySet<string>,
+): AsyncGenerator<Record<string, unknown>> {
   const entries: Record<string, unknown>[] = [];
+  let createdAt: string | undefined;
+  let sawFirstRecord = false;
   for await (const line of readJsonlLines(filePath)) {
     if (!line.trim()) continue;
     try {
       const value = JSON.parse(line) as unknown;
-      if (isRecord(value)) entries.push(value);
+      if (!isRecord(value)) continue;
+      if (!sawFirstRecord) {
+        sawFirstRecord = true;
+        entries.push(value);
+        continue;
+      }
+      if (createdAt === undefined && value.type === "custom" && value.customType === SIDE_META_TYPE
+          && isRecord(value.data) && typeof value.data.createdAt === "string") {
+        createdAt = value.data.createdAt;
+      }
+      const projected = projectAccountingEntry(value, legacyCustomTypes);
+      if (projected) entries.push(projected);
     } catch { /* Ignore torn or invalid JSONL records. */ }
   }
-  const metadata = entries.find((entry) => entry.type === "custom" && entry.customType === SIDE_META_TYPE);
-  const createdAt = isRecord(metadata?.data) && typeof metadata.data.createdAt === "string" ? metadata.data.createdAt : undefined;
   for (const entry of entries) {
     if (!createdAt || entry.type === "session" || (typeof entry.timestamp === "string" && entry.timestamp > createdAt)) yield entry;
   }
@@ -859,13 +907,14 @@ export async function extractReaderUsageRecords(filePath: string): Promise<Reade
   const extensionEvents: unknown[] = [];
   const legacyTypes = new Set<string>();
   const descriptors = discoverLegacyExtensionUsage();
+  const legacyCustomTypes = new Set(descriptors.map((descriptor) => descriptor.customType));
   let sessionId = "";
   let sessionCwd = "";
   let sessionTimestamp = "";
   let currentProvider = "";
   let currentModel = "";
   let firstRecord = true;
-  for await (const entry of readAccountingEntries(filePath)) {
+  for await (const entry of readAccountingEntries(filePath, legacyCustomTypes)) {
     if (firstRecord) {
       firstRecord = false;
       if (entry.type !== "session" || typeof entry.id !== "string" || !entry.id.trim()) {

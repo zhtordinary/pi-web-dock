@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import fs, { existsSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -70,6 +71,8 @@ await writeFile(selectedPath, `${JSON.stringify(header("selected", selectedProje
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true, moduleCache: false });
 const { GET } = await jiti.import("./route.ts");
 const { invalidateSessionListCache, updateSessionListCachesForMove } = await jiti.import("../../../lib/session-reader.ts");
+const { resetSessionScanIndexForTests } = await jiti.import("../../../lib/session-list-scanner.ts");
+const { clearSessionCaches } = await jiti.import("../../../lib/session-caches.ts");
 const { invalidateProjectCache } = await jiti.import("../../../lib/worktree.ts");
 
 test("favorites GET preserves lineage without resolving unrelated session or known-project Git", async () => {
@@ -100,6 +103,100 @@ test("archived favorites use the same bounded project resolution", async () => {
   assert.deepEqual(body.sessions.map((item) => item.session.id), ["archived-selected"]);
   assert.equal(body.sessions[0].session.parentSessionId, "archived-parent");
   assert.equal((await readFile(gitCalls, "utf8")).trim().split("\n").includes(unrelatedProject), false);
+});
+
+test("active local activity GET does not fail before runtime observation", async () => {
+  invalidateSessionListCache();
+  const response = await GET(new Request("http://localhost/api/session-runs?scope=local&local=1"));
+  assert.equal(response.status, 200, await response.clone().text());
+});
+
+test("cold archived activity GET serves persisted scanner metadata without tail-reading JSONL files", async (t) => {
+  const archivedDir = join(agent, "archived_sessions", "cold-meta");
+  await mkdir(archivedDir, { recursive: true });
+  const archivedId = "archived-cold-meta";
+  const archivedPath = join(archivedDir, `2026-01-05_${archivedId}.jsonl`);
+  await writeFile(archivedPath, [
+    header(archivedId, selectedProject),
+    { type: "message", id: "u1", parentId: null, timestamp: "2026-01-05T00:00:01.000Z", message: { role: "user", content: "Cold archived question" } },
+    { type: "message", id: "a1", parentId: "u1", timestamp: "2026-01-05T00:00:02.000Z", message: { role: "assistant", provider: "openai", model: "gpt-5", stopReason: "stop", content: [{ type: "text", text: "done" }] } },
+    { type: "custom", id: "r1", timestamp: "2026-01-05T00:00:03.000Z", customType: "session-recap-title:result", data: { recap: "Archived recap summary" } },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+
+  // Warm scan writes v2 scanner index and activity sidecar to disk; simulate a
+  // sibling v2 channel deleting the sidecar first to also verify on-demand backfill.
+  invalidateSessionListCache();
+  const warmRes = await GET(new Request("http://localhost/api/session-runs?scope=local&local=1&archived=1"));
+  assert.equal(warmRes.status, 200);
+  const sidecarPath = join(agent, "pi-web-session-activity-index.json");
+  await rm(sidecarPath, { force: true });
+  invalidateSessionListCache();
+  resetSessionScanIndexForTests();
+  clearSessionCaches(archivedId);
+  const backfillRes = await GET(new Request("http://localhost/api/session-runs?scope=local&local=1&archived=1"));
+  assert.equal(backfillRes.status, 200);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(existsSync(sidecarPath), true, "tail-read miss must backfill the persisted activity sidecar");
+
+  // Simulate process restart: drop in-memory list, scanner, and session metadata caches.
+  invalidateSessionListCache();
+  resetSessionScanIndexForTests();
+  clearSessionCaches(archivedId);
+
+  const openedTailFiles = [];
+  const originalOpenSync = fs.openSync;
+  t.mock.method(fs, "openSync", (filePath, ...rest) => {
+    if (String(filePath) === archivedPath) openedTailFiles.push(String(filePath));
+    return originalOpenSync(filePath, ...rest);
+  });
+  const openedScanStreams = [];
+  const originalCreateReadStream = fs.createReadStream;
+  t.mock.method(fs, "createReadStream", (filePath, ...rest) => {
+    if (String(filePath) === archivedPath) openedScanStreams.push(String(filePath));
+    return originalCreateReadStream(filePath, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const coldRes = await GET(new Request("http://localhost/api/session-runs?scope=local&local=1&archived=1"));
+  assert.equal(coldRes.status, 200);
+  const coldBody = await coldRes.json();
+  const item = coldBody.sessions.find((entry) => entry.session.id === archivedId);
+  assert.ok(item, "cold archived session must be present");
+  assert.equal(item.modelName, "openai/gpt-5");
+  assert.equal(item.lastUserMessage, "Cold archived question");
+  assert.equal(item.lastAskedAt, "2026-01-05T00:00:01.000Z");
+  assert.equal(item.lastRecap?.recap, "Archived recap summary");
+  assert.deepEqual(openedTailFiles, [], "cold archived metadata must hit persisted activity sidecar without tail reads");
+  assert.deepEqual(openedScanStreams, [], "cold archived listing must hit persisted v2 scanner index without rescanning");
+});
+
+async function within(promise, message, timeoutMs = 15_000) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function waitForSibling(siblingReached, request, timeoutMs) {
+  return within(Promise.race([
+    siblingReached,
+    request.then((response) => { throw new Error(`request returned HTTP ${response.status} before sibling observation`); }),
+  ]), "timed out waiting for sibling observation", timeoutMs);
+}
+
+test("the race fixture fails promptly if the request finishes or never reaches sibling observation", async () => {
+  const never = new Promise(() => {});
+  await assert.rejects(waitForSibling(never, Promise.resolve(new Response(null, { status: 500 }))), /HTTP 500 before sibling observation/);
+  await assert.rejects(waitForSibling(never, never, 25), /timed out waiting for sibling observation/);
 });
 
 async function checkMoveDuringFavoriteEnrichment(t, archivedBefore) {
@@ -136,14 +233,17 @@ async function checkMoveDuringFavoriteEnrichment(t, archivedBefore) {
   t.after(async () => {
     releaseSibling();
     await writeFile(gate, "release\n");
-    await request?.catch(() => {});
-    globalThis.fetch = previousFetch;
-    if (previousPort === undefined) delete process.env.PI_WEB_BOUND_PORT; else process.env.PI_WEB_BOUND_PORT = previousPort;
-    delete process.env.PI_TEST_GIT_GATE;
-    delete process.env.PI_TEST_GIT_STARTED;
+    try {
+      if (request) await within(request.catch(() => {}), "request did not settle during fixture cleanup");
+    } finally {
+      globalThis.fetch = previousFetch;
+      if (previousPort === undefined) delete process.env.PI_WEB_BOUND_PORT; else process.env.PI_WEB_BOUND_PORT = previousPort;
+      delete process.env.PI_TEST_GIT_GATE;
+      delete process.env.PI_TEST_GIT_STARTED;
+    }
   });
   request = GET(new Request(`http://localhost/api/session-runs?scope=favorites&local=1${archivedBefore ? "&archived=1" : ""}`));
-  await siblingReached;
+  await waitForSibling(siblingReached, request);
   await writeFile(process.env.PI_WEB_FAVORITES_FILE, JSON.stringify({ sessions: [id] }));
   releaseSibling();
   for (let attempt = 0; attempt < 100 && !existsSync(started); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 20));

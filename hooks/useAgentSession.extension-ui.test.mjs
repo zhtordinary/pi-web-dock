@@ -35,7 +35,7 @@ function fixture({ toolsResult = {} } = {}) {
   const ctx = {
     ...queue, isBlockingExtensionUiRequest, getToolNamesForPreset,
     useCallback: (callback) => callback, opts: {}, console: { error: (...args) => state.errors.push(args) },
-    sessionIdRef: { current: "s" }, sessionPropIdRef: { current: "s" }, sessionHookMountedRef: { current: true }, remotePeerRef: { current: null },
+    sessionIdRef: { current: "s" }, sessionPropIdRef: { current: "s" }, sessionHookMountedRef: { current: true }, remotePeerRef: { current: null }, openingBootstrapRef: { current: null },
     syncServerUnattendedRef: { current: async () => {} },
     ensuringNewSessionRef: { current: null }, sessionToolsPinnedRef: { current: false },
     stateRunRevisionRef: { current: 0 }, currentAgentRunIdRef: { current: "previous-run" }, rpcPromptPendingRef: { current: false },
@@ -59,7 +59,7 @@ function fixture({ toolsResult = {} } = {}) {
     closeEvents: () => state.effects.push(["close"]),
     maintainEventsConnected: (sid) => state.effects.push(["maintain", sid]),
     cancelEventStreamGrace: () => state.effects.push(["cancel-grace"]),
-    reader: { recordUnseenEntry() {}, reconcileTail: async () => state.effects.push(["reconcile"]) },
+    reader: { recordUnseenEntry() {}, reconcileTail: async () => state.effects.push(["reconcile"]), getState: () => ({ transcript: { loaded: true } }) },
     setPreferredToolPreset: (preset) => state.preferences.push(preset), setToolPresetState: (preset) => state.presets.push(preset), clearSlashCommands: noop,
     setExtensionStatuses: noop, setExtensionUsages: noop, setExtensionWidgets: noop, setEditorSuggestion: noop, setSystemPrompt: noop,
     loadTools: async () => {}, syncLiveModel: noop,

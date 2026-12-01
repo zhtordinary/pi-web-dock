@@ -1,3 +1,4 @@
+import { isHiddenRelation } from "./session-family.ts";
 import type { SessionInfo } from "./types";
 import { workspaceKeyOf } from "./workspace-memory";
 
@@ -8,10 +9,11 @@ export interface RecentProject {
   root: string;
 }
 
-/** Projects sorted by most recent activity and deduplicated by stable key. */
+/** Projects sorted by most recent visible-session activity and deduplicated by stable key. */
 export function getRecentProjects(sessions: readonly SessionInfo[]): RecentProject[] {
   const latestByProject = new Map<string, { root: string; modified: string }>();
   for (const session of sessions) {
+    if (isHiddenRelation(session.relation)) continue;
     const root = session.projectRoot ?? session.cwd;
     if (!root) continue;
     const key = workspaceKeyOf(session);
@@ -32,6 +34,7 @@ export function getProjectActivity(
 ): Map<string, { running: number; unread: number }> {
   const counts = new Map<string, { running: number; unread: number }>();
   for (const session of sessions) {
+    if (isHiddenRelation(session.relation)) continue;
     const key = workspaceKeyOf(session);
     if (!key) continue;
     let entry = counts.get(key);

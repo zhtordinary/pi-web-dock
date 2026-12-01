@@ -214,6 +214,7 @@ interface Props {
   compactionContext?: CompactionContextInfo;
   turnUsage?: TurnUsage;
   turnResources?: TurnResources;
+  onTurnResourcesExpand?: () => void | Promise<void>;
   responseDurationMs?: number;
   /** Turn-level model response share; null suppresses per-message duration when unavailable. */
   modelWaitPercent?: number | null;
@@ -281,14 +282,14 @@ function haveSameRelevantToolResults(
   return true;
 }
 
-export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, modelNames, cwd, onOpenFile, entryId, onFork, forking, onNavigate, prevAssistantEntryId, previousEntryId, isFirstUserMessage = false, onEditContent, onCancelEdit, isEditing, showTimestamp, sessionId, questionAnalysisJob, questionDraftView, remotePeer, imageGenerationCosts, calculatedCost, compactionCost, compactionContext, turnUsage, turnResources, responseDurationMs, modelWaitPercent, writtenFiles, turnDurationMs, onCompact, isCompacting, compactError, onStartSideBranch, isSideBranch, renderProbe }: Props) {
+export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, modelNames, cwd, onOpenFile, entryId, onFork, forking, onNavigate, prevAssistantEntryId, previousEntryId, isFirstUserMessage = false, onEditContent, onCancelEdit, isEditing, showTimestamp, sessionId, questionAnalysisJob, questionDraftView, remotePeer, imageGenerationCosts, calculatedCost, compactionCost, compactionContext, turnUsage, turnResources, onTurnResourcesExpand, responseDurationMs, modelWaitPercent, writtenFiles, turnDurationMs, onCompact, isCompacting, compactError, onStartSideBranch, isSideBranch, renderProbe }: Props) {
   renderProbe?.("MessageView", entryId, Boolean(isStreaming));
   if (message.role === "user") {
     if (isSubagentWakeMessage(message)) return null;
     return <UserMessageView message={message as UserMessage} cwd={cwd} sessionId={sessionId} questionAnalysisJob={questionAnalysisJob} questionDraftView={questionDraftView} remotePeer={remotePeer} onOpenFile={onOpenFile} entryId={entryId} onFork={onFork} forking={forking} onNavigate={onNavigate} prevAssistantEntryId={prevAssistantEntryId} previousEntryId={previousEntryId} isFirstUserMessage={isFirstUserMessage} onEditContent={onEditContent} onCancelEdit={onCancelEdit} isEditing={isEditing} onStartSideBranch={onStartSideBranch} />;
   }
   if (message.role === "assistant") {
-    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} modelNames={modelNames} cwd={cwd} remotePeer={remotePeer} onOpenFile={onOpenFile} showTimestamp={showTimestamp} sessionId={sessionId} entryId={entryId} onFork={onFork} forking={forking} imageGenerationCosts={imageGenerationCosts} calculatedCost={calculatedCost} turnUsage={turnUsage} turnResources={turnResources} responseDurationMs={responseDurationMs} modelWaitPercent={modelWaitPercent} writtenFiles={writtenFiles} turnDurationMs={turnDurationMs} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} onStartSideBranch={onStartSideBranch} isSideBranch={isSideBranch} />;
+    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} modelNames={modelNames} cwd={cwd} remotePeer={remotePeer} onOpenFile={onOpenFile} showTimestamp={showTimestamp} sessionId={sessionId} entryId={entryId} onFork={onFork} forking={forking} imageGenerationCosts={imageGenerationCosts} calculatedCost={calculatedCost} turnUsage={turnUsage} turnResources={turnResources} onTurnResourcesExpand={onTurnResourcesExpand} responseDurationMs={responseDurationMs} modelWaitPercent={modelWaitPercent} writtenFiles={writtenFiles} turnDurationMs={turnDurationMs} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} onStartSideBranch={onStartSideBranch} isSideBranch={isSideBranch} />;
   }
   if (message.role === "toolResult") {
     // Rendered inline under its toolCall — skip standalone rendering if paired
@@ -305,7 +306,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     return <CustomMessageView message={message as CustomMessage} cwd={cwd} sessionId={sessionId} remotePeer={remotePeer} onOpenFile={onOpenFile} />;
   }
   if (message.role === "bashExecution") {
-    return <BashExecutionView message={message as BashExecutionMessage} sessionId={sessionId} />;
+    return <BashExecutionView message={message as BashExecutionMessage} sessionId={sessionId} remotePeer={remotePeer} />;
   }
   return null;
 }, (prev, next) => {
@@ -344,6 +345,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.compactionContext === next.compactionContext
     && prev.turnUsage === next.turnUsage
     && prev.turnResources === next.turnResources
+    && prev.onTurnResourcesExpand === next.onTurnResourcesExpand
     && prev.responseDurationMs === next.responseDurationMs
     && prev.modelWaitPercent === next.modelWaitPercent;
 });
@@ -1203,6 +1205,7 @@ function AssistantMessageView({
   imageGenerationCosts,
   turnUsage,
   turnResources,
+  onTurnResourcesExpand,
   responseDurationMs,
   modelWaitPercent,
   writtenFiles,
@@ -1227,6 +1230,7 @@ function AssistantMessageView({
   imageGenerationCosts?: readonly ImageCost[];
   turnUsage?: TurnUsage;
   turnResources?: TurnResources;
+  onTurnResourcesExpand?: () => void | Promise<void>;
   responseDurationMs?: number;
   modelWaitPercent?: number | null;
   writtenFiles?: WrittenFile[];
@@ -1265,6 +1269,7 @@ function AssistantMessageView({
   const unansweredTruncation = truncated && !hasAssistantAnswer(message);
   const [copied, setCopied] = useState(false);
   const [resourcesExpanded, setResourcesExpanded] = useState(false);
+  const [resourceDetailsLoading, setResourceDetailsLoading] = useState(false);
   const streamStartRef = useRef<number | null>(null);
   const [tps, setTps] = useState<number | null>(null);
   const rawBlockItemsRef = useRef(rawBlockItems);
@@ -1492,7 +1497,17 @@ function AssistantMessageView({
             type="button"
             data-turn-resources-toggle
             aria-expanded={resourcesExpanded}
-            onClick={() => setResourcesExpanded((expanded) => !expanded)}
+            aria-busy={resourceDetailsLoading}
+            onClick={() => {
+              const nextExpanded = !resourcesExpanded;
+              setResourcesExpanded(nextExpanded);
+              if (!nextExpanded || !onTurnResourcesExpand) return;
+              setResourceDetailsLoading(true);
+              void Promise.resolve()
+                .then(() => onTurnResourcesExpand())
+                .catch(() => undefined)
+                .finally(() => setResourceDetailsLoading(false));
+            }}
             style={{ padding: "3px 7px", border: "1px solid var(--border)", borderRadius: 5, background: "none", color: "var(--text-muted)", fontSize: 11, cursor: "pointer" }}
           >
             {t("chat.turnResources")}
@@ -1620,14 +1635,14 @@ function AssistantMessageView({
           )}
         </div>
       </div>
-      {turnResources && resourcesExpanded && !isStreaming && <TurnResourcesPanel resources={turnResources} />}
+      {turnResources && resourcesExpanded && !isStreaming && <TurnResourcesPanel resources={turnResources} loading={resourceDetailsLoading} />}
     </div>
   );
 }
 
-export function TurnResourcesPanel({ resources }: { resources: TurnResources }) {
+export function TurnResourcesPanel({ resources, loading = false }: { resources: TurnResources; loading?: boolean }) {
   const { t } = useI18n();
-  const toolCount = resources.tools.reduce((sum, item) => sum + item.count, 0);
+  const toolCount = resources.toolCallCount ?? resources.tools.reduce((sum, item) => sum + item.count, 0);
   const nestedCount = resources.nestedTools.reduce((sum, item) => sum + item.count, 0);
   const skillCount = resources.skills.reduce((sum, item) => sum + item.count, 0);
   const plugins = resources.plugins ?? [];
@@ -1648,7 +1663,9 @@ export function TurnResourcesPanel({ resources }: { resources: TurnResources }) 
     <div data-turn-resources-panel data-session-search-exclude="true" style={{ marginTop: 6, padding: "9px 12px", border: "1px solid var(--border)", borderRadius: 6, background: "var(--bg-panel)", fontSize: 11, color: "var(--text-muted)", overflowWrap: "anywhere" }}>
       <div style={{ marginBottom: 8, color: "var(--text-dim)" }}>{t("chat.turnResourceEvidence")}</div>
       <strong>{t("chat.turnToolCount", { count: toolCount })}</strong>
-      {resources.tools.length > 0 ? <ul style={inlineListStyle}>{resources.tools.map((item) => <li key={item.name} style={inlineListItemStyle}>{item.name} × {item.count}</li>)}</ul> : <div>{t("chat.turnNoTools")}</div>}
+      {resources.tools.length > 0
+        ? <ul style={inlineListStyle}>{resources.tools.map((item) => <li key={item.name} style={inlineListItemStyle}>{item.name} × {item.count}</li>)}</ul>
+        : toolCount > 0 ? <div>{t(loading ? "chat.turnToolNamesLoading" : "chat.turnToolNamesUnavailable")}</div> : <div>{t("chat.turnNoTools")}</div>}
       {(nestedCount > 0 || resources.omittedNestedCalls > 0) && (
         <>
           <strong>{t("chat.turnNestedToolCount", { count: nestedCount })}</strong>
@@ -2731,7 +2748,7 @@ function formatUsage(usage: {
   return parts.join(" · ");
 }
 
-function BashExecutionView({ message, sessionId }: { message: BashExecutionMessage; sessionId?: string }) {
+function BashExecutionView({ message, sessionId, remotePeer }: { message: BashExecutionMessage; sessionId?: string; remotePeer?: string }) {
   const [fullOutput, setFullOutput] = useState<string | null>(null);
   const [loadingFull, setLoadingFull] = useState(false);
   const [fullError, setFullError] = useState<string | null>(null);
@@ -2739,7 +2756,7 @@ function BashExecutionView({ message, sessionId }: { message: BashExecutionMessa
   const isPending = !message.output && message.exitCode === undefined && !message.cancelled;
   const isError = message.cancelled || (message.exitCode !== undefined && message.exitCode !== 0);
   const fullOutputUrl = sessionId && message.fullOutputPath
-    ? `/api/agent/${encodeURIComponent(sessionId)}/bash-output?path=${encodeURIComponent(message.fullOutputPath)}`
+    ? apiPathForPeer(remotePeer, `agent/${encodeURIComponent(sessionId)}/bash-output?path=${encodeURIComponent(message.fullOutputPath)}`)
     : null;
   const showFullButton = message.truncated && fullOutputUrl && fullOutput === null;
   const displayOutput = fullOutput ?? message.output;

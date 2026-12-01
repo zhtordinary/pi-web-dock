@@ -65,6 +65,10 @@ test("remote image sources preserve peer routing while data images remain local"
     "/api/remote/files/Pictures/photo.png?peer=mac%20mini",
   );
   assert.equal(
+    imageSource({ source: { type: "url", url: "/api/sessions/side/entries/entry/image?blockIndex=1" } }, "mac mini", "side"),
+    "/api/remote/sessions/side/entries/entry/image?blockIndex=1&peer=mac%20mini",
+  );
+  assert.equal(
     imageSource({ source: { type: "base64", media_type: "image/png", data: "AQID" } }),
     "data:image/png;base64,AQID",
   );

@@ -10,7 +10,7 @@ import { entryToUiMessage } from "./session-reader";
 import { decodeBoundedSessionImage, readBase64ImageBlock } from "./session-history-media";
 import { TOOL_RESULT_IMAGE_MIMES } from "./tool-result-images";
 
-export type HistoryProjectionLoader = (sessionId: string, leafId?: string | null) => Promise<HistoryProjection>;
+export type HistoryProjectionLoader = (sessionId: string, leafId?: string | null, request?: import("./session-history-types").HistoryRequest) => Promise<HistoryProjection>;
 type RouteContext = { params: Promise<{ id: string }> };
 const HEADERS = { "Cache-Control": "private, no-store" };
 
@@ -37,7 +37,7 @@ export function createHistoryGet(load: HistoryProjectionLoader) {
       assertNotCancelled(request);
       const options = parseHistoryRequest(new URL(request.url).searchParams);
       const { id } = await context.params;
-      const projection = await load(id, options.leafId);
+      const projection = await load(id, options.leafId, options);
       assertNotCancelled(request);
       return Response.json(readHistoryPage(projection, options), { headers: HEADERS });
     } catch (error) {
@@ -59,7 +59,7 @@ export function createHistoryImageGet(load: HistoryProjectionLoader) {
       if (options.mode !== "content" || options.path !== undefined || (options.surface !== undefined && options.surface !== "source")) {
         throw new HistoryReadError(400, "history_invalid_request", "Image blockIndex is required");
       }
-      const projection = await load(id, options.leafId);
+      const projection = await load(id, options.leafId, options);
       assertNotCancelled(request);
       const index = projection.positions.get(entryId);
       if (index === undefined) throw new HistoryReadError(404, "history_entry_not_on_branch", "Image entry is not on the selected branch");
@@ -95,7 +95,7 @@ export function createSessionSearchGet(load: HistoryProjectionLoader) {
         return Response.json({ total: 0, contentTotal: 0, snippets: [] }, { headers: HEADERS });
       }
       const { id } = await context.params;
-      const projection = await load(id, options.leafId);
+      const projection = await load(id, options.leafId, options);
       assertNotCancelled(request);
       const page = searchHistory(projection, { ...options, limit: 3 } satisfies HistorySearchOptions);
       return Response.json({

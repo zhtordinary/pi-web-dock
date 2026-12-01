@@ -1,10 +1,11 @@
 "use client";
 
 import { QueueRecoveryPanel } from "./QueueRecoveryPanel";
+import { ChatInputRecoveryStatus } from "./ChatInputRecovery";
 import React, { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useImperativeHandle, forwardRef, KeyboardEvent } from "react";
 import { ChevronDown, Info, Paperclip, Search, Star, X, Zap } from "lucide-react";
 import { sendAgentCommand } from "@/lib/agent-client";
-import type { BuiltinSlashCommandResult, CompactResultInfo, QueuedMessages, SlashCommandInfo } from "@/hooks/useAgentSession";
+import type { BuiltinSlashCommandResult, CompactResultInfo, PromptSendResult, QueuedMessages, SlashCommandInfo } from "@/hooks/useAgentSession";
 import type { ContinueUiState } from "@/hooks/useContinueController";
 import type { SkillsResponse } from "@/lib/api-types";
 import { CUSTOM_PROMPTS_CHANGED_EVENT } from "@/lib/custom-prompt-types";
@@ -24,8 +25,12 @@ import {
   setRecalledDraft,
   isRecalledDraftDurable,
   sameDraftKey,
+  sameDraftContent,
+  samePromptDraft,
+  sessionDraftKey,
   type DraftKey,
   type ChatDraftImage,
+  type ChatDraft,
   type HistoryEditDraft,
 } from "@/lib/draft-store";
 import {
@@ -89,11 +94,11 @@ export { createDraftPromptRequestController, resetDraftPromptRequest, stripTrail
 export type { DraftAnalysisState, DraftRewriteState } from "./chat-input-draft-prompts";
 
 interface Props {
-  onSend: (message: string, images?: AttachedImage[], questionAnalysis?: QuestionAnalysisPromptMetadata) => void;
+  onSend: (message: string, images?: AttachedImage[], questionAnalysis?: QuestionAnalysisPromptMetadata, draft?: ChatDraft) => Promise<PromptSendResult | false>;
   onAbort: () => void;
-  onSteer?: (message: string, images?: AttachedImage[]) => void;
-  onFollowUp?: (message: string, images?: AttachedImage[]) => void;
-  onPromptWithStreamingBehavior?: (message: string, behavior: "steer" | "followUp", images?: AttachedImage[]) => void;
+  onSteer?: (message: string, images?: AttachedImage[]) => void | Promise<boolean | void>;
+  onFollowUp?: (message: string, images?: AttachedImage[]) => void | Promise<boolean | void>;
+  onPromptWithStreamingBehavior?: (message: string, behavior: "steer" | "followUp", images?: AttachedImage[]) => void | Promise<boolean | void>;
   editorSuggestion?: string | null;
   isStreaming: boolean;
   canStop?: boolean;
@@ -118,7 +123,7 @@ interface Props {
   onCompact?: () => void;
   onAbortCompaction?: () => void;
   autoCompactionEnabled?: boolean | null;
-  runtimeSettingsRead?: { status: "loading" | "ready" | "error"; error?: string };
+  runtimeSettingsRead?: { status: "loading" | "ready" | "error"; error?: string; kind?: "settings" | "session" };
   onRetryRuntimeSettings?: () => void | Promise<void>;
   onAutoCompactionChange?: (enabled: boolean) => void | Promise<void>;
   isCompacting?: boolean;
@@ -140,7 +145,6 @@ interface Props {
   unattended?: boolean;
   onContinue?: () => void;
   onUnattendedChange?: () => void;
-  onStopContinue?: () => void;
   queuedMessages?: QueuedMessages | null;
   inputHistory?: string[];
   onRecallQueue?: () => void;
@@ -183,8 +187,9 @@ export interface ChatInputHandle {
   updateQuoteReply?: (id: string, reply: string) => void;
   updateQuote?: (id: string, text: string) => void;
   removeQuote?: (id: string) => void;
-  getQuotes?: () => QuoteContextItem[];
   hasRefreshRisk: () => boolean;
+  restorePendingDraft?: (draft: ChatDraft) => boolean;
+  confirmPendingDraft?: (draft: ChatDraft) => boolean;
   insertText: (text: string) => void;
   insertIfEmpty: (text: string, images?: ChatDraftImage[]) => boolean;
   replaceMessage: (message: UserMessage) => boolean;
@@ -1286,7 +1291,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   savedDefaultThinkingLevel, onSetDefaultThinkingLevel,
   fastMode, onFastModeChange,
   retryInfo, queuedMessages, inputHistory = [], onRecallQueue,
-  continueUi, unattended, onContinue, onUnattendedChange, onStopContinue,
+  continueUi, unattended, onContinue, onUnattendedChange,
   slashCommands, slashCommandsLoading, slashCommandsReloadKey = 0, onLoadSlashCommands,
   onBuiltinCommand,
   soundEnabled, onSoundToggle, onAudioUnlock,
@@ -1308,6 +1313,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   onJumpToQuote,
 }: Props, ref) {
   const { t } = useI18n();
+  const runtimeSettingsErrorLabel = runtimeSettingsRead?.kind === "session"
+    ? t("chat.runtimeSettingsUnavailable")
+    : t("chat.runtimeSettingsRetry");
   useChatAppearance();
   const embeddedInParent = typeof window !== "undefined" && window.parent !== window;
   const isMobile = useIsMobile();
@@ -1328,7 +1336,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const [thinkingDropdownOpen, setThinkingDropdownOpen] = useState(false);
   const [builtinCommandPending, setBuiltinCommandPending] = useState(false);
   const builtinCommandPendingRef = useRef(false);
-  const [fastModeDropdownOpen, setFastModeDropdownOpen] = useState(false);
   const [controlsMenuOpen, setControlsMenuOpen] = useState(false);
   const mobileControlsVisible = isMobile && (controlsMenuOpen || isStreaming || canStop);
   useReaderMenuDismiss((id) => {
@@ -1337,7 +1344,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       setModelDropdownRect(null);
     }
     if (id !== "chat-thinking") setThinkingDropdownOpen(false);
-    if (id !== "chat-fast-mode") setFastModeDropdownOpen(false);
     if (id !== "chat-tools") setToolDropdownOpen(false);
   });
   const [attachedImages, setAttachedImages] = useState<AttachedImage[]>(() => (
@@ -1450,7 +1456,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const modelDropdownPanelRef = useRef<HTMLDivElement>(null);
   const toolDropdownRef = useRef<HTMLDivElement>(null);
   const thinkingDropdownRef = useRef<HTMLDivElement>(null);
-  const fastModeDropdownRef = useRef<HTMLDivElement>(null);
   const controlsMenuRef = useRef<HTMLDivElement>(null);
   const historyMenuRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -1475,6 +1480,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const slashFavoriteWriteRef = useRef<Promise<void>>(Promise.resolve());
   const slashFavoriteMutationRef = useRef(0);
   const slashFavoriteLoadRevisionRef = useRef(0);
+  const slashFavoriteRevisionRef = useRef<string | null>(null);
   const slashDetailRequestRef = useRef(0);
   const atItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const historyItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -1487,6 +1493,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const explorerFilterRequestIdRef = useRef(0);
   const explorerFilterAbortRef = useRef<AbortController | null>(null);
   const draftKeyRef = useRef(draftKey);
+  const draftIntentRef = useRef(draftKey ? getDraft(draftKey)?.intentId ?? crypto.randomUUID() : crypto.randomUUID());
   const valueRef = useRef(value);
   const pendingDraftFocusRef = useRef<{ key: DraftKey | undefined; value: string } | null>(null);
   const attachedImagesRef = useRef(attachedImages);
@@ -1742,10 +1749,25 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       .then(async () => {
         const response = await fetch(apiPath("slash-command-favorites"), {
           method: "PUT",
-          headers: { "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            ...(slashFavoriteRevisionRef.current ? { "if-match": slashFavoriteRevisionRef.current } : {}),
+          },
           body: JSON.stringify({ keys: normalized }),
         });
+        const responseRevision = response.headers.get("etag");
+        if (responseRevision) slashFavoriteRevisionRef.current = responseRevision;
         if (!response.ok) {
+          if (response.status === 409 || response.status === 428) {
+            const refreshed = await fetch(apiPath("slash-command-favorites"), { cache: "no-store" });
+            const refreshedData = await refreshed.json().catch(() => null) as { favorites?: { keys?: unknown; categories?: unknown } } | null;
+            const refreshedRevision = refreshed.headers.get("etag");
+            if (refreshedRevision) slashFavoriteRevisionRef.current = refreshedRevision;
+            if (mutationId === slashFavoriteMutationRef.current && Array.isArray(refreshedData?.favorites?.keys)) {
+              setSlashFavoriteKeys(normalizeSlashFavoriteKeys(refreshedData.favorites.keys));
+              if (Array.isArray(refreshedData.favorites.categories)) setSlashFavoriteCategories(normalizeSlashFavoriteCategories(refreshedData.favorites.categories));
+            }
+          }
           const data = await response.json().catch(() => null) as { error?: unknown } | null;
           throw new Error(typeof data?.error === "string" ? data.error : `slash favorites save failed: ${response.status}`);
         }
@@ -1769,6 +1791,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         error?: unknown;
         favorites?: { keys?: unknown; categories?: unknown };
       } | null;
+      const responseRevision = response.headers.get("etag");
+      if (responseRevision) slashFavoriteRevisionRef.current = responseRevision;
       const resolved = resolveSlashFavoriteLoad(data, response.status, localKeys);
       if (!resolved.available && !resolved.fallback) {
         throw new Error(typeof data?.error === "string" ? data.error : `slash favorites load failed: ${response.status}`);
@@ -1922,10 +1946,24 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       });
       fetch(apiPath("slash-command-favorites"), {
         method: "PUT",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(slashFavoriteRevisionRef.current ? { "if-match": slashFavoriteRevisionRef.current } : {}),
+        },
         body: JSON.stringify({ categories: next }),
       }).then(async (res) => {
         const data = (await res.json().catch(() => ({}))) as { favorites?: unknown };
+        const revision = res.headers.get("etag");
+        if (revision) slashFavoriteRevisionRef.current = revision;
+        if (res.status === 409 || res.status === 428) {
+          const refreshed = await fetch(apiPath("slash-command-favorites"), { cache: "no-store" });
+          const refreshedData = await refreshed.json().catch(() => ({})) as { favorites?: unknown };
+          const refreshedRevision = refreshed.headers.get("etag");
+          if (refreshedRevision) slashFavoriteRevisionRef.current = refreshedRevision;
+          if (refreshedData.favorites) window.dispatchEvent(new CustomEvent("pi-web:slash-command-favorites-changed", { detail: refreshedData.favorites }));
+          return;
+        }
+        if (!res.ok) throw new Error(`slash favorites save failed: ${res.status}`);
         if (data.favorites) {
           window.dispatchEvent(new CustomEvent("pi-web:slash-command-favorites-changed", { detail: data.favorites }));
         }
@@ -2138,20 +2176,17 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         return;
       }
 
+      const storedDraft = getDraft(previousKey);
       const currentDraft = {
         value: valueRef.current,
         images: attachedImagesRef.current.map(imageToDraftImage),
         quotes: quotesRef.current,
+        intentId: draftIntentRef.current,
+        ...(storedDraft?.pendingSubmission ? { pendingSubmission: storedDraft.pendingSubmission } : {}),
       };
       const moved = rekeyStoredDraft(previousKey, nextKey, currentDraft) ?? { value: "", images: [], quotes: [] };
       const movedQuotes = moved.quotes ?? [];
-      const unchanged = moved.value === currentDraft.value
-        && JSON.stringify(movedQuotes) === JSON.stringify(currentDraft.quotes)
-        && moved.images.length === currentDraft.images.length
-        && moved.images.every((image, index) => (
-          image.data === currentDraft.images[index]?.data
-          && image.mimeType === currentDraft.images[index]?.mimeType
-        ));
+      const unchanged = sameDraftContent(moved, currentDraft);
       draftKeyRef.current = nextKey;
       if (unchanged) return;
 
@@ -2171,15 +2206,22 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     restoreSubmission(text: string, images?: ChatDraftImage[], targetDraftKey?: DraftKey) {
       if (!text.trim() && !images?.length) return;
 
-      // clearInput is queued before the submission handler runs. Compose with
-      // that queued state so a fast rejection cannot observe stale DOM text and
-      // then get overwritten by the clear.
+      // Persist synchronously so a rejected or detached submission can recover
+      // even when this composer is about to unmount.
       const currentDraftKey = draftKeyRef.current;
       const destinationDraftKey = targetDraftKey ?? currentDraftKey;
       const targetsCurrentComposer = sameDraftKey(destinationDraftKey, currentDraftKey);
       const storedDraft = !targetsCurrentComposer && destinationDraftKey
         ? getDraft(destinationDraftKey)
         : null;
+      const sameCurrentSubmission = targetsCurrentComposer
+        && valueRef.current.trim() === text.trim()
+        && (images?.length ?? 0) === attachedImagesRef.current.length
+        && (images ?? []).every((image, index) => image.data === attachedImagesRef.current[index]?.data && image.mimeType === attachedImagesRef.current[index]?.mimeType);
+      if (sameCurrentSubmission) {
+        if (destinationDraftKey) setDraft(destinationDraftKey, { value: valueRef.current, images: attachedImagesRef.current.map(imageToDraftImage), quotes: quotesRef.current });
+        return;
+      }
       const restoredDraft = mergeRestoredSubmissionDraft(
         text,
         images,
@@ -2188,9 +2230,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           ? attachedImagesRef.current.map(imageToDraftImage)
           : (storedDraft?.images ?? []),
       );
-      // The first optimistic message switches ChatWindow out of its empty-state
-      // layout and remounts this component. Persist synchronously so recovery is
-      // not lost if this instance is the one being unmounted.
+      // Persist synchronously so recovery is not lost if this instance is the
+      // one being unmounted while the server resolves the submission.
       if (destinationDraftKey) setDraft(destinationDraftKey, restoredDraft);
       if (!targetsCurrentComposer) return;
       const restoredImages = images?.length
@@ -2253,8 +2294,26 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     removeQuote(id: string) {
       setQuotes((prev) => prev.filter((q) => q.id !== id));
     },
-    getQuotes() {
-      return quotesRef.current;
+    restorePendingDraft(draft: ChatDraft) {
+      const same = samePromptDraft(draft, { intentId: draftIntentRef.current, value: valueRef.current, images: attachedImagesRef.current, quotes: quotesRef.current });
+      if (!same && (valueRef.current || attachedImagesRef.current.length || quotesRef.current.length)) return false;
+      if (!same) {
+        draftIntentRef.current = draft.intentId ?? crypto.randomUUID();
+        valueRef.current = draft.value;
+        attachedImagesRef.current = draftImagesToAttachedImages(draft.images);
+        quotesRef.current = draft.quotes ?? [];
+        setValue(valueRef.current);
+        setAttachedImages(attachedImagesRef.current);
+        setQuotes(quotesRef.current);
+      }
+      return draftKeyRef.current ? setDraft(draftKeyRef.current, { ...draft, intentId: draftIntentRef.current }) : false;
+    },
+    confirmPendingDraft(draft: ChatDraft) {
+      if (!samePromptDraft(draft, { intentId: draftIntentRef.current, value: valueRef.current, images: attachedImagesRef.current, quotes: quotesRef.current })) return false;
+      quotesRef.current = [];
+      setQuotes([]);
+      clearInput();
+      return true;
     },
     insertText(text: string) {
       const ta = textareaRef.current;
@@ -2337,6 +2396,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   }, []);
 
   const clearInput = useCallback(() => {
+    draftIntentRef.current = crypto.randomUUID();
     valueRef.current = "";
     setValue("");
     setSlashMenuOpenedByButton(false);
@@ -2614,6 +2674,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       value,
       images: attachedImages.map(imageToDraftImage),
       quotes,
+      intentId: draftIntentRef.current,
     });
   }, [attachedImages, draftKey, quotes, value]);
 
@@ -2626,10 +2687,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         value: valueRef.current,
         images: attachedImagesRef.current.map(imageToDraftImage),
         quotes: quotesRef.current,
+        intentId: draftIntentRef.current,
       });
     }
 
     const draft = draftKey ? getDraft(draftKey) : null;
+    draftIntentRef.current = draft?.intentId ?? crypto.randomUUID();
     draftKeyRef.current = draftKey;
     const nextValue = draft?.value ?? "";
     const nextImages = draftImagesToAttachedImages(draft?.images);
@@ -2712,6 +2775,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   const handleSend = useCallback(async () => {
     const msg = value.trim();
+    const submittedDraftKey = draftKeyRef.current;
+    const submittedIntentId = draftIntentRef.current;
     if (!msg && !attachedImages.length && !quotes.length) return;
     if (statePending || builtinCommandPendingRef.current) return;
     onAudioUnlock?.();
@@ -2720,9 +2785,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     if (builtinAllowed && await runBuiltinCommand(msg)) return;
     if (isStreaming) return;
 
+    const submittedImages = attachedImages.length ? attachedImages : undefined;
+    const submittedQuotes = quotes;
     const quoteMarkdown = quotes.length > 0 ? formatQuoteItemsToMarkdown(quotes, t) : "";
     const effectiveMsg = withQuoteContext(msg, quoteMarkdown);
-    if (effectiveMsg !== msg) setQuotes([]);
 
     let questionAnalysis: QuestionAnalysisPromptMetadata | undefined;
     if (draftAnalysis.status === "ready" && draftAnalysisQuestionRef.current) {
@@ -2737,8 +2803,14 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         };
       }
     }
+    const submittedDraft = { value, images: attachedImages.map(imageToDraftImage), quotes: submittedQuotes, intentId: submittedIntentId };
+    if (submittedDraftKey) setDraft(submittedDraftKey, submittedDraft);
     clearInput();
-    onSend(effectiveMsg, attachedImages.length ? attachedImages : undefined, questionAnalysis);
+    const result = await onSend(effectiveMsg, submittedImages, questionAnalysis, submittedDraft);
+    if (result && result.status === "confirmed" && quotesRef.current === submittedQuotes) {
+      quotesRef.current = [];
+      setQuotes([]);
+    }
   }, [value, attachedImages, quotes, statePending, onAudioUnlock, isStreaming, runBuiltinCommand, draftAnalysis, draftRewrite, clearInput, onSend, t]);
 
   const slashCommandCandidates = [
@@ -3262,28 +3334,34 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     if (!hasStreamingMessagePayload(msg, attachedImages.length, quotes.length)) return;
     onAudioUnlock?.();
     const images = attachedImages.length ? attachedImages : undefined;
-    const clearQueuedInput = () => {
+    const clearQueuedInput = (effectiveMsg = msg) => {
       if (
         valueRef.current.trim() === msg
         && attachedImagesRef.current === attachedImages
         && quotesRef.current === quotes
-      ) clearInput();
+      ) {
+        if (effectiveMsg !== msg) setQuotes([]);
+        clearInput();
+      }
     };
-    const queue = () => {
+    const queue = async () => {
       const streamingBehavior = mode === "steer" ? "steer" : "followUp";
       const quoteMarkdown = quotes.length > 0 ? formatQuoteItemsToMarkdown(quotes, t) : "";
       const effectiveMsg = withQuoteContext(msg, quoteMarkdown);
-      if (effectiveMsg !== msg) setQuotes([]);
-      if (msg.startsWith("/") && onPromptWithStreamingBehavior) {
-        clearQueuedInput();
-        onPromptWithStreamingBehavior(effectiveMsg, streamingBehavior, images);
-        return;
-      }
-      clearQueuedInput();
-      if (mode === "steer" && onSteer) {
-        onSteer(effectiveMsg, images);
-      } else if (mode === "followup" && onFollowUp) {
-        onFollowUp(effectiveMsg, images);
+      const submit = msg.startsWith("/") && onPromptWithStreamingBehavior
+        ? onPromptWithStreamingBehavior(effectiveMsg, streamingBehavior, images)
+        : mode === "steer" && onSteer
+          ? onSteer(effectiveMsg, images)
+          : mode === "followup" && onFollowUp
+            ? onFollowUp(effectiveMsg, images)
+            : undefined;
+      // Keep the local copy until admission is acknowledged. A transport
+      // failure is ambiguous; the handler restores it instead of replaying.
+      if (submit && typeof (submit as Promise<boolean | void>).then === "function") {
+        const accepted = await submit;
+        if (accepted !== false) clearQueuedInput(effectiveMsg);
+      } else {
+        clearQueuedInput(effectiveMsg);
       }
     };
     if (!attachedImages.length && onBuiltinCommand && canRunBuiltinSlashCommandWhileStreaming(msg)) {
@@ -3294,12 +3372,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       // Settings › MCP opens when pi's built-in MCP extension owns /mcp; another
       // extension's /mcp is queued as before. The composer is disabled meanwhile.
       void runBuiltinCommand(msg).then((handled) => {
-        if (!handled) queue();
-      }, () => queue());
+        if (!handled) void queue();
+      }, () => void queue());
       return;
     }
-    queue();
-  }, [value, attachedImages, quotes, onBuiltinCommand, onPromptWithStreamingBehavior, onSteer, onFollowUp, clearInput, onAudioUnlock, runBuiltinCommand, t]);
+    void queue();
+  }, [value, attachedImages, quotes, onBuiltinCommand, onPromptWithStreamingBehavior, onSteer, onFollowUp, clearInput, onAudioUnlock, runBuiltinCommand, setQuotes, t]);
 
   const getNextSlashIndex = useCallback((direction: "up" | "down" | "left" | "right") => {
     const lastIndex = displayedSlashCommands.length - 1;
@@ -3804,14 +3882,13 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     if (lvl === "auto" || !thinkingLevelMap) return lvl;
     return thinkingLevelMap[lvl] ?? lvl;
   })();
-  const fastModeDisplayLabel = fastMode?.enabled ? t("chat.fastMode") : t("chat.standardMode");
+  const showFastModeSetting = Boolean(fastMode && (fastMode.supported || fastMode.mode !== "default") && onFastModeChange);
   const toolPresetKey = Object.entries(TOOL_PRESET_MAP).find(([, v]) => v === (toolPreset ?? "default"))?.[0] ?? "default";
   const toolPresetLabel = toolPresetKey === "configured" ? t("chat.configuredTools") : toolPresetKey;
 
   // Close dropdowns on outside click
   useEffect(() => {
     if (!isStreaming) return;
-    setFastModeDropdownOpen(false);
     setThinkingDropdownOpen(false);
   }, [isStreaming]);
 
@@ -3829,9 +3906,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       }
       if (thinkingDropdownRef.current && !thinkingDropdownRef.current.contains(e.target as Node)) {
         setThinkingDropdownOpen(false);
-      }
-      if (fastModeDropdownRef.current && !fastModeDropdownRef.current.contains(e.target as Node)) {
-        setFastModeDropdownOpen(false);
       }
       if (controlsMenuRef.current && !controlsMenuRef.current.contains(e.target as Node)) {
         setControlsMenuOpen(false);
@@ -3852,7 +3926,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     if (!isMobile) setControlsMenuOpen(false);
   }, [isMobile]);
 
+  const showRecoveryControls = Boolean(
+    canStop || retryInfo || (continueUi && continueUi.kind !== "idle"),
+  );
 
+  const draftPrewarmRequestedRef = useRef(false);
+  useEffect(() => { if (!sessionId && onEnsureSession && !draftPrewarmRequestedRef.current && (value.trim() || attachedImages.length || quotes.length)) { draftPrewarmRequestedRef.current = true; void onEnsureSession().catch(() => undefined); } }, [attachedImages.length, onEnsureSession, quotes.length, sessionId, value]);
 
   return (
     <fieldset
@@ -4026,21 +4105,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             </div>
           </div>
         )}
-        {/* Retry banner */}
-        {retryInfo && (
-          <div style={{
-            marginBottom: 8, padding: "5px 10px",
-            background: "rgba(234,179,8,0.08)", border: "1px solid rgba(234,179,8,0.25)",
-            borderRadius: 6, fontSize: 12, color: "rgba(180,130,0,0.9)",
-            display: "flex", alignItems: "center", gap: 6,
-          }}>
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-              <path d="M3 3v5h5" />
-            </svg>
-             {t("chat.retrying", { attempt: retryInfo.attempt, max: retryInfo.maxAttempts })}{retryInfo.errorMessage && <span style={{ opacity: 0.7, marginLeft: 4 }}>— {retryInfo.errorMessage}</span>}
-          </div>
-        )}
+        <ChatInputRecoveryStatus retryInfo={retryInfo} continueUi={continueUi} t={t} />
         {compactResultText && (
           <div style={{
             marginBottom: 8, padding: "5px 10px",
@@ -5198,32 +5263,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 </>
               )}
             </button>
-            {continueUi && continueUi.kind === "running" && unattended && onStopContinue && (
-              <button
-                onClick={onStopContinue}
-                title={t("chat.stopAutoContinueTitle")}
-                style={{
-                  flexShrink: 0,
-                  display: "flex", alignItems: "center", gap: 6,
-                  padding: "7px 14px",
-                  background: "rgba(239,68,68,0.08)",
-                  border: "1px solid rgba(239,68,68,0.3)",
-                  borderRadius: 8,
-                  color: "#ef4444",
-                  cursor: "pointer",
-                  fontSize: 13, fontWeight: 600,
-                  letterSpacing: "-0.01em",
-                  transition: "background 0.12s",
-                }}
-                onMouseEnter={(e) => { e.currentTarget.style.background = "rgba(239,68,68,0.16)"; }}
-                onMouseLeave={(e) => { e.currentTarget.style.background = "rgba(239,68,68,0.08)"; }}
-              >
-                <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-                  <rect x="1.5" y="1.5" width="7" height="7" rx="1.5" fill="currentColor" />
-                </svg>
-                {t("chat.stopAutoContinue")}
-              </button>
-            )}
             </>
           )}
           </div>
@@ -5233,22 +5272,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         {bashMode && (
           <div className="text-xs px-2 py-1" style={{ color: bashExcluded ? "var(--text-muted)" : "var(--accent)", marginTop: 4 }}>
              {t("chat.shell")} · {bashExcluded ? t("chat.outputLocal") : t("chat.outputModel")}
-          </div>
-        )}
-
-        {continueUi?.kind === "stopped" && !value.trim() && (
-          <div
-            role="status"
-            aria-live="polite"
-            style={{
-              marginTop: 6,
-              padding: "0 4px",
-              color: "var(--text-muted)",
-              fontSize: 12,
-              lineHeight: 1.45,
-            }}
-          >
-            {t("chat.autoRetryStopped")}
           </div>
         )}
 
@@ -5622,59 +5645,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 justifyContent: "flex-end",
               } : null),
             }}>
-            {fastMode && (fastMode.supported || fastMode.mode !== "default") && onFastModeChange && (
-              <div ref={fastModeDropdownRef} style={{ position: "relative" }}>
-                <ChatInputSelectTrigger
-                  label={fastModeDisplayLabel}
-                  icon={<Zap size={13} strokeWidth={2} aria-hidden="true" />}
-                  open={fastModeDropdownOpen}
-                  disabled={runtimeSettingsUpdating}
-                  busy={runtimeSettingsUpdating}
-                  accent={fastMode.enabled}
-                  title={`${t("chat.changeFastMode")}: ${fastModeDisplayLabel}`}
-                  ariaLabel={t("chat.changeFastMode")}
-                  onToggle={() => {
-                    if (runtimeSettingsUpdating) return;
-                    setFastModeDropdownOpen((open) => {
-                      if (!open) announceReaderMenuOpen("chat-fast-mode");
-                      return !open;
-                    });
-                  }}
-                  isMobile={isMobile}
-                  showLabel={!isMobile || controlsMenuOpen || isStreaming}
-                />
-                {fastModeDropdownOpen && (
-                  <div
-                    role="listbox"
-                    aria-label={t("chat.changeFastMode")}
-                    style={{
-                      position: "absolute", bottom: "calc(100% + 6px)",
-                      ...(isMobile ? { left: 0 } : { right: 0 }),
-                      zIndex: 100, background: "var(--bg)", border: "1px solid var(--border)",
-                      borderRadius: 8, boxShadow: "0 -4px 16px rgba(0,0,0,0.10)",
-                      overflow: "hidden", width: "max-content",
-                    }}>
-                    {(["default", "fast", "standard"] as const).map((mode) => {
-                      const isActive = fastMode.mode === mode;
-                      return (
-                        <SelectorRow
-                          key={mode}
-                          active={isActive}
-                          disabled={mode === "fast" && !fastMode.supported}
-                          onSelect={() => {
-                            setFastModeDropdownOpen(false);
-                            if (!isActive && !(mode === "fast" && !fastMode.supported)) onFastModeChange(mode);
-                          }}
-                        >
-                          <span style={{ flex: 1 }}>{mode}</span>
-                          <span aria-hidden="true" style={{ width: 10, flexShrink: 0 }} />
-                        </SelectorRow>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
             {onThinkingLevelChange && (
               <div ref={thinkingDropdownRef} style={{ position: "relative" }}>
                 <ChatInputSelectTrigger
@@ -5712,8 +5682,58 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                       ...(isMobile ? { left: 0 } : { right: 0 }),
                       zIndex: 100, background: "var(--bg)", border: "1px solid var(--border)",
                       borderRadius: 8, boxShadow: "0 -4px 16px rgba(0,0,0,0.10)",
-                      overflow: "hidden", minWidth: 110,
+                      overflow: "hidden", minWidth: showFastModeSetting ? 190 : 110,
                     }}>
+                    {showFastModeSetting && fastMode && onFastModeChange && (
+                      <div
+                        role="group"
+                        aria-label={t("chat.responseSpeed")}
+                        style={{
+                          display: "flex",
+                          gap: 4,
+                          padding: 4,
+                          borderBottom: "1px solid var(--border)",
+                        }}
+                      >
+                        {(["standard", "fast"] as const).map((mode) => {
+                          const defaultMode = fastMode.enabled ? "fast" : "standard";
+                          const selectedMode = fastMode.mode === "default" ? defaultMode : fastMode.mode;
+                          const isActive = selectedMode === mode;
+                          const disabled = mode === "fast" && !fastMode.supported;
+                          const label = mode === "fast" ? t("chat.fastMode") : t("chat.standardMode");
+                          return (
+                            <button
+                              key={mode}
+                              type="button"
+                              aria-pressed={isActive}
+                              disabled={disabled}
+                              title={fastMode.mode === "default" && isActive ? t("chat.fastModeUseModelDefault") : label}
+                              onClick={() => {
+                                const canResetToDefault = isActive && fastMode.mode !== "default" && mode === defaultMode;
+                                if (disabled || (isActive && !canResetToDefault)) return;
+                                setThinkingDropdownOpen(false);
+                                onFastModeChange(mode === defaultMode ? "default" : mode);
+                              }}
+                              style={{
+                                display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
+                                flex: "1 1 0", minWidth: 0, padding: "6px 8px",
+                                border: "none", borderRadius: 6,
+                                background: isActive ? "var(--bg-selected)" : "transparent",
+                                color: isActive
+                                  ? "var(--text)"
+                                  : mode === "fast" ? "var(--warning, #f59e0b)" : "var(--text-muted)",
+                                cursor: disabled ? "not-allowed" : "pointer",
+                                opacity: disabled ? 0.5 : 1,
+                                fontSize: 12, fontWeight: isActive ? 600 : 500,
+                              }}
+                            >
+                              {mode === "fast" && <Zap size={12} strokeWidth={2} aria-hidden="true" />}
+                              <span>{label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                     {getThinkingChoices(availableThinkingLevels).map((lvl) => {
                       const isActive = lvl === "auto"
                         ? isAutoThinkingSelection
@@ -5879,8 +5899,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                     data-state={runtimeSettingsRead?.status ?? (autoCompactionEnabled == null ? "loading" : "ready")}
                     aria-busy={(runtimeSettingsRead?.status === "loading" || (!runtimeSettingsRead && autoCompactionEnabled == null)) || undefined}
                     aria-pressed={runtimeSettingsRead?.status === "error" ? undefined : autoCompactionEnabled ?? undefined}
-                    aria-label={runtimeSettingsRead?.status === "error" ? t("chat.runtimeSettingsRetry") : autoCompactionEnabled == null ? t("chat.autoCompactionLoading") : autoCompactionEnabled ? t("chat.autoCompactionEnabled") : t("chat.autoCompactionDisabled")}
-                    title={runtimeSettingsRead?.status === "error" ? `${t("chat.runtimeSettingsRetry")}: ${runtimeSettingsRead.error ?? ""}` : autoCompactionEnabled == null ? t("chat.autoCompactionLoading") : autoCompactionEnabled ? t("chat.autoCompactionEnabled") : t("chat.autoCompactionDisabled")}
+                    aria-label={runtimeSettingsRead?.status === "error" ? runtimeSettingsErrorLabel : autoCompactionEnabled == null ? t("chat.autoCompactionLoading") : autoCompactionEnabled ? t("chat.autoCompactionEnabled") : t("chat.autoCompactionDisabled")}
+                    title={runtimeSettingsRead?.status === "error" ? `${runtimeSettingsErrorLabel}: ${runtimeSettingsRead.error ?? ""}` : autoCompactionEnabled == null ? t("chat.autoCompactionLoading") : autoCompactionEnabled ? t("chat.autoCompactionEnabled") : t("chat.autoCompactionDisabled")}
                     style={{
                       display: "flex", alignItems: "center", justifyContent: "center", gap: 4,
                       padding: isMobile ? "0 6px" : "8px 10px",
@@ -5912,7 +5932,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                     }}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 4, opacity: isCompacting || autoCompactionEnabled == null ? 0.6 : 1 }}>
-                      {(!isMobile || controlsMenuOpen) && <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{runtimeSettingsRead?.status === "error" ? t("chat.runtimeSettingsRetry") : t("chat.autoCompaction")}</span>}
+                      {(!isMobile || controlsMenuOpen) && <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{runtimeSettingsRead?.status === "error" ? runtimeSettingsErrorLabel : t("chat.autoCompaction")}</span>}
                       <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                       {autoCompactionEnabled
                         ? <polyline points="2.2 6.2 4.8 8.5 9.8 3.5" />
@@ -5924,7 +5944,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               </div>
             )}
 
-            {(canStop || (continueUi && continueUi.kind === "running")) && onUnattendedChange && (
+            {showRecoveryControls && onUnattendedChange && (
               <button
                 onClick={onUnattendedChange}
                 title={unattended ? t("chat.unattendedOnTitle") : t("chat.unattendedOffTitle")}
@@ -5932,7 +5952,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 style={{
                   display: "flex", alignItems: "center", gap: 6,
                   padding: isMobile ? "8px 10px" : "8px 14px",
-                  height: controlHeight,
+                  height: isMobile ? "auto" : controlHeight,
                   marginRight: isMobile ? 2 : 4,
                   background: unattended ? "rgba(16,185,129,0.12)" : "rgba(128,128,128,0.06)",
                   border: unattended ? "1px solid rgba(16,185,129,0.4)" : "1px solid rgba(128,128,128,0.25)",
@@ -5964,7 +5984,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 style={{
                   display: "flex", alignItems: "center", gap: 6,
                   padding: isMobile ? "8px 10px" : "8px 14px",
-                  height: controlHeight,
+                  height: isMobile ? "auto" : controlHeight,
                   background: "rgba(239,68,68,0.08)",
                   border: "1px solid rgba(239,68,68,0.3)",
                   borderRadius: 9,

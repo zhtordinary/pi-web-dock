@@ -211,3 +211,16 @@ test("a remote peer reconnect can finish a run observed before its offline inven
   assert.equal(h.completions.length, 1);
   h.cleanup();
 });
+
+test("cached SSE snapshots and initial onopen before first snapshot do not fire duplicate completion fetches", async () => {
+  const h = harness();
+  h.eventSource.onopen();
+  h.event({ type: "peer_state", device: "remote", online: true, snapshot: true });
+  h.requests[0].resolve(snapshot()); await flush();
+  assert.equal(h.requests.length, 1);
+  h.eventSource.onopen();
+  assert.equal(h.requests.length, 2);
+  h.requests[1].resolve(snapshot("completed")); await flush();
+  assert.equal(h.completions.length, 1);
+  h.cleanup();
+});
