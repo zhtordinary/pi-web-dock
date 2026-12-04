@@ -63,7 +63,11 @@ const nextConfig: NextConfig = {
   images: { unoptimized: true },
   // The bundled local Pi extension follows Node ESM's .js-on-output convention,
   // while its source is TypeScript. Let webpack resolve those specifiers to source files.
-  webpack(config) {
+  webpack(config, { nextRuntime }) {
+    if (nextRuntime === "nodejs") {
+      // Webpack's Node base URI already points to the chunk output directory.
+      config.output.workerPublicPath = "./";
+    }
     config.resolve.extensionAlias = {
       ...config.resolve.extensionAlias,
       ".js": [".ts", ".tsx", ".js"],

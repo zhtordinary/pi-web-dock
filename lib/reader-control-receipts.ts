@@ -256,10 +256,11 @@ function openWriter(): DatabaseSync {
   }
 }
 
-async function withStore<T>(operation: (db: DatabaseSync) => T): Promise<T> {
+async function withStore<T>(operation: (db: DatabaseSync) => T, durability: "standard" | "archive" = "standard"): Promise<T> {
   return withStateFileTransaction(storePath(), () => {
     const db = openWriter();
     try {
+      if (durability === "archive") db.exec("PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON");
       db.exec("BEGIN IMMEDIATE");
       const result = operation(db);
       db.exec("COMMIT");
@@ -270,6 +271,23 @@ async function withStore<T>(operation: (db: DatabaseSync) => T): Promise<T> {
       throw error;
     } finally { db.close(); }
   });
+}
+
+/** Archive admissions must survive power loss before a pending state is acknowledged. */
+export function withArchiveReceiptStore<T>(operation: (db: DatabaseSync) => T): Promise<T> {
+  return withStore(operation, "archive");
+}
+
+/** Read archive records without creating or migrating the shared receipt store. */
+export function readArchiveReceiptStore<T>(operation: (db: DatabaseSync) => T, empty: T): T {
+  const raw = legacyBytes();
+  if (!raw || !isMigrationMarker(raw)) return empty;
+  if (!existsSync(databasePath())) throw new Error("Receipt database is missing after migration");
+  const db = new DatabaseSync(databasePath(), { readOnly: true });
+  try {
+    if (!db.prepare("SELECT value FROM metadata WHERE key='legacy_hash'").get()) throw new Error("Receipt migration is incomplete");
+    return operation(db);
+  } finally { db.close(); }
 }
 
 function receiptKey(input: { deviceId: string; sessionId: string; operation: string; idempotencyKey: string }): string {

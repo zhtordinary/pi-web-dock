@@ -1,12 +1,16 @@
 "use client";
 
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
+import type { SyntaxHighlighterProps } from "react-syntax-highlighter";
+import renderSyntaxNode from "react-syntax-highlighter/dist/esm/create-element";
+import SyntaxHighlighter from "react-syntax-highlighter/dist/esm/prism-light";
 import { vs } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import { vscDarkPlus } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import { useTheme } from "@/hooks/useTheme";
 import { useI18n } from "@/hooks/useI18n";
+import { usePrismLanguages } from "@/hooks/usePrismLanguages";
 import { copyText } from "@/lib/clipboard";
+import { takeHighlightBudget, waitForHighlight } from "@/lib/highlight-queue";
 
 interface MermaidBlockProps {
   code: string;
@@ -257,6 +261,43 @@ interface CodeBlockProps {
   wrapLines?: boolean;
 }
 
+type CodeLinesProps = Parameters<NonNullable<SyntaxHighlighterProps["renderer"]>>[0];
+
+const FrozenCodeChunk = memo(function FrozenCodeChunk({ text }: { text: string }) {
+  return <span>{text}</span>;
+});
+
+function StreamingCodeChunks({ code }: { code: string }) {
+  const chunks: string[] = [];
+  let start = 0, lines = 0;
+  for (let end = code.indexOf("\n"); end !== -1; end = code.indexOf("\n", end + 1)) {
+    if (++lines === 64) {
+      chunks.push(code.slice(start, end + 1));
+      start = end + 1;
+      lines = 0;
+    }
+  }
+  return <>{chunks.map((text, index) => <FrozenCodeChunk key={index} text={text} />)}<span>{code.slice(start)}</span></>;
+}
+
+function renderCodeLines({ rows, stylesheet, useInlineStyles }: CodeLinesProps) {
+  return rows.map((row, index) => {
+    const children = row.children ?? [];
+    const number = children[0]?.properties?.className?.includes("react-syntax-highlighter-line-number") ? children[0] : null;
+    const text = {
+      ...row,
+      properties: { ...row.properties, className: [...(row.properties?.className ?? []), "markdown-code-line-text"] },
+      children: number ? children.slice(1) : children,
+    };
+    return (
+      <span key={index} className="markdown-code-line">
+        {number && <span className="markdown-code-line-number" data-line-number={index + 1} aria-hidden="true" style={number.properties?.style} />}
+        {renderSyntaxNode({ node: text, stylesheet, useInlineStyles, key: "text" })}
+      </span>
+    );
+  });
+}
+
 /**
  * Syntax-highlighted code block with copy button.
  * Used as the "source" view for mermaid blocks and for all non-mermaid code fences.
@@ -271,13 +312,21 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, headerAction, isS
   const { isDark } = useTheme();
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
-  const gutterWidth = `${Math.max(2, String(code.split("\n").length).length) + 1}em`;
+  const languagesReady = usePrismLanguages();
+  const [highlighted, setHighlighted] = useState(false);
+  const gutterWidth = `${Math.max(2, String(isStreaming ? 0 : code.split("\n").length).length) + 1}em`;
+
+  useEffect(() => {
+    if (isStreaming || highlighted || !languagesReady) return;
+    if (takeHighlightBudget(code.length)) { setHighlighted(true); return; }
+    return waitForHighlight(() => setHighlighted(true));
+  }, [code.length, isStreaming, highlighted, languagesReady]);
 
   const copy = () => {
-    copyText(code).then(() => {
+    void copyText(code).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    });
+    }).catch(() => {});
   };
 
   return (
@@ -307,17 +356,16 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, headerAction, isS
             background: "color-mix(in srgb, var(--bg) 92%, var(--bg-panel))",
           }}
         >
-          <code style={{ fontFamily: "var(--font-mono)" }}>{code}</code>
+          <code style={{ fontFamily: "var(--font-mono)" }}><StreamingCodeChunks code={code} /></code>
         </pre>
       ) : (
         <SyntaxHighlighter
-          language={lang || "text"}
+          language={highlighted ? lang || "text" : "text"}
           style={isDark ? vscDarkPlus : vs}
           showLineNumbers
           wrapLines={wrapLines}
-          wrapLongLines={wrapLines}
-          lineProps={wrapLines ? { style: { display: "block", position: "relative", paddingLeft: gutterWidth } } : undefined}
-          lineNumberStyle={{ color: "var(--text-dim)", fontStyle: "normal", ...(wrapLines ? { position: "absolute", left: 0, width: gutterWidth, boxSizing: "border-box" } : {}) }}
+          renderer={wrapLines ? renderCodeLines : undefined}
+          lineNumberStyle={{ color: "var(--text-dim)", fontStyle: "normal", ...(wrapLines ? { flexShrink: 0, width: gutterWidth, boxSizing: "border-box" } : {}) }}
           customStyle={{
             margin: 0,
             padding: "11px 13px",

@@ -15,6 +15,8 @@ import { moveSubagentProfile } from "@/lib/subagent-order";
 import { ConfigButton, ConfigListAction, ConfigScopeTag, ConfigSwitch, useSettingsDetailNavigation } from "./SettingsUi";
 import { useConfigSidebarResize } from "./ConfigPanelShared";
 import { ReaderFloatingSelect } from "./ReaderFloatingSelect";
+import { ResponseSpeedSelect } from "./ChatResponseSpeed";
+import { allowsResponseSpeed, type ResponseSpeedCapabilities } from "@/lib/fast-mode";
 import { useHiddenModelProviders } from "@/hooks/useHiddenModelProviders";
 import { filterHiddenProviderNames } from "@/lib/model-visibility-preference";
 
@@ -162,6 +164,7 @@ function comparableProfile(profile: SubagentProfile): Record<string, unknown> {
     scope: profile.scope,
     model: editableModel(profile) ?? "",
     thinking: editableThinking(profile) ?? "",
+    fastMode: profile.fastMode ?? "default",
     defaultContext: profile.defaultContext,
     defaultAsync: profile.defaultAsync,
     inheritProjectContext: profile.inheritProjectContext,
@@ -212,7 +215,7 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
     runtime: true,
   });
   const trustKey = projectTrustReloadKey(trust);
-  const [modelList, setModelList] = useState<Array<{ id: string; name: string; provider: string }>>([]);
+  const [modelList, setModelList] = useState<Array<{ id: string; name: string; provider: string } & ResponseSpeedCapabilities>>([]);
   const [modelError, setModelError] = useState<string | null>(null);
   const [thinkingLevelsMap, setThinkingLevelsMap] = useState<Record<string, string[]>>({});
 
@@ -271,7 +274,7 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
   const newScopeRef = useRef<"global" | "project" | null>(null);
   const reloadOwnerRef = useRef({ sessionId, remotePeer });
   reloadOwnerRef.current = { sessionId, remotePeer };
-  const [sessionEvidence, setSessionEvidence] = useState<{ loaded: boolean; provider?: string } | null>(null);
+  const [sessionEvidence, setSessionEvidence] = useState<{ loaded: boolean; provider?: string; modelId?: string } | null>(null);
 
   useEffect(() => {
     setReloadNeededFor(sessionId && hasPendingSubagentReload(sessionId, remotePeer) ? reloadIdentity : null);
@@ -300,7 +303,7 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
         if (controller.signal.aborted) return;
         const model = data?.running && data.state?.model;
         setSessionEvidence(model && typeof model.provider === "string"
-          ? { loaded: true, provider: model.provider }
+          ? { loaded: true, provider: model.provider, modelId: typeof model.id === "string" ? model.id : undefined }
           : { loaded: false });
       })
       .catch(() => {
@@ -371,12 +374,14 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
 
   const handlePrimaryProviderChange = useCallback((newProv: string) => {
     if (!newProv) {
-      setDraft((p) => withEditableModel(p, undefined));
+      setDraft((p) => withEditableModel({ ...p, fastMode: p.fastMode ? "default" : undefined }, undefined));
       return;
     }
     const avail = modelList.filter((m) => m.provider === newProv);
     const nextModelId = avail[0]?.id || "";
-    setDraft((p) => withEditableModel(p, `${newProv}/${nextModelId}`));
+    setDraft((p) => withEditableModel({
+      ...p, fastMode: allowsResponseSpeed(p.fastMode, avail[0]) ? p.fastMode : "default",
+    }, `${newProv}/${nextModelId}`));
   }, [modelList]);
 
   const handlePrimaryModelChange = useCallback((newModelId: string) => {
@@ -388,9 +393,12 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
       const nextThinking = (supported && currentThinking && currentThinking !== "off" && !supported.includes(currentThinking))
         ? undefined
         : currentThinking;
-      return withEditableThinking(withEditableModel(p, `${currentPrimaryProvider}/${newModelId}`), nextThinking);
+      const target = modelList.find((model) => model.provider === currentPrimaryProvider && model.id === newModelId);
+      return withEditableThinking(withEditableModel({
+        ...p, fastMode: allowsResponseSpeed(p.fastMode, target) ? p.fastMode : "default",
+      }, `${currentPrimaryProvider}/${newModelId}`), nextThinking);
     });
-  }, [currentPrimaryProvider, thinkingLevelsMap]);
+  }, [currentPrimaryProvider, modelList, thinkingLevelsMap]);
 
   // Fetch settings (built-in switch)
   const fetchSettings = useCallback(async () => {
@@ -617,7 +625,10 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
     || (selectedProfile.scope === "runtime" && selectedProfile.runtimeKind === "native")
   ));
   const canEditModel = isCreating || isProfileEditable;
-  const isExternalRuntime = !isCreating && selectedProfile?.scope === "runtime" && selectedProfile.runtimeKind !== "native";
+  const isExternalRuntime = !isCreating && !!selectedProfile?.runtimeKind && selectedProfile.runtimeKind !== "native";
+  const speedProvider = currentPrimaryProvider || draft.modelProvider || sessionEvidence?.provider;
+  const speedModelId = currentPrimaryModelId || draft.modelId || sessionEvidence?.modelId;
+  const speedCapabilities = modelList.find((model) => model.provider === speedProvider && model.id === speedModelId);
   const draftReader = readerOptions(draft);
   const readerChatOnly = draft.toolsExplicit !== false
     && !draft.tools.some((tool) => BUILTIN_TOOLS.some((builtin) => builtin === tool))
@@ -761,6 +772,7 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
         if (profile.modelOverride !== currentBaseline?.modelOverride) patch.model = profile.modelOverride ?? null;
         if (profile.thinkingOverride !== currentBaseline?.thinkingOverride) patch.thinking = profile.thinkingOverride ?? null;
       }
+      if ((profile.fastMode ?? "default") !== (currentBaseline?.fastMode ?? "default")) patch.fastMode = profile.fastMode ?? "default";
       if (Object.keys(patch).length === 0) return;
       const res = await fetch(apiPathForPeer(remotePeer, "subagents/profiles"), {
         method: "PATCH",
@@ -1349,7 +1361,7 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
               <div
                 style={{
                   display: "grid",
-                  gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1.2fr) minmax(0, 1.5fr) minmax(130px, 0.9fr)",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 140px), 1fr))",
                   gap: 10,
                 }}
               >
@@ -1462,6 +1474,11 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
                       />
                     );
                   })()}
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+                  <span style={{ fontSize: 11, color: "var(--text-dim)" }}>{t("chat.responseSpeed")}</span>
+                  <ResponseSpeedSelect value={draft.fastMode} disabled={!canEditModel} capabilities={speedCapabilities}
+                    onChange={(fastMode) => setDraft((profile) => ({ ...profile, fastMode }))} />
                 </div>
               </div>
               {draft.modelSource && (

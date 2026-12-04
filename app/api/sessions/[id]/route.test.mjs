@@ -52,7 +52,9 @@ test("delete refuses a bundle with a recently changed transcript", () => {
 test("delete closes only idle runtimes and locks the session family before moving", () => {
   assert.match(routeSource, /closeIdleSession\(id, filePath\)/);
   assert.match(routeSource, /closeIdleSession\(sideId, sidePath\)/);
-  assert.match(routeSource, /acquireSessionLifecycleLease\(roots\.agentDir, id, "exclusive"\)/);
+  assert.match(routeSource, /acquireSessionLifecycleLease\(getPiSessionRoots\(\)\.agentDir, id, "exclusive"\)/);
+  const deletion = routeSource.slice(routeSource.indexOf("export async function DELETE"));
+  assert.ok(deletion.indexOf("assertArchiveRuntimeAllowed(id, filePath)") < deletion.indexOf('controlSiblingSession(id, "shutdown")'));
   assert.match(routeSource, /Side session family changed/);
   assert.match(routeSource, /acquireStateWriteLock\(file\)/);
   assert.match(routeSource, /A child session changed/);

@@ -22,6 +22,7 @@ import { SessionListMeta } from "./SessionListMeta";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { ExplorerSection } from "./ExplorerSection";
 import { SessionSearchInput } from "./SessionSearchInput";
+import { ArchivePendingGroup, useLocalArchiveIntents } from "./ArchivePendingGroup";
 import { SubagentVisibilityMenu } from "./SubagentVisibilityMenu";
 import { useSubagentVisibility, setSubagentVisibility } from "@/hooks/useSubagentVisibility";
 import { SessionSubprojectMenu } from "./SessionSubprojectMenu";
@@ -471,6 +472,7 @@ export function PiWebTitle() {
 
 export function SessionSidebar({ selectedSessionId, selectedSession: selectedSessionInfo, highlightedSessionId, onSelectSession, onNewSession, skipInitialProjectSelection, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, onCwdChange, onOpenFile, onPathRenamed, activeFilePath, filePanelOpen = false, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onBackgroundTaskDone, runningSessionIds, readerMode = false, readerModeTransition = readerMode, preserveExplorerContextOnSessionSelect = false, compactReaderMode = false, controlledSessionsOpen, onSessionsOpenChange, controlledExplorerOpen, onExplorerOpenChange, explorerLeadingControl, reservedLeadingControl, folderControl }: Props) {
   const { t } = useI18n();
+  const archivePending = useLocalArchiveIntents();
   const [sharedFilters] = useSharedActivityFilters();
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [activityTimes, setActivityTimes] = useState<Record<string, string>>({});
@@ -783,7 +785,8 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
       return next;
     });
     onSessionDeleted?.(id);
-  }, [onSessionDeleted]);
+    void archivePending.refresh();
+  }, [onSessionDeleted, archivePending.refresh]);
 
   // Debounced on-demand session-content search. No index is maintained; the
   // server scans session jsonl files only while a query is active, so the
@@ -837,8 +840,8 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
   }, [searchQuery, sharedFilters.days, showArchived, searchNonce, t]);
 
   const visibleSearchResults = useMemo(
-    () => (searchResults ?? []).filter((hit) => sessionSearchResultMatchesFilter(hit, searchMatchFilter)),
-    [searchMatchFilter, searchResults],
+    () => (searchResults ?? []).filter((hit) => !archivePending.intents.some((intent) => intent.sessionId === hit.id) && sessionSearchResultMatchesFilter(hit, searchMatchFilter)),
+    [archivePending.intents, searchMatchFilter, searchResults],
   );
 
   useEffect(() => {
@@ -1181,7 +1184,8 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
   }, [onSelectSession, preserveExplorerContextOnSessionSelect]);
 
   const selectedProject = projectRootFor(selectedCwd);
-  const sessionsForDisplay = mergeSelectedSession(allSessions, selectedSessionInfo, showArchived, selectedProject, sessionListSnapshotView === showArchived);
+  const sessionsForDisplay = mergeSelectedSession(allSessions, selectedSessionInfo, showArchived, selectedProject, sessionListSnapshotView === showArchived)
+    .filter((session) => !archivePending.intents.some((intent) => intent.sessionId === session.id));
 
   const handleDeleteProject = useCallback(async (project: string) => {
     if (projectDeleteBusy) return;
@@ -2327,6 +2331,10 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
             </svg>
             {showArchived ? t("sessionActivity.archivedSessions") : t("sessionActivity.activeSessions")}
           </button>
+          {!showArchived && archivePending.intents.length > 0 && <button type="button" onClick={() => setShowArchived(true)}
+            style={{ background: "none", border: "none", color: "var(--accent)", cursor: "pointer", fontSize: 10, whiteSpace: "nowrap" }}>
+            {t("archivePending.title")} {archivePending.intents.length}
+          </button>}
           <button
             onClick={(e) => {
               e.stopPropagation();
@@ -2347,6 +2355,8 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
         </div>
         {sessionsOpen && (
           <div ref={sessionListRef} className="scrollbar-subtle" style={{ flex: 1, overflowY: "auto", padding: "0", minHeight: 0 }}>
+            {showArchived && <ArchivePendingGroup intents={archivePending.intents} onChanged={() => { void archivePending.refresh(); void loadSessions(false, true); }} />}
+            {archivePending.unavailable && <div role="status" style={{ padding: "8px 14px", color: "var(--text-muted)", fontSize: 11 }}>{t("archivePending.statusUnavailable")}</div>}
             <div style={{ margin: "6px 8px 2px", flexShrink: 0, position: "relative" }}>
               <SessionSearchInput
                 value={searchQuery}

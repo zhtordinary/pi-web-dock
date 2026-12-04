@@ -7,12 +7,15 @@ import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { createJiti } from "jiti";
 
 process.env.PLAYWRIGHT_BROWSERS_PATH ??= join(userInfo().homedir,
   process.platform === "darwin" ? "Library/Caches/ms-playwright" : ".cache/ms-playwright");
 const { chromium } = await import("playwright");
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const id = "quote-reload-fixture";
+const { draftKeyIdentity, sessionDraftKey } = await createJiti(import.meta.url).import("../lib/draft-store.ts");
+const draftKey = draftKeyIdentity(sessionDraftKey(id));
 const timestamp = "2026-10-30T00:00:00.000Z";
 const quoteText = Array.from({ length: 41 }, (_, i) => `${String(i).padStart(2, "0")} ${"x".repeat(i < 20 ? 17 : 16)}`).join("\n");
 const quote = { id: "fixture-quote", text: quoteText, sourceEntryId: "entry-6599", reply: "fixture reply",
@@ -70,11 +73,11 @@ test("a long session restores its unsent quote across search, edits, and reload"
     }, 120000), `Fixture Reader readiness failed: ${serverLog}`);
     browser = await chromium.launch({ headless: true });
     const context = await browser.newContext({ locale: "zh-CN", viewport: { width: 1280, height: 900 } });
-    await context.addInitScript(({ id, quote }) => {
+    await context.addInitScript(({ draftKey, quote }) => {
       if (sessionStorage.getItem("quote-fixture-seeded")) return;
-      localStorage.setItem(`pi-web-draft:${id}`, JSON.stringify({ value: "", images: [], quotes: [quote] }));
+      localStorage.setItem(draftKey, JSON.stringify({ value: "", images: [], quotes: [quote] }));
       sessionStorage.setItem("quote-fixture-seeded", "true");
-    }, { id, quote });
+    }, { draftKey, quote });
     const page = await context.newPage(); page.setDefaultTimeout(60000);
     const pageErrors = [];
     page.on("pageerror", error => pageErrors.push({ name: error.name, message: error.message.split("\n")[0] }));
@@ -102,7 +105,7 @@ test("a long session restores its unsent quote across search, edits, and reload"
     await page.reload({ waitUntil: "domcontentloaded", timeout: 120000 });
     await page.locator('[data-chat-message-row][data-entry-id="entry-6599"]').waitFor({ state: "visible" });
     await page.getByRole("button", { name: "编辑引用 1" }).waitFor({ state: "visible" });
-    const draft = await page.evaluate((id) => JSON.parse(localStorage.getItem(`pi-web-draft:${id}`)), id);
+    const draft = await page.evaluate((key) => JSON.parse(localStorage.getItem(key)), draftKey);
     assert.equal(draft.value, "");
     assert.equal(draft.quotes.length, 1);
     assert.equal(draft.quotes[0].text, quoteText);

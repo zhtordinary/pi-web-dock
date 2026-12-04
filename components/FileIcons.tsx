@@ -121,6 +121,6 @@ export function getFileIcon(name: string, size = 14): React.ReactNode {
   if (specialIcon) return <CatppuccinIcon name={specialIcon} size={size} />;
 
   const ext = lower.split(".").pop() ?? "";
-  const icon = EXTENSION_ICONS[ext];
+  const icon = Object.hasOwn(EXTENSION_ICONS, ext) ? EXTENSION_ICONS[ext] : undefined;
   return icon ? <CatppuccinIcon name={icon} size={size} /> : <GenericFileIcon size={size} />;
 }

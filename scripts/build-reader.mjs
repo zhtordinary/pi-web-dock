@@ -12,7 +12,7 @@ if (result.error) throw result.error;
 if (result.signal) process.kill(process.pid, result.signal);
 else if (result.status !== 0) process.exitCode = result.status ?? 1;
 else {
-  for (const name of ["verify-reader-build-identity.mjs", "verify-reader-skill-glob.mjs"]) {
+  for (const name of ["verify-reader-build-identity.mjs", "verify-reader-skill-glob.mjs", "verify-reader-build-workers.mjs"]) {
     const verify = spawnSync(process.execPath, [fileURLToPath(new URL(`./${name}`, import.meta.url))], { stdio: "inherit" });
     if (verify.error) throw verify.error;
     if (verify.signal) {

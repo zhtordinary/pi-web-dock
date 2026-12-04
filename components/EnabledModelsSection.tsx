@@ -12,6 +12,7 @@ import {
 } from "./enabled-models-helpers";
 import { ConfigButton, ConfigSwitch } from "./SettingsUi";
 import { ModelContextWindow, type ModelContextSettings } from "./ModelContextWindow";
+import { SubscriptionModelsSection, type SubscriptionSettings } from "./SubscriptionModelsSection";
 
 function apiFor(peer: string | undefined, path: string): string {
   if (!peer) return `/api/${path}`;
@@ -365,11 +366,13 @@ export function EnabledModelsSection({
   importingModels,
   importError,
   importedModelsCount,
+  subscription,
 }: {
   providerId: string;
   controller: EnabledModelsController;
   peer?: string;
   contextSettings?: ModelContextSettings;
+  subscription?: SubscriptionSettings;
   onImportModels?: () => void;
   importingModels?: boolean;
   importError?: string | null;
@@ -391,6 +394,11 @@ export function EnabledModelsSection({
     return failure?.message
       ? <div className="enabled-models-error">{failure.message}</div>
       : <div className="enabled-models-empty">{t("models.enabledUnavailable")}</div>;
+  }
+
+  if (subscription && view) {
+    return <SubscriptionModelsSection provider={provider} view={view} settings={subscription} contextSettings={contextSettings} catalog={catalog}
+      onImportModels={onImportModels} importingModels={importingModels} importError={importError} importedModelsCount={importedModelsCount} />;
   }
 
   const shown = filterEnabledModels(provider.models, query);

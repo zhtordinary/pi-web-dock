@@ -20,8 +20,7 @@ import { refreshUpdatedSkillTriggerMetadata } from "@/lib/skill-trigger-analysis
 import {
   clearProjectTopLevelOverride,
   getProjectPackageOverride,
-  migrateLegacyProjectOverrides,
-  migrateProjectWebStateKeys,
+  projectLegacySettingsInMemory,
   persistProjectPluginOverride,
   setProjectTopLevelOverride,
 } from "@/lib/project-resource-policy";
@@ -325,12 +324,8 @@ async function readPlugins(cwd: string, viewScope: PluginScope): Promise<Plugins
   });
   let reconciliation;
   if (projectTrust.trusted) {
-    const legacyMigrated = migrateLegacyProjectOverrides(baseSettingsManager, cwd);
-    const webStateMigrated = migrateProjectWebStateKeys(baseSettingsManager, cwd);
-    if (legacyMigrated || webStateMigrated) {
-      await baseSettingsManager.flush();
-    }
     reconciliation = await reconcileProjectPluginSettings(baseSettingsManager, { cwd, agentDir });
+    await projectLegacySettingsInMemory(baseSettingsManager, cwd);
   }
   const resolutionSettingsManager = viewScope === "global"
     ? SettingsManager.inMemory({ ...baseSettingsManager.getGlobalSettings(),
@@ -580,13 +575,7 @@ export async function POST(req: Request) {
         { status: 403 },
       );
     }
-    if (projectTrust.trusted) {
-      const legacyMigrated = migrateLegacyProjectOverrides(settingsManager, body.cwd);
-      const webStateMigrated = migrateProjectWebStateKeys(settingsManager, body.cwd);
-      if (legacyMigrated || webStateMigrated) {
-        await settingsManager.flush();
-      }
-    }
+    if (projectTrust.trusted) await projectLegacySettingsInMemory(settingsManager, body.cwd);
     const source = body.source?.trim();
     const extensionPath = body.path?.trim();
     if (body.action === "set_top_level_extension" || body.action === "clear_top_level_extension") {

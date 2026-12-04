@@ -282,7 +282,7 @@ export function projectInspectState(rawState: unknown): Record<string, unknown> 
     if (Object.keys(contextUsage).length > 0) result.contextUsage = contextUsage;
   }
   if (isRecord(state.fastMode)) {
-    const fastMode = projectRecordFields(state.fastMode, ["mode", "supported", "enabled"]);
+    const fastMode = projectRecordFields(state.fastMode, ["mode", "supported", "enabled", "ultrafastSupported", "defaultMode"]);
     if (Object.keys(fastMode).length > 0) result.fastMode = fastMode;
   }
   if (isRecord(state.queuedMessages)) {

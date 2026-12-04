@@ -12,7 +12,7 @@ export interface TranscriptReaderState {
   requestedScope: TranscriptScope | null;
   physicalScope: HistoryScope | null;
   phase: "idle" | "loading" | "ready" | "error";
-  error: { message: string; retryable: boolean } | null;
+  error: { message: string; retryable: boolean; code?: string } | null;
   index: { pages: HistoryIndexPage[]; current: HistoryIndexPage | null };
   search: { current: HistorySearchPage | null };
   content: { page: HistoryContentPage | null };
@@ -94,11 +94,12 @@ export class TranscriptReader {
     if (lane === "window") this.patch({ phase: "loading", error: null });
     const promise = operation(controller.signal, generation).catch(error => {
       if (controller.signal.aborted || generation !== this.generation) return null;
-      if (error instanceof HistoryTransportError && error.failure.code === "history_entry_not_on_branch") {
+      const failure = error instanceof HistoryTransportError ? error.failure : null;
+      if (failure?.code === "history_entry_not_on_branch") {
         // The file's branch changed; no old-scope response may write after reset.
         this.cancel();
         void this.reset();
-      } else this.patch({ phase: "error", error: { message: error instanceof Error ? error.message : String(error), retryable: true } });
+      } else this.patch({ phase: "error", error: failure ?? { message: error instanceof Error ? error.message : String(error), retryable: true } });
       return null;
     }).finally(() => {
       if (this.requests.get(lane) === controller) { this.requests.delete(lane); this.reads.delete(lane); if (lane === "window" && this.state.phase === "loading") this.patch({ phase: "ready" }); }
@@ -119,7 +120,7 @@ export class TranscriptReader {
       let offset = 0, total: number | undefined;
       const parts: string[] = [];
       for (;;) {
-        const part = await this.read({ mode: "content", entryId: item.entryId, surface, path: "", offset }, signal, generation) as HistoryContentPage;
+        const part = await this.read({ mode: "content", entryId: item.entryId, surface, path: "", offset, bulk: true }, signal, generation) as HistoryContentPage;
         if (part.entryId !== item.entryId || part.surface !== surface || part.path !== "" || part.format !== "json" || part.offset !== offset || (total !== undefined && part.totalChars !== total)) throw new Error("Incomplete history message");
         total = part.totalChars; parts.push(part.text);
         const end = offset + part.text.length;

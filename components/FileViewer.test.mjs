@@ -5,6 +5,7 @@ import React from "react";
 import ts from "typescript";
 
 const source = await readFile(new URL("./FileViewer.tsx", import.meta.url), "utf8");
+const cssSource = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
 
 test("PDF preview offers a user-initiated top-level link without changing the iframe", () => {
   const document = source.slice(source.indexOf("function DocumentViewer("), source.indexOf("export function FileViewer("));
@@ -48,6 +49,28 @@ test("large source previews bypass the per-line syntax highlighter", () => {
   assert.notEqual(branchStart, -1);
   assert.match(source.slice(branchStart), /className="file-source-view is-lightweight"/);
   assert.notEqual(source.indexOf("highlightedSource", branchStart), -1);
+});
+
+test("source line numbers are an unselectable gutter separate from source text", () => {
+  const rendererStart = source.indexOf("function SourceCodeRenderer(");
+  const rendererEnd = source.indexOf("interface SourceMinimapProps", rendererStart);
+  const renderer = source.slice(rendererStart, rendererEnd);
+
+  assert.match(renderer, /className="file-source-line-number"/);
+  assert.match(renderer, /aria-hidden="true"/);
+  assert.match(renderer, /const contentNodes = hasLineNumber \? children\.slice\(1\) : children/);
+  assert.doesNotMatch(renderer, /renderSyntaxNode\(\{[\s\S]*lineNumberNode/);
+  assert.match(cssSource, /\.file-source-line-number,[\s\S]*?user-select:\s*none/);
+  assert.match(cssSource, /\.file-source-line-content,[\s\S]*?user-select:\s*text/);
+});
+
+test("long source views expose a scroll-linked minimap and drag thumb", () => {
+  assert.match(source, /function SourceMinimap\(/);
+  assert.match(source, /new ResizeObserver\(syncMetrics\)/);
+  assert.match(source, /setPointerCapture\(event\.pointerId\)/);
+  assert.match(source, /<SourceMinimap lines=\{sourceLines\} scrollRef=\{contentRef\} layoutKey=\{wrapLines\} \/>/);
+  assert.match(cssSource, /\.file-source-minimap\s*\{/);
+  assert.match(cssSource, /\.file-source-minimap-thumb\s*\{/);
 });
 
 test("lightweight source rows are skipped for highlighted, diff, and preview views", () => {

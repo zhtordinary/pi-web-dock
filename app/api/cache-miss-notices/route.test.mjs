@@ -31,7 +31,7 @@ function put(body, headers = { host: "localhost", "Content-Type": "application/j
   }));
 }
 
-test("switches pi's showCacheMissNotices in the global settings, keeping other keys", async () => {
+test("switches Pi's cache-miss notice in the global settings, keeping other keys", async () => {
   assert.deepEqual(await (await GET()).json(), { enabled: false });
   // Off without a settings file is pi's default already: no file appears.
   assert.deepEqual(await (await put({ enabled: false })).json(), { enabled: false });
@@ -41,13 +41,24 @@ test("switches pi's showCacheMissNotices in the global settings, keeping other k
   const on = await put({ enabled: true });
   assert.equal(on.status, 200);
   assert.deepEqual(await on.json(), { enabled: true });
-  assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), { defaultModel: "m", showCacheMissNotices: true });
+  assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), { defaultModel: "m", notices: { cacheMisses: true } });
   assert.deepEqual(await (await GET()).json(), { enabled: true });
 
   // Off is pi's default: the key goes.
   const off = await put({ enabled: false });
   assert.deepEqual(await off.json(), { enabled: false });
   assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), { defaultModel: "m" });
+});
+
+test("an explicit cache-miss override preserves other notices derived from the legacy switch", async () => {
+  await writeFile(settingsPath, JSON.stringify({ showCacheMissNotices: true, notices: { cacheWarming: false } }));
+  assert.deepEqual(await (await GET()).json(), { enabled: true });
+  assert.deepEqual(await (await put({ enabled: false })).json(), { enabled: false });
+  assert.deepEqual(await (await GET()).json(), { enabled: false });
+  assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), {
+    showCacheMissNotices: true,
+    notices: { cacheWarming: false, cacheMisses: false },
+  });
 });
 
 test("refuses what is not a boolean, a foreign origin and a non-JSON body", async () => {

@@ -96,7 +96,7 @@ function firstPositiveInteger(containers: readonly Record<string, unknown>[], ke
 }
 
 function readInputModalities(containers: readonly Record<string, unknown>[]): string[] | undefined {
-  const raw = firstOwn(containers, [
+  const advertised = firstOwn(containers, [
     "input",
     "inputModalities",
     "input_modalities",
@@ -104,6 +104,9 @@ function readInputModalities(containers: readonly Record<string, unknown>[]): st
     "supportedInputModalities",
     "supported_input_modalities",
   ]);
+  const architecture = firstOwn(containers, ["architecture"]);
+  const raw = (isRecord(advertised) ? advertised.input : advertised)
+    ?? (isRecord(architecture) ? architecture.input_modalities : undefined);
   const values = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : [];
   const input = [...new Set(values
     .filter((entry): entry is string => typeof entry === "string")
@@ -116,23 +119,40 @@ function readInputModalities(containers: readonly Record<string, unknown>[]): st
   return vision === true ? ["text", "image"] : undefined;
 }
 
-function readCost(containers: readonly Record<string, unknown>[]): ModelCost | undefined {
-  const raw = firstOwn(containers, ["cost", "pricing", "price"]);
-  if (!isRecord(raw)) return undefined;
-
-  const read = (keys: readonly string[]) => nonNegativeNumber(firstOwn([raw], keys));
-  const cost: ModelCost = {};
-  const input = read(["input", "prompt", "inputPerMillion", "promptPerMillion", "input_per_million"]);
-  const output = read(["output", "completion", "outputPerMillion", "completionPerMillion", "output_per_million"]);
-  const cacheRead = read(["cacheRead", "cache_read", "cachedInput", "cache_read_per_million"]);
-  const cacheWrite = read(["cacheWrite", "cache_write", "cache_write_per_million"]);
-  const cacheWrite1h = read(["cacheWrite1h", "cache_write_1h"]);
-  if (input !== undefined) cost.input = input;
-  if (output !== undefined) cost.output = output;
-  if (cacheRead !== undefined) cost.cacheRead = cacheRead;
-  if (cacheWrite !== undefined) cost.cacheWrite = cacheWrite;
-  if (cacheWrite1h !== undefined) cost.cacheWrite1h = cacheWrite1h;
-  return Object.keys(cost).length > 0 ? cost : undefined;
+function readCost(containers: readonly Record<string, unknown>[]): { cost?: ModelCost; observed: ModelCost; conflicting: boolean } {
+  const sources = containers.flatMap((container) => [container.cost, container.pricing, container.price])
+    .filter((value): value is Record<string, unknown> => isRecord(value)
+      && typeof value.currency === "string" && value.currency.trim().toUpperCase() === "USD");
+  const keys = {
+    input: ["inputPerMillion", "promptPerMillion", "input_per_million", "prompt_per_million"],
+    output: ["outputPerMillion", "completionPerMillion", "output_per_million", "completion_per_million"],
+    cacheRead: ["cacheReadPerMillion", "cachedInputPerMillion", "cache_read_per_million", "cached_input_per_million"],
+    cacheWrite: ["cacheWritePerMillion", "cache_write_per_million"],
+    cacheWrite1h: ["cacheWrite1hPerMillion", "cache_write_1h_per_million"],
+  } as const;
+  let conflicting = false;
+  const rates = sources.map((source) => {
+    const result: ModelCost = {};
+    for (const [field, aliases] of Object.entries(keys) as Array<[keyof ModelCost, readonly string[]]>) {
+      const values = aliases.flatMap((key) => {
+        const value = nonNegativeNumber(Object.hasOwn(source, key) ? source[key] : undefined);
+        return value === undefined ? [] : [value];
+      });
+      if (values.some((value) => value !== values[0])) conflicting = true;
+      if (values.length) result[field] = values[0];
+    }
+    return result;
+  });
+  const observed: ModelCost = {};
+  for (const field of Object.keys(keys) as Array<keyof ModelCost>) {
+    const values = rates.flatMap((rate) => rate[field] === undefined ? [] : [rate[field]]);
+    if (values.some((value) => value !== values[0])) conflicting = true;
+    if (values.length) observed[field] = values[0];
+  }
+  // A complete single source avoids combining unrelated price tables or SDK partial-price defaults.
+  const complete = rates.find((rate) => rate.input !== undefined && rate.output !== undefined
+    && rate.cacheRead !== undefined && rate.cacheWrite !== undefined);
+  return { ...(complete && !conflicting ? { cost: complete } : {}), observed, conflicting };
 }
 
 function readSamplingParams(containers: readonly Record<string, unknown>[]): DiscoveredModel["samplingParams"] {
@@ -166,7 +186,9 @@ function cloneMetadataValue(value: unknown): unknown {
 const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 function readSupportedEffortMap(containers: readonly Record<string, unknown>[]): Record<string, string | null> | undefined {
-  const raw = firstOwn(containers, ["supported_efforts", "supportedEfforts"]);
+  const effort = firstOwn(containers, ["effort"]);
+  const raw = firstOwn(containers, ["supported_efforts", "supportedEfforts", "reasoning_levels"])
+    ?? (isRecord(effort) ? effort.supported_levels ?? effort.supportedLevels : undefined);
   if (!Array.isArray(raw)) return undefined;
   const advertised = new Set(raw.filter((value): value is string => typeof value === "string"));
   if (!THINKING_LEVELS.some((level) => advertised.has(level))) return undefined;
@@ -178,10 +200,10 @@ function readSupportedEffortMap(containers: readonly Record<string, unknown>[]):
   return map;
 }
 
-function modelFromValue(value: unknown): DiscoveredModel | null {
+function modelFromValue(value: unknown): { model: DiscoveredModel; priceRates: ModelCost; priceConflict: boolean } | null {
   if (typeof value === "string") {
     const id = value.trim();
-    return id ? { id } : null;
+    return id ? { model: { id }, priceRates: {}, priceConflict: false } : null;
   }
   if (!isRecord(value)) return null;
 
@@ -212,11 +234,11 @@ function modelFromValue(value: unknown): DiscoveredModel | null {
   ]);
   if (contextWindow !== undefined) model.contextWindow = contextWindow;
   const maxTokens = firstPositiveInteger(containers, [
-    "maxTokens", "max_tokens", "maxOutputTokens", "max_output_tokens", "maxCompletionTokens", "max_completion_tokens",
+    "maxOutputTokens", "max_output_tokens", "maxCompletionTokens", "max_completion_tokens",
     "outputTokenLimit", "output_token_limit",
   ]);
   if (maxTokens !== undefined) model.maxTokens = maxTokens;
-  const cost = readCost(containers);
+  const { cost, observed: priceRates, conflicting: priceConflict } = readCost(containers);
   if (cost) model.cost = cost;
   const samplingParams = readSamplingParams(containers);
   if (samplingParams) model.samplingParams = samplingParams;
@@ -226,7 +248,7 @@ function modelFromValue(value: unknown): DiscoveredModel | null {
   if (reasoning === undefined && supportedEffortMap) model.reasoning = true;
   const defaultThinkingLevel = cleanString(firstOwn(containers, ["defaultThinkingLevel", "default_thinking_level"]));
   if (defaultThinkingLevel) model.defaultThinkingLevel = defaultThinkingLevel;
-  return model;
+  return { model, priceRates, priceConflict };
 }
 
 function listFromResponse(value: unknown): unknown[] {
@@ -351,14 +373,34 @@ export function discoveredModelToConfig(model: DiscoveredModel): Record<string, 
   return config;
 }
 
-export function parseDiscoveredModels(value: unknown): DiscoveredModel[] {
+export function parseDiscoveredModels(
+  value: unknown,
+  identity?: { api: string; baseUrl: string; override?: boolean },
+): DiscoveredModel[] {
   const models = new Map<string, DiscoveredModel>();
+  const observedPrices = new Map<string, ModelCost>();
+  const conflictingPrices = new Set<string>();
   for (const item of listFromResponse(value)) {
-    const model = modelFromValue(item);
-    if (!model) continue;
-    const key = modelDiscoveryKey(model);
+    const parsed = modelFromValue(item);
+    if (!parsed) continue;
+    const { priceRates, priceConflict } = parsed;
+    const model = identity?.override ? { ...parsed.model, api: identity.api, baseUrl: identity.baseUrl } : parsed.model;
+    const key = modelDiscoveryKey({
+      ...model,
+      api: model.api ?? identity?.api,
+      baseUrl: model.baseUrl ?? identity?.baseUrl,
+    });
+    const previousRates = observedPrices.get(key) ?? {};
+    const fields: Array<keyof ModelCost> = ["input", "output", "cacheRead", "cacheWrite", "cacheWrite1h"];
+    if (priceConflict || fields.some((field) => previousRates[field] !== undefined && priceRates[field] !== undefined
+      && previousRates[field] !== priceRates[field])) conflictingPrices.add(key);
+    observedPrices.set(key, { ...previousRates, ...priceRates });
     const existing = models.get(key);
-    models.set(key, existing ? mergeDiscoveredModelMetadata(existing, model) : model);
+    const merged = existing ? mergeDiscoveredModelMetadata(existing, model) : model;
+    if (conflictingPrices.has(key)) {
+      const { cost: _discarded, ...withoutCost } = merged;
+      models.set(key, withoutCost);
+    } else models.set(key, merged);
   }
   return [...models.values()].sort((a, b) => (a.name ?? a.id).localeCompare(b.name ?? b.id, undefined, {
     numeric: true,

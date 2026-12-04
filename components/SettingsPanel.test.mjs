@@ -68,7 +68,7 @@ test("groups chat display controls together without row backgrounds", () => {
 
   assert.doesNotMatch(appearanceSection, /settings-chat-content/);
   assert.match(chatSection, /className="settings-chat-options"/);
-  assert.equal((chatSection.match(/className="settings-chat-option(?: |")/g) ?? []).length, 5);
+  assert.equal((chatSection.match(/className="settings-chat-option(?: |")/g) ?? []).length, 6);
   assert.equal((chatSection.match(/<ConfigSwitch/g) ?? []).length, 3);
   for (const key of ["thinkingExpandedDefault", "quoteSelection", "cacheMissNotices", "chatContentWidth", "enterSendMode", "enterSendModeEnter", "enterSendModeCtrlEnter"]) {
     assert.match(chatSection, new RegExp(`t\\("settings\\.${key}"\\)`));
@@ -135,6 +135,14 @@ test("keeps password authentication to one login field and one settings action",
   assert.match(globalCssSource, /\.web-login-composer \{[\s\S]*?display: flex;[\s\S]*?border-radius: 14px/);
 });
 
+
+test("queue mode controls target the selected peer and report uncertain or partial saves", () => {
+  assert.match(panelSource, /apiPathForPeer\(remotePeer, "queue-modes"\)/);
+  assert.match(panelSource, /<GeneralSettings key=\{JSON\.stringify\(remotePeer \?\? null\)\}[^\n]*remotePeer=\{remotePeer\}/);
+  assert.match(panelSource, /\["steeringMode", "followUpMode"\]/);
+  assert.match(panelSource, /settings\.queueModeApplyFailed/);
+  assert.match(panelSource, /failed write has an unknown outcome; do not retry it/);
+});
 
 test("MCP works without a project and receives device-aware trust callbacks", async () => {
   assert.match(panelSource, /sectionHost\("mcp", <McpConfig embedded/);

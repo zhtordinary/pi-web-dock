@@ -53,19 +53,27 @@ test("session read retry reloads metadata, history/index and live state without 
   };
   await actual("retrySessionRead", context)();
   assert.deepEqual(calls, [["metadata", "s"], ["history-and-index"], ["state", "s"], ["restore", "s", state]]);
+  context.branchRef = { current: { state: { phase: "unknown" } } };
+  context.recoverBranchPosition = async sid => calls.push(["confirm", sid]);
+  calls.length = 0;
+  await actual("retrySessionRead", context)();
+  assert.deepEqual(calls, [["metadata", "s"], ["history-and-index"], ["state", "s"], ["restore", "s", state]], "background reads do not switch branches");
+  calls.length = 0;
+  await actual("retrySessionRead", context)(true);
+  assert.deepEqual(calls, [["confirm", "s"]], "one explicit action confirms and loads the server cursor without dispatching");
   context.sessionIdRef.current = null;calls.length = 0;
-  await actual("retrySessionRead", context)();assert.deepEqual(calls, []);
+  await actual("retrySessionRead", context)(true);assert.deepEqual(calls, []);
 });
 
 test("failed reads recover on online, focus or foreground visibility and remove their listeners", () => {
   let effect;
   function visit(node) {
-    if (ts.isCallExpression(node) && node.expression.getText(syntax) === "useEffect" && node.arguments[1]?.getText(syntax) === "[error, history.error, retrySessionRead]") effect = node.arguments[0];
+    if (ts.isCallExpression(node) && node.expression.getText(syntax) === "useEffect" && node.arguments[1]?.getText(syntax) === "[error, historyError, retrySessionRead]") effect = node.arguments[0];
     ts.forEachChild(node, visit);
   }
   visit(syntax);assert.ok(effect);
   for (const failed of [false, true]) {
-    const listeners = new Map(), calls = [], context = { error: failed ? "offline" : null, history: { error: null },
+    const listeners = new Map(), calls = [], context = { error: failed ? "offline" : null, historyError: null,
       document: { visibilityState: "visible", addEventListener: (name, cb) => listeners.set(name, cb), removeEventListener: name => listeners.delete(name) },
       window: { addEventListener: (name, cb) => listeners.set(name, cb), removeEventListener: name => listeners.delete(name) },
       retrySessionRead: () => calls.push("retry"),

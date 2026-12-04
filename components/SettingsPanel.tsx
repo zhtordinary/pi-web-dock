@@ -12,6 +12,7 @@ import {
 } from "@/hooks/useChatAppearance";
 import { useEnterSendMode, setEnterSendMode } from "@/hooks/useEnterSendMode";
 import { sendAgentCommand } from "@/lib/agent-client";
+import { apiPathForPeer } from "@/lib/file-api";
 import type { ProjectTrustStatus, ToolSettingsResponse } from "@/lib/api-types";
 import { SETTINGS_BUILTIN_TOOLS } from "@/lib/tool-presets";
 import {
@@ -69,7 +70,10 @@ export function SettingsSectionIcon({ section, size = 16, strokeWidth = 1.8 }: {
   return <svg {...common}><path d="M9 7V2M15 7V2M6 13V8a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v5a6 6 0 0 1-12 0ZM12 19v3" /></svg>;
 }
 
-function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, onQuoteSelectionChange }: Pick<Props, "sessionId" | "onSessionReloaded" | "quoteSelectionEnabled" | "onQuoteSelectionChange">) {
+type QueueMode = "one-at-a-time" | "all";
+type QueueModes = { steeringMode: QueueMode; followUpMode: QueueMode };
+
+export function GeneralSettings({ sessionId, remotePeer, onSessionReloaded, quoteSelectionEnabled, onQuoteSelectionChange }: Pick<Props, "sessionId" | "remotePeer" | "onSessionReloaded" | "quoteSelectionEnabled" | "onQuoteSelectionChange">) {
   const { locale, setLocale, supportedLocales, t } = useI18n();
   const { preference, setThemePreference } = useTheme();
   const { width: chatContentWidth, setWidth: setChatContentWidth } = useChatAppearance();
@@ -83,11 +87,67 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
   const [cacheMissNotices, setCacheMissNotices] = useState<boolean | null>(null);
   const [cacheMissNoticesSaving, setCacheMissNoticesSaving] = useState(false);
   const [cacheMissNoticesError, setCacheMissNoticesError] = useState<string | null>(null);
+  const [queueModes, setQueueModes] = useState<QueueModes | null>(null);
+  const [queueModesSaving, setQueueModesSaving] = useState(false);
+  const [queueModesError, setQueueModesError] = useState<string | null>(null);
+  const [queueModesRevision, setQueueModesRevision] = useState(0);
   const [pushRegistering, setPushRegistering] = useState(false);
   const [pushStatus, setPushStatus] = useState<{ kind: "ok" | "error"; message: string } | null>(null);
   const [webAuthEnabled, setWebAuthEnabled] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    setQueueModes(null);
+    setQueueModesError(null);
+    void fetch(apiPathForPeer(remotePeer, "queue-modes"), { cache: "no-store" })
+      .then(async (response) => {
+        const data = await response.json() as QueueModes & { pending?: boolean; error?: string };
+        if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+        if (data.pending) throw new Error(t("settings.queueModePending"));
+        if (!cancelled) setQueueModes(data);
+      })
+      .catch((error) => { if (!cancelled) setQueueModesError(error instanceof Error ? error.message : String(error)); });
+    return () => { cancelled = true; };
+  }, [remotePeer, queueModesRevision, t]);
+
+  const saveQueueMode = async (key: keyof QueueModes, value: QueueMode) => {
+    setQueueModesSaving(true);
+    setQueueModesError(null);
+    const url = apiPathForPeer(remotePeer, "queue-modes");
+    try {
+      const reservation = await fetch(url, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+      });
+      const reserved = await reservation.json() as { operationId?: string; error?: string };
+      if (!reservation.ok || !reserved.operationId) throw new Error(reserved.error ?? `HTTP ${reservation.status}`);
+      const response = await fetch(url, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ operationId: reserved.operationId, [key]: value }),
+      });
+      const data = await response.json() as QueueModes & { failed?: number; error?: string };
+      if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+      setQueueModes(data);
+      if (data.failed) setQueueModesError(t("settings.queueModeApplyFailed", { count: data.failed }));
+    } catch (error) {
+      setQueueModesError(error instanceof Error ? error.message : String(error));
+      try {
+        const response = await fetch(url, { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json() as QueueModes & { pending?: boolean };
+        if (data.pending) {
+          setQueueModesError(t("settings.queueModePending"));
+          throw new Error("queue mode update pending");
+        }
+        setQueueModes(data);
+      } catch {
+        // The failed write has an unknown outcome; do not retry it.
+        setQueueModes(null);
+      }
+    } finally {
+      setQueueModesSaving(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -359,6 +419,22 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
               </label>
             </div>
           </div>
+          {(["steeringMode", "followUpMode"] as const).map((key) => (
+            <div key={key} className="settings-chat-option settings-chat-switch-option" role="radiogroup" aria-label={t(key === "steeringMode" ? "settings.steeringMode" : "settings.followUpMode")}>
+              <span>{t(key === "steeringMode" ? "settings.steeringMode" : "settings.followUpMode")}</span>
+              <div className="settings-send-mode-options">
+                {(["one-at-a-time", "all"] as const).map((value) => (
+                  <label key={value} className="settings-send-mode-option">
+                    <input type="radio" name={`queue-${key}`} value={value} checked={queueModes?.[key] === value}
+                      disabled={!queueModes || queueModesSaving} onChange={() => void saveQueueMode(key, value)} className="sr-only" />
+                    <span className="settings-send-mode-label">{t(value === "all" ? "settings.queueModeAll" : "settings.queueModeOneAtATime")}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          ))}
+          <p className="settings-general-description">{t("settings.queueModeDescription")}</p>
+          {queueModesError && <p role="alert" className="settings-general-error">{queueModesError}{!queueModes && <ConfigButton variant="ghost" size="small" onClick={() => setQueueModesRevision((revision) => revision + 1)}>{t("i18n.retry")}</ConfigButton>}</p>}
         </div>
       </section>
 
@@ -569,7 +645,7 @@ export function SettingsPanel({ cwd, sessionId, initialSection, onClose, onSessi
         </div>
 
         <main className="settings-dialog-main">
-          {sectionHost("general", <GeneralSettings sessionId={sessionId} onSessionReloaded={onSessionReloaded} quoteSelectionEnabled={quoteSelectionEnabled} onQuoteSelectionChange={onQuoteSelectionChange} />)}
+          {sectionHost("general", <GeneralSettings key={JSON.stringify(remotePeer ?? null)} sessionId={sessionId} remotePeer={remotePeer} onSessionReloaded={onSessionReloaded} quoteSelectionEnabled={quoteSelectionEnabled} onQuoteSelectionChange={onQuoteSelectionChange} />)}
           {sectionHost("models", <ModelsConfig embedded cwd={cwd ?? undefined} remotePeer={remotePeer} onClose={onClose} />)}
           {cwd && sectionHost("skills", <SkillsConfig embedded key={`${remotePeer ?? "local"}:${cwd}`} cwd={cwd} remotePeer={remotePeer} trust={projectTrust} onClose={onClose} />)}
           {cwd && sectionHost("agents", <AgentsConfig embedded key={`${remotePeer ?? "local"}:${cwd}`} cwd={cwd} sessionId={sessionId} remotePeer={remotePeer} trust={projectTrust} onClose={onClose} onReloaded={onSessionReloaded} />)}

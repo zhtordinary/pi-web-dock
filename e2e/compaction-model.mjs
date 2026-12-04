@@ -18,7 +18,7 @@ export async function checkCompactionModelSettings(page, artifacts) {
   let model = null, thinkingLevel = null;
   const provider = "fixture-provider";
   let plugins = [
-    { id: "pi-web:skill-trigger-analysis", label: "Skill trigger analysis", revision: "1", model: null, thinking: "auto", thinkingAutoBehavior: "model", thinkingOptions: [] },
+    { id: "pi-web:skill-trigger-analysis", label: "Skill trigger analysis", revision: "1", model: null, thinking: "auto", thinkingAutoBehavior: "model", thinkingOptions: ["auto"] },
     { id: "fixture-recap", label: "Recap", revision: "1", model: null, thinking: "low", thinkingAutoBehavior: "session", thinkingOptions: ["auto", "off", "low", "high"] },
     { id: "fixture-suggester", label: "Suggester", revision: "1", model: null, thinking: "session-default", thinkingAutoBehavior: "model", thinkingOptions: ["session-default", "auto", "off", "low", "high"] },
   ];
@@ -112,13 +112,15 @@ export async function checkCompactionModelSettings(page, artifacts) {
         const analysisProvider = settings.getByRole("button", { name: `${analysisLabel} ${t("modelRouting.provider")}`, exact: true });
         const analysisModel = settings.getByRole("button", { name: `${analysisLabel} ${t("modelRouting.model")}`, exact: true });
         const analysisStrength = settings.getByRole("button", { name: `${analysisLabel} ${t("pluginModels.thinking")}`, exact: true });
-        assert.equal(await analysisStrength.isDisabled(), true);
         await analysisProvider.click(); await page.getByRole("option", { name: provider, exact: true }).click();
         await analysisModel.click(); await page.getByRole("option", { name: "Fixture second · second", exact: true }).click();
+        await analysisStrength.click();
+        await page.getByRole("option", { name: "max", exact: true }).click();
         await save.click();
         await settings.getByRole("button", { name: t("i18n.saved"), exact: true }).waitFor();
         assert.equal(pluginWrites.at(-1).id, "pi-web:skill-trigger-analysis");
         assert.deepEqual(pluginWrites.at(-1).model, { provider, modelId: "second" });
+        assert.equal(pluginWrites.at(-1).thinking, "max");
         const recapModel = settings.getByRole("button", { name: `Recap ${t("modelRouting.model")}`, exact: true });
         const recapStrength = settings.getByRole("button", { name: `Recap ${t("pluginModels.thinking")}`, exact: true });
         await recapModel.click(); await page.getByRole("option", { name: "Limited model · limited", exact: true }).click();

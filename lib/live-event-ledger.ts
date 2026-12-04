@@ -3,9 +3,9 @@ import { appendFileSync, closeSync, constants, existsSync, fstatSync, fsyncSync,
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { acquireStateWriteLock, assertNoLegacyStateWriterLock } from "../bin/state-write-lock.cjs";
-import { directoryOpenMode, writePrivateFileAtomicSync } from "./atomic-file";
+import { directoryOpenMode, writePrivateFileAtomicSync } from "./atomic-file.ts";
 import type { AgentEventLike } from "./agent-event-wire";
-import { LIVE_EVENT_MAX_EVENT_BYTES, type LiveAgentEventRecord } from "./live-agent-events";
+import { LIVE_EVENT_MAX_EVENT_BYTES, type LiveAgentEventRecord } from "./live-agent-events.ts";
 
 export const LIVE_EVENT_LEDGER_SCHEMA_VERSION = 1;
 export const LIVE_EVENT_LEDGER_MAX_EVENTS = 512;
@@ -59,14 +59,14 @@ export type DurableLiveEventRecord = LiveAgentEventRecord & {
   recordedAt: string;
 };
 
-function ledgerRoot(): string {
+export function liveEventLedgerRoot(): string {
   return process.env.PI_WEB_LIVE_EVENT_STATE_ROOT?.trim()
     || join(getAgentDir(), "live-event-ledger");
 }
 
-function ledgerPath(sessionId: string, deviceId = "local"): string {
+function ledgerPath(sessionId: string, deviceId = "local", root = liveEventLedgerRoot()): string {
   const key = createHash("sha256").update(`${deviceId}\u0000${sessionId}`).digest("hex").slice(0, 32);
-  return join(ledgerRoot(), `${key}.jsonl`);
+  return join(root, `${key}.jsonl`);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -76,16 +76,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function parseLine(line: string, sessionId: string): DurableLiveEventRecord | null {
   try {
     if (Buffer.byteLength(line) > MAX_RECORD_BYTES) return null;
-    const value = JSON.parse(line) as Record<string, unknown>;
-    if (value.schemaVersion !== LIVE_EVENT_LEDGER_SCHEMA_VERSION
-      || value.sessionId !== sessionId
-      || typeof value.deviceId !== "string"
-      || typeof value.bootId !== "string"
-      || !Number.isSafeInteger(value.cursor)
-      || (value.cursor as number) < 1
-      || !isRecord(value.event)
-      || typeof value.recordedAt !== "string") return null;
-    return value as unknown as DurableLiveEventRecord;
+    const value: unknown = JSON.parse(line);
+    if (!isRecord(value)) return null;
+    const { schemaVersion, deviceId, bootId, runId, cursor, event, recordedAt } = value;
+    if (schemaVersion !== LIVE_EVENT_LEDGER_SCHEMA_VERSION || value.sessionId !== sessionId
+      || typeof deviceId !== "string" || typeof bootId !== "string"
+      || (runId !== undefined && typeof runId !== "string")
+      || typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor < 1
+      || !isRecord(event) || typeof event.type !== "string" || typeof recordedAt !== "string") return null;
+    return { schemaVersion, sessionId, deviceId, bootId, runId, cursor, recordedAt, event: { ...event, type: event.type } };
   } catch {
     return null;
   }
@@ -104,8 +103,7 @@ function retainLedgerRecords(records: DurableLiveEventRecord[]): DurableLiveEven
   return retained.reverse();
 }
 
-function readLedger(sessionId: string, deviceId: string): { records: DurableLiveEventRecord[]; metadata: WriterMetadata } {
-  const path = ledgerPath(sessionId, deviceId);
+function readLedger(sessionId: string, deviceId: string, path: string): { records: DurableLiveEventRecord[]; metadata: WriterMetadata } {
   let fd: number;
   try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) {
@@ -145,7 +143,7 @@ function readLedger(sessionId: string, deviceId: string): { records: DurableLive
 function loadWriter(sessionId: string, deviceId: string, path: string): WriterMetadata {
   const cached = writerMetadata.get(path);
   if (cached && cached.fingerprint === diskFingerprint(path)) return rememberWriter(path, cached);
-  const { metadata } = readLedger(sessionId, deviceId);
+  const { metadata } = readLedger(sessionId, deviceId, path);
   // Legitimate compaction preserves the tail. A deletion/truncation must not
   // silently reuse already allocated cursors while this writer is alive.
   if (cached && metadata.cursor < cached.cursor) throw new Error("ledger tail regressed");
@@ -158,7 +156,7 @@ function needsCompaction(metadata: WriterMetadata): boolean {
 
 function compact(sessionId: string, deviceId: string, path: string): WriterMetadata {
   // Caller owns the same lock used for cursor allocation and append.
-  const { records } = readLedger(sessionId, deviceId);
+  const { records } = readLedger(sessionId, deviceId, path);
   const retained = retainLedgerRecords(records);
   const contents = retained.map((record) => JSON.stringify(record)).join("\n") + (retained.length ? "\n" : "");
   writePrivateFileAtomicSync(path, contents);
@@ -166,95 +164,115 @@ function compact(sessionId: string, deviceId: string, path: string): WriterMetad
     count: retained.length, bytes: Buffer.byteLength(contents) });
 }
 
-export function appendDurableLiveEvent(input: {
+export interface LiveEventAppend {
   sessionId: string;
   deviceId: string;
   bootId: string;
   cursor: number;
   runId?: string | null;
   event: AgentEventLike;
-}): { persisted: boolean; path: string; cursor?: number } {
-  const path = ledgerPath(input.sessionId, input.deviceId);
+  recordedAt?: string;
+}
+
+export function appendDurableLiveEvent(input: LiveEventAppend): { persisted: boolean; path: string; cursor?: number } {
+  const cursor = appendDurableLiveEventBatch([input])[0];
+  return { persisted: cursor !== undefined, path: ledgerPath(input.sessionId, input.deviceId), cursor };
+}
+
+function appendChunk(path: string, previous: WriterMetadata, lines: string[], bytes: number, cursor: number): WriterMetadata {
+  const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || (previous.fingerprint === null ? before.size !== BigInt(0) : fingerprint(before) !== previous.fingerprint)) {
+      throw new Error("ledger changed before append");
+    }
+    appendFileSync(fd, lines.join(""), { encoding: "utf8" });
+    fsyncSync(fd);
+    if (!confirmedDirectorySync.has(path)) {
+      const directoryFd = openSync(dirname(path), directoryOpenMode());
+      try { fsyncSync(directoryFd); }
+      catch (error) { if (!["EINVAL", "ENOTSUP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
+      finally { closeSync(directoryFd); }
+      confirmedDirectorySync.add(path);
+    }
+    const after = fstatSync(fd, { bigint: true });
+    if (after.size !== before.size + BigInt(bytes) || diskFingerprint(path) !== fingerprint(after)) {
+      throw new Error("ledger changed during append");
+    }
+    return rememberWriter(path, { fingerprint: fingerprint(after), cursor, count: previous.count + lines.length, bytes: Number(after.size) });
+  } finally { closeSync(fd); }
+}
+
+/** Commit one ledger in order. Only return cursors covered by successful fsync. */
+export function appendDurableLiveEventBatch(inputs: readonly LiveEventAppend[], root = liveEventLedgerRoot()): number[] {
+  const first = inputs[0];
+  if (!first) return [];
+  const { sessionId, deviceId } = first;
+  const path = ledgerPath(sessionId, deviceId, root);
+  const committed: number[] = [];
   let release: (() => void) | undefined;
   try {
-    mkdirSync(ledgerRoot(), { recursive: true, mode: 0o700 });
-    // Both allocation and compaction belong to the same cross-process lock.
-    // Another Reader worker can have advanced the shared session cursor.
+    mkdirSync(root, { recursive: true, mode: 0o700 });
     release = acquireStateWriteLock(path);
     assertNoLegacyStateWriterLock(path);
-    // A corrupt/torn ledger must remain visible as incomplete; never compact
-    // invalid lines away or restart its cursor at zero.
-    let previous = loadWriter(input.sessionId, input.deviceId, path);
-    if (!failedWrites.has(path)) confirmedCursors.set(path, previous.cursor);
-    // Retry a previously failed compaction before allowing further growth.
-    if (needsCompaction(previous)) previous = compact(input.sessionId, input.deviceId, path);
-    if (!Number.isSafeInteger(input.cursor) || input.cursor < 1) throw new Error("invalid ledger cursor");
-    const cursor = Math.max(input.cursor, previous.cursor + 1);
-    if (!Number.isSafeInteger(cursor)) throw new Error("ledger cursor exhausted");
-    const record: DurableLiveEventRecord = {
-      schemaVersion: LIVE_EVENT_LEDGER_SCHEMA_VERSION,
-      sessionId: input.sessionId,
-      deviceId: input.deviceId,
-      bootId: input.bootId,
-      cursor,
-      ...(input.runId ? { runId: input.runId } : {}),
-      recordedAt: new Date().toISOString(),
-      event: input.event,
-    };
-    const serialized = JSON.stringify(record);
-    if (!input.bootId || !parseLine(serialized, input.sessionId)) throw new Error("invalid ledger record");
-    const line = serialized + "\n";
-    const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
-    let appended: WriterMetadata;
-    try {
-      const before = fstatSync(fd, { bigint: true });
-      if (!before.isFile() || (previous.fingerprint === null ? before.size !== BigInt(0) : fingerprint(before) !== previous.fingerprint)) {
-        throw new Error("ledger changed before append");
+    let previous = loadWriter(sessionId, deviceId, path);
+    while (committed.length < inputs.length) {
+      if (!failedWrites.has(path)) confirmedCursors.set(path, previous.cursor);
+      if (needsCompaction(previous)) previous = compact(sessionId, deviceId, path);
+      const lines: string[] = [];
+      const cursors: number[] = [];
+      let bytes = 0;
+      let cursor = previous.cursor;
+      for (let i = committed.length; i < inputs.length; ++i) {
+        const input = inputs[i];
+        if (input.sessionId !== sessionId || input.deviceId !== deviceId || !input.bootId
+          || !Number.isSafeInteger(input.cursor) || input.cursor < 1) throw new Error("invalid ledger input");
+        const next = Math.max(input.cursor, cursor + 1);
+        if (!Number.isSafeInteger(next)) throw new Error("ledger cursor exhausted");
+        const record: DurableLiveEventRecord = {
+          schemaVersion: LIVE_EVENT_LEDGER_SCHEMA_VERSION, sessionId, deviceId, bootId: input.bootId, cursor: next,
+          ...(input.runId ? { runId: input.runId } : {}),
+          recordedAt: input.recordedAt ?? new Date().toISOString(), event: input.event,
+        };
+        const serialized = JSON.stringify(record);
+        if (!parseLine(serialized, sessionId)) throw new Error("invalid ledger record");
+        const length = Buffer.byteLength(serialized) + 1;
+        lines.push(serialized + "\n");
+        cursors.push(next);
+        cursor = next;
+        bytes += length;
+        // At most one bounded record beyond the physical compaction threshold.
+        if (previous.bytes + bytes > LIVE_EVENT_LEDGER_COMPACT_BYTES
+          || previous.count + lines.length > LIVE_EVENT_LEDGER_COMPACT_EVENTS) break;
       }
-      appendFileSync(fd, line, { encoding: "utf8" });
-      fsyncSync(fd);
-      if (!confirmedDirectorySync.has(path)) {
-        const directoryFd = openSync(dirname(path), directoryOpenMode());
-        try { fsyncSync(directoryFd); }
-        catch (error) { if (!["EINVAL", "ENOTSUP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
-        finally { closeSync(directoryFd); }
-        confirmedDirectorySync.add(path);
-      }
-      const after = fstatSync(fd, { bigint: true });
-      if (after.size !== before.size + BigInt(Buffer.byteLength(line)) || diskFingerprint(path) !== fingerprint(after)) {
-        throw new Error("ledger changed during append");
-      }
-      appended = { fingerprint: fingerprint(after), cursor, count: previous.count + 1, bytes: Number(after.size) };
-    } finally { closeSync(fd); }
-    rememberWriter(path, appended);
-    confirmedCursors.delete(path);
-    failedWrites.delete(path);
-    if (needsCompaction(appended)) {
-      try { compact(input.sessionId, input.deviceId, path); }
-      catch {
-        // The event is already fsynced. A maintenance failure cannot turn that
-        // committed append into a false negative or erase its watermark.
-      }
+      previous = appendChunk(path, previous, lines, bytes, cursor);
+      committed.push(...cursors);
+      confirmedCursors.delete(path);
+      failedWrites.delete(path);
     }
-    return { persisted: true, path, cursor };
+    if (needsCompaction(previous)) {
+      try { compact(sessionId, deviceId, path); }
+      catch { /* Maintenance cannot revoke already fsynced cursors. */ }
+    }
   } catch {
     failedWrites.add(path);
-    return { persisted: false, path };
   } finally {
     try { release?.(); } catch { /* Kernel close releases ownership; durable bytes remain acknowledged. */ }
   }
+  return committed;
 }
 
 export function readDurableLiveEventRecords(
   sessionId: string,
   options: { bootId?: string; deviceId?: string; cursor?: number } = {},
+  root = liveEventLedgerRoot(),
 ): { records: LiveAgentEventRecord[]; durableAvailable: boolean; coverageComplete: boolean;
   writeFailureObserved: boolean; path: string; latestBootId?: string; lastPersistedCursor: number | null;
   gap?: { afterCursor: number; recoverFromCursor: number } } {
-  const path = ledgerPath(sessionId, options.deviceId);
+  const path = ledgerPath(sessionId, options.deviceId, root);
   const writeFailureObserved = failedWrites.has(path);
   try {
-    const disk = readLedger(sessionId, options.deviceId ?? "local");
+    const disk = readLedger(sessionId, options.deviceId ?? "local", path);
     if (disk.metadata.cursor < (writerMetadata.get(path)?.cursor ?? 0)) throw new Error("ledger tail regressed");
     const retained = retainLedgerRecords(disk.records);
     const gapIndex = retained.findIndex((record, index) => index > 0 && record.cursor !== retained[index - 1].cursor + 1

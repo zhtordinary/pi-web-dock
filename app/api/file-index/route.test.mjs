@@ -51,6 +51,20 @@ test("disables repository fsmonitor while enumerating the full Git listing", { s
   assert.equal(fs.existsSync(marker), false);
 });
 
+test("lists a conflicted Git path once despite multiple index stages", async () => {
+  const repo = path.join(root, "conflicted-repo");
+  fs.mkdirSync(repo);
+  git(repo, "init", "-q");
+  write(path.join(repo, "conflict.txt"), "content\n");
+  const blob = execFileSync("git", ["-C", repo, "hash-object", "-w", "conflict.txt"], { encoding: "utf8" }).trim();
+  execFileSync("git", ["-C", repo, "update-index", "--index-info"], {
+    input: [1, 2, 3].map((stage) => `100644 ${blob} ${stage}\tconflict.txt\n`).join(""),
+  });
+  const response = await request(repo);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).files, ["conflict.txt"]);
+});
+
 test("shows Git-ignored files by default and hides them when requested", async () => {
   const repo = path.join(root, "repo");
   write(path.join(repo, ".gitignore"), [

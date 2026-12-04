@@ -23,6 +23,8 @@ export interface WorktreeDirtySummary {
   unstagedCount: number;
   untrackedCount: number;
   ignoredCount: number;
+  /** Newest filesystem mtime among non-ignored uncommitted entries, when available. */
+  latestUncommittedMtimeMs: number | null;
 }
 
 export interface WorktreeGraphItem {

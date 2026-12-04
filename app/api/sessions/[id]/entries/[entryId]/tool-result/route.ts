@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getSessionEntries, resolveSessionPath } from "@/lib/session-reader";
+import { getSessionEntry, resolveSessionPath } from "@/lib/session-reader";
 
 /** Return deferred tool-result text only after the user expands its tool call. */
 export async function GET(
@@ -11,7 +11,7 @@ export async function GET(
     const filePath = await resolveSessionPath(id);
     if (!filePath) return NextResponse.json({ error: "Session not found" }, { status: 404 });
 
-    const entry = getSessionEntries(filePath).find((candidate) => candidate.id === entryId);
+    const entry = await getSessionEntry(filePath, entryId);
     if (!entry || entry.type !== "message" || entry.message.role !== "toolResult") {
       return NextResponse.json({ error: "Tool result not found" }, { status: 404 });
     }

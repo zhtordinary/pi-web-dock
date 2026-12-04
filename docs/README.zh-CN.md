@@ -33,6 +33,14 @@ npm install -g @zhtordinary/pi-web-dock
 pi-web-dock
 ```
 
+在全新的 pi agent 目录上，另行准备公开版受管插件环境：
+
+```bash
+pi-web-dock setup --profile full
+```
+
+该命令复用版本匹配的已安装包，发现其他版本时只报告冲突，不会覆盖；下载缺失包或更改 pi 包设置前会先征求确认。缺失包安装在当前 agent 目录的 `pi-web-dock-setup/` 下并登记到 pi，已有的共享 npm 包目录保持不变。受审核的 profile 包含 `pi-subagents`、`@juicesharp/rpiv-ask-user-question`、`@juicesharp/rpiv-todo` 及固定版本运行依赖；其中的运行库是隔离安装，不作为全局 npm 包使用。它不会复制私有插件、Skill、凭据或 Provider 配置。
+
 服务就绪后会自动打开浏览器；没有打开时访问 <http://127.0.0.1:30141>。默认只监听 `127.0.0.1`。
 
 更新时先停止服务，执行 `npm install -g @zhtordinary/pi-web-dock@latest`，再重新启动。
@@ -60,6 +68,7 @@ node bin/pi-web.js
 | `--no-open` 或 `PI_WEB_NO_OPEN=1` | 不自动打开浏览器 | 自动打开 |
 | `PI_WEB_PASSWORD` | 启用浏览器密码登录和 API Basic Auth | 不启用 |
 | `PI_WEB_ALLOWED_HOSTS` | 额外允许的反向代理或自定义主机名，逗号分隔 | 未设置 |
+| `PI_WEB_FRAME_ANCESTORS` | 额外允许通过 iframe 嵌入应用的可信来源，逗号分隔 | 同源及已配置设备 |
 | `PI_WEB_SKIP_VERSION_CHECK=1` | 关闭对 npm 的更新检查 | 未设置 |
 | `PI_WEB_IDLE_TIMEOUT_MS` | 会话空闲超时（毫秒），`0` 表示不因空闲关闭 | `600000` |
 | `PI_CODING_AGENT_DIR` | 读取会话、模型和设置的 pi agent 目录 | `~/.pi/agent` |

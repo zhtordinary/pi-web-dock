@@ -32,7 +32,7 @@ import { SessionTopBarStats } from "./SessionTopBarStats";
 import { SessionWaitHistory, SessionWaitPanel } from "./SessionWaitPanel";
 import { openReaderEventSource } from "@/lib/reader-events-client";
 import { createRemoteSessionMutationClient, type MutationTarget, type PendingSessionMutation } from "@/lib/remote-session-mutation";
-import { isSessionMutationBridgeAuthenticationRequired } from "@/lib/session-mutation-bridge";
+import { isSessionMutationBridgeAuthenticationRequired, sessionMutationBridgeOrigin } from "@/lib/session-mutation-bridge";
 import { ChatWindow } from "./ChatWindow";
 import type { BranchLeafChangeHandler } from "./BranchNavigator";
 import { SIDEKICK_RIGHT_PANEL_TARGET_ID, SIDEKICK_TOPBAR_PORTAL_ID } from "./SidekickDrawer";
@@ -67,8 +67,8 @@ import {
   COLLAPSED_PROVIDERS_SYNC_EVENT,
   isCollapsedProvidersReady,
   loadCollapsedProviderNames,
+  mirrorCollapsedProviderNames,
   readCollapsedProviderNames,
-  writeCollapsedProviderNames,
 } from "@/lib/model-visibility-preference";
 import { getFileName, normalizeFilePathSlashes } from "@/lib/file-paths";
 import { apiPathForPeer } from "@/lib/file-api";
@@ -1590,8 +1590,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
         return;
       }
       const names = data.providers.filter((name): name is string => typeof name === "string" && name.trim().length > 0);
-      writeCollapsedProviderNames(names);
-      window.dispatchEvent(new Event(COLLAPSED_PROVIDERS_CHANGED_EVENT));
+      mirrorCollapsedProviderNames(names);
     };
     const handleCollapsedProvidersChanged = () => syncCollapsedProvidersToIframe();
     window.addEventListener("message", handleCollapsedProvidersMessage);
@@ -4002,7 +4001,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     return remoteMutationClientRef.current;
   }, []);
   const showRemoteMutationAuthentication = useCallback((target: MutationTarget, notSent = false) => {
-    setRemoteMutationLink(target.url);
+    setRemoteMutationLink(sessionMutationBridgeOrigin(target.url));
     setRemoteMutationNotice((notSent ? `${translate("mutationRecovery.notSent")} ` : "") + translate("mutationRecovery.authenticationRequired"));
     setMutationRecoveryIncomplete(true);
     setMutationRecoveryOpen(true);
@@ -4079,7 +4078,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     if (!device.url) { setMutationRecoveryOpen(true); setRemoteMutationNotice(translate("mutationRecovery.addressUnavailable")); return false; }
     try {
       const target = new URL(device.url);
-      setRemoteMutationLink(["http:", "https:"].includes(target.protocol) ? target.origin : null);
+      setRemoteMutationLink(["http:", "https:"].includes(target.protocol) ? sessionMutationBridgeOrigin(target.origin) : null);
     } catch { setRemoteMutationLink(null); }
     setRemoteMutationNotice(translate("mutationRecovery.checking"));
     try {
@@ -4095,8 +4094,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
         clearSessionActivityCache(); setRefreshKey(key => key + 1);
         return false;
       }
-      if (receipt.status === "completed") {
-        setRemoteMutationNotice(translate("mutationRecovery.completed"));
+      if (receipt.status === "completed" || (op === "archive" && receipt.archivePhase && receipt.archivePhase !== "cancelled")) {
+        setRemoteMutationNotice(receipt.status === "completed" ? translate("mutationRecovery.completed") : null);
         if (!getRemoteMutationClient().snapshot().length) setMutationRecoveryOpen(false);
         clearSessionActivityCache(); setRefreshKey(key => key + 1);
         return true;
@@ -7368,7 +7367,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       {mutationRecoveryIncomplete && <p role="status">{translate("mutationRecovery.incomplete")}</p>}
       {mutationAuthenticationTargets.map(target => <p key={target.id} role="status">
         {target.name ?? target.id}: {translate("mutationRecovery.authenticationRequired")} {" "}
-        <a href={target.url} target="_blank" rel="noopener noreferrer">{translate("mutationRecovery.openReader")}</a>
+        <a href={sessionMutationBridgeOrigin(target.url)} target="_blank" rel="noopener noreferrer">{translate("mutationRecovery.openReader")}</a>
       </p>)}
       {pendingRemoteMutations.map(item => <div key={`${item.target.id}:${item.command.operationId}`} style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
         <div>{item.target.name ?? item.target.id} · {translate(item.actionKnown === false ? "mutationRecovery.historical" : `mutationRecovery.action.${item.command.op}`)}</div>
@@ -7380,7 +7379,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
           <button type="button" disabled={item.busy} onClick={() => void queryRemoteMutation(item)}>{translate("mutationRecovery.queryOriginal")}</button>
           {item.receipt.status === "not_found" && item.actionKnown !== false && <button type="button" disabled={item.busy} onClick={() => void continueRemoteMutation(item)}>{translate("mutationRecovery.continueOriginal")}</button>}
-          <a href={item.target.url} target="_blank" rel="noopener noreferrer">{translate("mutationRecovery.openDevice")}</a>
+          <a href={sessionMutationBridgeOrigin(item.target.url)} target="_blank" rel="noopener noreferrer">{translate("mutationRecovery.openDevice")}</a>
           {!["accepted", "running", "not_found"].includes(item.receipt.status) && <button type="button" disabled={item.busy} onClick={() => void reviewRemoteMutation(item)}>{translate("mutationRecovery.review")}</button>}
         </div>
       </div>)}

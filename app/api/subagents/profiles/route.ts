@@ -12,6 +12,7 @@ import { disabledBuiltInSubagents, readSubagentProfileOrder, writeDisabledBuiltI
 import { isApiRequestAllowed, hasJsonContentType } from "@/lib/request-security";
 import { writePiSubagentOverride } from "@/lib/pi-subagent-settings";
 import { VALID_THINKING_LEVELS } from "@/lib/subagent-profile-types";
+import { parseFastModeSelection } from "@/lib/fast-mode";
 import { getRpcSession } from "@/lib/rpc-manager";
 import { orderSubagentProfiles } from "@/lib/subagent-order";
 
@@ -159,11 +160,14 @@ export async function PATCH(req: NextRequest) {
     const hasEnabled = hasOwn(body, "enabled");
     const hasModelPatch = hasOwn(body, "model");
     const hasThinkingPatch = hasOwn(body, "thinking");
+    const hasSpeedPatch = hasOwn(body, "fastMode");
+    const fastMode = parseFastModeSelection(body.fastMode);
+    if (hasSpeedPatch && body.fastMode !== null && !fastMode) return NextResponse.json({ error: "Invalid response speed" }, { status: 400 });
     if (hasEnabled && typeof body.enabled !== "boolean") {
       return NextResponse.json({ error: "enabled must be a boolean" }, { status: 400 });
     }
-    if ((hasModelPatch || hasThinkingPatch) && scope !== "builtin" && scope !== "runtime") {
-      return NextResponse.json({ error: "model or thinking is only supported for builtin or runtime" }, { status: 400 });
+    if ((hasModelPatch || hasThinkingPatch || hasSpeedPatch) && scope !== "builtin" && scope !== "runtime") {
+      return NextResponse.json({ error: "Model, thinking, and response speed patches are only supported for builtin or runtime" }, { status: 400 });
     }
     for (const field of ["model", "thinking"] as const) {
       if (!hasOwn(body, field)) continue;
@@ -185,11 +189,11 @@ export async function PATCH(req: NextRequest) {
     if (scope !== "builtin" && scope !== "runtime" && !hasEnabled) {
       return NextResponse.json({ error: "enabled required" }, { status: 400 });
     }
-    if (scope === "runtime" && !hasModelPatch && !hasThinkingPatch) {
-      return NextResponse.json({ error: "model or thinking is required" }, { status: 400 });
+    if (scope === "runtime" && !hasModelPatch && !hasThinkingPatch && !hasSpeedPatch) {
+      return NextResponse.json({ error: "Model, thinking or response speed is required" }, { status: 400 });
     }
-    if (scope === "builtin" && !hasEnabled && !hasModelPatch && !hasThinkingPatch) {
-      return NextResponse.json({ error: "enabled, model, or thinking is required" }, { status: 400 });
+    if (scope === "builtin" && !hasEnabled && !hasModelPatch && !hasThinkingPatch && !hasSpeedPatch) {
+      return NextResponse.json({ error: "Enabled, model, thinking, or response speed is required" }, { status: 400 });
     }
 
     const context = await verifiedParentContext(cwd, body.sessionId);
@@ -206,6 +210,7 @@ export async function PATCH(req: NextRequest) {
       writePiSubagentOverride(target.name, {
         ...(hasModelPatch ? { model: overridePatchValue(body.model) } : {}),
         ...(hasThinkingPatch ? { thinking: overridePatchValue(body.thinking) } : {}),
+        ...(hasSpeedPatch ? { fastMode: fastMode ?? null } : {}),
       });
       const profile = await profileAfterWrite(cwd, scope, target.name, body.sessionId);
       if (!profile) return NextResponse.json({ error: "Agent profile disappeared after write" }, { status: 500 });
@@ -214,10 +219,11 @@ export async function PATCH(req: NextRequest) {
 
     if (scope === "builtin") {
       if (hasEnabled) writeDisabledBuiltInSubagent(target.name, !(body.enabled as boolean));
-      if (hasModelPatch || hasThinkingPatch) {
+      if (hasModelPatch || hasThinkingPatch || hasSpeedPatch) {
         writeBuiltInSubagentOverride(target.name, {
           ...(hasModelPatch ? { model: body.model === null ? null : body.model as string } : {}),
           ...(hasThinkingPatch ? { thinking: body.thinking === null ? null : body.thinking as string } : {}),
+          ...(hasSpeedPatch ? { fastMode: fastMode === "default" ? null : fastMode ?? null } : {}),
         });
       }
       const profile = await profileAfterWrite(cwd, scope, target.name, body.sessionId);

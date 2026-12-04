@@ -89,6 +89,9 @@ interface GraphSnapshot {
   records: WorktreeCreationHistory["records"];
 }
 
+const associatedSessionLabelStyle = { flexShrink: 0, whiteSpace: "nowrap" } as const;
+const associatedSessionDetailStyle = { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } as const;
+
 // Snapshots only accelerate display; current graph and associations still gate actions.
 const graphSnapshots = new Map<string, GraphSnapshot>();
 const graphSnapshotKey = (projectRoot: string | null, remotePeer?: string) => JSON.stringify([remotePeer ?? null, projectRoot]);
@@ -117,7 +120,7 @@ function snapshotGraph(graph: WorktreeGraph | null): WorktreeGraph | null {
     counts: { ...graph.counts, wip: undefined },
     worktrees: graph.worktrees.map((worktree) => ({
       ...worktree,
-      dirtySummary: { state: "unavailable", hasUncommitted: false, dirtyCount: 0, stagedCount: 0, unstagedCount: 0, untrackedCount: 0, ignoredCount: 0 },
+      dirtySummary: { state: "unavailable", hasUncommitted: false, dirtyCount: 0, stagedCount: 0, unstagedCount: 0, untrackedCount: 0, ignoredCount: 0, latestUncommittedMtimeMs: null },
     })),
   };
 }
@@ -167,6 +170,27 @@ function formatFullDate(isoOrTs: string | number): string {
   const d = typeof isoOrTs === "number" ? new Date(isoOrTs > 1e11 ? isoOrTs : isoOrTs * 1000) : new Date(isoOrTs);
   if (Number.isNaN(d.getTime())) return "";
   return d.toLocaleString();
+}
+
+function worktreeActivityTimestamp(worktree: WorktreeGraphItem): number | string {
+  const latestUncommitted = worktree.dirtySummary?.hasUncommitted
+    ? worktree.dirtySummary.latestUncommittedMtimeMs
+    : null;
+  return latestUncommitted ?? (worktree.headTimestamp || worktree.headIsoDate);
+}
+
+function worktreeActivityTooltip(
+  worktree: WorktreeGraphItem,
+  translate: (key: string, params?: Record<string, string | number>) => string,
+): string | undefined {
+  const latestUncommitted = worktree.dirtySummary?.hasUncommitted
+    ? worktree.dirtySummary.latestUncommittedMtimeMs
+    : null;
+  const timestamp = worktreeActivityTimestamp(worktree);
+  if (!timestamp) return undefined;
+  return latestUncommitted !== null && latestUncommitted !== undefined
+    ? translate("worktreeGraph.latestUncommittedTime", { time: formatFullDate(latestUncommitted) })
+    : translate("worktreeGraph.headCommitTime", { time: formatFullDate(timestamp) });
 }
 
 function normalizeWorktreePath(value: string): string {
@@ -689,11 +713,12 @@ export function WorktreeGraphOverlay({
 
   const handleCopy = useCallback((key: string, text: string) => {
     const copyKey = `${key}:${text}`;
-    void copyText(text);
-    setCopiedKey(copyKey);
-    setTimeout(() => {
-      setCopiedKey((curr) => (curr === copyKey ? null : curr));
-    }, 1800);
+    void copyText(text).then(() => {
+      setCopiedKey(copyKey);
+      setTimeout(() => {
+        setCopiedKey((curr) => (curr === copyKey ? null : curr));
+      }, 1800);
+    }).catch(() => {});
   }, []);
 
   const handleDeleteWorktree = useCallback(async (targetPath: string, ignoredCount = 0) => {
@@ -1727,15 +1752,26 @@ export function WorktreeGraphOverlay({
                           >
                             <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text)", fontSize: 11, fontWeight: 600 }}>{item.title}</span>
                             <span style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 3, minWidth: 0, color: "var(--text-dim)", fontSize: 10, lineHeight: 1.3 }}>
-                              <span title={item.id} style={{ flexShrink: 0, fontFamily: "var(--font-mono)" }}>{t("worktreeGraph.sessionId")} #{item.id.slice(0, 8)}</span>
-                              {item.id === currentSessionId && <span>{t("worktreeGraph.currentSessionShort")}</span>}
+                              <span title={item.id} style={{ ...associatedSessionLabelStyle, fontFamily: "var(--font-mono)" }}>{t("worktreeGraph.sessionId")} #{item.id.slice(0, 8)}</span>
+                              {item.id === currentSessionId && <span style={associatedSessionLabelStyle}>{t("worktreeGraph.currentSessionShort")}</span>}
                               {compactRelation && (
-                                <span title={relationDetails || undefined} style={{ flexShrink: 0, padding: "1px 4px", borderRadius: 3, background: "var(--bg-hover)", color: "var(--text-muted)" }}>
+                                <span title={relationDetails || undefined} style={{ ...associatedSessionLabelStyle, padding: "1px 4px", borderRadius: 3, background: "var(--bg-hover)", color: "var(--text-muted)" }}>
                                   {compactAssociationRelationLabel(compactRelation, t)}
                                 </span>
                               )}
-                              {sourceDetails && <span title={sourceDetails} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text-muted)" }}>{sourceDetails}</span>}
-                              {item.status && <><span aria-hidden="true">·</span><span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: sessionActivityStatusColor(item.status) }}>{item.relations.some((relation) => relation.startsWith("child-")) ? t("worktreeGraph.ownerStatus", { status: t(`sessionActivity.status.${item.status}`) }) : t(`sessionActivity.status.${item.status}`)}</span></>}
+                              {sourceDetails && (
+                                <span title={sourceDetails} style={{ ...associatedSessionDetailStyle, color: "var(--text-muted)" }}>{sourceDetails}</span>
+                              )}
+                              {item.status && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span style={{ ...associatedSessionDetailStyle, color: sessionActivityStatusColor(item.status) }}>
+                                    {item.relations.some((relation) => relation.startsWith("child-"))
+                                      ? t("worktreeGraph.ownerStatus", { status: t(`sessionActivity.status.${item.status}`) })
+                                      : t(`sessionActivity.status.${item.status}`)}
+                                  </span>
+                                </>
+                              )}
                             </span>
                           </button>
                         );
@@ -2351,13 +2387,9 @@ export function WorktreeGraphOverlay({
             fontSize: 10,
             flexShrink: 0,
           }}
-          title={
-            (wt.headTimestamp || wt.headIsoDate)
-              ? t("worktreeGraph.headCommitTime", { time: formatFullDate(wt.headTimestamp || wt.headIsoDate) })
-              : undefined
-          }
+          title={worktreeActivityTooltip(wt, t)}
         >
-          {formatDate(wt.headTimestamp || wt.headIsoDate, t)}
+          {formatDate(worktreeActivityTimestamp(wt), t)}
         </span>
 
         {/* Quick Action: start a session in this existing checkout */}

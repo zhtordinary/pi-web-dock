@@ -280,6 +280,8 @@ function ReaderFloatingMenu(props: ReaderFloatingMenuProps) {
       data-reader-floating-menu="true"
       aria-label={ariaLabel}
       aria-multiselectable={props.mode === "multiple" ? true : undefined}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="option"]:not(:disabled)')];

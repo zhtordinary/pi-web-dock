@@ -4,6 +4,7 @@ import { resolveSessionPath } from "@/lib/session-reader";
 import { forkPersistedSessionFromFile, startRpcSession, getRpcSession, setRpcSessionTools, assertRpcSessionRuntimeBinding } from "@/lib/rpc-manager";
 import { validateSessionToolSelection } from "@/lib/session-tool-selection";
 import { validateAgentImages } from "@/lib/image-attachments";
+import { parseFastModeSelection } from "@/lib/fast-mode";
 import { isBranchPositionError, matchesExpectedLeaf } from "@/lib/branch-navigation";
 import { localDeviceIdentity, readActivityConfig } from "@/lib/activity-peers";
 import { samePath } from "@/lib/paths";
@@ -111,6 +112,10 @@ export async function POST(
       && (!isApiRequestAllowed(req) || !hasJsonContentType(req))) {
       return NextResponse.json({ code: "request_denied", accepted: false, runtimeStartAttempted: false }, { status: 403 });
     }
+    const fastMode = body.type === "set_model" ? parseFastModeSelection(body.fastMode) : undefined;
+    if (body.type === "set_model" && body.fastMode !== undefined && !fastMode) {
+      return NextResponse.json({ error: "Invalid response speed" }, { status: 400 });
+    }
     const command = body.type === "initialize_runtime" ? { ...body, type: "get_state" } : body;
 
     // Fast path: already-running session
@@ -179,7 +184,7 @@ export async function POST(
     const { session } = await startRpcSession(id, filePath, undefined, {
       ...(toolNames !== undefined ? { toolNames } : {}),
       ...(requestedStrictToolAllowlist !== undefined ? { strictToolAllowlist: requestedStrictToolAllowlist } : {}),
-      ...(selectedModel ? { initialModel: selectedModel } : {}),
+      ...(selectedModel ? { initialModel: selectedModel, ...(fastMode ? { fastMode } : {}) } : {}),
     });
     if (body.type === "initialize_runtime") await session.waitUntilReady?.();
     promptDispatchStarted = body.type === "prompt" || body.type === "edit_history";

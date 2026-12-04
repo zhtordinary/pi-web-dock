@@ -1582,6 +1582,10 @@ pre, code {
   background: var(--bg);
   box-shadow: 0 1px 0 color-mix(in srgb, var(--border) 42%, transparent);
 }
+.markdown-code-line { display: flex; }
+.markdown-code-line-number { flex-shrink: 0; user-select: none; }
+.markdown-code-line-number::before { content: attr(data-line-number); }
+.markdown-code-line-text { flex: 1 1 0; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .markdown-code-header {
   padding: 5px 10px;
   background: var(--bg-panel);
@@ -1875,6 +1879,99 @@ pre, code {
 
   .mermaid-zoom-viewport {
     padding: 12px;
+  }
+}
+
+/* File viewer source layout */
+.file-viewer-content-row {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.file-viewer-content {
+  min-width: 0;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text-dim) 62%, transparent) transparent;
+}
+
+.file-viewer-content::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.file-viewer-content::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--text-dim) 62%, transparent);
+}
+
+.file-source-line-number,
+.file-source-line-number * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+.file-source-line-content,
+.file-diff-line-content {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.file-source-minimap {
+  position: relative;
+  flex: 0 0 82px;
+  width: 82px;
+  min-height: 0;
+  overflow: hidden;
+  border-left: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-panel) 68%, var(--bg));
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+.file-source-minimap-lines {
+  position: absolute;
+  inset: 6px 14px 6px 6px;
+  overflow: hidden;
+  opacity: 0.68;
+}
+
+.file-source-minimap-line {
+  position: absolute;
+  left: 0;
+  display: block;
+  height: 1px;
+  min-width: 2px;
+  border-radius: 1px;
+  background: var(--text-dim);
+}
+
+.file-source-minimap-thumb {
+  position: absolute;
+  right: 2px;
+  left: auto;
+  z-index: 1;
+  display: block;
+  width: 9px;
+  min-height: 24px;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--text-muted) 76%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text-muted) 38%, transparent);
+  cursor: grab;
+}
+
+.file-source-minimap-thumb:hover,
+.file-source-minimap-thumb:active {
+  background: color-mix(in srgb, var(--text-muted) 62%, transparent);
+}
+
+@media (max-width: 640px) {
+  .file-source-minimap {
+    display: none;
   }
 }
 

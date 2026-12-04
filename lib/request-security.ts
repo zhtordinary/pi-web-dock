@@ -59,7 +59,7 @@ function canonicalOrigin(value: string): string | null {
   }
 }
 
-function getRequestOrigin(request: Request): string | null {
+export function getRequestOrigin(request: Request): string | null {
   const requestUrl = new URL(request.url);
   const host = request.headers.get("host");
   return host ? canonicalOrigin(`${requestUrl.protocol}//${host}`) : null;

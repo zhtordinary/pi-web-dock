@@ -12,6 +12,7 @@ const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const { MermaidBlock, CodeBlock, downloadMermaidSvg } = await jiti.import("./MermaidBlock.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { loadPrismLanguages } = await jiti.import("@/lib/prism-languages");
 
 // Simple sequenceDiagram for testing
 const mermaidSrc = `sequenceDiagram
@@ -70,11 +71,12 @@ function renderCode(props) {
   );
 }
 
-test("CodeBlock highlights code when not streaming", () => {
+test("CodeBlock keeps server output readable even after languages load", async () => {
+  await loadPrismLanguages();
   const html = renderCode({ code: "const x = 1;", lang: "javascript" });
 
-  assert.match(html, /class="token/);
-  assert.match(html, /const/);
+  assert.doesNotMatch(html, /class="token/);
+  assert.match(html, /const x = 1;/);
 });
 
 test("CodeBlock renders plain text without tokenization while streaming", () => {
@@ -92,8 +94,10 @@ test("chat code wraps visually in streaming and highlighted modes, but the file 
     assert.match(html, /overflow-x:hidden/);
   }
   const highlighted = renderCode({ code: "const value = 1;", lang: "javascript" });
-  assert.match(highlighted, /display:block;position:relative;padding-left:3em/);
-  assert.match(highlighted, /position:absolute;left:0;width:3em/);
+  assert.match(highlighted, /class="markdown-code-line"/);
+  assert.match(highlighted, /class="markdown-code-line-number"[^>]*data-line-number="1"/);
+  assert.match(highlighted, /class="markdown-code-line-text/);
+  assert.match(highlighted, /width:3em/);
   const file = renderCode({ code: "long-token", lang: "javascript", wrapLines: false });
   assert.match(file, /overflow-x:auto/);
 });

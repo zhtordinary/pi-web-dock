@@ -40,6 +40,35 @@ test("managed discovery rejects damaged config before runtime or upstream access
   assert.equal(await readFile(modelsPath, "utf8"), original);
 });
 
+test("managed discovery rejects conflicting prices after endpoint normalization", async () => {
+  const originalFetch = globalThis.fetch;
+  const api = "openai-completions";
+  const baseUrl = "https://discovery-fixture.invalid/v1";
+  const rates = (input) => ({ currency: "USD", inputPerMillion: input, outputPerMillion: 5, cacheReadPerMillion: 0.2, cacheWritePerMillion: 1.2 });
+  const bare = { id: "target", cost: rates(1) };
+  const named = { id: "target", api, baseUrl, cost: rates(2) };
+  try {
+    for (const records of [[bare, named, bare], [named, bare, named]]) {
+      await writeFile(modelsPath, JSON.stringify({ providers: { synthetic: { api, baseUrl, apiKey: "synthetic-not-a-real-key", models: [{ id: "seed" }] } } }));
+      globalThis.fetch = async (url) => {
+        assert.equal(String(url), `${baseUrl}/models`);
+        return Response.json({ data: records });
+      };
+      const response = await POST(new Request("http://localhost/api/models-config/discover-managed", {
+        method: "POST", headers: { "Content-Type": "application/json", Host: "localhost" },
+        body: JSON.stringify({ providerName: "synthetic" }),
+      }));
+      assert.equal(response.status, 200, await response.clone().text());
+      const body = await response.json();
+      assert.equal(body.models.find((model) => model.id === "target")?.cost, undefined);
+      const saved = JSON.parse(await readFile(modelsPath, "utf8"));
+      assert.equal(saved.providers.synthetic.models.find((model) => model.id === "target")?.cost, undefined);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("managed discovery exposes and rejects same-provider IDs at different endpoints", () => {
   const conflicts = collectModelEndpointConflicts("synthetic", [
     { id: "shared", api: "openai-completions", baseUrl: "https://east.example/v1" },

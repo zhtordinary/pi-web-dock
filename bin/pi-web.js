@@ -187,10 +187,25 @@ function startPiWeb({
   return { help: false, started: true, child };
 }
 
-function main() {
+async function main(args = process.argv.slice(2)) {
+  if (args[0] === "setup") {
+    try {
+      const { runSetupCommand } = require("./pi-web-setup");
+      const result = await runSetupCommand(args.slice(1));
+      process.exitCode = result.exitCode ?? 0;
+    } catch (error) {
+      fs.writeSync(
+        process.stderr.fd,
+        `${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   let result;
   try {
-    result = startPiWeb();
+    result = startPiWeb(args);
   } catch (error) {
     fs.writeSync(
       process.stderr.fd,
@@ -210,6 +225,14 @@ function main() {
   }
 }
 
-if (require.main === module) main();
+if (require.main === module) {
+  main().catch((error) => {
+    fs.writeSync(
+      process.stderr.fd,
+      `${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = 1;
+  });
+}
 
 module.exports = { isPhysicalPreviewSelectorInstall, startPiWeb };

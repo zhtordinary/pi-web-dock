@@ -1,4 +1,3 @@
-import { open, readdir } from "node:fs/promises";
 import { existsSync, openSync, closeSync, readSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -155,55 +154,20 @@ export function resolvePiSubagentBundleRoot(filePath: string, roots: PiSessionRo
   return current;
 }
 
-async function isCanonicalSessionFile(filePath: string, requireComplete = false): Promise<boolean> {
-  const file = await open(filePath, "r").catch((error) => {
-    if (requireComplete) throw error;
-    return null;
-  });
-  if (!file) return false;
-  try {
-    const buffer = Buffer.alloc(16 * 1024);
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-    const text = buffer.toString("utf8", 0, bytesRead);
-    const newline = text.indexOf("\n");
-    if (newline < 0 && bytesRead === buffer.length) return false;
-    const header: unknown = JSON.parse(newline < 0 ? text : text.slice(0, newline));
-    return Boolean(header && typeof header === "object" && !Array.isArray(header)
-      && (header as { type?: unknown }).type === "session"
-      && typeof (header as { id?: unknown }).id === "string"
-      && Boolean((header as { id: string }).id.trim()));
-  } catch (error) {
-    if (requireComplete) throw error;
-    return false;
-  } finally {
-    await file.close().catch(() => undefined);
-  }
-}
-
-/** Discover only pi-subagents child transcripts owned by one parent transcript. */
-export async function findPiSubagentSessionPaths(parentPath: string, options: { requireComplete?: boolean } = {}): Promise<string[]> {
-  if (!parentPath.endsWith(".jsonl")) return [];
-  const root = parentPath.slice(0, -".jsonl".length);
+/** Discover candidate paths; the common inventory reader verifies their headers. */
+export async function findPiSubagentSessionPaths(
+  parentPath: string,
+  readDirectory: (path: string) => Promise<Dirent[]>,
+): Promise<string[]> {
   const result: string[] = [];
   const walk = async (directory: string): Promise<void> => {
-    let entries: Dirent[];
-    try { entries = await readdir(directory, { withFileTypes: true }); }
-    catch (error) {
-      if (options.requireComplete) throw error;
-      return;
-    }
-    for (const entry of entries) {
+    for (const entry of await readDirectory(directory)) {
       if (entry.isSymbolicLink() || entry.name === "subagent-artifacts") continue;
       const entryPath = join(directory, entry.name);
-      if (entry.isDirectory()) {
-        await walk(entryPath);
-      } else if (entry.isFile() && entry.name === "session.jsonl" && isPiSubagentSessionPath(parentPath, entryPath)) {
-        const canonical = await isCanonicalSessionFile(entryPath, options.requireComplete);
-        if (!canonical && options.requireComplete) throw new Error("Child session inventory is incomplete");
-        if (canonical) result.push(entryPath);
-      }
+      if (entry.isDirectory()) await walk(entryPath);
+      else if (entry.isFile() && entry.name === "session.jsonl" && isPiSubagentSessionPath(parentPath, entryPath)) result.push(entryPath);
     }
   };
-  await walk(root);
-  return result.sort();
+  await walk(parentPath.slice(0, -".jsonl".length));
+  return result;
 }

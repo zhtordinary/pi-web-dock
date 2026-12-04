@@ -4,8 +4,8 @@ import type { SessionCategoryState } from "./session-category-state";
 import type { ViewedState } from "./viewed-state";
 export interface CatalogMetadataWarning {
   deviceId: string;
-  domain: "hidden" | "favorites" | "categories" | "viewed" | "execution";
-  code: "metadata_unavailable" | "execution_observation_incomplete";
+  domain: "hidden" | "favorites" | "categories" | "viewed" | "execution" | "inventory";
+  code: "metadata_unavailable" | "execution_observation_incomplete" | "headerless_session_metadata";
 }
 /** Read-only degradation. Mutators still use strict locked reads and never
  * persist these fallback values. Unknown visibility must hide the catalog. */

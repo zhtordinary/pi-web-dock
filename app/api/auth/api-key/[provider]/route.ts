@@ -64,9 +64,14 @@ export async function DELETE(_req: Request, { params }: Params) {
         { status: 409 },
       );
     }
-    const enabledModelsRemoved = await removeProviderEnabledModels(provider);
+    let enabledModelsRemoved = false;
+    let warning: string | undefined;
+    try { enabledModelsRemoved = await removeProviderEnabledModels(provider); }
+    catch {
+      warning = "Credential disconnected, but enabled model settings could not be updated. Inspect settings before retrying.";
+    }
     invalidateModelsCache();
-    return NextResponse.json({ success: true, enabledModelsRemoved });
+    return NextResponse.json({ success: true, enabledModelsRemoved, ...(warning ? { warning } : {}) });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }

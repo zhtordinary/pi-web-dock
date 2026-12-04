@@ -83,7 +83,7 @@ export async function POST(req: Request) {
     }
 
     invalidateSessionReadCache(sessionPath);
-    invalidateSessionListCache();
+    invalidateSessionListCache({ contentOnly: true });
     emitActivityEvent({ kind: "session", sessionId });
     return NextResponse.json({
       ok: true,

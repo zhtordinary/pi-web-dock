@@ -165,6 +165,17 @@ test("aggregate GET keeps local identity when a configured peer is offline", asy
   assert.match(calls[0], /offline\.fixture\.invalid/);
 });
 
+test("search refuses old peer results until archive status can be verified", async (t) => {
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ sessions: [{ id: "remote-hit", modified: new Date().toISOString() }] });
+  t.after(() => { globalThis.fetch = previousFetch; });
+  const response = await GET(new Request("http://localhost/api/sessions/search?q=dual&scope=all"));
+  const body = await response.json();
+  assert.equal(body.sessions.some((hit) => hit.id === "remote-hit"), false);
+  assert.equal(body.incomplete, true);
+  assert.ok(body.unavailableDevices.length > 0);
+});
+
 test.after(async () => {
   globalThis.__piSessionListCache = undefined;
   globalThis.__piSessionListPromise = undefined;

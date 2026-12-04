@@ -15,6 +15,8 @@ const jiti = createJiti(import.meta.url, {
   moduleCache: false,
 });
 const { GET, PUT } = await jiti.import("./route.ts");
+const { PATCH: setProviderHidden } = await jiti.import("./collapsed-providers/route.ts");
+const { PUT: setHiddenModels } = await jiti.import("./hidden-models/route.ts");
 const routeSource = await readFile(new URL("./route.ts", import.meta.url), "utf8");
 const modelTestRouteSource = await readFile(new URL("./test/route.ts", import.meta.url), "utf8");
 const modelsPath = join(testAgentDir, "models.json");
@@ -42,6 +44,46 @@ async function put(body) {
 test("model-config saves do not create or rewrite enabledModels", () => {
   assert.doesNotMatch(routeSource, /getEnabledModels|setEnabledModels|migrateProviderReferences|detectRemovedModelReferences/);
   assert.match(routeSource, /migrateDefaultProvider/);
+});
+
+test("subscription preferences round-trip through models.json without changing Pi settings", async () => {
+  const settingsPath = join(testAgentDir, "settings.json");
+  const settings = JSON.stringify({ enabledModels: ["!{[o]penai-codex/two,@(two)}"], keep: true });
+  const body = { providers: {}, subscriptionModels: { "openai-codex": { disabled: ["two"], order: ["three", "one", "two"] } } };
+  await writeFile(settingsPath, settings);
+  await writeFile(modelsPath, JSON.stringify({ providers: {} }));
+  assert.equal((await PUT(await put(body))).status, 200);
+  assert.deepEqual(await (await GET()).json(), body);
+  assert.equal(await readFile(settingsPath, "utf8"), settings);
+  const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
+  const runtime = await ModelRuntime.create({ modelsPath, authPath: join(testAgentDir, "isolated-auth.json"), refreshOnCreate: false });
+  assert.equal(runtime.getError(), undefined);
+});
+
+test("visibility row edits and editor saves commute, but unrelated stale drafts are refused", async () => {
+  const url = "http://localhost/api/models-config?view=editor";
+  const editor = () => GET(new Request(url));
+  const provider = { baseUrl: "https://fixture.invalid/v1", api: "openai-completions", models: [{ id: "one" }] };
+  await writeFile(modelsPath, JSON.stringify({ providers: { before: provider }, collapsedProviders: ["keep", "before"] }));
+  const snapshot = await editor();
+  const initialRevision = snapshot.headers.get("etag");
+  assert.equal(Object.hasOwn(await snapshot.json(), "collapsedProviders"), false);
+  const hide = await setProviderHidden(new Request("http://localhost/api/models-config/collapsed-providers", {
+    method: "PATCH", body: JSON.stringify({ provider: "newly-hidden", hidden: true }),
+  }));
+  assert.equal(hide.status, 200);
+  assert.deepEqual((await hide.json()).collapsedProviders, ["keep", "before", "newly-hidden"]);
+  assert.equal((await editor()).headers.get("etag"), initialRevision);
+
+  const hidden = await setHiddenModels(new Request("http://localhost/api/models-config/hidden-models?view=editor", {
+    method: "PUT", headers: { "If-Match": initialRevision }, body: JSON.stringify({ hiddenModels: ["before/one"] }),
+  }));
+  assert.equal(hidden.status, 200);
+  const body = { providers: { after: provider }, hiddenModels: ["after/one"], collapsedProviders: [] };
+  const save = (revision) => PUT(new Request(url, { method: "PUT", headers: { "If-Match": revision }, body: JSON.stringify(body) }));
+  assert.equal((await save(initialRevision)).status, 409);
+  assert.equal((await save(hidden.headers.get("etag"))).status, 200);
+  assert.deepEqual(await (await GET()).json(), { ...body, collapsedProviders: ["keep", "after", "newly-hidden"] });
 });
 
 test("model connectivity tests use ModelRuntime request preparation and a session identity", () => {

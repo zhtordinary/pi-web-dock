@@ -86,7 +86,14 @@ for (const mobile of [false, true]) {
     });
     assert.match(inspector.querySelector("summary").textContent, / · task/);
     assert.doesNotMatch(inspector.textContent, /使用上次关联定位，正在核验/);
-    assert.ok(inspector.querySelector('[data-worktree-associated-session="owner"]'));
+    const association = inspector.querySelector('[data-worktree-associated-session="owner"]');
+    assert.ok(association);
+    const fields = [...association.querySelectorAll("span")];
+    for (const text of ["当前", "会话 #owner", "创建"]) {
+      const label = fields.find((span) => span.textContent === text);
+      assert.equal(label?.style.flexShrink, "0", `${text} keeps its width in the metadata row`);
+      assert.equal(label.style.whiteSpace, "nowrap", `${text} stays on one line`);
+    }
     const mainNode = container.querySelector('[role="button"][aria-label="main"]');
     assert.ok(mainNode);
     await React.act(async () => { mainNode.click(); await tick(); });

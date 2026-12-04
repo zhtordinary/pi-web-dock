@@ -9,6 +9,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import type { Extension } from "micromark-util-types";
 import type { Plugin } from "unified";
+import { isBareFileLineHref } from "./file-links.ts";
 
 const markdownSanitizeSchema = {
   ...defaultSchema,
@@ -44,8 +45,13 @@ const katexOptions = {
 
 // singleDollarTextMath: $...$ inline, as academic Markdown/MathType exports usually use.
 
-export function markdownUrlTransform(value: string): string {
-  return /^file:/i.test(value) ? value : defaultUrlTransform(value);
+export function markdownSafeUrlTransform(value: string): string | undefined {
+  const safe = defaultUrlTransform(value);
+  return safe || !value ? safe : undefined;
+}
+
+export function markdownUrlTransform(value: string): string | undefined {
+  return /^file:/i.test(value) || isBareFileLineHref(value) ? value : markdownSafeUrlTransform(value);
 }
 
 /**
@@ -89,6 +95,8 @@ function rewriteEscapedInlineCodeBackticks(line: string): string {
   });
 }
 
+const inlineCodeSpanPattern = /(^|[^`])(`+)(?!`)[^\n]*?[^`\n]\2(?!`)/g;
+
 export function normalizeDisplayMath(markdown: string): string {
   const lineBreak = markdown.includes("\r\n") ? "\r\n" : "\n";
   const lines = markdown.split(/\r?\n/);
@@ -123,7 +131,8 @@ export function normalizeDisplayMath(markdown: string): string {
       continue;
     }
 
-    const rawCodeOpen = line.match(/<(code|pre|script|style)\b/i);
+    const prose = line.replace(inlineCodeSpanPattern, (span, before: string) => before + " ".repeat(span.length - before.length));
+    const rawCodeOpen = prose.match(/<(code|pre|script|style)\b/i);
     if (rawCodeOpen) {
       const tag = rawCodeOpen[1].toLowerCase();
       const remainder = line.slice((rawCodeOpen.index ?? 0) + rawCodeOpen[0].length);
@@ -659,14 +668,36 @@ export const markdownPreviewRemarkPlugins: ReactMarkdownOptions["remarkPlugins"]
   remarkWindowsFileLinks,
 ];
 
+const protectedBareFilePrefix = "file:bare-file-line:";
+
+function rewriteBareFileHrefs(protect: boolean) {
+  return () => (tree: HastRoot): void => {
+    const visit = (node: HastRoot | HastElement): void => {
+      if (node.type === "element" && typeof node.properties.href === "string") {
+        const href = node.properties.href;
+        const bare = !protect && href.startsWith(protectedBareFilePrefix) ? href.slice(protectedBareFilePrefix.length) : "";
+        if (protect && isBareFileLineHref(href)) node.properties.href = protectedBareFilePrefix + href;
+        else if (isBareFileLineHref(bare)) node.properties.href = bare;
+      }
+      for (const child of node.children) if (child.type === "element") visit(child);
+    };
+    visit(tree);
+  };
+}
+
+// Preserve only local file-line hrefs across sanitization; all other schemes stay subject to the sanitizer.
+const markdownSanitizePlugins: NonNullable<ReactMarkdownOptions["rehypePlugins"]> = [
+  rewriteBareFileHrefs(true), [rehypeSanitize, markdownSanitizeSchema], rewriteBareFileHrefs(false),
+];
+
 export const markdownRehypePlugins: ReactMarkdownOptions["rehypePlugins"] = [
   rehypeRaw,
-  [rehypeSanitize, markdownSanitizeSchema],
+  ...markdownSanitizePlugins,
   [rehypeKatex, katexOptions],
 ];
 
 export function isExternalMarkdownHref(href: string | undefined): boolean {
-  return Boolean(href && /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href));
+  return Boolean(href && !isBareFileLineHref(href) && /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href));
 }
 
 function hastText(node: HastContent): string {
@@ -722,7 +753,7 @@ function markdownHeadingAnchors() {
 // A document whose `#fragment` links lead to its headings (Settings › Skills).
 export const markdownDocumentRehypePlugins: ReactMarkdownOptions["rehypePlugins"] = [
   rehypeRaw,
-  [rehypeSanitize, markdownSanitizeSchema],
+  ...markdownSanitizePlugins,
   markdownHeadingAnchors,
   rehypeDisplayMathSource,
   [rehypeKatex, katexOptions],
@@ -730,7 +761,7 @@ export const markdownDocumentRehypePlugins: ReactMarkdownOptions["rehypePlugins"
 
 export const markdownPreviewRehypePlugins: ReactMarkdownOptions["rehypePlugins"] = [
   rehypeRaw,
-  [rehypeSanitize, markdownSanitizeSchema],
+  ...markdownSanitizePlugins,
   markdownHeadingAnchors,
   [rehypeKatex, katexOptions],
 ];

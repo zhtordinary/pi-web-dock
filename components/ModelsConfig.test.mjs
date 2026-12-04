@@ -29,6 +29,20 @@ test("hides retired OpenAI identities from current provider settings", () => {
   assert.match(readerSource, /filter\(\(name\) => !isLegacyOpenAIProvider\(name\)\)/);
 });
 
+test("credential disconnect surfaces incomplete settings cleanup", () => {
+  const logout = readerSource.slice(readerSource.indexOf("const handleLogout ="), readerSource.indexOf("const submitCode ="));
+  assert.match(logout, /data\.warning/);
+  assert.match(apiKeyDetail, /setError\(d\.warning \?\? null\)/);
+});
+
+test("unresolved stored API keys stay visible and removable without being treated as configured", () => {
+  assert.match(readerSource, /const activeApiKey = apiKeyProviders\.filter\(\(p\) => p\.configured \|\| p\.unresolved\)/);
+  assert.match(readerSource, /!p\.configured && !p\.unresolved/);
+  assert.match(apiKeyDetail, /provider\.unresolved \? t\("models\.storedKeyUnresolved"\)/);
+  assert.match(apiKeyDetail, /\{hasStoredKey && \([\s\S]*?onClick=\{handleRemove\}/);
+  assert.match(apiKeyDetail, /<ProviderUsageSummary providerId=\{provider\.id\} enabled=\{provider\.configured\}/);
+});
+
 test("provider detail keeps the enable switch after the delete action", () => {
   const detail = readerSource.slice(
     readerSource.indexOf("function ProviderDetail"),
@@ -101,6 +115,18 @@ test("model save requires an explicit success response and reports refresh issue
   assert.match(mainSave, /d\.success !== true/);
   assert.match(mainSave, /timedOutSessionIds/);
   assert.match(mainSave, /models\.savedWithRefreshWarning/);
+});
+
+test("successful model saves sync the normalized draft before clearing dirty state", () => {
+  const mainSaveStart = source.indexOf("const handleSave = useCallback(async (): Promise<boolean>");
+  const mainSave = source.slice(mainSaveStart, source.indexOf("const isMainDirty", mainSaveStart));
+  const savedSnapshot = mainSave.indexOf("savedProvidersRef.current = JSON.parse(JSON.stringify(draft.providers ?? {}));");
+  const liveDraftSync = mainSave.indexOf("setConfig(draft);", savedSnapshot);
+  const savedIndicator = mainSave.indexOf("setSavedOk(true);", savedSnapshot);
+
+  assert.ok(savedSnapshot >= 0, "successful save records the persisted provider snapshot");
+  assert.ok(liveDraftSync > savedSnapshot, "successful save updates the live draft to its normalized payload");
+  assert.ok(liveDraftSync < savedIndicator, "dirty-state sync happens before the saved indicator");
 });
 
 
@@ -287,7 +313,7 @@ test("model settings expose a per-model default thinking level", () => {
   assert.match(modelDetail, /model\.defaultThinkingLevel/);
   assert.match(modelDetail, /set\("defaultThinkingLevel", level \|\| undefined\)/);
   assert.match(source, /defaultThinkingLevel\?: string/);
-  assert.match(source, /apiFor\(remotePeer, "models-config"\)/);
+  assert.match(source, /apiFor\(remotePeer, "models-config\?view=editor"\)/);
 });
 
 test("model endpoint and adaptive thinking preserve inheritance and explicit overrides", () => {
@@ -305,13 +331,13 @@ test("model endpoint and adaptive thinking preserve inheritance and explicit ove
   assert.match(source, /requestId !== catalogRequestIdRef\.current \|\| draftIdentity !== draftIdentityRef\.current/);
 });
 
-test("model settings expose Fast mode without discarding other sampling parameters", () => {
+test("model defaults use the shared speed picker and preserve unrelated sampling parameters", () => {
   assert.match(source, /samplingParams\?: Record<string, unknown>/);
-  assert.match(source, /isFastModeSupported/);
-  assert.match(source, /const fastModeModel = \{ \.\.\.model, api: model\.api \?\? provider\.api \}/);
-  assert.match(source, /setFastModeDefault\(model, enabled\)/);
-  assert.match(source, /models\.fastModeHelp/);
-});test("disabling the developer role writes an explicit false override", () => {
+  assert.match(source, /<ResponseSpeedSelect value=\{getModelResponseSpeedSelection\(speedModel\)\}/);
+  assert.match(source, /setModelResponseSpeed\(model, mode\)/);
+});
+
+test("disabling the developer role writes an explicit false override", () => {
   assert.deepEqual(
     setCompatBool({ compat: { supportsStore: true } }, "supportsDeveloperRole", false),
     { compat: { supportsStore: true, supportsDeveloperRole: false } },
@@ -396,28 +422,18 @@ test("enabled-model controls stay explicit while model-config saves only refresh
   assert.doesNotMatch(source, /resyncEnabledModels|collectModelRenames|savedModelIdsRef|renamesRef/);
   assert.match(source, /<EnabledModelsSection[\s\S]{0,220}peer=\{peer\}/);
   assert.match(source, /fetch\(apiFor\(peer, "models-config\/discover-managed"\)/);
-  assert.ok(source.includes('fetch(apiFor(remotePeer, "models-config"'));
+  assert.ok(source.includes('fetch(apiFor(remotePeer, "models-config?view=editor"'));
   assert.match(source, /<ProviderDetail[\s\S]{0,260}peer=\{remotePeer\}/);
 });
 
-test("provider fold state is shared between aggregate and embedded monitor panels", () => {
-  assert.ok(source.includes("COLLAPSED_PROVIDERS_REQUEST_EVENT"));
-  assert.ok(source.includes("window.parent.postMessage({ type: COLLAPSED_PROVIDERS_REQUEST_EVENT }"));
-  assert.ok(source.includes("window.parent.postMessage({ type: COLLAPSED_PROVIDERS_SYNC_EVENT"));
-  assert.ok(appShellSource.includes("COLLAPSED_PROVIDERS_REQUEST_EVENT"));
-  assert.ok(appShellSource.includes("readCollapsedProviderNames()"));
-  assert.ok(appShellSource.includes("writeCollapsedProviderNames(names)"));
-  assert.ok(appShellSource.includes("COLLAPSED_PROVIDERS_CHANGED_EVENT"));
-});
-
-test("fold state persists to three-way-synced models.json instead of localStorage", () => {
-  // AppShell 顶层启动时预取服务端折叠清单。
-  assert.ok(appShellSource.includes("loadCollapsedProviderNames"));
-  // 面板写回前确认服务端已加载，避免用空缓存覆盖 models.json 已有折叠。
-  assert.ok(source.includes("isCollapsedProvidersLoaded"));
-  assert.match(source, /if \(!isCollapsedProvidersLoaded\(\)\) return;/);
-  // 面板监听模块缓存变化事件，预取完成/其他窗口写入后刷新折叠态。
-  assert.ok(source.includes("window.addEventListener(COLLAPSED_PROVIDERS_CHANGED_EVENT, refresh)"));
+test("settings and embedded monitors mirror provider visibility without writing it on load", () => {
+  assert.match(source, /const collapsedProviders = useHiddenModelProviders\(\)/);
+  assert.match(source, /useEffect\(\(\) => \{ void loadCollapsedProviderNames\(\); \}, \[\]\)/);
+  const onToggle = source.slice(source.indexOf("const toggleProviderModels ="), source.indexOf("const applyProviderRename ="));
+  assert.match(onToggle, /setCollapsedProviderHidden\(providerName, hidden\)/);
+  assert.equal((source.match(/setCollapsedProviderHidden\(/g) ?? []).length, 1);
+  assert.match(appShellSource, /COLLAPSED_PROVIDERS_REQUEST_EVENT/);
+  assert.match(appShellSource, /mirrorCollapsedProviderNames\(names\)/);
 });
 
 test("visibility controls show current state and keep labels as actions", () => {
@@ -439,29 +455,12 @@ test("keeps per-model hidden state in the full config save", () => {
   assert.match(source, /if \(!res\.ok\) throw new Error\(`HTTP \$\{res\.status\}`\)/);
 });
 
-test("keeps provider visibility in the full config save", () => {
-  assert.match(source, /interface ModelsJson[\s\S]*collapsedProviders\?: string\[\]/);
-  assert.match(source, /collapsedProviders: normalizeCollapsedProviderNames\(d\.collapsedProviders\)/);
-  assert.match(source, /let draft: ModelsJson = \{ \.\.\.config, collapsedProviders: \[\.\.\.collapsedProviders\] \};/);
-  const save = source.slice(source.indexOf("const handleSave = useCallback"), source.indexOf("const isMainDirty"));
-  assert.match(save, /\}, \[applyProviderRename, collapsedProviders, config,/);
-});
-
-test("waits for provider visibility persistence before the full config save", () => {
+test("model configuration uses an editor revision independent of provider visibility", () => {
   const saveStart = source.indexOf("const handleSave = useCallback(async (): Promise<boolean>");
-  const saveEnd = source.indexOf("const isMainDirty", saveStart);
-  const save = source.slice(saveStart, saveEnd);
-  const visibilityStart = save.indexOf("if (!remotePeer && collapsedProvidersDirtyRef.current)");
-  const visibilityBarrier = save.indexOf("const revision = await pending", visibilityStart);
-  const fullSave = save.indexOf('fetch(apiFor(remotePeer, "models-config")');
-
-  assert.match(source, /collapsedProvidersPersistRef/);
-  assert.match(source, /writeCollapsedProviderNames\(names\)/);
-  assert.ok(visibilityStart >= 0, "full save must coordinate provider visibility");
-  assert.ok(visibilityBarrier >= 0, "full save must await the visibility write");
-  assert.ok(visibilityBarrier < fullSave, "visibility revision must settle before the full PUT");
-  assert.match(save, /modelsConfigRevisionRef\.current = revision/);
-  assert.match(save, /setCollapsedProvidersRevision\(revision\)/);
+  const save = source.slice(saveStart, source.indexOf("const isMainDirty", saveStart));
+  assert.match(save, /fetch\(apiFor\(remotePeer, "models-config\?view=editor"\)/);
+  assert.doesNotMatch(save, /collapsedProviders|setCollapsedProviderHidden/);
+  assert.match(source, /api\("models-config\/hidden-models\?view=editor"\)/);
 });
 
 test("hidden model rows are opt-in without filtering providers", () => {
@@ -513,7 +512,7 @@ test("reloads model and auth state when active device changes", () => {
   assert.match(authSource, /apiFor\(remotePeer, "auth\/providers"\)/);
   assert.match(authSource, /\}, \[remotePeer\]\);/);
 
-  const configStart = source.indexOf("fetch(apiFor(remotePeer, \"models-config\"))");
+  const configStart = source.indexOf("fetch(apiFor(remotePeer, \"models-config?view=editor\"))");
   const configEnd = source.indexOf("const addCustomProvider", configStart);
   const configSource = source.slice(source.lastIndexOf("useEffect(() => {", configStart), configEnd);
   assert.ok(configStart >= 0, "model config fetch follows current peer");

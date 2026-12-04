@@ -1,10 +1,11 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { Extension, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
+import { DefaultPackageManager, getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { Extension, LoadExtensionsResult, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { dump as stringifyYaml } from "js-yaml";
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from "fs";
-import { basename, dirname, join, resolve } from "path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { parseFrontmatter } from "./frontmatter";
+import { parseFastModeSelection, type FastModeSelection } from "./fast-mode";
 import { parseReaderNativeProfile } from "./subagent-profile-reader";
 import { parseNpmSource } from "./npm-source";
 import { writePrivateFileAtomicSync } from "./atomic-file";
@@ -46,6 +47,7 @@ export interface SubagentProfile {
   mcp?: SubagentMcp;
   model?: string;
   thinking?: ThinkingLevel;
+  fastMode?: FastModeSelection;
   maxTurns?: number;
   inheritContext: boolean;
   runInBackground: boolean;
@@ -184,6 +186,7 @@ const MANAGED_FRONTMATTER_KEYS = new Set([
   "run_in_background",
   "model",
   "thinking",
+  "responseSpeed",
   "max_turns",
   "prompt_mode",
   "color",
@@ -395,6 +398,7 @@ function parseProfileFile(filePath: string, scope: SubagentScope): SubagentProfi
     const name = stringValue(data?.name) ?? basename(filePath, ".md");
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) return null;
     const thinkingValue = stringValue(data?.thinking) as ThinkingLevel | undefined;
+    const fastMode = parseFastModeSelection(data?.responseSpeed);
     const reader = parseReaderNativeProfile(data);
     const tools = parseTools(data?.tools, DEFAULT_TOOLS);
     const extensionSelectors = parseExtensionToolSelectors(data?.tools);
@@ -420,6 +424,7 @@ function parseProfileFile(filePath: string, scope: SubagentScope): SubagentProfi
       name,
       displayName: stringValue(data?.display_name) ?? name,
       description: stringValue(data?.description) ?? name,
+      ...(fastMode ? { fastMode } : {}),
       systemPrompt: rest.trim(),
       tools: tools.filter((tool) => !disallowedTools.has(tool)),
       ...(extensionSelectors.length > 0 ? { extensionTools } : {}),
@@ -492,6 +497,7 @@ function builtInProfiles(agentDir = getAgentDir()): SubagentProfile[] {
       tools: [...profile.tools],
       ...(override.model ? { model: override.model } : {}),
       ...(override.thinking ? { thinking: override.thinking as ThinkingLevel } : {}),
+      ...(override.fastMode ? { fastMode: override.fastMode } : {}),
       enabled: !disabled.has(profile.name.toLowerCase()),
     };
   });
@@ -613,6 +619,11 @@ export function saveSubagentProfile(
   else syncFlagAlias(managed, "extensions", stored.extensions, loadExtensions);
   if (model) managed.model = model;
   if (profile.thinking) managed.thinking = profile.thinking;
+  if (profile.fastMode !== undefined) {
+    const mode = parseFastModeSelection(profile.fastMode);
+    if (!mode) throw new Error("Invalid response speed");
+    if (mode !== "default") managed.responseSpeed = mode;
+  }
   if (maxTurns) managed.max_turns = maxTurns;
   if (profile.color?.trim()) managed.color = profile.color.trim();
   if (profile.isolation) managed.isolation = profile.isolation;
@@ -995,18 +1006,44 @@ export function selectSubagentExtensionTools(
   return [...new Set(selected)];
 }
 
-/** Scope the SDK's final extension set and remove pending provider registrations
- * belonging to dropped extensions. SDK discovery/import remains intact; only the
- * session's final binding is narrowed, matching Reader's allow-list contract. */
-export function scopeSubagentExtensions(names: readonly string[], mcp = false, codemode = false) {
+interface SubagentPackageRoot { source: string; root: string }
+
+/** Resolve configured package roots only after SDK trust and settings reload. */
+export function configuredPackageRoots(cwd: string, agentDir: string, settingsManager: SettingsManager): () => SubagentPackageRoot[] {
+  return () => new DefaultPackageManager({ cwd, agentDir, settingsManager }).listConfiguredPackages()
+    .flatMap(({ source, installedPath }) => installedPath ? [{ source, root: resolve(installedPath) }] : []);
+}
+
+function withPackageSource(extension: SubagentExtensionLike, roots: readonly SubagentPackageRoot[]): SubagentExtensionLike {
+  if (extension.sourceInfo?.origin === "package" || !isAbsolute(extension.path)) return extension;
+  const path = resolve(extension.path);
+  let owner: SubagentPackageRoot | undefined;
+  for (const root of roots) {
+    const rel = relative(root.root, path);
+    if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) && (!owner || root.root.length > owner.root.length)) owner = root;
+  }
+  return owner ? { ...extension, sourceInfo: {
+    ...extension.sourceInfo,
+    path: extension.sourceInfo?.path ?? extension.path,
+    scope: extension.sourceInfo?.scope ?? "temporary",
+    source: owner.source,
+    origin: "package",
+  } } : extension;
+}
+
+/** Scope final bindings; SDK discovery/import still runs before this allow-list. */
+export function scopeSubagentExtensions(names: readonly string[], mcp = false, codemode = false, packageRoots?: () => readonly SubagentPackageRoot[]) {
   const wanted = new Set(names.map((name) => name.trim().replace(/^ext:/i, "").toLowerCase()).filter(Boolean));
   return (base: LoadExtensionsResult): LoadExtensionsResult => {
-    const selected = base.extensions.filter((extension) => (
+    const roots = packageRoots?.() ?? [];
+    const described = base.extensions.map((extension) => withPackageSource(extension, roots));
+    const owners = extensionNameOwners(described);
+    const selected = base.extensions.filter((extension, index) => (
       extension.path.startsWith("<inline:")
       || (codemode && extension.path === "builtin:codemode")
       || (mcp && (extension.path === "builtin:tool-search" || extension.path === "builtin:mcp"))
       || wanted.has("*")
-      || extensionCandidateNames(extension).some((name) => wanted.has(name))
+      || extensionCandidateNames(described[index]).some((name) => wanted.has(name) && owners.get(name)?.size === 1)
     ));
     const kept = new Set(selected.map((extension) => extension.path));
     const runtime = base.runtime;
@@ -1025,7 +1062,7 @@ export function subagentExtensionLoaderOptions(resources: {
   extensions?: readonly string[];
   mcp?: boolean;
   codemode?: boolean;
-}) {
+}, packageRoots?: () => readonly SubagentPackageRoot[]) {
   const additionalExtensionPaths = [
     ...(resources.codemode ? ["builtin:codemode"] : []),
     ...(resources.mcp ? ["builtin:tool-search", "builtin:mcp"] : []),
@@ -1034,7 +1071,7 @@ export function subagentExtensionLoaderOptions(resources: {
     noExtensions: !resources.loadExtensions,
     ...(additionalExtensionPaths.length > 0 ? { additionalExtensionPaths } : {}),
     ...(resources.loadExtensions && resources.extensions !== undefined
-      ? { extensionsOverride: scopeSubagentExtensions(resources.extensions, resources.mcp === true, resources.codemode === true) }
+      ? { extensionsOverride: scopeSubagentExtensions(resources.extensions, resources.mcp === true, resources.codemode === true, packageRoots) }
       : {}),
   };
 }

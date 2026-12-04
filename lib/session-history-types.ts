@@ -163,6 +163,8 @@ export interface HistoryContentOptions extends HistoryReadOptions {
   path?: string;
   blockIndex?: number;
   offset?: number;
+  /** Opt in to larger, still byte-bounded whole-message continuations. */
+  bulk?: boolean;
 }
 
 interface HistoryRequestScope {

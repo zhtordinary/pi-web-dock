@@ -345,7 +345,7 @@ export function SystemPromptInspector({ prompt, inspection, tools }: Props) {
     void copyText(prompt).then(() => {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1400);
-    });
+    }).catch(() => {});
   }, [prompt]);
   const displayInspection = useMemo(() => {
     if (!inspection || inspection.tools.length > 0 || !tools?.length) return inspection;

@@ -49,10 +49,11 @@ async function forward(req: Request, path: string[], peerId: string, method: str
     && ["stop", "shutdown", "archive"].includes(path[2]);
   const isAtomicSideCreation = method === "POST" && path.length === 3 && path[0] === "sessions" && path[2] === "side";
   const isWorktreeRemoval = method === "DELETE" && path.length === 1 && path[0] === "worktrees";
-  // File/media transfers can legitimately exceed the short API timeout. Let
-  // the streaming body drain; ordinary JSON APIs retain a bounded timeout.
+  // File/media transfers can legitimately exceed the short API timeout. A
+  // folder upload must still cancel a body its client stopped sending.
+  const isFolderUpload = path[0] === "files" && method === "POST" && url.searchParams.get("type") === "upload-tree";
   const signal = isSse || isFileTransfer
-    ? method === "GET" ? req.signal : undefined
+    ? method === "GET" || isFolderUpload ? req.signal : undefined
     : isWorktreeRemoval
       ? AbortSignal.timeout(60_000)
       : isSessionClose || isAtomicSideCreation

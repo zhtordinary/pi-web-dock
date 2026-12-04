@@ -1,19 +1,12 @@
-import { existsSync } from "node:fs";
 import { NextResponse } from "next/server";
 import { getGlobalSettingsPath, readGlobalSettings, updateGlobalSettings } from "@/lib/global-settings-file";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
+import { cacheMissNoticeSetting } from "@/lib/transcript-notices-server";
 
 export const dynamic = "force-dynamic";
 
-// Settings › General's switch for pi's own `showCacheMissNotices` (#1265), in
-// the global settings.json under the lock pi's SettingsManager takes. Off is
-// pi's default, so turning it off removes the key. A project's
-// .pi/settings.json still overrides it, as in pi.
-
-const KEY = "showCacheMissNotices";
-
-async function readEnabled(): Promise<boolean> {
-  return readGlobalSettings(getGlobalSettingsPath(), (settings) => settings[KEY] === true);
+function readEnabled(): Promise<boolean> {
+  return readGlobalSettings(getGlobalSettingsPath(), (settings) => cacheMissNoticeSetting(settings) ?? false);
 }
 
 function errorResponse(error: unknown) {
@@ -46,13 +39,19 @@ export async function PUT(req: Request) {
     return NextResponse.json({ error: "enabled must be a boolean" }, { status: 400 });
   }
   try {
-    // Off with no settings file is already pi's default: nothing to create.
-    if (!enabled && !existsSync(getGlobalSettingsPath())) return NextResponse.json({ enabled: false });
     await updateGlobalSettings(getGlobalSettingsPath(), (settings) => {
-      if (enabled) settings[KEY] = true;
-      else delete settings[KEY];
+      const raw = settings.notices;
+      if (raw !== undefined && (typeof raw !== "object" || raw === null || Array.isArray(raw))) {
+        throw new Error("Invalid settings.json: notices must be an object");
+      }
+      const notices = (raw ?? {}) as Record<string, unknown>;
+      // An explicit false masks a legacy true without changing the other notices it controls.
+      if (enabled || settings.showCacheMissNotices === true) notices.cacheMisses = enabled;
+      else delete notices.cacheMisses;
+      if (Object.keys(notices).length) settings.notices = notices;
+      else delete settings.notices;
     });
-    return NextResponse.json({ enabled: await readEnabled() });
+    return NextResponse.json({ enabled });
   } catch (error) {
     return errorResponse(error);
   }

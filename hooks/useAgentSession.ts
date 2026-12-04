@@ -45,9 +45,9 @@ import { markSessionDialogInteracted } from "@/hooks/useAudio";
 import { draftKeyIdentity, getDraft, setDraft, rekeyDraft, restoreDraftSubmission, historyDraftKey, sessionDraftKey, type DraftKey, type ChatDraft, type ChatDraftImage, type HistoryEditDraft } from "@/lib/draft-store";
 import { getPreferredToolPreset, setPreferredToolPreset } from "@/lib/tool-preset-preference";
 import { CONFIGURED_TOOL_PRESET, getPresetFromToolNames, getToolNamesForPreset, type ToolEntry, type ToolPreset } from "@/lib/tool-presets";
-import type { ModelErrorInfo } from "@/lib/models-cache";
+import type { ModelErrorInfo, ModelListEntry } from "@/lib/models-cache";
 import { resolveDefaultThinkingLevel } from "@/lib/thinking-level";
-import { fastModeStatus, type FastModeSelection, type FastModeStatus } from "@/lib/fast-mode";
+import { allowsResponseSpeed, fastModeStatusForCapabilities, type FastModeSelection, type FastModeStatus } from "@/lib/fast-mode";
 import type { CompactionContextInfo, SessionStatsInfo } from "@/lib/pi-types";
 import type { SessionTimingInfo } from "@/lib/session-timing";
 import type { RuntimeInspection } from "@/lib/runtime-inspection";
@@ -452,7 +452,7 @@ export interface ChatInputHandle {
   prependQueuedDraft: (text: string, images: ChatDraftImage[], operationId?: string) => boolean;
   addImages: (files: File[]) => void;
   rekeyDraft: (previousKey: DraftKey, nextKey: DraftKey) => void;
-  restoreSubmission: (text: string, images?: Array<{ data: string; mimeType: string }>, targetDraftKey?: DraftKey) => void;
+  restoreSubmission: (text: string, images?: Array<{ data: string; mimeType: string }>, targetDraftKey?: DraftKey, quotes?: ChatDraft["quotes"]) => void;
   restorePendingDraft?: (draft: ChatDraft) => boolean;
   confirmPendingDraft?: (draft: ChatDraft) => boolean;
 }
@@ -470,13 +470,7 @@ export type PromptSendResult =
   | { status: "early-return"; reason: string };
 
 type SelectedModel = { provider: string; modelId: string };
-type ModelEntry = {
-  id: string;
-  name: string;
-  provider: string;
-  fastModeSupported?: boolean;
-  fastModeDefault?: boolean;
-};
+type ModelEntry = Pick<ModelListEntry, "id" | "name" | "provider" | "fastModeSupported" | "fastModeDefault" | "ultrafastSupported" | "responseSpeedDefault">;
 type ModelsResponse = {
   models?: Record<string, string>;
   modelList?: ModelEntry[];
@@ -542,6 +536,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const branchScope = `${remotePeer ?? "local"}:${session?.id ?? newSessionDraftKey ?? "new"}`;
   const branchScopeRef = useRef(branchScope);
   branchScopeRef.current = branchScope;
+  const getArgumentCompletionScope = useCallback(() => {
+    const branch = branchRef.current!;
+    return JSON.stringify([branchScopeRef.current, branch.revision, branch.state.ready, branch.state.phase, branch.state.runtimeLeafId, branch.state.viewedLeafId]);
+  }, []);
+  const argumentCompletionScope = getArgumentCompletionScope();
   // Reset after commit so changing sessions cannot publish a render-phase update.
   useEffect(() => {
     branchRef.current?.reset(branchScope, isNewSession);
@@ -559,7 +558,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return `/api/remote/${route}?${query ? query + "&" : ""}peer=${peer}`;
   }, []);
   const sendAgentCommandR = useCallback(
-    <T>(sid: string, cmd: Record<string, unknown>): Promise<T> => {
+    <T>(sid: string, cmd: Record<string, unknown>, signal?: AbortSignal): Promise<T> => {
       const isInitialPromptSubmission = isNewSession && (cmd.type === "prompt" || cmd.type === "set_model");
       if ((!isInitialPromptSubmission && (!sessionHookMountedRef.current || branchScope !== branchScopeRef.current)) || sid !== sessionIdRef.current) {
         return Promise.reject(new AgentCommandError("The conversation or device changed", 409, "prompt_rejected", false));
@@ -578,7 +577,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const guarded = ["prompt", "edit_history", "retry_continue", "retry_continue_only", "bash", "compact"].includes(String(cmd.type)) && !cmd.streamingBehavior;
       if (cmd.type === "initialize_runtime") eventConnectionRef.current?.maintain(sid);
       const expectedLeafId = promptPosition ? promptPosition.leafId : position.runtimeLeafId;
-      return sendAgentCommand<T>(sid, guarded ? { ...cmd, expectedLeafId } : cmd, remotePeerRef.current).catch((error) => {
+      return sendAgentCommand<T>(sid, guarded ? { ...cmd, expectedLeafId } : cmd, remotePeerRef.current, signal).catch((error) => {
         if (branchScope === branchScopeRef.current && sessionHookMountedRef.current && isBranchPositionError(error)) {
           branchRef.current!.markUnconfirmed(error);
         }
@@ -1019,14 +1018,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const selectedModelInfo = displayModel
     ? modelList.find((entry) => entry.provider === displayModel.provider && entry.id === displayModel.modelId)
     : undefined;
-  const fallbackFastMode = fastModeStatus(fastModeSelection, selectedModelInfo
-    ? {
-        id: selectedModelInfo.id,
-        api: selectedModelInfo.fastModeSupported ? "openai-responses" : undefined,
-        samplingParams: selectedModelInfo.fastModeDefault ? { service_tier: "priority" } : undefined,
-      }
-    : undefined);
-  const fastMode = fastModeRuntimeStatus ?? fallbackFastMode;
+  const fastMode = fastModeRuntimeStatus ?? fastModeStatusForCapabilities(fastModeSelection, {
+    supported: selectedModelInfo?.fastModeSupported === true,
+    ultrafastSupported: selectedModelInfo?.ultrafastSupported === true,
+    defaultMode: selectedModelInfo?.responseSpeedDefault ?? (selectedModelInfo?.fastModeDefault ? "fast" : "standard"),
+  });
   const contextThinkingLevel = asConcreteThinkingLevel(
     data?.context.thinkingLevel && data.context.thinkingLevel !== "off"
       ? data.context.thinkingLevel
@@ -1067,14 +1063,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     text: string,
     images: AttachedImage[] | undefined,
     targetDraftKey: DraftKey | undefined,
+    quotes?: ChatDraft["quotes"],
   ) => {
     const draftImages = images?.map(({ data, mimeType }) => ({ data, mimeType }));
     const destinationDraftKey = resolveComposerDraftKey(targetDraftKey);
     const input = opts.chatInputRef?.current;
     if (input && sessionHookMountedRef.current) {
-      input.restoreSubmission(text, draftImages, destinationDraftKey);
+      input.restoreSubmission(text, draftImages, destinationDraftKey, quotes);
     } else if (destinationDraftKey) {
-      restoreDraftSubmission(destinationDraftKey, text, draftImages);
+      restoreDraftSubmission(destinationDraftKey, text, draftImages, quotes);
     }
   }, [opts.chatInputRef, resolveComposerDraftKey]);
 
@@ -1194,17 +1191,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }, 10_000);
     return () => window.clearInterval(timer);
   }, [imageGenerationCosts, refreshSessionCost, session?.id]);
-
-  const clearLoadedSessionView = useCallback((sid: string) => {
-    setData(null);
-    setActiveLeafId(null);
-    setQuestionAnalysisJobs([]);
-    setQuestionDraftViews({});
-    setFastModeSelection("default");
-    setFastModeRuntimeStatus(null);
-    setError(null);
-    reader.setScope(null);
-  }, [reader]);
 
   // History editing is a draft operation until the server admits its prompt.
   // Persist the target identity so a reload cannot turn an unconfirmed edit into
@@ -1471,6 +1457,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const loadRunRevision = stateRunRevisionRef.current;
     const loadRunId = currentAgentRunIdRef.current;
     const loadTranscriptMutationRevision = transcriptMutationRevisionRef.current;
+    const loadBranchPosition = branchRef.current?.state;
     const loadRegistration: SessionLoadRegistration = {
       generation: loadGeneration,
       sessionId: sid,
@@ -1519,26 +1506,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const params = new URLSearchParams({ metadataOnly: "1" });
       if (targetLeafId !== undefined && targetLeafId !== null) params.set("leafId", targetLeafId);
       const res = await fetch(apiPath(`sessions/${encodeURIComponent(sid)}?${params}`), { cache: "no-store", signal: AbortSignal.timeout(15_000) });
-      if (res.status === 404) {
-        if (!isCurrentLoad()) return null;
-        clearLoadedSessionView(sid);
-        setSystemPrompt(null);
-        setRuntimeInspection(null);
-        branchRef.current?.markUnconfirmed(new Error("Session is unavailable"));
-        return null;
-      }
+      // This endpoint sees only disk. Absence cannot invalidate a live draft
+      // or detach the transcript reader from the selected conversation.
+      if (res.status === 404) return null;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json() as SessionData;
       if (!isCurrentLoad()) return null;
-      branchRef.current?.observeRuntime(d.leafId);
-      const branchPhase = branchRef.current?.state.phase;
-      if (branchPhase === "loading" || branchPhase === "switching") return null;
-      // Metadata follows the runtime; the visible branch remains the user's
-      // preview, including null when previewing the root.
-      const selectedLeafId = branchPhase === "preview"
-        ? branchRef.current!.state.viewedLeafId
-        : d.leafId;
-      if (branchPhase === "current") sessionViewValidationPendingRef.current = false;
+      const branch = branchRef.current;
+      if (branch && branch.state === loadBranchPosition) branch.observeRuntime(d.leafId);
+      const position = branch?.state;
+      if (position?.phase === "loading" || position?.phase === "switching") return null;
+      // A concurrent runtime acknowledgement or an explicit preview owns the shown cursor.
+      const selectedLeafId = position?.ready ? position.viewedLeafId : d.leafId;
+      if (position?.phase === "current") sessionViewValidationPendingRef.current = false;
       setData((previous) => ({
         ...d,
         context: {
@@ -1567,7 +1547,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (pendingSessionLoadRef.current === loadRegistration) pendingSessionLoadRef.current = null;
       if (!metadataLoaded) finishLoading();
     }
-  }, [apiPath, clearLoadedSessionView, reader, setToolPresetState]);
+  }, [apiPath, setToolPresetState]);
 
   const loadContext = useCallback(async (sid: string, leafId: string | null, isCurrent: () => boolean = () => true): Promise<boolean> => {
     const loadGeneration = ++sessionLoadGenerationRef.current;
@@ -1576,13 +1556,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const url = apiPath(`sessions/${encodeURIComponent(sid)}?${params}`);
     try {
       const res = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15_000) });
-      if (res.status === 404) {
-        if (isCurrent() && sessionHookMountedRef.current && scope === branchScopeRef.current && sessionIdRef.current === sid && loadGeneration === sessionLoadGenerationRef.current) {
-          clearLoadedSessionView(sid);
-          branchRef.current?.markUnconfirmed(new Error("Session is unavailable"));
-        }
-        return false;
-      }
+      if (res.status === 404) return false;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json() as SessionData;
       if (!isCurrent() || !sessionHookMountedRef.current || scope !== branchScopeRef.current || sessionIdRef.current !== sid || loadGeneration !== sessionLoadGenerationRef.current) return false;
@@ -1604,7 +1578,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (sessionIdRef.current === sid && loadGeneration === sessionLoadGenerationRef.current) console.error("Failed to load session metadata:", e);
       return false;
     }
-  }, [apiPath, clearLoadedSessionView, dispatch, reader]);
+  }, [apiPath, dispatch, reader]);
 
   const recoverBranchPosition = useCallback(async (sid: string): Promise<boolean> => {
     return branchRef.current!.recover(
@@ -1921,6 +1895,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [ensureNewSession, replaceSlashCommands, sendAgentCommandR]);
 
   const loadSlashCommands = useCallback(async () => (await requestSlashCommands()) ?? [], [requestSlashCommands]);
+
+  const requestArgumentCompletions = useCallback(async (name: string, prefix: string, signal: AbortSignal) => {
+    const sid = sessionIdRef.current;
+    const peer = remotePeerRef.current;
+    const scope = getArgumentCompletionScope();
+    if (!sid || signal.aborted || !runtimeAvailableRef.current || !canWriteBranch(branchRef.current!.state)) return null;
+    const items = await sendAgentCommandR<Array<{ value: string; label: string; description?: string }> | null>(sid, {
+      type: "get_argument_completions", name, prefix,
+    }, signal);
+    return signal.aborted || !sessionHookMountedRef.current || sessionIdRef.current !== sid
+      || remotePeerRef.current !== peer || getArgumentCompletionScope() !== scope ? null : items;
+  }, [sendAgentCommandR, getArgumentCompletionScope]);
 
   // The list a bare /mcp is decided by: the request under way (the palette starts
   // one as "/mcp" is typed, often still unanswered at Enter), else the list already
@@ -3012,9 +2998,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const handleSend = useCallback(async (message: string, images?: AttachedImage[], questionAnalysis?: QuestionAnalysisPromptMetadata, draft?: ChatDraft): Promise<PromptSendResult> => {
     const trimmedMessage = message.trim();
+    const restorePrompt = () => draft
+      ? restoreSubmission(draft.value, images, composerDraftKey, draft.quotes)
+      : restoreSubmission(message, images, composerDraftKey);
     if (!trimmedMessage && !images?.length) return { status: "early-return", reason: "empty" };
     if (sessionStatePendingRef.current || agentRunningRef.current || bashRunningRef.current) {
-      restoreSubmission(message, images, composerDraftKey);
+      restorePrompt();
       return { status: "early-return", reason: "busy" };
     }
     const historyEditKey = session?.id ? cacheKeyForSession(session.id) : null;
@@ -3026,7 +3015,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       : undefined;
     const historyEditEntryId = editEntryId ?? pendingHistoryEdit?.entryId ?? null;
     if (historyEditEntryId && !pendingHistoryEdit) {
-      restoreSubmission(message, images, composerDraftKey);
+      restorePrompt();
       addNotice({ type: "error", message: "The historical edit draft is unavailable; restore it before retrying." });
       return { status: "rejected", reason: "historical-edit-unavailable" };
     }
@@ -3038,7 +3027,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const isExcluded = trimmedMessage.startsWith("!!");
       const bashCmd = (isExcluded ? trimmedMessage.slice(2) : trimmedMessage.slice(1)).trim();
       if (!bashCmd) {
-        restoreSubmission(message, images, composerDraftKey);
+        restorePrompt();
         return { status: "early-return", reason: "empty-bash-command" };
       }
       const accepted = await executeBashRef.current?.(bashCmd, isExcluded);
@@ -3058,7 +3047,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!submission.restored) {
         submission.restored = true;
         if (!isHistoricalEdit) removeOptimisticPrompt(clientId);
-        restoreSubmission(message, images, composerDraftKey);
+        restorePrompt();
       }
     } };
     const isCurrentSubmission = () => sessionHookMountedRef.current && branchScopeRef.current === scope
@@ -3080,7 +3069,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!delivery?.confirmed && !submission.restored) {
         submission.restored = true;
         if (!isHistoricalEdit) removeOptimisticPrompt(clientId);
-        restoreSubmission(message, images, composerDraftKey);
+        restorePrompt();
       }
     };
     const beginDelivery = (sid: string, stage: "pending" | "dispatched" = "dispatched"): PromptDelivery => {
@@ -3212,7 +3201,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         restoreIfUnconfirmed();
         if (ownsSubmission()) {
           rpcPromptPendingRef.current = false;
-          addNotice({ type: "error", message: result.reason });
+          if (result.code === "branch_position_changed") branchRef.current?.markUnconfirmed(result.reason);
+          else addNotice({ type: "error", message: result.reason });
           settleUiStage();
         }
         return { status: "rejected", reason: result.reason };
@@ -3542,7 +3532,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const belongs = (entry: PendingPromptSummary) => Boolean((sid && entry.sessionId === sid)
           || (composerDraftKey && entry.draftKey && draftKeyIdentity(composerDraftKey) === draftKeyIdentity(entry.draftKey)));
         const entries = all.filter((entry) => entry.peer === peer && (belongs(entry)
-          || (isNew && !sid && newSessionCwd && entry.createCwd === newSessionCwd)));
+          || (isNew && !sid && newSessionCwd && !entry.sessionId && entry.createCwd === newSessionCwd)));
         const next = entries.filter((entry) => entry.phase !== "admitted" || !belongs(entry)
           || Boolean(entry.subprojectId && !entry.subprojectAssigned) || Boolean(entry.error))
           .map((entry) => ({ id: entry.id, phase: entry.phase, foreign: !belongs(entry),
@@ -3749,6 +3739,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       thinkingLevelOverrideRef.current = asConcreteThinkingLevel(level);
       setThinkingLevel(level ?? "auto");
       setNewSessionThinkingLevel(asConcreteThinkingLevel(level));
+      if (!allowsResponseSpeed(fastModeOverrideRef.current ?? undefined, modelList.find((entry) => entry.provider === provider && entry.id === modelId))) {
+        fastModeOverrideRef.current = null;
+        setFastModeSelection("default");
+      }
       setFastModeRuntimeStatus(null);
       return;
     }
@@ -3764,8 +3758,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (isNew) setNewSessionDefaultThinkingLevel(asConcreteThinkingLevel(result.thinkingLevel));
       }
       setFastModeRuntimeStatus(result.fastMode ?? null);
+      if (result.fastMode) {
+        setFastModeSelection(result.fastMode.mode);
+        if (isNew) fastModeOverrideRef.current = result.fastMode.mode === "default" ? null : result.fastMode.mode;
+      }
     });
-  }, [isNew, modelThinkingLevelDefaults, modelThinkingLevelPins, modelThinkingLevels, updateRuntimeSettings]);
+  }, [isNew, modelList, modelThinkingLevelDefaults, modelThinkingLevelPins, modelThinkingLevels, updateRuntimeSettings]);
 
   const handleCompact = useCallback(async () => {
     const sid = sessionIdRef.current;
@@ -4554,18 +4552,27 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     };
   }, [session?.id, sessionStatePending, runtimeSettingsRead.status, loadAgentState, maintainEventsConnected, restoreLoadedRunState]);
 
-  const retrySessionRead = useCallback(async () => {
+  const position = branchRef.current.state;
+  const branchConfirmationNeeded = Boolean(session && !session.archived && position.phase === "unknown");
+  const historyError = history.error?.code === "history_session_not_found" && session?.transient
+    && runtimeAvailable && !history.transcript.loaded && canWriteBranch(position) ? null : history.error;
+
+  const retrySessionRead = useCallback(async (confirmPosition = false) => {
     const sid = sessionIdRef.current;
     if (!sid) return;
+    if (confirmPosition && branchRef.current?.state.phase === "unknown") {
+      await recoverBranchPosition(sid);
+      return;
+    }
     await Promise.all([
       loadSession(sid),
       reader.retry(),
       loadAgentState(sid).then(state => restoreLoadedRunState(sid, state)),
     ]);
-  }, [loadSession, reader, loadAgentState, restoreLoadedRunState]);
+  }, [loadSession, reader, loadAgentState, restoreLoadedRunState, recoverBranchPosition]);
 
   useEffect(() => {
-    if (!error && !history.error) return;
+    if (!error && !historyError) return;
     const recover = () => { if (document.visibilityState === "visible") void retrySessionRead(); };
     window.addEventListener("online", recover);
     window.addEventListener("focus", recover);
@@ -4575,7 +4582,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       window.removeEventListener("focus", recover);
       document.removeEventListener("visibilitychange", recover);
     };
-  }, [error, history.error, retrySessionRead]);
+  }, [error, historyError, retrySessionRead]);
 
   // Start the latest transcript window before metadata and state bootstrap so
   // the newest messages take first priority; keep follow separate from opening
@@ -4844,7 +4851,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   return {
     // State
-    data, loading, error, activeLeafId, history, reader, retrySessionRead, messages, entryIds, activeToolResults, questionAnalysisJobs, questionDraftViews, streamingStore,
+    data, loading, error, activeLeafId, history, historyError, branchConfirmationNeeded, reader, retrySessionRead, messages, entryIds, activeToolResults, questionAnalysisJobs, questionDraftViews, streamingStore,
     systemTools,
     agentRunning, sessionStatePending, modelNames, modelList, modelError, missingCwd, canForkMissingCwd, modelScopeWarnings, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, thinkingLevel, fastMode,
     retryInfo, contextUsage, systemPrompt, runtimeInspection, forkingEntryId,
@@ -4881,7 +4888,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     restoreLegacyHistoryEdit,
     cancelEdit: editEntryId ? cancelEdit : undefined,
     handleSetDefaultModel, handleSetDefaultThinkingLevel,
-    handleToolPresetChange, handleThinkingLevelChange, loadTools, loadSlashCommands,
+    handleToolPresetChange, handleThinkingLevelChange, loadTools, loadSlashCommands, requestArgumentCompletions, argumentCompletionScope, getArgumentCompletionScope,
     scrollToBottom, scrollToMessage, scrollUserMsgToTop,
     dispatch, setAgentRunning, setForkingEntryId,
     bashRunning, pendingBash,

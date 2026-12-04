@@ -1,3 +1,5 @@
+import type { ResponseSpeed } from "./fast-mode";
+
 export interface ModelListEntry {
   id: string;
   name: string;
@@ -10,6 +12,8 @@ export interface ModelListEntry {
   fastModeSupported?: boolean;
   /** Whether the model configuration defaults requests to Fast mode. */
   fastModeDefault?: boolean;
+  ultrafastSupported?: boolean;
+  responseSpeedDefault?: ResponseSpeed;
   input?: string[];
 }
 

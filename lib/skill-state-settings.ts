@@ -10,6 +10,7 @@ import {
   getProjectPackageOverride, getProjectPackageResourceFilter, getProjectTopLevelOverride, getGlobalTopLevelSkillOverride,
   setProjectPackageResourceOverride, clearProjectPackageResourceOverride,
   setProjectTopLevelOverride, clearProjectTopLevelOverride, setGlobalTopLevelSkillOverride, clearGlobalTopLevelSkillOverride,
+  migrateLegacyProjectOverrides, migrateProjectWebStateKeys,
 } from "./project-resource-policy";
 import { getConfiguredSkillInvocationMode, updateSkillInvocationModeSettings } from "./skill-policy";
 
@@ -103,6 +104,10 @@ export async function writeSkillStateSettings(cwd: string, agentDir: string, sco
       setProjectSkillPaths: (value: string[]) => { project.skills = value; },
       updateProjectSettings: (_field: string, update: (draft: Record<string, unknown>) => void) => update(project),
     } as unknown as SettingsManager;
+    if (scope === "project") {
+      migrateLegacyProjectOverrides(manager, cwd);
+      migrateProjectWebStateKeys(manager, cwd);
+    }
     const snapshots: SkillStateSnapshot[] = [];
     for (const { skill, state, restore } of changes) {
       if (!skill.policyKey) throw new Error("A stable Skill policy key is required");

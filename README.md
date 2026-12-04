@@ -33,6 +33,14 @@ npm install -g @zhtordinary/pi-web-dock
 pi-web-dock
 ```
 
+On a new Pi agent directory, prepare the audited public package profile separately:
+
+```bash
+pi-web-dock setup --profile full
+```
+
+The command reuses matching installed versions and reports conflicts without overwriting them. Before downloading missing packages or changing Pi package settings it asks for confirmation. Missing packages are installed under `~/.pi/agent/pi-web-dock-setup/` (or the current agent directory) and registered with Pi; the existing shared npm tree is left unchanged. The audited profile includes `pi-subagents`, `@juicesharp/rpiv-ask-user-question`, `@juicesharp/rpiv-todo`, and pinned runtime packages. Its runtime libraries are isolated, not globally installed npm packages. It does not copy private plugins, Skills, credentials, or provider settings.
+
 The CLI opens a browser when the server is ready. Otherwise open <http://127.0.0.1:30141>. Pi Web Dock listens only on `127.0.0.1` by default.
 
 To update, stop the server, run `npm install -g @zhtordinary/pi-web-dock@latest`, then start it again.
@@ -60,6 +68,7 @@ Command-line options override the corresponding environment variables. Run `pi-w
 | `--no-open` or `PI_WEB_NO_OPEN=1` | Do not open a browser automatically | Browser opens |
 | `PI_WEB_PASSWORD` | Enable browser password login and API Basic Auth | Authentication disabled |
 | `PI_WEB_ALLOWED_HOSTS` | Additional exact proxy or custom hostnames, comma-separated | Unset |
+| `PI_WEB_FRAME_ANCESTORS` | Additional trusted origins allowed to embed the app in an iframe, comma-separated | Same origin and configured peers |
 | `PI_WEB_SKIP_VERSION_CHECK=1` | Disable update checks against the npm registry | Unset |
 | `PI_WEB_IDLE_TIMEOUT_MS` | Session idle timeout in milliseconds; `0` disables idle shutdown | `600000` |
 | `PI_CODING_AGENT_DIR` | pi agent directory to read sessions, models, and settings from | `~/.pi/agent` |

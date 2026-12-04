@@ -1,5 +1,6 @@
 import { localDeviceId } from "./activity-peers";
 import { LIVE_EVENT_BOOT_ID } from "./live-agent-events";
+import { readArchiveIntent } from "./session-archive-intent";
 import { controlRequestFingerprint, listMutationControlReceipts, readControlReceipt, reserveControlReceipt, updateControlReceipt, type ReaderControlReceipt } from "./reader-control-receipts";
 import type { SessionMutationIdentity, SessionMutationRecoveryPage } from "./session-mutation-recovery";
 import { unknownSessionMutation, type SessionMutationCommand, type SessionMutationReceipt } from "./session-mutation-command";
@@ -7,7 +8,17 @@ import { unknownSessionMutation, type SessionMutationCommand, type SessionMutati
 const OPERATION = "session_mutation";
 function projection(command: Pick<SessionMutationCommand, "operationId" | "deviceId" | "sessionId">, receipt: ReaderControlReceipt): SessionMutationReceipt {
   const stale = ["accepted", "running"].includes(receipt.outcome) && receipt.bootId !== LIVE_EVENT_BOOT_ID;
-  const response = receipt.response as { httpStatus?: number } | undefined;
+  const response = receipt.response as { httpStatus?: number; archiveOperationId?: string } | undefined;
+  if (receipt.mutationCommand?.op === "archive") {
+    const intent = readArchiveIntent(response?.archiveOperationId ?? command.operationId, command.deviceId);
+    if (intent?.sessionId === command.sessionId) {
+      const status = intent.phase === "completed" ? "completed" : intent.phase === "cancelled" ? "failed"
+        : intent.phase === "blocked" ? "unknown" : "running";
+      return { operationId: command.operationId, deviceId: command.deviceId, sessionId: command.sessionId,
+        status, archivePhase: intent.phase, httpStatus: status === "completed" ? 200 : 202,
+        ...(intent.reason ? { error: intent.reason } : intent.phase === "cancelled" ? { error: "Archive was cancelled" } : {}) };
+    }
+  }
   return { operationId: command.operationId, deviceId: command.deviceId, sessionId: command.sessionId,
     status: stale || receipt.outcome === "aborted" ? "unknown" : receipt.outcome,
     ...(response?.httpStatus ? { httpStatus: response.httpStatus } : {}),
@@ -35,6 +46,16 @@ export async function executeSessionMutation(command: SessionMutationCommand, ex
     const running = await updateControlReceipt(receiptId, { outcome: "running", startedAt: new Date().toISOString() });
     if (!running || running.outcome !== "running") return unknownSessionMutation(command);
     const result = await execute();
+    if (command.op === "archive" && result.status === 202) {
+      const body = await result.json() as { intent?: { operationId?: unknown; sessionId?: unknown; deviceId?: unknown } };
+      const intent = body.intent;
+      if (!intent || typeof intent.operationId !== "string" || !intent.operationId || intent.operationId.length > 200
+        || intent.sessionId !== command.sessionId || intent.deviceId !== command.deviceId) throw new Error("Invalid archive receipt");
+      const stored = readArchiveIntent(intent.operationId, command.deviceId);
+      if (!stored || stored.sessionId !== command.sessionId) throw new Error("Archive receipt is unavailable");
+      const receipt = await updateControlReceipt(receiptId, { outcome: "running", response: { httpStatus: 202, archiveOperationId: intent.operationId } });
+      return receipt ? projection(command, receipt) : unknownSessionMutation(command);
+    }
     // A handler can fail after partial effects. Preserve uncertainty for 5xx.
     const outcome = result.ok ? "completed" : result.status >= 500 ? "unknown" : "failed";
     const receipt = await updateControlReceipt(receiptId, { outcome, completedAt: new Date().toISOString(), response: { httpStatus: result.status },

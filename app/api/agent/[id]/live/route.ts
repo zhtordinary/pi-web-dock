@@ -48,7 +48,13 @@ export async function GET(
     const requestedBootId = boundedBootId(url.searchParams.get("bootId"));
     const session = getRpcSession(id);
     if (!session || !session.isAlive() || session.isShuttingDown()) {
-      const snapshot = readStoppedSessionLiveEvents(id, { cursor, limit, maxBytes });
+      const snapshot = await readStoppedSessionLiveEvents(id, { cursor, limit, maxBytes });
+      const current = getRpcSession(id);
+      if (current?.isAlive() && !current.isShuttingDown()) {
+        return NextResponse.json({ code: "boot_changed", outcome: "reset_required", runtimeStatus: "live", sessionId: id,
+          bootId: current.getLiveRuntimeIdentity().bootId, runtimeStartAttempted: false, writeSideEffects: false,
+        }, { status: 409, headers: { "Cache-Control": "no-store" } });
+      }
       const common = { ...snapshot, source: "reader-durable-live-ledger", runtimeStatus: "not_live",
         runtimeStartAttempted: false, writeSideEffects: false };
       // Runtime boot IDs contain the Reader process ID as their first part.
@@ -84,7 +90,12 @@ export async function GET(
       return NextResponse.json({ ...common, outcome: "replayed", coverageIncomplete: true }, { headers: { "Cache-Control": "no-store" } });
     }
     await assertRpcSessionRuntimeBinding(session);
-    const snapshot = session.readLiveEvents({ cursor, limit, maxBytes });
+    const snapshot = await session.readLiveEvents({ cursor, limit, maxBytes });
+    if (getRpcSession(id) !== session || !session.isAlive() || session.isShuttingDown()) {
+      return NextResponse.json({ code: "coverage_incomplete", outcome: "unknown", runtimeStatus: "unknown", sessionId: id,
+        runtimeStartAttempted: false, writeSideEffects: false,
+      }, { status: 503, headers: { "Cache-Control": "no-store" } });
+    }
     if (requestedBootId !== undefined && requestedBootId !== snapshot.bootId) {
       return NextResponse.json({
         error: "Live cursor belongs to another Reader runtime",

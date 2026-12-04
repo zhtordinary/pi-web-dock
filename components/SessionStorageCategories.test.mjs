@@ -71,8 +71,8 @@ test("all storage scopes use one exclusive projection", () => {
   assert.match(sessionRunsRoute, /favorite: classification === "favorites"/);
   assert.match(sessionSearchRoute, /matchesSessionStorageScope\(storageScope/);
   assert.match(sessionsRoute, /function filterDefaultSessions[\s\S]*matchesSessionStorageScope\("normal"/);
-  assert.match(favoritesRoute, /setSessionCategory\(body\.id, null\)/);
-  assert.match(categoriesRoute, /if \(body\.category !== null\)[\s\S]*setFavorite\(body\.id, false\)/);
+  assert.match(favoritesRoute, /selectSessionStorage\(body\.id\.trim\(\), "favorites"\)/);
+  assert.match(categoriesRoute, /selectSessionStorage\(body\.id\.trim\(\), body\.category\)/);
   assert.doesNotMatch(activityPanel, /item\.favorite && \([\s\S]*?sessionActivity\.favoritesPage/);
 });
 

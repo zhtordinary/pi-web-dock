@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs, { existsSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -50,6 +50,7 @@ process.env.HOME = home;
 process.env.PATH = `${bin}${delimiter}${process.env.PATH ?? ""}`;
 process.env.PI_TEST_GIT_CALLS = gitCalls;
 process.env.PI_CODING_AGENT_DIR = agent;
+process.env.PI_WEB_CONTROL_RECEIPT_ROOT = join(home, "receipts");
 process.env.PI_WEB_SESSION_ACTIVITY_CONFIG = JSON.stringify({ device: { id: "fixture-local", name: "Fixture Local" }, peers: [] });
 process.env.PI_WEB_SUBPROJECTS_FILE = join(home, "subprojects.json");
 process.env.PI_WEB_HIDDEN_FILE = join(home, "hidden.json");
@@ -70,7 +71,8 @@ await writeFile(selectedPath, `${JSON.stringify(header("selected", selectedProje
 
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true, moduleCache: false });
 const { GET } = await jiti.import("./route.ts");
-const { invalidateSessionListCache, updateSessionListCachesForMove } = await jiti.import("../../../lib/session-reader.ts");
+const { GET: getHistory } = await jiti.import("../sessions/[id]/history/route.ts");
+const { invalidateSessionListCache } = await jiti.import("../../../lib/session-reader.ts");
 const { resetSessionScanIndexForTests } = await jiti.import("../../../lib/session-list-scanner.ts");
 const { clearSessionCaches } = await jiti.import("../../../lib/session-caches.ts");
 const { invalidateProjectCache } = await jiti.import("../../../lib/worktree.ts");
@@ -109,6 +111,42 @@ test("active local activity GET does not fail before runtime observation", async
   invalidateSessionListCache();
   const response = await GET(new Request("http://localhost/api/session-runs?scope=local&local=1"));
   assert.equal(response.status, 200, await response.clone().text());
+});
+
+test("a late archive plan state is reported without blocking session lists or known history", async (t) => {
+  const archivedDir = join(agent, "archived_sessions", "residue");
+  const archivedPath = join(archivedDir, "2026-01-01_residue-parent.jsonl");
+  const child = join(sessionsDir, "2026-01-04_residue-child.jsonl");
+  const fragment = join(archivedDir, "2026-01-02_old-runtime.jsonl");
+  const content = JSON.stringify({ type: "custom", customType: "plan-mode-state", id: "state01", parentId: "old-leaf", timestamp: "2026-01-02T00:00:00.000Z", data: { enabled: false } }) + "\n";
+  await mkdir(archivedDir, { recursive: true });
+  t.after(() => Promise.all([rm(archivedDir, { recursive: true, force: true }), rm(child, { force: true })]));
+  await writeFile(archivedPath, `${JSON.stringify(header("residue-parent", selectedProject))}\n${JSON.stringify(message("residue-parent"))}\n`);
+  await writeFile(child, `${JSON.stringify(header("residue-child", selectedProject, archivedPath))}\n${JSON.stringify(message("residue-child"))}\n`);
+  await writeFile(fragment, content);
+
+  for (const [params, expected] of [["scope=all", "residue-child"], ["scope=local&archived=1", "residue-parent"], ["scope=local&observeOnly=1", "residue-child"]]) {
+    const response = await GET(new Request(`http://localhost/api/session-runs?${params}`));
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body.error));
+    assert.ok(body.sessions.some((item) => item.session.id === expected));
+    assert.equal(body.sessions.some((item) => item.session.id === "state01" || item.session.id === "old-runtime"), false);
+    assert.ok(body.metadataWarnings.some((warning) => warning.domain === "inventory" && warning.code === "headerless_session_metadata"));
+  }
+  const history = await getHistory(new Request("http://localhost/api/sessions/residue-child/history"), { params: Promise.resolve({ id: "residue-child" }) });
+  assert.equal(history.status, 200);
+  assert.equal(await readFile(fragment, "utf8"), content, "reads must preserve the fragment byte for byte");
+  const indexPath = join(agent, "pi-web-session-index.json");
+  const before = await stat(indexPath, { bigint: true });
+  const repeat = await GET(new Request("http://localhost/api/session-runs?scope=local&archived=1"));
+  assert.equal(repeat.status, 200);
+  const after = await stat(indexPath, { bigint: true });
+  assert.deepEqual([after.ino, after.mtimeNs], [before.ino, before.mtimeNs], "unchanged residue must not rewrite the persisted index");
+
+  await writeFile(fragment, JSON.stringify(header(undefined, selectedProject)) + "\n");
+  const unavailable = await GET(new Request("http://localhost/api/session-runs?scope=local&archived=1"));
+  assert.equal(unavailable.status, 503);
+  assert.equal((await unavailable.json()).code, "session_inventory_unavailable");
 });
 
 test("cold archived activity GET serves persisted scanner metadata without tail-reading JSONL files", async (t) => {
@@ -248,13 +286,19 @@ async function checkMoveDuringFavoriteEnrichment(t, archivedBefore) {
   releaseSibling();
   for (let attempt = 0; attempt < 100 && !existsSync(started); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(existsSync(started), true, "new favorite project lookup must be in flight");
+  // Emulate another process moving the file: no local generation changes.
   await rename(source, destination);
-  updateSessionListCachesForMove(id, source, destination, !archivedBefore);
   await writeFile(gate, "release\n");
   const response = await request;
-  assert.equal(response.status, 200);
-  const body = await response.json();
-  assert.equal(body.sessions.some((item) => item.session.id === id), false);
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).code, "session_inventory_changed");
+  delete process.env.PI_TEST_GIT_GATE;
+  const url = "http://localhost/api/session-runs?scope=favorites&local=1";
+  for (const archived of [true, false]) {
+    const fresh = await GET(new Request(url + (archived ? "&archived=1" : "")));
+    assert.equal(fresh.status, 200, await fresh.clone().text());
+    assert.equal((await fresh.json()).sessions.find(item => item.session.id === id)?.session.path, archived === !archivedBefore ? destination : undefined);
+  }
 }
 
 test("a session archived during new-favorite enrichment is not returned as active", async (t) => {
@@ -263,6 +307,37 @@ test("a session archived during new-favorite enrichment is not returned as activ
 
 test("a session restored during new-favorite enrichment is not returned as archived", async (t) => {
   await checkMoveDuringFavoriteEnrichment(t, true);
+});
+
+test("pending archive appears in its own group and not in either session list", async () => {
+  const archive = await jiti.import("../../../lib/session-archive-intent.ts");
+  const { intent } = await archive.reserveArchiveIntent({ operationId: "runtime-archive-operation", deviceId: "fixture-local", sessionId: "parent", initialRuntimes: [] });
+  try {
+    for (const archived of [false, true]) {
+      const response = await GET(new Request(`http://localhost/api/session-runs?scope=local&local=1${archived ? "&archived=1" : ""}`));
+      assert.equal(response.status, 200, await response.clone().text());
+      const body = await response.json();
+      assert.equal(body.sessions.some(item => item.session.id === "parent"), false);
+      const pending = body.archiveIntents.find(item => item.sessionId === "parent");
+      assert.equal(pending?.phase, "waiting");
+      assert.equal(pending?.operationId, intent.operationId);
+    }
+  } finally {
+    await archive.transitionArchiveIntent({ deviceId: "fixture-local", operationId: intent.operationId, expectedRevision: intent.revision, phase: "cancelled" });
+  }
+});
+
+test("an older online peer is shown as archive status unavailable, not an authoritative list", async (t) => {
+  const previousConfig = process.env.PI_WEB_SESSION_ACTIVITY_CONFIG;
+  const previousFetch = globalThis.fetch;
+  process.env.PI_WEB_SESSION_ACTIVITY_CONFIG = JSON.stringify({ device: { id: "fixture-local" }, peers: [{ id: "old-peer", name: "Old", url: "http://old.invalid" }] });
+  globalThis.fetch = async () => Response.json({ schemaVersion: 1, device: { id: "old-peer" }, sessions: [{ session: { id: "unsafe" } }] });
+  t.after(() => { process.env.PI_WEB_SESSION_ACTIVITY_CONFIG = previousConfig; globalThis.fetch = previousFetch; });
+  const response = await GET(new Request("http://localhost/api/session-runs?scope=all&force=1"));
+  assert.equal(response.status, 200, await response.clone().text());
+  const body = await response.json();
+  assert.ok(body.archiveStatusUnavailable.includes("old-peer"));
+  assert.equal(body.sessions.some(item => item.session.id === "unsafe"), false);
 });
 
 test.after(async () => {

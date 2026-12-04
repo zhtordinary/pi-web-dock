@@ -2,6 +2,8 @@
 
 # Local task checkouts
 /.worktrees/
+/.claude/worktrees/
+/.raven/
 
 # dependencies
 /node_modules
@@ -66,3 +68,4 @@ next-env.d.ts
 /.pi/task-plans-by-chatgpt/
 /.pi/task-plans-by-plan-execute/
 e2e_*.mjs
+.alma-snapshots

@@ -101,7 +101,11 @@ class Splitter {
   private windowsWord = false;
   private lineBreak = false;
 
-  constructor(private readonly input: string) {}
+  private readonly input: string;
+
+  constructor(input: string) {
+    this.input = input;
+  }
 
   run(): ShellWordsResult {
     try {
@@ -339,8 +343,11 @@ class Splitter {
 }
 
 class SplitError extends Error {
-  constructor(readonly detail: ShellWordsError) {
+  readonly detail: ShellWordsError;
+
+  constructor(detail: ShellWordsError) {
     super(detail.code);
+    this.detail = detail;
   }
 }
 

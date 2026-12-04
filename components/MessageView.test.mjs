@@ -21,6 +21,7 @@ const {
   getToolCallInputText,
   replaceUserMessageText,
 } = await jiti.import("./MessageView.tsx");
+const { transcriptNoticeText } = await jiti.import("./TranscriptNotices.tsx");
 const { scrollSessionSearchTarget } = await jiti.import("../lib/session-search-dom.ts");
 const { I18nProvider } = await loadI18nTestModule(jiti);
 
@@ -33,6 +34,12 @@ function renderMessage(message, props = {}) {
     ),
   );
 }
+
+test("reasoning drop notices name the provider and render optional reasons", () => {
+  assert.equal(transcriptNoticeText(en, { kind: "thinking_dropped", count: 1 }), "Anthropic dropped 1 thinking block (details in session)");
+  assert.equal(transcriptNoticeText(en, { kind: "thinking_dropped", count: 2, reasons: ["signature_invalid"] }), "Anthropic dropped 2 thinking blocks: signature_invalid (details in session)");
+  assert.equal(transcriptNoticeText(en, { kind: "reasoning_dropped", provider: "openai", count: 1, reasons: ["expired"] }), "OpenAI dropped 1 reasoning item: expired (details in session)");
+});
 
 test("streaming headers keep a stable line and only show non-empty metrics", () => {
   const renderHeader = (props) => renderToStaticMarkup(React.createElement(
@@ -349,6 +356,7 @@ test("renders assistant cache hit rate instead of raw token counts", () => {
 
   assert.match(html, /Cache hit rate 91\.6%/);
   assert.doesNotMatch(html, /1\.64M in|29\.9K out|17\.9M cache R/);
+  assert.doesNotMatch(html, /\$0\.0000/, "unconfirmed native zero cost is not shown as free");
 });
 
 test("shows turn cache hit rate and keeps the shared calculated cost", () => {
@@ -933,6 +941,14 @@ test("wires keepLineBreaks only to the two user Markdown callsites", async () =>
   assert.doesNotMatch(source, /SafeMarkdownBody dedupeImages keepLineBreaks/);
 });
 
+test("large user messages use the bubble's scroll area rather than nesting a second one", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("./MessageView.tsx", import.meta.url), "utf8");
+  assert.match(source, /maxHeight: boundedByParent \? undefined : 420, overflow: boundedByParent \? undefined : "auto"/);
+  assert.match(source, /SafeMarkdownBody className="markdown-user-message" keepLineBreaks boundedByParent/);
+  assert.match(renderMessage({ role: "user", content: "x".repeat(100_001) }), /large/i);
+});
+
 test("uses the unanswered truncation notice for an empty length reply", () => {
   // A nearly full context can clamp the output so far that nothing, not even
   // thinking, comes back; the notice must not blame thinking alone.
@@ -1197,6 +1213,29 @@ test("does not render subagent wake messages as user chat bubbles", () => {
     content: "Subagent updates above.",
   };
   assert.equal(renderMessage(shortWake), "");
+});
+
+test("a read image placeholder is disclosed with the tool card collapsed or expanded", (t) => {
+  const block = { type: "toolCall", toolCallId: "read-image-unsupported", toolName: "read", input: { path: "red.png" } };
+  const message = { role: "assistant", provider: "fixture", model: "text-only", content: [block] };
+  const result = {
+    role: "toolResult", toolCallId: block.toolCallId, toolName: "read",
+    content: [{ type: "text", text: "Read image file [image/png]" }, { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }],
+    details: { imageUnsupportedByModel: "text-only" }, isError: false,
+  };
+  t.after(() => setToolCallExpanded(block.toolCallId, false));
+  for (const expanded of [false, true]) {
+    setToolCallExpanded(block.toolCallId, expanded);
+    const html = renderMessage(message, { toolResults: new Map([[block.toolCallId, result]]) });
+    assert.match(textOf(html), /text-only does not support images; it saw a placeholder instead/);
+    assert.match(html, /data-image-unsupported-notice/);
+  }
+  for (const details of [undefined, {}, { imageUnsupportedByModel: "" }, { imageUnsupportedByModel: 3 }]) {
+    const html = renderMessage(message, { toolResults: new Map([[block.toolCallId, { ...result, details }]]) });
+    assert.doesNotMatch(html, /data-image-unsupported-notice/);
+  }
+  const unrelated = { ...message, content: [{ ...block, toolName: "bash" }] };
+  assert.doesNotMatch(renderMessage(unrelated, { toolResults: new Map([[block.toolCallId, result]]) }), /data-image-unsupported-notice/);
 });
 
 test("flat tool arguments render as one labelled row each", (t) => {

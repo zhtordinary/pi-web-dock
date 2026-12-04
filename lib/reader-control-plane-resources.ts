@@ -3,6 +3,7 @@ import { inspectModelRoutingConfig, mutateModelRoutingConfig, type ModelRoutingC
 import { MAX_ROUTE_MAX_ATTEMPTS, MIN_ROUTE_MAX_ATTEMPTS } from "./model-routing-shared.ts";
 import { inspectSubagentSettings, mutateSubagentSettings, MAX_SUBAGENT_MAX_CONCURRENT, VALID_THINKING_LEVELS } from "./subagent-settings.ts";
 import { ResourceSettingsError } from "./resource-config-file.ts";
+import { parseFastModeSelection } from "../packages/reader-usage-pricing/response-speed.ts";
 import { BUILTIN_PROFILES } from "./subagent-profiles.ts";
 
 export { ResourceSettingsError } from "./resource-config-file.ts";
@@ -143,8 +144,11 @@ function prepareResourceSettingsChange(input: Omit<ResourceSettingsMutation, "ex
   const config: ModelRoutingConfig = {
     enabled: boolean(raw.enabled, "enabled"),
     routes: raw.routes.map((value) => {
-      const route = record(value, ["id", "provider", "model", "thinkingLevel", "maxAttempts"], ["id", "provider", "model", "thinkingLevel"]);
+      const route = record(value, ["id", "provider", "model", "thinkingLevel", "maxAttempts", "fastMode"], ["id", "provider", "model", "thinkingLevel"]);
+      const fastMode = parseFastModeSelection(route.fastMode);
+      if (route.fastMode !== undefined && !fastMode) throw new ResourceSettingsError("invalid_speed", "Invalid response speed");
       return {
+        ...(fastMode ? { fastMode } : {}),
         id: text(route.id, "id", 200), provider: text(route.provider, "provider", 300).trim(), model: text(route.model, "model", 300).trim(), thinkingLevel: thinking(route.thinkingLevel),
         ...(route.maxAttempts === undefined ? {} : { maxAttempts: integer(route.maxAttempts, "maxAttempts", MIN_ROUTE_MAX_ATTEMPTS, MAX_ROUTE_MAX_ATTEMPTS) }),
       };

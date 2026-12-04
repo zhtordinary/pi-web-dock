@@ -5,6 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import { resolve } from "node:path";
 import { SessionManager, buildSessionContext as piBuildSessionContext } from "@earendil-works/pi-coding-agent";
 import { invalidateSessionTailReadCache } from "./session-tail-reader";
+import { createForegroundHttpYield } from "./foreground-http-priority";
 import type { SessionEntry, SessionHeader } from "./types";
 
 /** Entry types that represent real conversation content. */
@@ -426,7 +427,98 @@ function parseSessionFile(fd: number, size: number, previous?: ParsedSessionFile
   };
 }
 
+const MIN_BULK_STRING_LENGTH = 32 * 1024;
+const BULK_STRING_MARKER = '"\\u0000"';
+
+function asSessionRow(value: unknown): SdkFileEntry | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value) || !("type" in value)) return undefined;
+  // SAFETY: the SDK normalizes persisted records in memory below.
+  return value as SdkFileEntry;
+}
+
+function parseSessionRow(line: string): SdkFileEntry | undefined {
+  try { return asSessionRow(JSON.parse(line)); }
+  catch { return undefined; } // Match SDK recovery without repairing malformed rows.
+}
+
+// Parse the envelope and leave a large literal in the captured bytes until a
+// caller actually reads it. There is no later file read or live path lookup.
+function parseDeferredSessionRow(line: Buffer): SdkFileEntry | undefined {
+  const field = /"(?:text|thinking|data|content)"[ \t\r]*:[ \t\r]*"/u.exec(line.toString("latin1", 0, 1024));
+  if (!field) return undefined;
+  const start = field.index + field[0].length;
+  const end = line.indexOf(0x22, start);
+  if (end - start < MIN_BULK_STRING_LENGTH) return undefined;
+  const content = line.subarray(start, end);
+  if (content.includes(0x5c)) return undefined;
+  // Raw control bytes are invalid in JSON strings, even if the envelope parses.
+  for (let byte = 0; byte < 0x20; byte++) if (content.includes(byte)) return undefined;
+  const before = line.toString("utf8", 0, start - 1);
+  const after = line.toString("utf8", end + 1);
+  if (before.includes(BULK_STRING_MARKER) || after.includes(BULK_STRING_MARKER)) return undefined;
+  let slot: { target: Record<string, unknown>; key: string } | undefined;
+  const value: unknown = JSON.parse(before + BULK_STRING_MARKER + after, function (
+    this: Record<string, unknown>, key: string, decoded: unknown, context?: { source?: string },
+  ) {
+    if (context?.source === BULK_STRING_MARKER) slot = { target: this, key };
+    return decoded;
+  });
+  if (slot) {
+    const { target, key } = slot;
+    const store = (payload: unknown) => {
+      Object.defineProperty(target, key, { value: payload, enumerable: true, configurable: true, writable: true });
+      return payload;
+    };
+    Object.defineProperty(target, key, { enumerable: true, configurable: true, get: () => store(content.toString("utf8")), set: store });
+  }
+  return asSessionRow(value);
+}
+
+async function parseColdLargeSessionFile(fd: FileHandle, size: number): Promise<ParsedSessionFile> {
+  const bytes = Buffer.allocUnsafe(size);
+  for (let offset = 0; offset < size;) {
+    const { bytesRead } = await fd.read(bytes, offset, Math.min(8 * READ_ASYNC_CHUNK_BYTES, size - offset), offset);
+    if (!bytesRead) throw new Error("Session file truncated while reading");
+    if (typeof globalThis.__piSessionReadAsyncBytes === "number") globalThis.__piSessionReadAsyncBytes += bytesRead;
+    offset += bytesRead;
+  }
+  const records: SdkFileEntry[] = [];
+  const append = (line: Buffer) => {
+    let record: SdkFileEntry | undefined;
+    if (line.length >= MIN_BULK_STRING_LENGTH) {
+      try { record = parseDeferredSessionRow(line); }
+      catch { /* The canonical parser also handles envelopes too deep for a reviver. */ }
+    }
+    record ??= parseSessionRow(line.toString("utf8"));
+    if (record) records.push(record);
+  };
+  let offset = 0;
+  for (let newline = bytes.indexOf(10); newline !== -1; newline = bytes.indexOf(10, offset)) {
+    if (newline > offset) append(bytes.subarray(offset, newline));
+    offset = newline + 1;
+  }
+  const completeRecords = records.length;
+  if (offset < size) append(bytes.subarray(offset));
+  const header = records[0];
+  if (!header || header.type !== "session" || typeof header.id !== "string") throw new Error("Invalid session header");
+  // An unchanged descriptor needs no digest during the read. On a change,
+  // verify against these captured bytes, not a second view of the old path.
+  let prefixSha256: string | undefined;
+  let consumedSha256: string | undefined;
+  const digestPrefix = () => prefixSha256 ??= createHash("sha256").update(bytes.subarray(0, offset)).digest("hex");
+  return {
+    records, completeRecords, offset, incremental: header.version === 3,
+    get prefixSha256() { return digestPrefix(); },
+    get consumedSha256() {
+      return consumedSha256 ??= offset === size ? digestPrefix() : createHash("sha256").update(bytes).digest("hex");
+    },
+  };
+}
+
 async function parseSessionFileAsync(fd: FileHandle, size: number, previous?: ParsedSessionFile): Promise<ParsedSessionFile> {
+  if (!previous && size >= MAX_CACHED_FILE_BYTES && size <= MAX_OVERSIZED_CACHED_FILE_BYTES) {
+    return parseColdLargeSessionFile(fd, size);
+  }
   const buffer = Buffer.allocUnsafe(READ_ASYNC_CHUNK_BYTES);
   let hash = createHash("sha256");
   let offset = 0;
@@ -453,13 +545,8 @@ async function parseSessionFileAsync(fd: FileHandle, size: number, previous?: Pa
   let pending: string[] = [];
   const appendLine = (line: string): void => {
     if (!line.length) return;
-    try {
-      const value: unknown = JSON.parse(line);
-      if (value === null || typeof value !== "object" || Array.isArray(value) || !("type" in value)) return;
-      records.push(value as SdkFileEntry);
-    } catch {
-      // Match SDK recovery without repairing or exposing malformed rows.
-    }
+    const value = parseSessionRow(line);
+    if (value) records.push(value);
   };
   while (offset < size) {
     const { bytesRead } = await fd.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
@@ -712,6 +799,120 @@ export function getSessionReadSnapshotAsync(filePath: string): Promise<SessionRe
     if (inFlight.get(path) === promise) inFlight.delete(path);
   }).catch(() => {});
   return promise;
+}
+
+/** Read one entry without populating an oversized snapshot on a cold request. */
+export async function getSessionReadEntry(filePath: string, entryId: string): Promise<SessionEntry | undefined> {
+  if (/^[A-Za-z0-9_-]{1,128}$/u.test(entryId)) {
+    let found: SessionEntry | undefined;
+    let compatible = true;
+    const scanned = await scanSessionRows(filePath, entryId, (record) => {
+      if (record.type === "session" || record.id !== entryId) return false;
+      compatible = typeof record.type === "string";
+      if (compatible) {
+        // SAFETY: SDK and Reader share the unmodified v3 entry wire shape.
+        found = record as unknown as SessionEntry;
+      }
+      return true;
+    });
+    if (scanned && compatible) return found;
+  }
+  return (await getSessionReadSnapshotAsync(filePath)).entries.find((entry) => entry.id === entryId);
+}
+
+/** Startup recovery needs custom entries, not a parsed transcript. Preserve their file order. */
+export async function getSessionReadCustomEntries(filePath: string, customType: string): Promise<SessionEntry[]> {
+  const matches: SessionEntry[] = [];
+  const scanned = await scanSessionRows(filePath, customType, (record) => {
+    if (record.type === "custom" && record.customType === customType) {
+      // SAFETY: SDK and Reader share the v3 custom-entry wire shape; its payload stays opaque here.
+      const entry = record as unknown as SessionEntry;
+      matches.push(entry);
+    }
+    return false;
+  }, true);
+  if (scanned) return matches;
+  return (await getSessionReadSnapshotAsync(filePath)).entries.filter((record) => record.type === "custom" && record.customType === customType);
+}
+
+// Warm snapshots, small foreground reads, legacy migration and concurrent rewrites retain the SDK reader.
+async function scanSessionRows(
+  filePath: string, token: string, visit: (record: SdkFileEntry) => boolean, joinSnapshot = false,
+): Promise<boolean> {
+  const path = resolve(filePath);
+  const file = await fsPromises.stat(path);
+  const hasSnapshot = () => {
+    const snapshot = cache().get(path)?.snapshot;
+    return asyncSessionReadInFlight().has(path) || (snapshot !== undefined && sameSnapshotVersion(snapshot, file));
+  };
+  if (!file.isFile() || (!joinSnapshot && file.size <= MAX_CACHED_FILE_BYTES) || hasSnapshot()) return false;
+  const handle = await fsPromises.open(path, "r");
+  try {
+    const before = await handle.stat();
+    return sameFileVersion(file, before) && await visitV3Rows(handle, before.size, token, visit, joinSnapshot ? hasSnapshot : undefined)
+      && sameFileVersion(before, await handle.stat()) && sameFileVersion(before, await fsPromises.stat(path));
+  } finally {
+    await handle.close();
+  }
+}
+
+async function visitV3Rows(
+  handle: FileHandle, size: number, token: string, visit: (record: SdkFileEntry) => boolean,
+  canReuseSnapshot?: () => boolean,
+): Promise<boolean> {
+  const buffer = Buffer.allocUnsafe(READ_ASYNC_CHUNK_BYTES);
+  const literal = Buffer.from(JSON.stringify(token));
+  const unicodeEscape = Buffer.from("\\u");
+  let offset = 0;
+  let headerSeen = false;
+  let pending: Buffer[] = [];
+  let pendingLength = 0;
+  const yieldToForeground = canReuseSnapshot ? createForegroundHttpYield() : undefined;
+  const visitLine = (line: Buffer): "continue" | "found" | "fallback" => {
+    if (headerSeen && !line.includes(literal) && !line.includes(unicodeEscape)) return "continue";
+    let record: SdkFileEntry;
+    try { record = JSON.parse(line.toString("utf8")); }
+    catch { return headerSeen ? "continue" : "fallback"; }
+    if (!headerSeen) {
+      if (record?.type !== "session" || record.version !== 3 || typeof record.id !== "string") return "fallback";
+      headerSeen = true;
+    } else if (record && typeof record === "object" && !Array.isArray(record) && visit(record)) {
+      return "found";
+    }
+    return "continue";
+  };
+  while (offset < size) {
+    // If a foreground read starts, let recovery join it instead of scanning the same bytes twice.
+    if (canReuseSnapshot?.()) return false;
+    if (yieldToForeground) await yieldToForeground();
+    if (canReuseSnapshot?.()) return false;
+    const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
+    if (!bytesRead) return false;
+    if (typeof globalThis.__piSessionReadAsyncBytes === "number") globalThis.__piSessionReadAsyncBytes += bytesRead;
+    offset += bytesRead;
+    const chunk = buffer.subarray(0, bytesRead);
+    let start = 0;
+    for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
+      const piece = chunk.subarray(start, end);
+      const line = pending.length ? Buffer.concat([...pending, piece], pendingLength + piece.length) : piece;
+      pending = [];
+      pendingLength = 0;
+      start = end + 1;
+      const result = visitLine(line);
+      if (result !== "continue") return result === "found";
+    }
+    if (start < bytesRead) {
+      const remainder = chunk.subarray(start);
+      pending.push(Buffer.from(remainder));
+      pendingLength += remainder.length;
+      if (pendingLength > MAX_CACHED_FILE_BYTES) return false;
+    }
+  }
+  if (pending.length) {
+    const result = visitLine(pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingLength));
+    if (result !== "continue") return result === "found";
+  }
+  return headerSeen;
 }
 
 function sameSnapshotVersion(snapshot: SessionReadSnapshot, file: Stats): boolean {

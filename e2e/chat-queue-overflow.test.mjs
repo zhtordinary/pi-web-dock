@@ -23,38 +23,41 @@ try {
   await writeFile(join(fixture, "next.config.mjs"), `export default { experimental: { externalDir: true }, webpack(config) { config.resolve.alias['@'] = ${JSON.stringify(root)}; return config; } };\n`);
   await writeFile(join(fixture, "app/layout.tsx"), `import ${JSON.stringify(join(root, "app/globals.css"))};\nexport default function Layout({children}: {children: React.ReactNode}) { return <html><body>{children}</body></html>; }\n`);
   await writeFile(join(fixture, "app/page.tsx"), `"use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ChatInput } from ${JSON.stringify(join(root, "components/ChatInput"))};
 import { I18nProvider } from ${JSON.stringify(join(root, "hooks/useI18n"))};
 function View() {
   const [count, setCount] = useState(20), [recalls, setRecalls] = useState(0);
+  useEffect(() => { document.documentElement.dataset.fixtureReady = "true"; }, []);
   const steering = Array.from({length: count}, (_, i) => ({itemId: "s-" + i, text: "message-" + i, hasImages: i === 0}));
   return <main style={{height:"100dvh",display:"flex",flexDirection:"column"}}><header><button onClick={() => setCount(1)}>Short queue</button><button onClick={() => setCount(20)}>Long queue</button><output data-testid="recalls">{recalls}</output></header><div style={{flex:1,minHeight:0}}>Transcript</div><ChatInput onSend={() => {}} onAbort={() => {}} onRecallQueue={() => setRecalls(value => value + 1)} isStreaming canStop queuedMessages={{steering,followUp:[{itemId:"f",text:"last-followup",hasImages:false}]}} /></main>;
 }
-export default function Page() { return <I18nProvider><View /></I18nProvider>; }\n`);
+export default function Page() { return <I18nProvider initialLocale="en"><View /></I18nProvider>; }\n`);
   await mkdir(join(fixture, "app/render"));
   const sourceCode = `  const value = "${"verylongtoken".repeat(35)}";\n  next();`;
   const markdown = "```javascript\n" + sourceCode + "\n```";
+  const streamingCode = Array.from({ length: 130 }, (_, index) => `const value_${index} = "🪶";`).join("\n");
+  const streamingMarkdown = "```javascript\n" + streamingCode + "\n```";
   const patch = ["*** Begin Patch", "*** Update File: a.ts", "@@ first", " context", "-old-a", "-old-extra", "+new-a", "@@ second", "-old-b", "+new-b", "*** End Patch"].join("\n");
   const tocMarkdown = "Setext\n======\n\nSome text\n\n## Second\n\nmore";
   await writeFile(join(fixture, "app/render/page.tsx"), `"use client";
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { MarkdownTocPanel } from ${JSON.stringify(join(root, "components/MarkdownToc"))};
 import { MessageView } from ${JSON.stringify(join(root, "components/MessageView"))};
 import { MarkdownBody } from ${JSON.stringify(join(root, "components/MarkdownBody"))};
 import { I18nProvider } from ${JSON.stringify(join(root, "hooks/useI18n"))};
-export default function Page() { const root = useRef<HTMLDivElement>(null); return <I18nProvider><div data-testid="render-root" style={{width:280}}><div data-testid="user"><MarkdownBody keepLineBreaks literalHtml>{${JSON.stringify('<div style="display:none">user-visible</div>')}}</MarkdownBody></div><div data-testid="streaming"><MarkdownBody isStreaming>{${JSON.stringify(markdown)}}</MarkdownBody></div><div data-testid="complete"><MarkdownBody>{${JSON.stringify(markdown)}}</MarkdownBody></div><div data-testid="math"><MarkdownBody>{${JSON.stringify('$$\nx^2 + y^2\n$$')}}</MarkdownBody></div><div data-testid="doc-a"><MarkdownBody>{${JSON.stringify('## Target\n\n[Jump](#target)')}}</MarkdownBody></div><div data-testid="doc-b"><MarkdownBody>{${JSON.stringify('## Target\n\n[Jump](#target)')}}</MarkdownBody></div><div data-testid="diff"><MessageView message={{role:"assistant",provider:"fixture",model:"fixture",content:[{type:"toolCall",toolCallId:"patch-fixture",toolName:"apply_patch",input:{input:${JSON.stringify(patch)}}}]}} /></div><div data-testid="toccase"><div ref={root} data-testid="toc-scroll" style={{height:140,overflow:"auto"}}><MarkdownBody>{${JSON.stringify(tocMarkdown)}}</MarkdownBody></div><MarkdownTocPanel source={${JSON.stringify(tocMarkdown)}} scrollRootRef={root} /></div></div></I18nProvider>; }\n`);
+export default function Page() { const root = useRef<HTMLDivElement>(null); useEffect(() => { document.documentElement.dataset.fixtureReady = "true"; }, []); return <I18nProvider initialLocale="en"><div data-testid="render-root" style={{width:280}}><div data-testid="user"><MarkdownBody keepLineBreaks literalHtml>{${JSON.stringify('<div style="display:none">user-visible</div>')}}</MarkdownBody></div><div data-testid="streaming"><MarkdownBody isStreaming>{${JSON.stringify(markdown)}}</MarkdownBody></div><div data-testid="streaming-large"><MarkdownBody isStreaming>{${JSON.stringify(streamingMarkdown)}}</MarkdownBody></div><div data-testid="complete"><MarkdownBody>{${JSON.stringify(markdown)}}</MarkdownBody></div><div data-testid="math"><MarkdownBody>{${JSON.stringify('$$\nx^2 + y^2\n$$')}}</MarkdownBody></div><div data-testid="doc-a"><MarkdownBody>{${JSON.stringify('## Target\n\n[Jump](#target)')}}</MarkdownBody></div><div data-testid="doc-b"><MarkdownBody>{${JSON.stringify('## Target\n\n[Jump](#target)')}}</MarkdownBody></div><div data-testid="diff"><MessageView message={{role:"assistant",provider:"fixture",model:"fixture",content:[{type:"toolCall",toolCallId:"patch-fixture",toolName:"apply_patch",input:{input:${JSON.stringify(patch)}}}]}} /></div><div data-testid="toccase"><div ref={root} data-testid="toc-scroll" style={{height:140,overflow:"auto"}}><MarkdownBody>{${JSON.stringify(tocMarkdown)}}</MarkdownBody></div><MarkdownTocPanel source={${JSON.stringify(tocMarkdown)}} scrollRootRef={root} /></div></div></I18nProvider>; }\n`);
   await mkdir(join(fixture, "app/models"));
   await writeFile(join(fixture, "app/models/page.tsx"), `"use client";
 import { ModelsConfig } from ${JSON.stringify(join(root, "components/ModelsConfig"))};
 import { I18nProvider } from ${JSON.stringify(join(root, "hooks/useI18n"))};
-export default function Page() { return <I18nProvider><ModelsConfig onClose={() => {}} /></I18nProvider>; }\n`);
+export default function Page() { return <I18nProvider initialLocale="en"><ModelsConfig onClose={() => {}} /></I18nProvider>; }\n`);
   await mkdir(join(fixture, "app/textarea"));
   await writeFile(join(fixture, "app/textarea/page.tsx"), `"use client";
 import { useEffect, useState } from "react";
 import { ChatInput } from ${JSON.stringify(join(root, "components/ChatInput"))};
 import { I18nProvider } from ${JSON.stringify(join(root, "hooks/useI18n"))};
-export default function Page() { const [hint, setHint] = useState(true), [preset, setPreset] = useState(""); useEffect(() => { document.documentElement.dataset.fixtureReady = "true"; }, []); return <I18nProvider><button onClick={() => setHint(false)}>Enable typing</button><output data-testid="preset">{preset}</output><ChatInput onSend={() => {}} onAbort={() => {}} onToolPresetChange={setPreset} isStreaming={false} readOnlyReason={hint ? ${JSON.stringify('Long placeholder '.repeat(2))} : undefined} /></I18nProvider>; }\n`);
+export default function Page() { const [hint, setHint] = useState(true), [preset, setPreset] = useState(""); useEffect(() => { document.documentElement.dataset.fixtureReady = "true"; }, []); return <I18nProvider initialLocale="en"><button onClick={() => setHint(false)}>Enable typing</button><output data-testid="preset">{preset}</output><ChatInput onSend={() => {}} onAbort={() => {}} onToolPresetChange={setPreset} isStreaming={false} readOnlyReason={hint ? ${JSON.stringify('Long placeholder '.repeat(2))} : undefined} /></I18nProvider>; }\n`);
   await mkdir(join(fixture, "app/tabs"));
   await writeFile(join(fixture, "app/tabs/page.tsx"), `"use client";
 import { useEffect, useState } from "react";
@@ -64,7 +67,7 @@ export default function Page() {
   const [active, setActive] = useState("id-0"), [closed, setClosed] = useState("");
   useEffect(() => { document.documentElement.dataset.fixtureReady = "true"; }, []);
   const tabs = Array.from({length: 14}, (_, i) => ({id:"id-"+i,label:"Tab "+i,filePath:"/fixture/file-"+i,remotePeer:"fixture-peer",dirty:i===13}));
-  return <I18nProvider><button onClick={() => setActive("id-13")}>Select last</button><output data-testid="closed">{closed}</output><div style={{width:300}}><TabBar tabs={tabs} activeTabId={active} onSelectTab={setActive} onCloseTab={setClosed} /></div></I18nProvider>;
+  return <I18nProvider initialLocale="en"><button onClick={() => setActive("id-13")}>Select last</button><output data-testid="closed">{closed}</output><div style={{width:300}}><TabBar tabs={tabs} activeTabId={active} onSelectTab={setActive} onCloseTab={setClosed} /></div></I18nProvider>;
 }\n`);
   const probe = createServer(); probe.listen(0, "127.0.0.1"); await once(probe, "listening");
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
@@ -86,8 +89,9 @@ export default function Page() {
   for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 500 }]) {
     const context = await browser.newContext({ locale: "en-US", viewport });
     const page = await context.newPage();
-    await page.route("**/api/**", route => route.fulfill({ json: {} }));
+    await page.route("**/api/**", route => route.fulfill({ json: new URL(route.request().url()).pathname === "/api/slash-command-favorites" ? { favorites: { keys: [], categories: [] } } : {} }));
     await page.goto(base, { waitUntil: "domcontentloaded" });
+    await page.locator('html[data-fixture-ready="true"]').waitFor();
     const list = page.getByRole("region", { name: "Queued · 21" });
     await list.waitFor({ timeout: 5000 });
     const recall = page.getByRole("button", { name: "Recall to input" });
@@ -127,6 +131,7 @@ export default function Page() {
     const context = await browser.newContext({ locale: "en-US", viewport: { width: 320, height: 700 }, permissions: ["clipboard-read", "clipboard-write"] });
     const page = await context.newPage();
     await page.goto(`${base}/render`, { waitUntil: "domcontentloaded" });
+    await page.locator('html[data-fixture-ready="true"]').waitFor();
     const user = page.getByTestId("user");
     assert.ok(await user.getByText(/user-visible/).isVisible());
     assert.equal(await user.locator('div[style*="display: none"]').count(), 0);
@@ -138,20 +143,33 @@ export default function Page() {
       assert.ok(sizes.scroll <= sizes.client + 1, `${name} code must not scroll horizontally: ${JSON.stringify(sizes)}`);
       assert.ok(sizes.height > 60, `${name} long token wraps onto multiple visual lines`);
       if (name === "complete") {
+        await pre.locator(".token").first().waitFor({ state: "visible" });
         const layout = await pre.evaluate(element => {
-          const line = element.querySelector("code > span"), number = line?.querySelector(".react-syntax-highlighter-line-number");
+          const line = element.querySelector("code > .markdown-code-line"), number = line?.querySelector(".markdown-code-line-number");
+          const text = line?.querySelector(".markdown-code-line-text");
           const keyword = [...element.querySelectorAll(".token")].find(token => token.textContent === "const");
           const lineHeight = parseFloat(getComputedStyle(element).lineHeight);
           const keywordBox = keyword?.getBoundingClientRect(), numberBox = number?.getBoundingClientRect();
-          return { display: line && getComputedStyle(line).display, lineHeight, keywordHeight: keywordBox?.height, keywordLeft: keywordBox?.left, numberRight: numberBox?.right };
+          const range = document.createRange(); range.selectNodeContents(element.querySelector("code"));
+          return { display: line && getComputedStyle(line).display, textFlexBasis: text && getComputedStyle(text).flexBasis,
+            lineHeight, keywordHeight: keywordBox?.height, keywordLeft: keywordBox?.left, numberRight: numberBox?.right, selected: range.toString() };
         });
-        assert.equal(layout.display, "block", "syntax tokens flow together rather than shrinking as flex items");
+        assert.equal(layout.display, "flex", "each line keeps its gutter and text together");
+        assert.equal(parseFloat(layout.textFlexBasis), 0, "long tokens do not force the line wider");
         assert.ok(layout.keywordHeight <= layout.lineHeight * 1.25 && layout.keywordLeft >= layout.numberRight - 1, `keywords and gutter stay aligned: ${JSON.stringify(layout)}`);
+        assert.equal(layout.selected, sourceCode, "selecting rendered code excludes the line numbers");
       }
       await block.getByRole("button", { name: "Copy" }).click();
       assert.equal(await page.evaluate(() => navigator.clipboard.readText()), sourceCode, `${name} copies the original source`);
       console.log(JSON.stringify({ rendering: name, sizes, copy: "exact" }));
     }
+    const largeStreaming = page.getByTestId("streaming-large").locator("pre code");
+    const selectedStreaming = await largeStreaming.evaluate(element => {
+      const range = document.createRange(); range.selectNodeContents(element); return range.toString();
+    });
+    assert.equal(selectedStreaming, streamingCode, "selecting chunked streaming code preserves every newline");
+    await page.getByTestId("streaming-large").getByRole("button", { name: "Copy" }).click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), streamingCode);
     await page.getByTestId("math").getByRole("button", { name: "Copy" }).click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "x^2 + y^2", "math copy returns the original TeX");
     await page.evaluate(() => {
@@ -187,7 +205,7 @@ export default function Page() {
   {
     const context = await browser.newContext({ locale: "en-US", viewport: { width: 390, height: 700 } });
     const page = await context.newPage();
-    await page.route("**/api/**", route => route.fulfill({ json: {} }));
+    await page.route("**/api/**", route => route.fulfill({ json: new URL(route.request().url()).pathname === "/api/slash-command-favorites" ? { favorites: { keys: [], categories: [] } } : {} }));
     await page.goto(`${base}/textarea`, { waitUntil: "domcontentloaded" });
     await page.locator('html[data-fixture-ready="true"]').waitFor();
     const textarea = page.locator(".chat-input-textarea");
@@ -240,17 +258,21 @@ export default function Page() {
     const completed = new Promise(resolve => { markCompleted = resolve; });
     const gate = new Promise(resolve => { releaseFirst = resolve; });
     const requests = [];
+    const revision = `"${"a".repeat(64)}"`;
     await page.route("**/api/**", async route => {
       const request = route.request(), path = new URL(request.url()).pathname;
-      if (path === "/api/models-config/test") {
+      if (path === "/api/models-config/collapsed-providers") {
+        await route.fulfill({ json: { collapsedProviders: [] } });
+      } else if (path === "/api/models-config/test") {
         requests.push(request.postDataJSON());
         if (requests.length === 1) { markStarted(); await gate; }
         await route.fulfill({ json: { ok: true, responseText: requests.length === 1 ? "STALE_RESPONSE" : "FRESH_RESPONSE" } });
         if (requests.length === 1) markCompleted();
       } else if (path === "/api/models-config" && request.method() === "PUT") {
+        assert.equal(request.headers()["if-match"], revision);
         saved = request.postDataJSON();
-        await route.fulfill({ json: { success: true, runtimeRefresh: {} } });
-      } else if (path === "/api/models-config") await route.fulfill({ json: config });
+        await route.fulfill({ headers: { etag: revision }, json: { success: true, runtimeRefresh: {} } });
+      } else if (path === "/api/models-config") await route.fulfill({ headers: { etag: revision }, json: config });
       else if (path === "/api/models/enabled") await route.fulfill({ json: { allEnabled: true, patterns: [], stalePatterns: [], scope: "global", settingsPath: "fixture", editable: true, enabledTotal: 0, availableTotal: 0, providers: [] } });
       else if (path === "/api/auth/providers") await route.fulfill({ json: { oauthProviders: [], apiKeyProviders: [] } });
       else await route.fulfill({ json: {} });

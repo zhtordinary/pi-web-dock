@@ -15,6 +15,7 @@ import { resolveDirentIsDirectory } from "@/lib/file-dirent";
 import { compareExplorerEntries } from "@/lib/explorer-filter";
 import { moveToSystemTrash } from "@/lib/file-trash";
 import { isApiRequestAllowed } from "@/lib/request-security";
+import { frameAncestorsDirective } from "@/lib/frame-ancestors";
 import { getFileTreeVisibility } from "@/lib/file-tree-visibility";
 import {
   inspectUploadTargets,
@@ -22,6 +23,7 @@ import {
   validateUploadFileNames,
   writeUploadFileAtomic,
 } from "@/lib/file-upload";
+import { uploadFolder } from "@/lib/folder-upload";
 import {
   explorerFilterFromSearchParams,
   shouldHideEntry,
@@ -38,7 +40,7 @@ import { filePathFromApiSegments, samePath } from "@/lib/paths";
 import { isPathWithinRoots } from "@/lib/path-security";
 import { assertWorktreeDirectoryIdentity, linkedWorktreeForTrash, listWorktrees, resolveProject, unregisterTrashedWorktree } from "@/lib/worktree";
 import { assertWorktreeRemovalSafe } from "@/lib/worktree-removal-safety";
-import { renamePathNoClobberSync } from "@/lib/file-rename";
+import { assertFileRenameGitSafe, renamePathNoClobberSync } from "@/lib/file-rename";
 import { isBinaryTextFile, readTextPreviewChunk } from "@/lib/text-preview";
 import {
   createReaderStreamWriter,
@@ -92,7 +94,7 @@ function getLanguage(filePath: string): string {
   if (base === ".env" || base.startsWith(".env.")) return "bash";
   if (base === "makefile" || base === "gnumakefile") return "makefile";
   const ext = base.split(".").pop() ?? "";
-  return EXT_TO_LANGUAGE[ext] ?? "text";
+  return Object.hasOwn(EXT_TO_LANGUAGE, ext) ? EXT_TO_LANGUAGE[ext] : "text";
 }
 
 function parseFileRequestType(value: string): FileRequestType | null {
@@ -100,16 +102,17 @@ function parseFileRequestType(value: string): FileRequestType | null {
 }
 
 interface DirectoryIdentity {
-  dev: number;
-  ino: number;
+  dev: bigint;
+  ino: bigint;
+  birthtimeNs: bigint;
 }
 
-function directoryIdentity(stat: fs.Stats): DirectoryIdentity {
-  return { dev: stat.dev, ino: stat.ino };
+function directoryIdentity(stat: fs.BigIntStats): DirectoryIdentity {
+  return { dev: stat.dev, ino: stat.ino, birthtimeNs: stat.birthtimeNs };
 }
 
 function sameDirectoryIdentity(left: DirectoryIdentity, right: DirectoryIdentity): boolean {
-  return left.dev === right.dev && left.ino === right.ino;
+  return left.dev === right.dev && left.ino === right.ino && left.birthtimeNs === right.birthtimeNs;
 }
 
 function isCreateDirectoryStillBound(
@@ -118,7 +121,7 @@ function isCreateDirectoryStillBound(
 ): boolean {
   try {
     const currentRealDirectory = fs.realpathSync(directory);
-    const currentStat = fs.statSync(directory);
+    const currentStat = fs.statSync(directory, { bigint: true });
     return samePath(currentRealDirectory, directory)
       && currentStat.isDirectory()
       && sameDirectoryIdentity(directoryIdentity(currentStat), identity);
@@ -128,16 +131,16 @@ function isCreateDirectoryStillBound(
 }
 
 async function getUploadDirectory(segments: string[]): Promise<
-  { directory: string; identity: DirectoryIdentity } | { response: NextResponse }
+  { directory: string; requestedDirectory: string; identity: DirectoryIdentity } | { response: NextResponse }
 > {
   const directory = filePathFromApiSegments(segments);
   if (hasParentDirectorySegment(directory)) {
     return { response: NextResponse.json({ error: "Invalid path" }, { status: 400 }) };
   }
 
-  let stat: fs.Stats;
+  let stat: fs.BigIntStats;
   try {
-    stat = fs.statSync(directory);
+    stat = fs.statSync(directory, { bigint: true });
   } catch {
     return { response: NextResponse.json({ error: "Upload directory not found" }, { status: 404 }) };
   }
@@ -145,15 +148,19 @@ async function getUploadDirectory(segments: string[]): Promise<
     return { response: NextResponse.json({ error: "Upload target is not a directory" }, { status: 400 }) };
   }
 
-  const realDirectory = fs.realpathSync(directory);
-  let realDirectoryStat: fs.Stats;
+  let realDirectory: string;
+  let realDirectoryStat: fs.BigIntStats;
   try {
-    realDirectoryStat = fs.statSync(realDirectory);
+    realDirectory = fs.realpathSync(directory);
+    realDirectoryStat = fs.statSync(realDirectory, { bigint: true });
   } catch {
     return { response: NextResponse.json({ error: "Upload directory not found" }, { status: 404 }) };
   }
+  if (!realDirectoryStat.isDirectory() || !sameDirectoryIdentity(stat, realDirectoryStat)) {
+    return { response: NextResponse.json({ error: "Upload directory changed during resolution" }, { status: 409 }) };
+  }
 
-  return { directory: realDirectory, identity: directoryIdentity(realDirectoryStat) };
+  return { directory: realDirectory, requestedDirectory: directory, identity: directoryIdentity(realDirectoryStat) };
 }
 
 function parseUploadFileNames(value: unknown): string[] | null {
@@ -298,11 +305,26 @@ export async function POST(
       return NextResponse.json(inspectUploadTargets(directory, fileNames));
     }
 
+    const conflict = request.nextUrl.searchParams.get("conflict");
+    if (type === "upload-tree") {
+      try {
+        const { status, data } = await uploadFolder(request, uploadDirectory, conflict, MAX_UPLOAD_TOTAL_BYTES, MAX_UPLOAD_REQUEST_BYTES);
+        return NextResponse.json(data, { status });
+      } catch (error) {
+        if (error instanceof RequestBodyTooLargeError) {
+          return NextResponse.json({ error: "Uploads must total 100MB or less" }, { status: 413 });
+        }
+        if (!isCreateDirectoryStillBound(directory, directoryIdentityAtStart)) {
+          return NextResponse.json({ error: "Upload directory changed during upload" }, { status: 409 });
+        }
+        throw error;
+      }
+    }
     if (type !== "upload") {
       return NextResponse.json({ error: "Invalid upload request type" }, { status: 400 });
     }
 
-    const strategy = parseUploadConflictStrategy(request.nextUrl.searchParams.get("conflict"));
+    const strategy = parseUploadConflictStrategy(conflict);
     if (!strategy) {
       return NextResponse.json({ error: "Invalid conflict strategy" }, { status: 400 });
     }
@@ -446,6 +468,14 @@ export async function PATCH(
       return NextResponse.json({ error: "A file or folder with that name already exists" }, { status: 409 });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+
+    try {
+      await assertFileRenameGitSafe(filePath, targetPath, stat, AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]));
+    } catch (error) {
+      const message = error instanceof Error && error.message.startsWith("Rename refused:")
+        ? error.message : "Rename refused: Git checkout safety could not be verified";
+      return NextResponse.json({ error: message }, { status: 409 });
     }
 
     try {
@@ -623,7 +653,7 @@ function streamFile(filePath: string, stat: fs.Stats, contentType: string, range
   // not affect ordinary <img> embedding.
   if (contentType === "image/svg+xml") {
     headers["Content-Security-Policy"] =
-      "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+      `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; ${frameAncestorsDirective()}`;
     headers["Referrer-Policy"] = "no-referrer";
   }
 
@@ -908,7 +938,7 @@ export async function GET(
         headers: {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-cache",
-          "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+          "Content-Security-Policy": `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; ${frameAncestorsDirective()}`,
           "Referrer-Policy": "no-referrer",
           "X-Content-Type-Options": "nosniff",
         },

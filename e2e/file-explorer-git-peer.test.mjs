@@ -28,7 +28,7 @@ import { FileExplorer } from ${JSON.stringify(join(root, "components/FileExplore
 import { I18nProvider } from ${JSON.stringify(join(root, "hooks/useI18n"))};
 export default function Page() {
   const [peer, setPeer] = useState("owner-a");
-  return <I18nProvider><button data-peer="owner-a" onClick={() => setPeer("owner-a")}>A</button><button data-peer="owner-b" onClick={() => setPeer("owner-b")}>B</button><output data-testid="peer">{peer}</output><FileExplorer cwd="/same-repository" remotePeer={peer} onOpenFile={() => {}} changesCollapsed={false} /></I18nProvider>;
+  return <I18nProvider initialLocale="en"><button data-peer="owner-a" onClick={() => setPeer("owner-a")}>A</button><button data-peer="owner-b" onClick={() => setPeer("owner-b")}>B</button><output data-testid="peer">{peer}</output><FileExplorer cwd="/same-repository" remotePeer={peer} onOpenFile={() => {}} changesCollapsed={false} /></I18nProvider>;
 }\n`);
   const probe = createServer(); probe.listen(0, "127.0.0.1"); await once(probe, "listening");
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));

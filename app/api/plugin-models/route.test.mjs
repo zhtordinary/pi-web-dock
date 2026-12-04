@@ -14,13 +14,16 @@ const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
 const settings = await jiti.import("../../../lib/plugin-model-settings.ts");
 const analysisId = "pi-web:skill-trigger-analysis";
 let analysisModel = null;
+let analysisThinking = "auto";
 let analysisRevision = "analysis-0";
 const descriptor = settings.parsePluginModelDescriptor("fixture", {
   version: 1, label: "Fixture", directory: "fixture",
   model: { kind: "reference", paths: ["inference.suggesterModel", "inference.seederModel"], follow: "session-default" },
   thinking: { paths: ["inference.suggesterThinking", "inference.seederThinking"], fallback: "session-default", options: ["session-default", "auto", "off", "low", "high"] },
+  speed: { paths: ["inference.suggesterResponseSpeed", "inference.seederResponseSpeed"] },
 });
 let disposed = 0;
+const resourceConfig = await jiti.import("../../../lib/resource-config-file.ts");
 const mocks = {
   "@/lib/api-types": { SKILL_TRIGGER_ANALYSIS_PLUGIN_ID: analysisId },
   "@/lib/plugin-model-settings": { ...settings, discoverPluginModelSettings: () => [descriptor] },
@@ -30,20 +33,29 @@ const mocks = {
       if (!value || typeof value !== "object" || typeof value.provider !== "string" || typeof value.modelId !== "string") throw new Error("Invalid skill analysis model setting");
       return { provider: value.provider.trim(), modelId: value.modelId.trim() };
     },
-    async readSkillTriggerAnalysisModelSetting() { return { model: analysisModel, revision: analysisRevision }; },
-    async writeSkillTriggerAnalysisModelSetting(_agentDir, revision, model) {
+    parseSkillTriggerAnalysisThinking(value) {
+      if (typeof value !== "string" || !value.trim() || value === "session-default" || value === "mixed") {
+        throw new resourceConfig.ResourceSettingsError("invalid_thinking", "Invalid skill analysis thinking level", 400);
+      }
+      return value.trim();
+    },
+    async readSkillTriggerAnalysisModelSetting() { return { model: analysisModel, thinking: analysisThinking, revision: analysisRevision }; },
+    async writeSkillTriggerAnalysisModelSetting(_agentDir, revision, model, thinking = "auto") {
       if (revision !== analysisRevision) { const error = new Error("Configuration revision changed"); error.status = 409; throw error; }
       analysisModel = model;
+      analysisThinking = thinking;
       analysisRevision = `analysis-${Date.now()}`;
-      return { model: analysisModel, revision: analysisRevision };
+      return { model: analysisModel, thinking: analysisThinking, revision: analysisRevision };
     },
   },
-  "@/lib/resource-config-file": await jiti.import("../../../lib/resource-config-file.ts"),
+  "@/lib/resource-config-file": resourceConfig,
+  "@/lib/fast-mode": await jiti.import("../../../lib/fast-mode.ts"),
   "@/lib/request-security": await jiti.import("../../../lib/request-security.ts"),
   "@/lib/model-runtime": { createModelRuntimeWithExtensions: async () => ({ getAvailable: async () => [
     { provider: "fixture", id: "model", api: "openai-completions", reasoning: true },
     { provider: "fixture", id: "no-reasoning", api: "openai-completions", reasoning: false },
     { provider: "fixture", id: "virtual", api: "pi-virtual", reasoning: true },
+    { provider: "openai", id: "gpt-6.2-sol", api: "openai-responses", reasoning: true },
   ] }), disposeModelRuntime: () => { disposed++; } },
   "@earendil-works/pi-coding-agent": { getAgentDir: () => root },
   "@earendil-works/pi-ai": { getSupportedThinkingLevels: (model) => model.reasoning ? ["off", "low", "high", "max"] : ["off"] },
@@ -71,17 +83,37 @@ test("lists and saves the configured plugin once, with explicit concurrency prot
   assert.equal(disposed, 2);
 });
 
+test("plugin speed is saved independently and unavailable speed is rejected before a write", async () => {
+  const row = (await (await GET()).json()).rows.find((item) => item.id === "fixture");
+  const send = (revision, patch) => PUT(request({ id: row.id, revision, ...patch }));
+  const incompatible = await send(row.revision, { model: { provider: "fixture", modelId: "model" }, fastMode: "ultrafast" });
+  assert.equal(incompatible.status, 400);
+  const response = await send(row.revision, { model: { provider: "openai", modelId: "gpt-6.2-sol" }, fastMode: "ultrafast" });
+  const saved = (await response.json()).row;
+  assert.equal(response.status, 200);
+  assert.equal(saved.fastMode, "ultrafast");
+  assert.equal(saved.thinking, row.thinking);
+  const document = JSON.parse(await readFile(join(root, "fixture", "config.json"), "utf8"));
+  assert.equal(document.inference.suggesterResponseSpeed, "ultrafast");
+  assert.equal(document.inference.seederResponseSpeed, "ultrafast");
+  assert.equal((await send(saved.revision, { model: null, fastMode: "default" })).status, 200);
+});
+
 test("lists and saves the built-in skill analysis model row", async () => {
   let row = (await (await GET()).json()).rows.find((item) => item.id === analysisId);
   assert.ok(row);
   assert.equal(row.model, null);
   assert.equal(row.thinking, "auto");
-  assert.deepEqual(row.thinkingOptions, []);
+  assert.deepEqual(row.thinkingOptions, ["auto"]);
   let response = await PUT(request({ id: row.id, revision: row.revision, model: { provider: "fixture", modelId: "model" } }));
   assert.equal(response.status, 200);
   row = (await response.json()).row;
   assert.deepEqual(row.model, { provider: "fixture", modelId: "model" });
-  assert.equal((await PUT(request({ id: row.id, revision: row.revision, thinking: "low" }))).status, 400);
+  response = await PUT(request({ id: row.id, revision: row.revision, thinking: "low" }));
+  assert.equal(response.status, 200);
+  row = (await response.json()).row;
+  assert.equal(row.thinking, "low");
+  assert.equal((await PUT(request({ id: row.id, revision: row.revision, thinking: "maximum" }))).status, 400);
   response = await PUT(request({ id: row.id, revision: row.revision, model: null }));
   assert.equal(response.status, 200);
   assert.equal((await response.json()).row.model, null);

@@ -2,9 +2,11 @@ import { findPackageJSON } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { DefaultPackageManager, type PackageSource, type SettingsManager } from "@earendil-works/pi-coding-agent";
+import { DefaultPackageManager, SettingsManager, type PackageSource } from "@earendil-works/pi-coding-agent";
 import { isWindowsAbsolutePath } from "./paths";
 import { isDisabledPackage } from "./plugin-package-state";
+import { getGlobalSettingsPath, readGlobalSettings, updateGlobalSettings } from "./global-settings-file";
+import { getProjectTrustStatus } from "./project-trust";
 import {
   clearProjectPluginExplicitState,
   getPluginPackageIdentity,
@@ -28,6 +30,7 @@ type SettingsWithUnknown = {
 const LEGACY_PACKAGE_OVERRIDES = "piWebPluginOverrides";
 const LEGACY_SKILL_OVERRIDES = "piWebPluginSkillOverrides";
 const RESOURCE_KEYS: ResourceSettingKey[] = ["extensions", "skills", "prompts", "themes"];
+const legacyProjectionManagers = new WeakSet<SettingsManager>();
 
 function packageSource(entry: PackageSource): string {
   return typeof entry === "string" ? entry : entry.source;
@@ -713,6 +716,96 @@ export function migrateProjectWebStateKeys(settingsManager: SettingsManager, cwd
     }
   }
   return changed;
+}
+
+/** Migrate legacy resource policy only inside an explicit project resource edit. */
+export async function editProjectResourceSettings(cwd: string, agentDir: string, edit: (manager: SettingsManager) => void): Promise<void> {
+  const globalSettingsPath = getGlobalSettingsPath(agentDir);
+  const projectSettingsPath = join(cwd, ".pi", "settings.json");
+  const global = await readGlobalSettings(globalSettingsPath, (settings) => JSON.stringify(settings));
+  const validateTrust = () => {
+    if (!getProjectTrustStatus(cwd, agentDir).trusted) throw new Error("Project trust changed");
+  };
+  await updateGlobalSettings(projectSettingsPath, async (project) => {
+    let persisted = JSON.stringify(project);
+    const storage = {
+      globalSettingsPath, projectSettingsPath,
+      withLock(scope: "global" | "project", update: (current: string) => string | undefined) {
+        const next = update(scope === "project" ? persisted : global);
+        if (next === undefined) return;
+        if (scope !== "project") throw new Error("Project resource editor cannot write global settings");
+        persisted = next;
+      },
+    };
+    const manager = SettingsManager.fromStorage(storage, { projectTrusted: true });
+    const loadError = manager.drainErrors()[0];
+    if (loadError) throw loadError.error;
+    const initial = manager.getProjectSettings() as SettingsWithUnknown;
+    migrateLegacyProjectOverrides(manager, cwd);
+    migrateProjectWebStateKeys(manager, cwd);
+    edit(manager);
+    await manager.flush();
+    const writeError = manager.drainErrors()[0];
+    if (writeError) throw writeError.error;
+    const next = JSON.parse(persisted) as SettingsWithUnknown;
+    // Do not commit incidental SDK normalization of unrelated settings.
+    for (const field of new Set([...Object.keys(initial), ...Object.keys(next)])) {
+      if (JSON.stringify(initial[field]) === JSON.stringify(next[field])) continue;
+      if (next[field] === undefined) delete project[field];
+      else project[field] = next[field];
+    }
+  }, validateTrust);
+}
+
+/** Reapply the projection after every SDK reload, including resource-loader bootstrap. */
+export async function prepareLegacySettingsProjection(settingsManager: SettingsManager, cwd: string): Promise<void> {
+  if (!legacyProjectionManagers.has(settingsManager)) {
+    const reload = settingsManager.reload.bind(settingsManager);
+    settingsManager.reload = async () => {
+      await reload();
+      await projectLegacySettingsInMemory(settingsManager, cwd);
+    };
+    legacyProjectionManagers.add(settingsManager);
+  }
+  await projectLegacySettingsInMemory(settingsManager, cwd);
+}
+
+/** Project legacy policy into a live manager without writing either settings file. */
+export async function projectLegacySettingsInMemory(settingsManager: SettingsManager, cwd: string): Promise<void> {
+  if (!settingsManager.isProjectTrusted()) return;
+  const global = JSON.stringify(settingsManager.getGlobalSettings());
+  const project = JSON.stringify(settingsManager.getProjectSettings());
+  const effective = JSON.stringify(settingsManager.getSettings());
+  // SAFETY: SDK 1.7 file storage exposes these optional paths for resource identity.
+  const source = (settingsManager as unknown as { storage?: { globalSettingsPath?: string; projectSettingsPath?: string } }).storage;
+  const documents = { global, project };
+  const storage = {
+    globalSettingsPath: source?.globalSettingsPath,
+    projectSettingsPath: source?.projectSettingsPath,
+    withLock(scope: "global" | "project", edit: (current: string | undefined) => string | undefined) {
+      const next = edit(documents[scope]);
+      if (next !== undefined) documents[scope] = next;
+    },
+  };
+  const shadow = SettingsManager.fromStorage(storage, { projectTrusted: true });
+  const loadErrors = shadow.drainErrors();
+  if (loadErrors.length) throw loadErrors[0].error;
+  const initialShadowEffective = JSON.stringify(shadow.getSettings());
+  const legacy = migrateLegacyProjectOverrides(shadow, cwd);
+  const web = migrateProjectWebStateKeys(shadow, cwd);
+  await shadow.flush();
+  const errors = shadow.drainErrors();
+  if (errors.length) throw errors[0].error;
+  if (!legacy && !web) return;
+  // Do not replace unrelated runtime overrides with a projection built from disk snapshots.
+  if (initialShadowEffective !== effective) throw new Error("Cannot project legacy settings over runtime overrides");
+  if (JSON.stringify(settingsManager.getGlobalSettings()) !== global
+    || JSON.stringify(settingsManager.getProjectSettings()) !== project
+    || JSON.stringify(settingsManager.getSettings()) !== effective) throw new Error("Settings changed while projecting legacy policy");
+  // SAFETY: SDK 1.7 uses these two snapshots for getters; storage and pending writes remain untouched.
+  const target = settingsManager as unknown as { projectSettings: unknown; settings: unknown };
+  target.projectSettings = structuredClone(shadow.getProjectSettings());
+  target.settings = structuredClone(shadow.getSettings());
 }
 
 export function getLegacyPackageOverrides(settingsManager: SettingsManager): Record<string, PluginOverrideState> {

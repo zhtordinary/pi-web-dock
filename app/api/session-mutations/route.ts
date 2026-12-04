@@ -13,7 +13,7 @@ export async function GET(request: Request) {
   if (!isApiRequestAllowed(request)) return NextResponse.json({ error: "Untrusted API request" }, { status: 403, headers });
   try {
     const query = new URL(request.url).searchParams;
-    if (query.has("capabilities")) return NextResponse.json({ protocol: SESSION_MUTATION_PROTOCOL, deviceId: localDeviceId(), recovery: true }, { headers });
+    if (query.has("capabilities")) return NextResponse.json({ protocol: SESSION_MUTATION_PROTOCOL, deviceId: localDeviceId(), recovery: true, archiveIntent: 1, archiveBarrier: 2 }, { headers });
     if (query.has("peers")) return NextResponse.json({ peers: (readActivityConfig().peers ?? []).map(peer => ({ id: peer.id, name: peer.name, url: peer.url })) }, { headers });
     if (query.has("recovery")) return NextResponse.json(await listSessionMutations(query.get("after") ?? ""), { headers });
     const identity = validateSessionMutationCommand({ operationId: query.get("operationId"), deviceId: query.get("deviceId"),

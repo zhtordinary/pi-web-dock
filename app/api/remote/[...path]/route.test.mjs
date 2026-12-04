@@ -339,6 +339,34 @@ test("POST preserves multipart content type for remote file uploads", async () =
   }
 });
 
+test("remote folder uploads forward the target binding and client cancellation", async () => {
+  const { promise: forwarded, resolve: observe } = Promise.withResolvers();
+  const mock = mockFetch((_url, init) => {
+    const waiting = new Promise((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+    });
+    observe(init);
+    return waiting;
+  });
+  try {
+    const controller = new AbortController();
+    const request = new Request("http://x/api/remote/files/tmp?peer=debian&type=upload-tree&conflict=skip", {
+      method: "POST", body: new FormData(), signal: controller.signal, headers: { "if-match": '"fixture-binding"' },
+    });
+    const result = POST(request, { params: Promise.resolve({ path: ["files", "tmp"] }) });
+    const init = await forwarded;
+    try {
+      assert.equal(init.headers.get("if-match"), '"fixture-binding"');
+      assert.equal(init.signal, request.signal);
+    } finally {
+      controller.abort();
+    }
+    assert.equal((await result).status, 502);
+  } finally {
+    mock.restore();
+  }
+});
+
 test("POST forwards method and body", async () => {
   let captured = {};
   const mock = mockFetch((url, init) => {

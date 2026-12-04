@@ -831,7 +831,9 @@ function readTailOnce(path: string, includeHistoryMetadata = false): SessionTail
   }
 }
 
-async function readHistoryTailOnce(path: string): Promise<SessionTailRead> {
+class SessionTailChanged extends Error {}
+
+async function readTailOnceAsync(path: string, includeHistoryMetadata: boolean): Promise<SessionTailRead> {
   const file = await openAsync(path, "r");
   try {
     const counter: AsyncReadCounter = { bytes: 0 };
@@ -858,13 +860,15 @@ async function readHistoryTailOnce(path: string): Promise<SessionTailRead> {
       startsAtBoundary = start === 0 || (await readExactAsync(file, 1, start - 1, counter))[0] === 0x0a;
     }
 
-    const metadata = await scanHistoryMetadataAsync(file, before.size, start, counter);
-    const bytes = metadata.tailBytes;
+    const metadata = includeHistoryMetadata && header.version === 3
+      ? await scanHistoryMetadataAsync(file, before.size, start, counter) : undefined;
+    const bytes = metadata?.tailBytes ?? await readExactAsync(file, before.size - start, start, counter);
     const parsed = parseRows(bytes, startsAtBoundary);
     const entries = parsed.entries.filter((entry) => (entry as { type: string }).type !== "session");
+    const beforeEntryId = startsAtBoundary && start > 0 ? await parsePreviousEntryAsync(file, start, counter) : null;
     const after = await file.stat();
     const named = await statAsync(path);
-    if (!sameFileVersion(before, after) || !sameFileVersion(before, named)) throw new Error("Session file changed while reading tail");
+    if (!sameFileVersion(before, after) || !sameFileVersion(before, named)) throw new SessionTailChanged("Session file changed while reading tail");
     return {
       path: resolve(path),
       fileMtimeMs: before.mtimeMs,
@@ -874,17 +878,17 @@ async function readHistoryTailOnce(path: string): Promise<SessionTailRead> {
       fileIno: before.ino,
       header,
       entries,
-      beforeEntryId: startsAtBoundary && start > 0 ? await parsePreviousEntryAsync(file, start, counter) : null,
+      beforeEntryId,
       rawLeafId: entries.at(-1)?.id ?? null,
-      effectiveLeafId: metadata.effectiveLeafId ?? entries.at(-1)?.id ?? null,
-      historyMetadata: true,
-      physicalOrdinalBase: metadata.physicalOrdinalBase,
-      firstUserEntryId: metadata.firstUserEntryId,
-      firstUserEntryKnown: true,
-      nodeCount: metadata.nodeCount,
-      totalMessages: metadata.totalMessages,
-      displayInputs: metadata.displayInputs,
-      clientMessageIds: metadata.clientMessageIds,
+      effectiveLeafId: metadata?.effectiveLeafId ?? entries.at(-1)?.id ?? null,
+      historyMetadata: metadata !== undefined,
+      physicalOrdinalBase: metadata?.physicalOrdinalBase ?? 0,
+      firstUserEntryId: metadata?.firstUserEntryId ?? null,
+      firstUserEntryKnown: metadata !== undefined,
+      nodeCount: metadata?.nodeCount ?? entries.filter(entry => entry.type === "message" && entry.message.role === "user").length,
+      totalMessages: metadata?.totalMessages ?? entries.filter(entry => entry.type === "message").length,
+      displayInputs: metadata?.displayInputs ?? new Map(),
+      clientMessageIds: metadata?.clientMessageIds ?? new Map(),
       readBytes: counter.bytes,
       parsedRows: parsed.parsedRows,
     };
@@ -934,15 +938,20 @@ export function getSessionTailRead(filePath: string, options: { historyMetadata?
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
-export async function getSessionHistoryTailRead(filePath: string): Promise<SessionTailRead> {
+export function getSessionHistoryTailRead(filePath: string): Promise<SessionTailRead> {
+  return getSessionTailReadAsync(filePath, true);
+}
+
+/** The cheap probe shares the validated cache but never scans history before the tail. */
+export async function getSessionTailReadAsync(filePath: string, historyMetadata = false): Promise<SessionTailRead> {
   const path = resolve(filePath);
   pruneExpiredSessionTailReadCache();
   const map = tailCache();
   const now = Date.now();
   const cached = map.get(path);
-  if (cached && cached.expiresAt > now && cached.value.historyMetadata) {
+  if (cached && cached.expiresAt > now && (!historyMetadata || cached.value.historyMetadata)) {
     let current: Stats;
-    try { current = statSync(path); } catch { map.delete(path); scheduleTailExpiry(); throw new Error("Session file not found"); }
+    try { current = await statAsync(path); } catch { map.delete(path); scheduleTailExpiry(); throw new Error("Session file not found"); }
     if (sameFileVersion({
       size: cached.value.fileSize, mtimeMs: cached.value.fileMtimeMs, ctimeMs: cached.value.fileCtimeMs,
       dev: cached.value.fileDev, ino: cached.value.fileIno,
@@ -956,27 +965,23 @@ export async function getSessionHistoryTailRead(filePath: string): Promise<Sessi
     scheduleTailExpiry();
   }
   globalThis.__piSessionTailHistoryInFlight ??= new Map();
-  const pending = globalThis.__piSessionTailHistoryInFlight.get(path);
+  const key = JSON.stringify([path, historyMetadata]);
+  const pending = globalThis.__piSessionTailHistoryInFlight.get(key);
   if (pending) return pending;
   const promise = (async () => {
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 1; ; attempt++) {
       try {
-        const value = await readHistoryTailOnce(path);
-        cacheTailRead(path, value);
+        const value = await readTailOnceAsync(path, historyMetadata);
+        if (historyMetadata || value.fileSize <= TAIL_CACHE_MAX_NORMAL_FILE_BYTES) cacheTailRead(path, value);
         return value;
       } catch (error) {
-        lastError = error;
+        // Retake a proven-invalid history snapshot, not an unreadable one.
+        if (!historyMetadata || !(error instanceof SessionTailChanged) || attempt === 3) throw error;
       }
     }
-    throw lastError instanceof Error ? lastError : new Error(String(lastError));
-  })();
-  globalThis.__piSessionTailHistoryInFlight.set(path, promise);
-  try {
-    return await promise;
-  } finally {
-    if (globalThis.__piSessionTailHistoryInFlight?.get(path) === promise) globalThis.__piSessionTailHistoryInFlight.delete(path);
-  }
+  })().finally(() => globalThis.__piSessionTailHistoryInFlight?.delete(key));
+  globalThis.__piSessionTailHistoryInFlight.set(key, promise);
+  return promise;
 }
 
 export function invalidateSessionTailReadCache(filePath?: string): void {

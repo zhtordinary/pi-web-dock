@@ -669,32 +669,45 @@ test("real useAgentSession reports confirmed, rejected, unknown, and early-retur
   const { useAgentSession } = await jiti.import("../hooks/useAgentSession.ts");
   const { I18nProvider } = await jiti.import("@/hooks/useI18n");
   const runScenario = async (mode) => {
-    let resolvePrompt;
-    const commands = [];
+    let resolvePrompt, liveLeafId = null;
+    const commands = [], restored = [];
+    const isTransient = mode === "transient";
+    const id = isTransient ? `${SESSION_ID}-transient` : SESSION_ID;
+    const hasPosted = () => commands.some(command => command.type === "prompt");
+    const runtime = () => ({ ...idleState.state, branchPosition: { leafId: liveLeafId, pending: false } });
     globalThis.fetch = async (input, init = {}) => {
       const url = String(input);
-      if (url.includes(`/sessions/${SESSION_ID}/history?`)) return response(historyPage);
-      if (url.includes(`/sessions/${SESSION_ID}/state`)) return response(idleState);
-      if (url.includes(`/sessions/${SESSION_ID}?`)) return response(metadata);
-      if (url.includes(`/agent/${SESSION_ID}`) && init.method === "POST") {
+      const noFile = isTransient && !hasPosted();
+      if (url.includes(`/sessions/${id}/history?`)) return noFile
+        ? response({ error: "Session not found", code: "history_session_not_found" }, false, 404)
+        : response({ ...historyPage, sessionId: id, leafId: liveLeafId });
+      if (url.includes(`/sessions/${id}/state`)) return response({ ...idleState, state: runtime() });
+      if (url.includes(`/sessions/${id}?`)) return noFile
+        ? response({ error: "Session not found" }, false, 404) : response({ ...metadata, sessionId: id, leafId: liveLeafId });
+      if (url.includes(`/agent/${id}`) && init.method === "POST") {
         const command = JSON.parse(String(init.body));
         commands.push(command);
         if (command.type === "prompt") {
           if (mode === "reject") return response({ error: "fixture prompt rejected", code: "prompt_rejected", accepted: false }, false, 409);
+          if (mode === "branch-conflict" && liveLeafId === null) {
+            liveLeafId = "new-runtime-leaf";
+            return response({ error: "Reader branch position changed", code: "branch_position_changed", accepted: false }, false, 409);
+          }
           if (mode === "transport" || mode === "unknown") throw new Error("fixture transport failed");
           if (mode === "busy" || mode === "unmount") return new Promise((resolve) => { resolvePrompt = resolve; });
         }
-        return response({ success: true, ...(command.type === "prompt" ? { accepted: true, outcome: "accepted" } : {}), data: command.type === "get_tools" ? [] : { accepted: true, branchPosition: { leafId: null, pending: false } } });
+        return response({ success: true, ...(command.type === "prompt" ? { accepted: true, outcome: "accepted" } : {}), data: command.type === "get_tools" ? [] : runtime() });
       }
-      if (url.includes(`/agent/${SESSION_ID}`)) return response({ running: false, state: idleState.state });
+      if (url.includes(`/agent/${id}`)) return response({ running: false, state: runtime() });
       if (url.includes("/models")) return response({ models: [] });
       if (url.includes("/cost")) return response({});
       return response({});
     };
     const state = { agent: null };
-    const inputRef = { current: { restoreSubmission() {} } };
+    const inputRef = { current: { restoreSubmission: (...args) => restored.push(args) } };
+    const selected = isTransient ? { ...session, id, transient: true, messageCount: 0, firstMessage: "(no messages)" } : session;
     function Harness() {
-      state.agent = useAgentSession({ session, sessionRunning: false, newSessionCwd: null, newSessionDraftKey: null, chatInputRef: inputRef });
+      state.agent = useAgentSession({ session: selected, sessionRunning: false, newSessionCwd: null, newSessionDraftKey: null, chatInputRef: inputRef });
       return null;
     }
     const root = createRoot(document.body.appendChild(document.createElement("div")));
@@ -711,6 +724,11 @@ test("real useAgentSession reports confirmed, rejected, unknown, and early-retur
         assert.equal((await bounded(first, "busy prompt confirmation")).status, "confirmed");
         return;
       }
+      if (isTransient) {
+        await waitFor(() => state.agent.history.error?.code === "history_session_not_found", "the live draft must actually receive the durable read's 404");
+        assert.equal(state.agent.historyError, null, "the 404 for a live draft is not a failed conversation");
+        assert.equal(state.agent.history.physicalScope, null, "no synthetic persisted history was created");
+      }
       const pending = state.agent.handleSend(`${mode} prompt`);
       if (mode === "unmount") {
         await waitFor(() => resolvePrompt, "the unload fixture did not start its prompt");
@@ -720,9 +738,23 @@ test("real useAgentSession reports confirmed, rejected, unknown, and early-retur
         return;
       }
       const result = await bounded(pending, `${mode} prompt result`);
-      if (mode === "reject") assert.equal(result.status, "rejected");
+      if (mode === "branch-conflict") {
+        assert.equal(result.status, "rejected");
+        assert.equal(restored[0]?.[0], "branch-conflict prompt");
+        await waitFor(() => state.agent.branchConfirmationNeeded, "definite refusal must expose position confirmation");
+        await React.act(async () => { await state.agent.retrySessionRead(true); await tick(); });
+        assert.equal(state.agent.history.physicalScope?.leafId, "new-runtime-leaf");
+        assert.equal(state.agent.branchConfirmationNeeded, false);
+        const originals = commands.filter(command => command.type === "prompt");
+        assert.equal(originals.length, 1, "confirming a position does not resend the rejected draft");
+        assert.equal((await state.agent.handleSend("branch-conflict prompt")).status, "confirmed");
+        const retried = commands.filter(command => command.type === "prompt")[1];
+        assert.equal(retried.expectedLeafId, "new-runtime-leaf");
+        assert.notEqual(retried.idempotencyKey, originals[0].idempotencyKey);
+      } else if (mode === "reject") assert.equal(result.status, "rejected");
       else if (mode === "transport") assert.equal(result.status, "unknown");
       else assert.equal(result.status, "confirmed");
+      if (isTransient) assert.deepEqual(commands.filter(command => command.type === "prompt").map(command => command.expectedLeafId), [null]);
     } finally {
       if (resolvePrompt) resolvePrompt(response({ success: true, accepted: true, outcome: "accepted" }));
       if (state.agent) await React.act(async () => { root.unmount(); await tick(); });
@@ -732,6 +764,8 @@ test("real useAgentSession reports confirmed, rejected, unknown, and early-retur
     await runScenario("reject");
     await runScenario("transport");
     await runScenario("success");
+    await runScenario("transient");
+    await runScenario("branch-conflict");
     await runScenario("busy");
     await runScenario("unmount");
   } finally {
@@ -885,6 +919,53 @@ test("late bash completion from an unmounted draft cannot promote or rekey its r
     if (resolveBash) resolveBash(response({ success: true, data: {} }));
     await React.act(async () => { root.unmount(); await tick(); });
     globalThis.fetch = previousFetch;
+    restoreDom();
+  }
+});
+
+test("the mounted composer detaches a quote during delayed admission and keeps a newer draft on reload", async () => {
+  const restoreDom = installDom();
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage"), oldFetch = globalThis.fetch;
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: window.localStorage });
+  globalThis.fetch = async () => response({});
+  const store = await jiti.import("@/lib/draft-store");
+  const { ChatInput } = await jiti.import("./ChatInput.tsx");
+  const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+  const key = store.sessionDraftKey("quote-delayed-fixture"), inputRef = React.createRef();
+  const quote = { id: "old", text: "selected text", reply: "question" };
+  store.setDraft(key, { value: "follow up", images: [], quotes: [quote] });
+  let resolve, sent;
+  const pending = new Promise(done => { resolve = done; });
+  const onSend = (message, images, analysis, draft) => { sent = { message, images, draft }; return pending; };
+  const container = document.body.appendChild(document.createElement("div"));
+  const render = () => React.createElement(I18nProvider, { initialLocale: "en" }, React.createElement(ChatInput, {
+    ref: inputRef, draftKey: key, onSend, onAbort() {}, isStreaming: false,
+  }));
+  const root = createRoot(container);
+  try {
+    await React.act(async () => { root.render(render()); await tick(); });
+    assert.ok(container.querySelector('[data-quotes-group="true"]'));
+    await React.act(async () => { container.querySelector('button[aria-label="Send"]').click(); await tick(); });
+    assert.match(sent.message, /selected text/);
+    assert.equal(sent.draft.quotes[0].id, "old");
+    assert.equal(container.querySelector('[data-quotes-group="true"]'), null);
+    assert.equal(container.querySelector("textarea").value, "");
+    await React.act(async () => { inputRef.current.addQuoteItem({ id: "new", text: "new quote" }); await tick(); });
+    await React.act(async () => { resolve({ status: "unknown" }); await tick(); });
+    assert.deepEqual(store.getDraft(key).quotes.map(item => item.id), ["new"]);
+    await React.act(async () => { root.unmount(); await tick(); });
+    const reopened = createRoot(container);
+    try {
+      await React.act(async () => { reopened.render(render()); await tick(); });
+      assert.ok(container.querySelector('[data-quotes-group="true"]'));
+      assert.deepEqual(store.getDraft(key).quotes.map(item => item.id), ["new"]);
+    } finally { await React.act(async () => { reopened.unmount(); await tick(); }); }
+  } finally {
+    resolve({ status: "unknown" });
+    store.clearDraft(key);
+    container.remove();
+    globalThis.fetch = oldFetch;
+    if (oldStorage) Object.defineProperty(globalThis, "localStorage", oldStorage); else delete globalThis.localStorage;
     restoreDom();
   }
 });

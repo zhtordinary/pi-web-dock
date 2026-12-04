@@ -1,10 +1,12 @@
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { mutateResourceDocument, readResourceDocument } from "./resource-config-file.ts";
+import { parseFastModeSelection, type FastModeSelection } from "../packages/reader-usage-pricing/response-speed.ts";
 
 export interface SubagentModelOverride {
   model?: string;
   thinking?: string;
+  fastMode?: FastModeSelection;
 }
 
 export interface SubagentSettings {
@@ -91,9 +93,11 @@ function readModelOverrideEntry(value: unknown): SubagentModelOverride {
   if (!isRecord(value)) return {};
   const model = typeof value.model === "string" && value.model.trim() ? value.model.trim() : undefined;
   const thinking = typeof value.thinking === "string" && value.thinking.trim() ? value.thinking.trim() : undefined;
+  const fastMode = parseFastModeSelection(value.fastMode);
   return {
     ...(model ? { model } : {}),
     ...(thinking ? { thinking } : {}),
+    ...(fastMode ? { fastMode } : {}),
   };
 }
 
@@ -166,7 +170,7 @@ export function inspectSubagentSettings(settingsPath = getSubagentSettingsPath()
 export type SubagentSettingsMutation =
   | { operation: "patch"; changes: { builtInEnabled?: boolean; maxConcurrent?: number; profileOrder?: string[] } }
   | { operation: "set_profile_enabled"; changes: { name: string; enabled: boolean } }
-  | { operation: "set_profile_override"; changes: { name: string; model?: string | null; thinking?: string | null } };
+  | { operation: "set_profile_override"; changes: { name: string; model?: string | null; thinking?: string | null; fastMode?: FastModeSelection | null } };
 
 export function mutateSubagentSettings(
   mutation: SubagentSettingsMutation,
@@ -214,10 +218,11 @@ export function mutateSubagentSettings(
         const overrides = isRecord(stored.modelOverrides) ? { ...stored.modelOverrides } : {};
         const key = findCaseInsensitiveKey(overrides, trimmed) ?? trimmed.toLowerCase();
         const current = isRecord(overrides[key]) ? { ...overrides[key] } : {};
-        for (const field of ["model", "thinking"] as const) {
+        for (const field of ["model", "thinking", "fastMode"] as const) {
           if (!(field in mutation.changes)) continue;
           const value = mutation.changes[field];
           if (value !== null && value !== undefined && typeof value !== "string") throw new Error(`${field} must be a string or null`);
+          if (field === "fastMode" && value != null && !parseFastModeSelection(value)) throw new Error("Invalid response speed");
           if (value === null || value === undefined || value === "") delete current[field];
           else current[field] = value;
         }
@@ -263,7 +268,7 @@ export function readBuiltInSubagentOverride(
 
 export function writeBuiltInSubagentOverride(
   name: string,
-  patch: { model?: string | null; thinking?: string | null },
+  patch: { model?: string | null; thinking?: string | null; fastMode?: FastModeSelection | null },
   settingsPath = getSubagentSettingsPath(),
 ): SubagentModelOverride {
   const result = mutateSubagentSettings({ operation: "set_profile_override", changes: { name, ...patch } }, undefined, settingsPath);

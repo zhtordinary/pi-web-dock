@@ -1,12 +1,9 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import lockfile from "proper-lockfile";
+import { acquireSettingsLease, settingsTarget, settingsUnchanged } from "../bin/reader-settings-lease.cjs";
 import { writePrivateFileAtomicSync } from "./atomic-file";
-
-// Locked read-modify-write of the global `settings.json` for the keys pi's
-// SettingsManager has no setter for (`defaultTools`). The lock is the one
-// SettingsManager takes on the same path, so neither overwrites the other.
 
 export function getGlobalSettingsPath(agentDir = getAgentDir()): string {
   return join(agentDir, "settings.json");
@@ -14,6 +11,22 @@ export function getGlobalSettingsPath(agentDir = getAgentDir()): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function lockSettings(path: string): Promise<{ target: string; release: () => void }> {
+  const target = settingsTarget(path);
+  const deadline = performance.now() + 5_000;
+  for (;;) {
+    try {
+      const lease = acquireSettingsLease(path);
+      if (lease.target === target) return lease;
+      lease.release();
+      throw new Error("Settings target changed while waiting");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ELOCKED" || performance.now() >= deadline) throw error;
+      await delay(10);
+    }
+  }
 }
 
 function parseSettings(path: string): Record<string, unknown> {
@@ -24,7 +37,7 @@ function parseSettings(path: string): Record<string, unknown> {
   if (!content) return {};
   let parsed: unknown;
   try { parsed = JSON.parse(content); }
-  catch { throw new SyntaxError(`Invalid settings.json at ${path}: invalid JSON`); }
+  catch { throw new SyntaxError(`Invalid settings.json at ${path}: not valid JSON`); }
   if (!isRecord(parsed)) throw new Error(`Invalid settings.json at ${path}: expected an object`);
   return parsed;
 }
@@ -46,19 +59,24 @@ export async function readGlobalSettings<T>(
   settingsPath: string,
   read: (settings: Record<string, unknown>) => T,
 ): Promise<T> {
-  if (!existsSync(settingsPath)) return read({});
-  const release = await lockfile.lock(settingsPath, { realpath: false, retries: 10 });
+  if (!existsSync(settingsPath)) {
+    try { lstatSync(settingsPath); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return read({});
+      throw error;
+    }
+    throw new Error("Settings path exists but cannot be resolved");
+  }
+  const { target, release } = await lockSettings(settingsPath);
   try {
-    return read(parseSettings(settingsPath));
+    const result = read(parseSettings(target));
+    if (settingsTarget(settingsPath) !== target) throw new Error("Settings target changed during read");
+    return result;
   } finally {
     await release();
   }
 }
 
-/**
- * Change the settings under the lock and write them back with mode 0600. `update`
- * mutates the object it is given; a file that does not parse is left untouched.
- */
+/** Mutate the latest settings while holding the same physical lock as Pi writers. */
 export async function updateGlobalSettings<T>(
   settingsPath: string,
   update: (settings: Record<string, unknown>) => T | Promise<T>,
@@ -66,20 +84,24 @@ export async function updateGlobalSettings<T>(
   preserveMode = false,
 ): Promise<T> {
   mkdirSync(dirname(settingsPath), { recursive: true });
-  const release = await lockfile.lock(settingsPath, { realpath: false, retries: 10 });
+  const { target, release } = await lockSettings(settingsPath);
   try {
-    const writePath = validateTarget?.() ?? settingsPath;
-    const settings = parseSettings(writePath);
+    const pinned = validateTarget?.();
+    if (pinned && settingsTarget(pinned) !== target) throw new Error("Settings target changed before write");
+    const identity = statSync(target, { throwIfNoEntry: false, bigint: true });
+    const settings = parseSettings(target);
     const before = JSON.stringify(settings);
     const result = await update(settings);
-    // No await between this final authorization/path check and the atomic write.
-    validateTarget?.();
-    if (JSON.stringify(settings) === before) return result;
-    const mode = preserveMode && existsSync(writePath) ? statSync(writePath).mode & 0o777 : 0o600;
-    writePrivateFileAtomicSync(writePath, `${JSON.stringify(settings, null, 2)}\n`, mode);
-    chmodSync(writePath, mode);
+    const validated = validateTarget?.();
+    if ((validated && settingsTarget(validated) !== target) || !settingsUnchanged(settingsPath, target, identity)) {
+      throw new Error("Settings target changed before write");
+    }
+    if (JSON.stringify(settings) !== before) {
+      const mode = preserveMode && identity ? Number(identity.mode) & 0o777 : 0o600;
+      writePrivateFileAtomicSync(target, `${JSON.stringify(settings, null, 2)}\n`, mode);
+    }
     return result;
   } finally {
-    await release();
+    release();
   }
 }

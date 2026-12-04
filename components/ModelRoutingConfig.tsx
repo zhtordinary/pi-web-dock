@@ -14,6 +14,8 @@ import type { SessionActivityResponse } from "@/lib/session-activity-types";
 import type { SettingsPanelController } from "./UnifiedSettingsModal";
 import { ReaderFloatingSelect } from "./ReaderFloatingSelect";
 import { ConfigButton, ConfigSwitch } from "./SettingsUi";
+import { ResponseSpeedSelect } from "./ChatResponseSpeed";
+import { allowsResponseSpeed, modelResponseSpeedCapabilities, type ResponseSpeedCapabilities } from "@/lib/fast-mode";
 import { useHiddenModelProviders } from "@/hooks/useHiddenModelProviders";
 import { filterHiddenProviderNames } from "@/lib/model-visibility-preference";
 
@@ -25,8 +27,8 @@ function apiFor(peer: string | undefined, path: string): string {
 
 export interface ModelRoutingConfigProps {
   remotePeer?: string;
-  providers: Record<string, { models?: Array<{ id: string; name?: string }> | string[] }>;
-  availableModels?: Array<{ id: string; provider: string }>;
+  providers: Record<string, { api?: string; models?: Array<{ id: string; name?: string; api?: string }> | string[] }>;
+  availableModels?: Array<{ id: string; provider: string } & ResponseSpeedCapabilities>;
   onClose: () => void;
   onSaved?: () => void;
   controllerRef?: React.MutableRefObject<SettingsPanelController | null>;
@@ -196,20 +198,10 @@ export function ModelRoutingConfig({
                 provider: route.provider,
                 modelId: route.model,
                 thinkingLevel: route.thinkingLevel || undefined,
+                fastMode: route.fastMode ?? "default",
               },
               peer,
             );
-            if (route.thinkingLevel) {
-              try {
-                await sendAgentCommand(
-                  item.session.id,
-                  { type: "set_thinking_level", level: route.thinkingLevel },
-                  peer,
-                );
-              } catch {
-                // ignore thinking level failure if unsupported
-              }
-            }
             succeeded++;
           } catch (err) {
             console.error(`Failed to switch model for session ${item.session.id}:`, err);
@@ -307,6 +299,14 @@ export function ModelRoutingConfig({
     setRoutes((prev) => [...prev, newRoute]);
   }, [getModelsForProvider, selectableProviderNames]);
 
+  const speedCapabilities = useCallback((provider: string, id: string) => {
+    const discovered = availableModels?.find((model) => model.provider === provider && model.id === id);
+    if (discovered?.fastModeSupported !== undefined) return discovered;
+    const configured = providers[provider];
+    const entry = configured?.models?.find((model) => typeof model !== "string" && model.id === id);
+    return modelResponseSpeedCapabilities({ provider, id, api: (typeof entry === "object" ? entry.api : undefined) ?? configured?.api });
+  }, [availableModels, providers]);
+
   const handleUpdateRoute = useCallback(
     (index: number, patch: Partial<ModelRouteItem>) => {
       setRoutes((prev) => {
@@ -326,11 +326,15 @@ export function ModelRoutingConfig({
             updated.model = available[0] || "";
           }
         }
+        if ((updated.provider !== current.provider || updated.model !== current.model)
+          && !allowsResponseSpeed(updated.fastMode, speedCapabilities(updated.provider, updated.model))) {
+          delete updated.fastMode;
+        }
         next[index] = updated;
         return next;
       });
     },
-    [getModelsForProvider],
+    [getModelsForProvider, speedCapabilities],
   );
 
   const handleDeleteRoute = useCallback((index: number) => {
@@ -675,7 +679,7 @@ export function ModelRoutingConfig({
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(min(150px, 100%), 1fr))",
                       gap: 10,
                     }}
                   >
@@ -756,6 +760,13 @@ export function ModelRoutingConfig({
                           boxSizing: "border-box",
                         }}
                       />
+                    </div>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+                      <span style={{ fontSize: 11, color: "var(--text-dim)" }}>{t("chat.responseSpeed")}</span>
+                      <ResponseSpeedSelect value={route.fastMode} capabilities={speedCapabilities(route.provider, route.model)}
+                        onChange={(fastMode) => handleUpdateRoute(index, { fastMode: fastMode === "default" ? undefined : fastMode })}
+                        triggerStyle={ROUTE_FIELD_STYLE} />
                     </div>
 
                     {/* Retry attempts before moving to the next route */}

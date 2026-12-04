@@ -15,6 +15,7 @@ const {
 const source = await readFile(new URL("./EnabledModelsSection.tsx", import.meta.url), "utf8");
 const modelsConfigSource = await readFile(new URL("./ModelsConfig.tsx", import.meta.url), "utf8");
 const cssSource = await readFile(new URL("../app/settings.css", import.meta.url), "utf8");
+const subscriptionSource = await readFile(new URL("./SubscriptionModelsSection.tsx", import.meta.url), "utf8");
 
 const entry = (id, enabled, extra = {}) => ({
   id,
@@ -228,8 +229,22 @@ test("the section is mounted for authenticated built-in providers", () => {
     modelsConfigSource.indexOf("// ── Add provider picker"),
   );
   assert.match(oauth, /provider\.loggedIn && \([\s\S]*?<EnabledModelsSection/);
-  assert.match(apiKey, /provider\.configured && \([\s\S]*?<EnabledModelsSection/);
+  assert.match(apiKey, /provider\.configured && \([\s\S]*?<EnabledModelsSection[\s\S]*?subscription=\{subscription\}/);
   assert.match(source, /export function EnabledModelsSection/);
+});
+
+test("subscription switches and order are models.json drafts, not Pi scope writes", () => {
+  assert.match(source, /if \(subscription && view\)/);
+  assert.match(modelsConfigSource, /subscription=\{subscription\}/);
+  assert.match(modelsConfigSource, /savedSubscriptionModelsRef/);
+  assert.match(modelsConfigSource, /JSON\.stringify\(config\.subscriptionModels \?\? null\)/);
+  assert.match(subscriptionSource, /orderSubscriptionModels/);
+  assert.match(subscriptionSource, /subscription-model-drag-handle/);
+  assert.match(subscriptionSource, /onPointerDown/);
+  assert.doesNotMatch(subscriptionSource, /draggable=|subscription-model-order/);
+  assert.match(subscriptionSource, /moveSubscriptionModel/);
+  assert.match(subscriptionSource, /settings\.onChange/);
+  assert.doesNotMatch(subscriptionSource, /controller\.setModels|models\/enabled|setEnabledModels/);
 });
 
 test("model name and identifier share one line with distinct hierarchy", () => {

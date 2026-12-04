@@ -128,7 +128,7 @@ function formatMessageBytes(n: number): string {
  * MarkdownBody with an oversized-content guard: huge messages render as a
  * click-to-reveal plain-text <pre> instead of running the markdown pipeline.
  */
-function SafeMarkdownBody({ children, className, ...props }: ComponentProps<typeof MarkdownBody>) {
+function SafeMarkdownBody({ children, className, boundedByParent = false, ...props }: ComponentProps<typeof MarkdownBody> & { boundedByParent?: boolean }) {
   const { t } = useI18n();
   const [showRaw, setShowRaw] = useState(false);
 
@@ -159,7 +159,7 @@ function SafeMarkdownBody({ children, className, ...props }: ComponentProps<type
     );
   }
   return (
-    <div data-session-search-exclude="true" className={className} style={{ maxHeight: 420, overflow: "auto", fontSize: 12, lineHeight: 1.5 }}>
+    <div data-session-search-exclude="true" className={className} style={{ maxHeight: boundedByParent ? undefined : 420, overflow: boundedByParent ? undefined : "auto", fontSize: 12, lineHeight: 1.5 }}>
       <pre
         style={{
           margin: 0,
@@ -684,10 +684,10 @@ function UserMessageView({ message, cwd, sessionId, questionAnalysisJob, questio
   );
 
   const copyContent = () => {
-    copyText(copyTarget).then(() => {
+    void copyText(copyTarget).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    });
+    }).catch(() => {});
   };
 
   return (
@@ -779,7 +779,7 @@ function UserMessageView({ message, cwd, sessionId, questionAnalysisJob, questio
               {imageBlocksNode}
               {content && (
                 <div data-session-searchable="true" style={{ display: "contents" }}>
-                  <SafeMarkdownBody className="markdown-user-message" keepLineBreaks literalHtml cwd={cwd} sessionId={sessionId} remotePeer={remotePeer} onOpenFile={onOpenFile}>{content}</SafeMarkdownBody>
+                  <SafeMarkdownBody className="markdown-user-message" keepLineBreaks boundedByParent literalHtml cwd={cwd} sessionId={sessionId} remotePeer={remotePeer} onOpenFile={onOpenFile}>{content}</SafeMarkdownBody>
                 </div>
               )}
             </>
@@ -1332,10 +1332,10 @@ function AssistantMessageView({
     .join("\n");
 
   const copyContent = () => {
-    copyText(textContent).then(() => {
+    void copyText(textContent).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    });
+    }).catch(() => {});
   };
 
   useEffect(() => {
@@ -1860,6 +1860,9 @@ function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpe
   const isError = (result?.isError ?? false)
     || (isApplyPatchToolName(block.toolName) && applyPatchResultHasFailures(result?.details));
   const resultImages = resultContent.filter((block): block is ImageContent => block.type === "image");
+  const unsupportedImageModel = block.toolName === "read" && isRecord(result?.details)
+    && typeof result.details.imageUnsupportedByModel === "string" && result.details.imageUnsupportedByModel
+    ? result.details.imageUnsupportedByModel : null;
   const reconciledImageCosts = imageGenerationCosts?.filter((cost) => cost.billing.toolCallId === block.toolCallId || cost.billing.toolCallId?.startsWith(`${block.toolCallId}/`)) ?? [];
   const imageCosts = mergeImageGenerationCosts(block.toolName === "generate_image" ? imageGenerationCostsFromDetails(result?.details) : [], reconciledImageCosts);
   // Flat scalar arguments read better as one row each. Nested input keeps the
@@ -1926,6 +1929,11 @@ function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpe
       </button>
 
       <ImageGenerationCost costs={imageCosts} />
+      {unsupportedImageModel && (
+        <div data-image-unsupported-notice style={{ padding: "6px 10px", color: TRANSCRIPT_NOTICE_WARNING_COLOR, fontSize: 12, lineHeight: 1.5, background: "var(--bg)", borderTop: "1px solid rgba(34,197,94,0.15)" }}>
+          {t("chat.readImageUnsupported", { model: unsupportedImageModel })}
+        </div>
+      )}
 
       {/* ── Expanded: input args (only when no richer view exists); a codemode script in place of its JSON ── */}
       {expanded && (isStreamingInput || !isEditTool) && !patchFiles && (
@@ -2504,10 +2512,10 @@ function CustomMessageView({ message, cwd, sessionId, remotePeer, onOpenFile }: 
   const time = formatTime(message.timestamp);
 
   const copyContent = () => {
-    copyText(text || detailsText).then(() => {
+    void copyText(text || detailsText).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    });
+    }).catch(() => {});
   };
 
   return (

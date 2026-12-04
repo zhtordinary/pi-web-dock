@@ -1,10 +1,13 @@
-import { isSessionMutationReceipt, unknownSessionMutation, type SessionMutationCommand, type SessionMutationReceipt } from "./session-mutation-command";
+import { applyPreviewPeerPort } from "./activity-peer-ports";
+import { isSessionMutationReceipt, sessionMutationWireCommand, unknownSessionMutation, type SessionMutationCommand, type SessionMutationReceipt } from "./session-mutation-command";
 
 import { SESSION_MUTATION_PROTOCOL, type SessionMutationIdentity, type SessionMutationRecoveryPage } from "./session-mutation-recovery";
 
 export type SessionMutationChannel = {
   request(mode: "query" | "execute", command: SessionMutationCommand): Promise<SessionMutationReceipt>;
   protocol?: number;
+  archiveIntent?: number;
+  archiveBarrier?: number;
   recovery?(after?: string): Promise<SessionMutationRecoveryPage>;
   acknowledge?(identity: SessionMutationIdentity, reviewedUnknown: boolean): Promise<boolean>;
   close(): void;
@@ -14,13 +17,20 @@ export function isSessionMutationBridgeAuthenticationRequired(error: unknown): b
   return (error as { code?: string } | null)?.code === "AUTH_REQUIRED";
 }
 
+export function sessionMutationBridgeOrigin(targetUrl: string, browserPort = typeof window === "undefined" ? "" : window.location.port): string {
+  const target = new URL(targetUrl);
+  if (browserPort === "30142" || browserPort === "30144") applyPreviewPeerPort(target);
+  return target.origin;
+}
+
 /** This frame is a transport only; no Reader workspace URL/state is touched. */
-export function openSessionMutationBridge(deviceId: string, targetOrigin: string, options: {
+export function openSessionMutationBridge(deviceId: string, targetUrl: string, options: {
   window?: Window; document?: Document; readyTimeoutMs?: number; requestTimeoutMs?: number;
 } = {}): Promise<SessionMutationChannel> {
   const host = options.window ?? window;
   const doc = options.document ?? document;
   return new Promise((resolve, reject) => {
+    const targetOrigin = sessionMutationBridgeOrigin(targetUrl, new URL(host.location.origin).port);
     const channel = host.crypto.randomUUID();
     const frame = doc.createElement("iframe");
     frame.hidden = true;
@@ -51,7 +61,7 @@ export function openSessionMutationBridge(deviceId: string, targetOrigin: string
       frame.contentWindow.postMessage({ type: "session-mutation-command", channel, requestId, mode, ...values }, targetOrigin);
     });
     const request: SessionMutationChannel["request"] = async (mode, command) => {
-      const result = await call(mode, { command });
+      const result = await call(mode, { command: mode === "execute" ? sessionMutationWireCommand(command) : command });
       return isSessionMutationReceipt(result, command) ? result : unknownSessionMutation(command);
     };
     const onMessage = (event: MessageEvent) => {
@@ -66,7 +76,8 @@ export function openSessionMutationBridge(deviceId: string, targetOrigin: string
         }
         ready = true;
         clearTimeout(readyTimer);
-        resolve({ request, close, protocol: SESSION_MUTATION_PROTOCOL,
+        resolve({ request, close, protocol: SESSION_MUTATION_PROTOCOL, archiveIntent: event.data.archiveIntent === 1 ? 1 : undefined,
+          archiveBarrier: event.data.archiveBarrier === 2 ? 2 : undefined,
           recovery: async (after = "") => {
             const result = await call("recovery", { after }) as SessionMutationRecoveryPage | null;
             if (!result || !Array.isArray(result.operations)) throw new Error("Recovery list unavailable");

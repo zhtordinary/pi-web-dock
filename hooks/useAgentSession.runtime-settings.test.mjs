@@ -3,6 +3,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
 import { readFile } from "node:fs/promises";
+import ts from "typescript";
 import { QueuedDraftProjection } from "../lib/queued-draft.ts";
 
 const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
@@ -254,9 +255,22 @@ test("a newer preference result invalidates older preference hydration without d
   assert.equal(ctx.sessionStatePendingRef.current, false);
 });
 
+function stateRetryEffect() {
+  const syntax = ts.createSourceFile("useAgentSession.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const hook = syntax.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "useAgentSession");
+  const matches = hook.body.statements.filter(node => {
+    if (!ts.isExpressionStatement(node) || !ts.isCallExpression(node.expression)
+      || node.expression.expression.getText(syntax) !== "useEffect") return false;
+    const deps = node.expression.arguments[1];
+    if (!deps || !ts.isArrayLiteralExpression(deps)) return false;
+    const names = deps.elements.map(value => value.getText(syntax));
+    return names.includes("sessionStatePending") && names.includes("runtimeSettingsRead.status");
+  });
+  assert.equal(matches.length, 1, "locate exactly the automatic state-read retry effect");
+  return stripTypeScriptTypes(matches[0].getText(syntax));
+}
+
 test("a settings read error stops the automatic retry timer rather than polling indefinitely", () => {
-  const start = source.indexOf("  // Unknown run state stays fail-closed;");
-  const effect = source.slice(start, source.indexOf("  const retrySessionRead = useCallback", start));
   let scheduled = 0;
   const ctx = {
     useEffect: callback => callback(), session: { id: "one" }, sessionStatePending: true,
@@ -265,7 +279,7 @@ test("a settings read error stops the automatic retry timer rather than polling 
     window: { setInterval() { scheduled++; }, addEventListener: assert.fail },
   };
   vm.createContext(ctx);
-  vm.runInContext(stripTypeScriptTypes(effect), ctx);
+  vm.runInContext(stateRetryEffect(), ctx);
   assert.equal(scheduled, 0);
 });
 
@@ -310,10 +324,9 @@ test("a transient session state read keeps settings usable and retries automatic
     if (gets === 1) return Promise.reject(new Error("temporary state read failure"));
     return Promise.resolve(response({ running: false, state: { autoCompactionEnabled: false } }));
   }, assert.fail);
-  const start = source.indexOf("  // Unknown run state stays fail-closed;");
-  const effect = source.slice(start, source.indexOf("  const retrySessionRead = useCallback", start));
+  const effect = stateRetryEffect();
   let cleanup;
-  const renderEffect = () => { cleanup?.(); cleanup = undefined; vm.runInContext(stripTypeScriptTypes(effect), ctx); };
+  const renderEffect = () => { cleanup?.(); cleanup = undefined; vm.runInContext(effect, ctx); };
   ctx.session = { id: "one" };
   ctx.sessionStatePending = true;
   ctx.runtimeSettingsRead = { status: "loading" };

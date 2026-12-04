@@ -16,6 +16,7 @@ import {
   clearProjectPackageResourceOverride,
   clearGlobalTopLevelSkillOverride,
   clearProjectTopLevelOverride,
+  editProjectResourceSettings,
   setGlobalTopLevelSkillOverride,
   setProjectPackageResourceOverride,
   setProjectTopLevelOverride,
@@ -128,17 +129,15 @@ async function patchPluginSkill(body: {
   }
   const state = body.enabled ? "enabled" : "disabled";
   if (targetScope === "project") {
-    if (body.action === "set_plugin_skill") {
-      setProjectPackageResourceOverride(settingsManager, source, "skills", resourceKey, state);
-    } else {
-      clearProjectPackageResourceOverride(settingsManager, source, "skills", resourceKey);
-    }
-  } else if (body.action === "set_plugin_skill") {
-    setGlobalPluginSkillFilter(settingsManager, source, resourceKey, state);
+    await editProjectResourceSettings(body.cwd, agentDir, (manager) => {
+      if (body.action === "set_plugin_skill") setProjectPackageResourceOverride(manager, source, "skills", resourceKey, state);
+      else clearProjectPackageResourceOverride(manager, source, "skills", resourceKey);
+    });
   } else {
-    clearGlobalPluginSkillFilter(settingsManager, source, resourceKey);
+    if (body.action === "set_plugin_skill") setGlobalPluginSkillFilter(settingsManager, source, resourceKey, state);
+    else clearGlobalPluginSkillFilter(settingsManager, source, resourceKey);
+    await flushSkillSettings(settingsManager);
   }
-  await flushSkillSettings(settingsManager);
   return NextResponse.json(await loadSkillsWithInstallInfo(body.cwd, viewScope));
 }
 
@@ -442,25 +441,15 @@ async function patchSkillSettings(body: SkillSettingsEdit): Promise<NextResponse
           { status: 403 },
         );
       }
-      const settingsManager = SettingsManager.create(body.cwd, agentDir, {
-        projectTrusted: true,
-      });
-      if (body.action === "set_project_resource") {
-        if (typeof body.enabled !== "boolean") {
-          return NextResponse.json({ error: "enabled must be a boolean" }, { status: 400 });
-        }
-        setProjectTopLevelOverride(
-          settingsManager,
-          body.cwd,
-          "skills",
-          filePath,
-          body.enabled ? "enabled" : "disabled",
-        );
-      } else {
-        clearProjectTopLevelOverride(settingsManager, body.cwd, "skills", filePath);
+      const { cwd, action, enabled } = body;
+      if (action === "set_project_resource" && typeof enabled !== "boolean") {
+        return NextResponse.json({ error: "enabled must be a boolean" }, { status: 400 });
       }
-      await flushSkillSettings(settingsManager);
-      return NextResponse.json(await loadSkillsWithInstallInfo(body.cwd, body.viewScope ?? "project"));
+      await editProjectResourceSettings(cwd, agentDir, (manager) => {
+        if (action === "set_project_resource") setProjectTopLevelOverride(manager, cwd, "skills", filePath, enabled ? "enabled" : "disabled");
+        else clearProjectTopLevelOverride(manager, cwd, "skills", filePath);
+      });
+      return NextResponse.json(await loadSkillsWithInstallInfo(cwd, body.viewScope ?? "project"));
     }
     return NextResponse.json({ error: "Unsupported Skill action" }, { status: 400 });
 }

@@ -29,8 +29,7 @@ import {
 import {
   getProjectPackageResourceOverride,
   getProjectTopLevelOverride,
-  migrateLegacyProjectOverrides,
-  migrateProjectWebStateKeys,
+  projectLegacySettingsInMemory,
 } from "@/lib/project-resource-policy";
 import { getProjectTrustStatus } from "@/lib/project-trust";
 import { annotateSkillsWithTriggerMetadata } from "@/lib/skill-trigger-analysis";
@@ -132,22 +131,14 @@ function stalePoliciesFromSettings(
 export async function loadSkillsWithInstallInfo(
   cwd: string,
   viewScope: SkillViewScope = "project",
-  options: { readOnly?: boolean } = {},
+  _options: { readOnly?: boolean } = {},
 ): Promise<SkillsResponse> {
   const agentDir = getAgentDir();
   const projectTrust = getProjectTrustStatus(cwd, agentDir);
   const baseSettingsManager = SettingsManager.create(cwd, agentDir, {
     projectTrusted: projectTrust.trusted,
   });
-  if (projectTrust.trusted && !options.readOnly) {
-    // Both migrations must run in one pass: the first one returning true must
-    // not skip the second, and a single flush keeps the result idempotent.
-    const legacyMigrated = migrateLegacyProjectOverrides(baseSettingsManager, cwd);
-    const webStateMigrated = migrateProjectWebStateKeys(baseSettingsManager, cwd);
-    if (legacyMigrated || webStateMigrated) {
-      await baseSettingsManager.flush();
-    }
-  }
+  if (projectTrust.trusted) await projectLegacySettingsInMemory(baseSettingsManager, cwd);
 
   // The SDK already hides untrusted project settings; the Reader parent cap
   // still applies to global packages, regardless of project trust.

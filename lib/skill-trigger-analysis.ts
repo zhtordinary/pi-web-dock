@@ -23,6 +23,8 @@ import { createReaderAgentSessionServices } from "@/lib/model-runtime";
 import { readModelsConfig } from "@/lib/models-config-store";
 import { getGlobalSettingsPath, readGlobalSettings, updateGlobalSettings } from "@/lib/global-settings-file";
 import { ResourceSettingsError } from "@/lib/resource-config-file";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { applyFastModeToPayload, assertFastModeAvailable, readResponseSpeedSetting, type FastModeModelLike, type FastModeSelection } from "@/lib/fast-mode";
 
 const STORE_VERSION = 2;
 const STORE_FILE_NAME = "skill-trigger-modes.json";
@@ -65,7 +67,7 @@ type CompletionRuntime = {
       systemPrompt: string;
       messages: Array<{ role: "user"; content: string; timestamp: number }>;
     },
-    options: { maxTokens: number; maxRetries: number; timeoutMs: number },
+    options: { maxTokens: number; maxRetries: number; timeoutMs: number; reasoning?: string; onPayload?: (payload: unknown, model: FastModeModelLike) => unknown },
   ) => Promise<{
     stopReason?: string;
     errorMessage?: string;
@@ -81,10 +83,15 @@ export interface SkillTriggerAnalysisStats {
 }
 
 export const SKILL_TRIGGER_ANALYSIS_MODEL_SETTING = "piWebSkillTriggerAnalysisModel";
+export const SKILL_TRIGGER_ANALYSIS_THINKING_SETTING = "piWebSkillTriggerAnalysisThinking";
+const SKILL_TRIGGER_ANALYSIS_SPEED_SETTING = "piWebSkillTriggerAnalysisResponseSpeed";
 export type SkillTriggerAnalysisModelSelection = { provider: string; modelId: string };
+export type SkillTriggerAnalysisThinking = string;
 
 export interface SkillTriggerAnalysisModelSetting {
   model: SkillTriggerAnalysisModelSelection | null;
+  thinking: SkillTriggerAnalysisThinking;
+  fastMode: FastModeSelection;
   revision: string;
 }
 
@@ -105,6 +112,14 @@ export function parseSkillTriggerAnalysisModel(value: unknown): SkillTriggerAnal
   };
 }
 
+export function parseSkillTriggerAnalysisThinking(value: unknown): SkillTriggerAnalysisThinking {
+  if (value === undefined || value === null) return "auto";
+  if (!validAnalysisModelPart(value) || value === "session-default" || value === "mixed") {
+    throw new ResourceSettingsError("invalid_thinking", "Invalid skill analysis thinking level", 400);
+  }
+  return value;
+}
+
 function analysisSettingsRevision(settings: Record<string, unknown>): string {
   return createHash("sha256").update(JSON.stringify(settings)).digest("hex");
 }
@@ -114,6 +129,8 @@ export async function readSkillTriggerAnalysisModelSetting(
 ): Promise<SkillTriggerAnalysisModelSetting> {
   return readGlobalSettings(getGlobalSettingsPath(agentDir), (settings) => ({
     model: parseSkillTriggerAnalysisModel(settings[SKILL_TRIGGER_ANALYSIS_MODEL_SETTING]),
+    thinking: parseSkillTriggerAnalysisThinking(settings[SKILL_TRIGGER_ANALYSIS_THINKING_SETTING]),
+    fastMode: readResponseSpeedSetting(settings[SKILL_TRIGGER_ANALYSIS_SPEED_SETTING]),
     revision: analysisSettingsRevision(settings),
   }));
 }
@@ -122,8 +139,11 @@ export async function writeSkillTriggerAnalysisModelSetting(
   agentDir: string,
   expectedRevision: string,
   model: SkillTriggerAnalysisModelSelection | null,
+  thinking: SkillTriggerAnalysisThinking = "auto",
+  fastMode: FastModeSelection = "default",
 ): Promise<SkillTriggerAnalysisModelSetting> {
   const nextModel = parseSkillTriggerAnalysisModel(model);
+  const nextThinking = parseSkillTriggerAnalysisThinking(thinking);
   return updateGlobalSettings(getGlobalSettingsPath(agentDir), (settings) => {
     const revision = analysisSettingsRevision(settings);
     if (revision !== expectedRevision) {
@@ -131,7 +151,11 @@ export async function writeSkillTriggerAnalysisModelSetting(
     }
     if (nextModel) settings[SKILL_TRIGGER_ANALYSIS_MODEL_SETTING] = nextModel;
     else delete settings[SKILL_TRIGGER_ANALYSIS_MODEL_SETTING];
-    return { model: nextModel, revision: analysisSettingsRevision(settings) };
+    if (nextThinking === "auto") delete settings[SKILL_TRIGGER_ANALYSIS_THINKING_SETTING];
+    else settings[SKILL_TRIGGER_ANALYSIS_THINKING_SETTING] = nextThinking;
+    if (fastMode === "default") delete settings[SKILL_TRIGGER_ANALYSIS_SPEED_SETTING];
+    else settings[SKILL_TRIGGER_ANALYSIS_SPEED_SETTING] = readResponseSpeedSetting(fastMode);
+    return { model: nextModel, thinking: nextThinking, fastMode, revision: analysisSettingsRevision(settings) };
   });
 }
 
@@ -463,7 +487,14 @@ function withTimeout<T>(work: Promise<T>, timeoutMs: number, message: string): P
   return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
 }
 
-async function resolveAnalysisModel(cwd: string, agentDir: string): Promise<{ runtime: CompletionRuntime; model: unknown }> {
+type ResolvedAnalysisModel = {
+  runtime: CompletionRuntime;
+  model: unknown;
+  thinking?: string;
+  fastMode: FastModeSelection;
+};
+
+async function resolveAnalysisModel(cwd: string, agentDir: string): Promise<ResolvedAnalysisModel> {
   return withTimeout(
     resolveAnalysisModelUnbounded(cwd, agentDir),
     MODEL_RESOLUTION_TIMEOUT_MS,
@@ -471,7 +502,7 @@ async function resolveAnalysisModel(cwd: string, agentDir: string): Promise<{ ru
   );
 }
 
-async function resolveAnalysisModelUnbounded(cwd: string, agentDir: string): Promise<{ runtime: CompletionRuntime; model: unknown }> {
+async function resolveAnalysisModelUnbounded(cwd: string, agentDir: string): Promise<ResolvedAnalysisModel> {
   const trustReloadOptions = projectTrustReloadOptions(cwd, agentDir);
   const services = await createReaderAgentSessionServices({
     cwd,
@@ -492,15 +523,20 @@ async function resolveAnalysisModelUnbounded(cwd: string, agentDir: string): Pro
     });
   if (selected.requiresModelSelection) throw new Error("The saved OpenAI provider is retired. Select a new default model before analyzing a skill.");
   if (!selected.model) throw new Error("No model is configured for skill trigger analysis");
+  assertFastModeAvailable(configured.fastMode, selected.model);
+  const thinking = configured.thinking === "auto" ? undefined : configured.thinking;
+  if (thinking && !getSupportedThinkingLevels(selected.model).some((level) => level === thinking)) {
+    throw new Error(`Skill trigger analysis thinking level is not supported by ${selected.model.provider}/${selected.model.id}`);
+  }
   // SAFETY: ModelRuntime implements completeSimple and conforms to CompletionRuntime at runtime.
   const runtime = services.modelRuntime as unknown as CompletionRuntime;
-  return { runtime, model: selected.model };
+  return { runtime, model: selected.model, fastMode: configured.fastMode, ...(thinking ? { thinking } : {}) };
 }
 
 async function analyzeWithModel(
   skill: Pick<SkillInfo, "name" | "description" | "filePath" | "sourceInfo">,
   content: string,
-  model: { runtime: CompletionRuntime; model: unknown },
+  model: ResolvedAnalysisModel,
   timeoutMs: number,
 ): Promise<{ mode: SkillTriggerMode; reason?: string }> {
   const response = await model.runtime.completeSimple(model.model, {
@@ -514,6 +550,8 @@ async function analyzeWithModel(
     maxTokens: ANALYSIS_MAX_TOKENS,
     maxRetries: 1,
     timeoutMs: Math.min(ANALYSIS_TIMEOUT_MS, timeoutMs),
+    ...(model.thinking ? { reasoning: model.thinking } : {}),
+    onPayload: (payload, requestModel) => applyFastModeToPayload(payload, model.fastMode, requestModel),
   });
   if (response.stopReason === "error" || response.stopReason === "aborted") {
     throw new Error(response.errorMessage || "Skill trigger analysis failed");
@@ -531,7 +569,7 @@ export interface SkillTriggerRefreshOptions {
   complete?: boolean;
   agentDir?: string;
   /** Test seam: override runtime/model resolution. */
-  resolveModel?: (cwd: string, agentDir: string) => Promise<{ runtime: CompletionRuntime; model: unknown }>;
+  resolveModel?: (cwd: string, agentDir: string) => Promise<ResolvedAnalysisModel>;
   /** Test seam: override the whole-batch budget. */
   budgetMs?: number;
   /** Test seam: override how long the store lock is awaited. */
@@ -549,7 +587,7 @@ export async function refreshSkillTriggerMetadata(
   const budgetDeadline = options.complete
     ? Number.POSITIVE_INFINITY
     : Date.now() + (options.budgetMs ?? REFRESH_BUDGET_MS);
-  let model: { runtime: CompletionRuntime; model: unknown } | undefined;
+  let model: ResolvedAnalysisModel | undefined;
   let modelResolutionError: string | undefined;
   const recordFailure = (skill: SkillInfo, reason: string) => {
     stats.failed += 1;

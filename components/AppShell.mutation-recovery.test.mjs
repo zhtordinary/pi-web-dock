@@ -4,6 +4,8 @@ import test from "node:test";
 import { createJiti } from "jiti";
 import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
+const { sessionMutationBridgeOrigin } = await createJiti(import.meta.url).import("../lib/session-mutation-bridge.ts");
+const bridgeOriginInPreview = url => sessionMutationBridgeOrigin(url, "30144");
 const source = readFileSync(new URL("./AppShell.tsx", import.meta.url), "utf8");
 const handler = source.slice(source.indexOf("  const mutateRemoteSession ="), source.indexOf("  useEffect(() => {\n    void fetchSessionActivity", source.indexOf("  const mutateRemoteSession =")));
 
@@ -12,8 +14,9 @@ test("ordinary mutation submission does not auto-expand recovery; only unresolve
   const receipt = handler.indexOf("      const receipt = await getRemoteMutationClient()");
   assert.ok(requestStart > 0 && receipt > requestStart);
   assert.doesNotMatch(handler.slice(requestStart, receipt), /setMutationRecoveryOpen\(true\)/);
-  const completed = handler.slice(handler.indexOf('      if (receipt.status === "completed")'), handler.indexOf("      setMutationRecoveryOpen(true);", handler.indexOf('      if (receipt.status === "completed")')));
+  const completed = handler.slice(handler.indexOf('      if (receipt.status === "completed"'), handler.indexOf("      setMutationRecoveryOpen(true);", handler.indexOf('      if (receipt.status === "completed"')));
   assert.match(completed, /snapshot\(\)\.length\) setMutationRecoveryOpen\(false\)/);
+  assert.match(completed, /op === "archive" && receipt\.archivePhase/);
   assert.doesNotMatch(completed, /setMutationRecoveryOpen\(true\)/);
   assert.match(handler, /if \(receipt.previousOperation\) \{\s*setMutationRecoveryOpen\(true\)/);
 });
@@ -66,9 +69,10 @@ test("rendered recovery exposes an explicit original-command continuation only f
     "queryRemoteMutation", "continueRemoteMutation", "reviewRemoteMutation"];
   const code = ts.transpileModule(`module.exports = function Recovery({${names.join(",")}}) { return (${panel.getText(tree)}); };`,
     { compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022 } }).outputText;
-  const compiledModule = { exports: {} }; runInNewContext(code, { module: compiledModule, React });
+  const compiledModule = { exports: {} };
+  runInNewContext(code, { module: compiledModule, React, sessionMutationBridgeOrigin: bridgeOriginInPreview });
   const command = { operationId: "saved-original", deviceId: "peer", sessionId: "deleted-session", op: "rename", name: "Original name", force: true };
-  const calls = [], target = { id: "peer", name: "Remote", url: "https://peer.test" };
+  const calls = [], target = { id: "peer", name: "Remote", url: "https://peer.test:30143" };
   const render = (status, extra = {}) => compiledModule.exports({ mutationRecoveryOpen: true, setMutationRecoveryOpen() {}, translate: key => key,
     mutationRecoveryBusy: false, mutationAuthenticationTargets: [], remoteMutationNotice: null, remoteMutationLink: null, refreshRemoteMutationRecovery() {}, mutationRecoveryIncomplete: false,
     pendingRemoteMutations: [{ command, target, receipt: { ...command, status }, ...extra }],
@@ -80,6 +84,7 @@ test("rendered recovery exposes an explicit original-command continuation only f
   continuation.props.onClick(); assert.equal(calls.length, 1); assert.deepEqual(calls[0].command, command);
   const html = renderToStaticMarkup(absent);
   assert.match(html, /Original name/); assert.match(html, /mutationRecovery.force/); assert.match(html, /mutationRecovery.continueHint/);
+  assert.match(html, /href="https:\/\/peer\.test:30144"/);
   assert.doesNotMatch(html, /mutationRecovery.review</, "a nonexistent server receipt cannot be acknowledged away");
   assert.equal(buttons(render("not_found", { busy: true })).find(button => button.props.children === "mutationRecovery.continueOriginal").props.disabled, true);
   for (const status of ["unknown", "accepted", "running", "completed", "failed", "conflict"]) {
@@ -138,13 +143,13 @@ test("authentication failures reach visible target-page guidance without navigat
   };
   visit(tree); assert.equal(statements.length, names.size);
   const calls = [];
-  const target = { id: "peer", url: "https://target.example" };
+  const target = { id: "peer", url: "https://target.example:30143" };
   const receipt = { status: "unknown", operationId: "original-id", authenticationRequired: true };
   const remote = Object.assign(async () => ({ ...receipt, notSent: true }), {
     query: async () => receipt, continueOriginal: async () => ({ ...receipt, notSent: true }),
     review: async () => { throw Object.assign(new Error("auth required"), { code: "AUTH_REQUIRED" }); },
   });
-  const ctx = { useCallback: fn => fn, translate: key => key, URL,
+  const ctx = { useCallback: fn => fn, translate: key => key, URL, sessionMutationBridgeOrigin: bridgeOriginInPreview,
     getRemoteMutationClient: () => remote, isSessionMutationBridgeAuthenticationRequired: error => error.code === "AUTH_REQUIRED",
     setRemoteMutationLink: value => calls.push(["link", value]), setRemoteMutationNotice: value => calls.push(["notice", value]),
     setMutationRecoveryIncomplete: value => calls.push(["incomplete", value]), setMutationRecoveryOpen: value => calls.push(["open", value]),
@@ -157,7 +162,8 @@ test("authentication failures reach visible target-page guidance without navigat
   for (const callback of [() => ctx.module.exports.queryRemoteMutation(item), () => ctx.module.exports.continueRemoteMutation(item),
     () => ctx.module.exports.reviewRemoteMutation(item), () => ctx.module.exports.mutateRemoteSession(target, "delete", "session")]) {
     calls.length = 0; await callback();
-    assert.ok(calls.some(([key, value]) => key === "link" && value === target.url));
+    assert.ok(calls.some(([key, value]) => key === "link" && value === "https://target.example:30144"));
+    assert.ok(calls.every(([key, value]) => key !== "link" || value !== target.url));
     assert.ok(calls.some(([key, value]) => key === "notice" && value?.includes("mutationRecovery.authenticationRequired")));
     assert.ok(calls.some(([key, value]) => key === "open" && value === true));
   }

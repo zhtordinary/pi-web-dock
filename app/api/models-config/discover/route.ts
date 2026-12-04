@@ -73,7 +73,7 @@ export async function POST(req: Request) {
     } catch {
       return NextResponse.json({ error: "Upstream model list was not valid JSON" }, { status: 502 });
     }
-    const models = parseDiscoveredModels(payload);
+    const models = parseDiscoveredModels(payload, { api, baseUrl });
     if (models.length === 0) {
       return NextResponse.json({ error: "No models found in the upstream response" }, { status: 502 });
     }

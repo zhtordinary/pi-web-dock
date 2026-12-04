@@ -9,18 +9,27 @@ const zhCN = await readFile(new URL("../lib/i18n/messages/zh-CN.ts", import.meta
 const en = await readFile(new URL("../lib/i18n/messages/en.ts", import.meta.url), "utf8");
 const zhTW = await readFile(new URL("../lib/i18n/messages/zh-TW.ts", import.meta.url), "utf8");
 
-test("i18n message bundles contain head commit time and file modified time translations", () => {
+test("i18n message bundles contain worktree activity time translations", () => {
   for (const bundle of [zhCN, en, zhTW]) {
     assert.match(bundle, /"worktreeGraph\.headCommitTime":/);
+    assert.match(bundle, /"worktreeGraph\.latestUncommittedTime":/);
     assert.match(bundle, /"worktreeGraph\.fileModifiedTime":/);
   }
 });
 
 test("backend inspectWorktreeNode attaches mtimeMs to dirty files", () => {
   assert.match(typesSource, /dirtyFiles:\s*Array<\{\s*status:\s*string;\s*path:\s*string;\s*mtimeMs\?:/);
+  assert.match(typesSource, /latestUncommittedMtimeMs: number \| null/);
   assert.match(worktreeSource, /statAsync\(join\(target\.path, targetRelPath\)\)/);
   assert.match(worktreeSource, /mtimeMs = Math\.round\(st\.mtimeMs\)/);
   assert.match(worktreeSource, /\.\.\.\(mtimeMs !== undefined \? \{ mtimeMs \} : \{\}\)/);
+});
+
+test("uncommitted files are sorted newest first before the display cap", () => {
+  assert.match(worktreeSource, /const dirtyFiles = \(await Promise\.all\(/);
+  assert.match(worktreeSource, /\.sort\(\(left, right\) =>/);
+  assert.match(worktreeSource, /rightMtime - leftMtime \|\| left\.path\.localeCompare\(right\.path\)/);
+  assert.match(worktreeSource, /\.slice\(0, 40\)/);
 });
 
 test("formatDate handles both second and millisecond timestamps, formatFullDate exists", () => {
@@ -40,6 +49,12 @@ test("commits inspector list renders commit timestamp and detailed tooltip", () 
   assert.match(source, /\{commitTimeFormatted \? \(/);
 });
 
-test("timeline worktree row shows tooltip clarifying that the relative time is the latest commit time", () => {
-  assert.match(source, /t\("worktreeGraph\.headCommitTime", \{ time: formatFullDate\(wt\.headTimestamp \|\| wt\.headIsoDate\) \}\)/);
+test("worktree rows use the latest uncommitted mtime as their activity marker", () => {
+  assert.match(source, /function worktreeActivityTimestamp\(worktree: WorktreeGraphItem\)/);
+  assert.match(source, /worktree\.dirtySummary\?\.hasUncommitted/);
+  assert.match(source, /worktree\.dirtySummary\.latestUncommittedMtimeMs/);
+  assert.match(source, /function worktreeActivityTooltip\(/);
+  assert.match(source, /worktreeGraph\.latestUncommittedTime/);
+  assert.match(source, /title=\{worktreeActivityTooltip\(wt, t\)\}/);
+  assert.match(source, /\{formatDate\(worktreeActivityTimestamp\(wt\), t\)\}/);
 });

@@ -668,7 +668,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   retryDisplayScopeRef.current = retryDisplayScope(session?.id ?? "", remotePeer ?? null);
   const [retryHidden, setRetryHidden] = useState<{ scope: string; ids: Set<string> } | null>(null);
   const {
-    data, activeLeafId, loading, error, history, reader, retrySessionRead, questionAnalysisJobs, questionDraftViews, streamingStore,
+    data, activeLeafId, loading, error, history, historyError, branchConfirmationNeeded, reader, retrySessionRead, questionAnalysisJobs, questionDraftViews, streamingStore,
     systemTools,
     agentRunning, sessionStatePending, bashRunning, pendingBash, modelNames, modelList, modelError, missingCwd, canForkMissingCwd, modelScopeWarnings, modelThinkingLevels, modelThinkingLevelMaps, toolPreset, thinkingLevel, fastMode,
     handleFastModeChange,
@@ -692,7 +692,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction, handleAutoCompactionChange,
     handleRecallQueue,
     handleBuiltinSlashCommand,
-    handleToolPresetChange, handleThinkingLevelChange, loadSlashCommands, scrollUserMsgToTop,
+    handleToolPresetChange, handleThinkingLevelChange, loadSlashCommands, requestArgumentCompletions, argumentCompletionScope, getArgumentCompletionScope, scrollUserMsgToTop,
     showScrollToBottom, scrollToBottom, scrollToMessage,
     follow, setFollow, viewport,
   } = useAgentSession({
@@ -2337,6 +2337,10 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       slashCommandsLoading={slashCommandsLoading}
       slashCommandsReloadKey={slashCommandsReloadKey}
       onLoadSlashCommands={loadSlashCommands}
+      onGetArgumentCompletions={requestArgumentCompletions}
+      argumentCompletionScope={argumentCompletionScope}
+      getArgumentCompletionScope={getArgumentCompletionScope}
+      extensionUiOpen={Boolean(extensionDialog || extensionCustomUi)}
       onBuiltinCommand={handleBuiltinSlashCommand}
       soundEnabled={soundEnabled}
       onSoundToggle={onSoundToggle}
@@ -2493,10 +2497,10 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
           </div>
         );
       })()}
-      {(error || history.error) ? (
+      {(error || historyError || branchConfirmationNeeded) ? (
         <div role="alert" style={{ padding: "8px 16px", borderBottom: "1px solid var(--border)", color: "var(--error)", fontSize: 12, flexShrink: 0 }}>
-          <span>{[error, history.error?.message].filter(Boolean).join(" · ")}</span>
-          <button type="button" onClick={() => void retrySessionRead()} style={{ marginLeft: 8, border: 0, background: "transparent", color: "inherit", textDecoration: "underline", cursor: "pointer" }}>{t("chat.sessionLoadRetry")}</button>
+          <span>{[error, historyError?.message, branchConfirmationNeeded && t("chat.branchConfirmationNeeded")].filter(Boolean).join(" · ")}</span>
+          <button type="button" onClick={() => void retrySessionRead(true)} style={{ marginLeft: 8, border: 0, background: "transparent", color: "inherit", textDecoration: "underline", cursor: "pointer" }}>{t("chat.sessionLoadRetry")}</button>
         </div>
       ) : (!history.physicalScope && historyLoading) && (
         <div role="status" style={{ padding: "4px 16px", color: "var(--text-muted)", fontSize: 12, flexShrink: 0 }}>{t("chat.sessionLoading")}</div>
@@ -2506,11 +2510,13 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
           style={{
             position: "absolute",
             top: 12,
+            bottom: 12,
             left: 0,
             right: isMobile ? 0 : CHAT_MINIMAP_WIDTH,
             zIndex: 40,
             display: "flex",
             justifyContent: "center",
+            alignItems: "flex-start",
             padding: `0 ${CHAT_COLUMN_PADDING}px`,
             pointerEvents: "none",
           }}
@@ -3129,6 +3135,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
           defaultModel={displayModelValue}
           modelThinkingLevels={modelThinkingLevels}
           defaultThinkingLevel={thinkingLevel}
+          defaultFastMode={fastMode}
         />
       )}
       {!onSelectionToolbarChange && selectionTooltip && typeof document !== "undefined" && createPortal(
@@ -4278,10 +4285,10 @@ function ExtensionCustomPanel({
   }, []);
 
   const copyContent = useCallback((text?: string) => {
-    copyText(text ?? getPanelText()).then(() => {
+    void copyText(text ?? getPanelText()).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    }).finally(restoreInputFocus);
+    }).catch(() => {}).finally(restoreInputFocus);
   }, [getPanelText, restoreInputFocus]);
 
   const handleEditorKeyDown = useCallback((event: React.KeyboardEvent<HTMLTextAreaElement>) => {

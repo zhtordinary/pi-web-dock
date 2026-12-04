@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { toClientAgentEvent, type AgentEventLike } from "./agent-event-wire";
+import { toClientAgentEvent, type AgentEventLike } from "./agent-event-wire.ts";
 
 /** A process identity makes a cursor invalid after a Reader restart. */
 const LIVE_EVENT_BOOT_ID_KEY = Symbol.for("pi-web.live-event-boot-id");
 const liveEventGlobal = globalThis as Record<symbol, string | undefined>;
 export const LIVE_EVENT_BOOT_ID = liveEventGlobal[LIVE_EVENT_BOOT_ID_KEY] ??= randomUUID();
-export const LIVE_EVENT_BUFFER_SIZE = 256;
 export const LIVE_EVENT_MAX_EVENT_BYTES = 32 * 1024;
 export const LIVE_EVENT_MAX_EVENTS = 100;
 export const LIVE_EVENT_MAX_BYTES = 128 * 1024;
@@ -55,7 +54,9 @@ function redactText(value: string): string {
  * projection, not a transcript export: depth, collection size, strings, and
  * secret-looking fields are all bounded before JSON serialization.
  */
-export function redactLiveValue(value: unknown, depth = 0, key = ""): unknown {
+type LiveJsonValue = string | number | boolean | null | undefined | LiveJsonValue[] | { [key: string]: LiveJsonValue };
+
+export function redactLiveValue(value: unknown, depth = 0, key = ""): LiveJsonValue {
   if (SECRET_KEY.test(key)) return "[REDACTED]";
   if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number") return value;
   if (typeof value === "string") return redactText(value);
@@ -66,14 +67,10 @@ export function redactLiveValue(value: unknown, depth = 0, key = ""): unknown {
     return output;
   }
   if (typeof value !== "object") return String(value);
-  const output: Record<string, unknown> = {};
+  const output: Record<string, LiveJsonValue> = {};
   const entries = Object.entries(value as Record<string, unknown>);
   for (const [childKey, childValue] of entries.slice(0, MAX_OBJECT_KEYS)) {
-    if (SECRET_KEY.test(childKey)) {
-      output[childKey] = "[REDACTED]";
-      continue;
-    }
-    output[childKey] = redactLiveValue(childValue, depth + 1, childKey);
+    if (childKey !== "__proto__") output[childKey] = redactLiveValue(childValue, depth + 1, childKey);
   }
   if (entries.length > MAX_OBJECT_KEYS) output._omittedKeys = entries.length - MAX_OBJECT_KEYS;
   return output;
@@ -85,12 +82,11 @@ export function publicLiveAgentEvent(event: AgentEventLike): AgentEventLike | nu
     const clientEvent = toClientAgentEvent(event);
     if (!clientEvent) return null;
     const bounded = redactLiveValue(clientEvent);
-    if (!bounded || typeof bounded !== "object" || Array.isArray(bounded)) return null;
-    const serialized = JSON.stringify(bounded);
-    if (Buffer.byteLength(serialized, "utf8") <= LIVE_EVENT_MAX_EVENT_BYTES) return bounded as AgentEventLike;
-    const originalType = (bounded as Record<string, unknown>).type;
+    if (!bounded || typeof bounded !== "object" || Array.isArray(bounded) || typeof bounded.type !== "string") return null;
+    const originalType = bounded.type;
+    if (Buffer.byteLength(JSON.stringify(bounded), "utf8") <= LIVE_EVENT_MAX_EVENT_BYTES) return { ...bounded, type: originalType };
     return {
-      type: typeof originalType === "string" ? originalType : "event",
+      type: originalType,
       truncated: true,
       note: "live event exceeded the per-event safety bound",
     };
@@ -101,18 +97,6 @@ export function publicLiveAgentEvent(event: AgentEventLike): AgentEventLike | nu
       note: "live event could not be safely projected",
     };
   }
-}
-
-export function appendLiveEvent(
-  records: LiveAgentEventRecord[],
-  cursor: number,
-  event: AgentEventLike,
-): number {
-  const projected = publicLiveAgentEvent(event);
-  if (!projected) return cursor;
-  records.push({ cursor: cursor + 1, event: projected });
-  while (records.length > LIVE_EVENT_BUFFER_SIZE) records.shift();
-  return cursor + 1;
 }
 
 export function sliceLiveEvents(

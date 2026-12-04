@@ -11,7 +11,7 @@ import { AgentCommandError, isPromptRejectedError } from "../lib/agent-client.ts
 const jiti = createJiti(import.meta.url, { fsCache: false });
 const { TranscriptReader } = await jiti.import("../lib/transcript-reader.ts");
 const { resetHistoryViewCacheForTests } = await jiti.import("../lib/session-view-cache.ts");
-import { BranchNavigation, canWriteBranch } from "../lib/branch-navigation.ts";
+import { BranchNavigation, canWriteBranch, promptWritePosition } from "../lib/branch-navigation.ts";
 import { CONFIGURED_TOOL_PRESET, getPresetFromToolNames } from "../lib/tool-presets.ts";
 import { QueuedDraftProjection, readQueuedDraftState, recalledQueuedDrafts, getPendingQueueRecall, savePendingQueueRecall, clearPendingQueueRecall, queuedImageCount, getQueueRecallOperation, beginQueueRecallOperation, markQueueRecallRestored, assertUserQueueRecall, clearQueueRecallOperation } from "../lib/queued-draft.ts";
 
@@ -499,8 +499,8 @@ function createRefreshHarness({ hookSource = source, realTerminalHelpers = false
 }
 
 
-function durablePage(scope, request, { entryId = "saved-entry", text = "saved body", revision = "history-r1" } = {}) {
-  return { sessionId: scope.sessionId, leafId: scope.leafId ?? null, revision, kind: "window",
+function durablePage(scope, request, { entryId = "saved-entry", text = "saved body", revision = "history-r1", leafId = scope.leafId ?? null } = {}) {
+  return { sessionId: scope.sessionId, leafId, revision, kind: "window",
     items: [{ entryId, orderKey:[0,1,0], role:'assistant', contentState:'full', process:false, toolCallCount:0, sourceType: "message", messageIndex: 0, turnAnchor: null, message: { role: "assistant", content: text }, deferred: [] }],
     totalMessages: 1, firstUserEntryId: null, lastUserEntryId: null, nodeCount: 1, nodeOffset: 0,
     before: null, after: null, coverage: { start: true, end: true }, processSummaries: [] };
@@ -566,8 +566,11 @@ function terminalSessionBody(revision = "terminal-r2") {
 
 function createTerminalHarness({ hookSource = source } = {}) {
   const harness = createRefreshHarness({ hookSource, realTerminalHelpers: true });
-  const { ctx, writes, branch } = harness;
-  branch.state = { phase: "current", runtimeLeafId: "leaf", viewedLeafId: "leaf", ready: true, error: null };
+  const { ctx, writes } = harness;
+  const branch = new BranchNavigation();
+  branch.reset("local:s");
+  branch.observeRuntime("leaf");
+  ctx.branchRef.current = branch;
   ctx.setData = (value) => { const next = typeof value === "function" ? value(ctx.data ?? null) : value; writes.data.push(next); ctx.data = next; };
   ctx.setActiveLeafId = (value) => { writes.activeLeafIds.push(value); ctx.activeLeafId = value; };
   ctx.setQuestionAnalysisJobs = (value) => { writes.questionAnalysisJobs.push(value); };
@@ -865,6 +868,20 @@ test("preview refresh updates runtime metadata without moving the viewed branch 
   }
 });
 
+test("metadata returned after a runtime acknowledgement cannot overwrite its cursor", async () => {
+  const h = createRefreshHarness();
+  const branch = new BranchNavigation();
+  branch.reset("local:s");
+  h.ctx.branchRef.current = branch;
+  h.ctx.setActiveLeafId = value => h.writes.activeLeafIds.push(value);
+  const load = h.ctx.loadSession("s", true);
+  branch.observeRuntime("live");
+  h.requests.shift().resolve(sessionResponse("older-metadata", "old-file-tail"));
+  assert.equal((await load)?.snapshotRevision, "older-metadata");
+  assert.equal(branch.state.runtimeLeafId, "live");
+  assert.deepEqual(h.writes.activeLeafIds, ["live"]);
+});
+
 test("metadata refresh cannot publish over a pending preview or acknowledged navigation", async () => {
   for (const phase of ["loading", "switching"]) {
     const h = createRefreshHarness();
@@ -918,6 +935,40 @@ test("current metadata load delegates history while blocking owners close indepe
   assert.equal(await blocking, null);
   assert.deepEqual(nonBlocking.writes.loading, [true, false]);
 });
+
+for (const runtimeFirst of [true, false]) {
+  test(`missing durable metadata does not revoke a live draft position (runtime first: ${runtimeFirst})`, async (t) => {
+    const h = createRefreshHarness();
+    const branch = new BranchNavigation();
+    branch.reset("local:s");
+    const scope = { sessionId: "s", peer: null };
+    const history = createDurableHistoryHarness(scope);
+    t.after(() => history.controller.dispose());
+    h.ctx.branchRef.current = branch;
+    h.ctx.reader = history.controller;
+    h.ctx.clearLoadedSessionView = () => history.controller.setScope(null);
+    const position = () => promptWritePosition(branch.state, history.controller.getState(), "s", null, false);
+
+    assert.equal(position(), null, "a list row without a current runtime or durable cursor is not writable");
+    const read = h.ctx.loadSession("s", true);
+    assert.match(h.requests[0].url, /metadataOnly=1/);
+    if (runtimeFirst) branch.observeRuntime(null);
+    h.requests.shift().resolve({ ok: false, status: 404 });
+    assert.equal(await read, null);
+    if (!runtimeFirst) assert.equal(position(), null, "the metadata 404 does not authorize sending by itself");
+    branch.observeRuntime(null);
+
+    assert.deepEqual(position(), { leafId: null }, "the current runtime, not the file, confirms the empty draft root");
+    assert.deepEqual(history.controller.getState().requestedScope, scope, "the reader must stay attached for the first persisted message");
+    const firstHistory = history.controller.reconcileTail();
+    const request = history.requests.shift();
+    assert.ok(request, "the same mounted reader can now request the history that was flushed");
+    history.resolve(request, { leafId: "leaf", text: "first saved message" });
+    await firstHistory;
+    assert.equal(history.controller.getState().physicalScope?.leafId, "leaf");
+    assert.equal(history.controller.getState().transcript.messages[0]?.content, "first saved message");
+  });
+}
 
 test("connected replaces cold and cache validation reads without weakening stale guards", async () => {
   for (const [label, showLoading] of [["cold", true], ["cache", false]]) {
@@ -1641,7 +1692,7 @@ test("fresh sessions restore the preferred tool preset without overriding existi
 
 test("Fast mode has a session override independent from thinking level", () => {
   assert.match(source, /fastModeOverrideRef/);
-  assert.match(source, /id: selectedModelInfo\.id,\s*api: selectedModelInfo\.fastModeSupported/);
+  assert.match(source, /ultrafastSupported: selectedModelInfo\?\.ultrafastSupported === true/);
   assert.match(source, /fastMode: selectedFastMode/);
   assert.match(source, /type: "set_fast_mode", mode/);
   assert.match(source, /handleFastModeChange/);
@@ -1718,7 +1769,21 @@ test("fresh-session drafts are preserved across session navigation and rejected 
   );
 
   assert.match(restoreSource, /destinationDraftKey/);
-  assert.match(restoreSource, /restoreDraftSubmission\(destinationDraftKey, text, draftImages\)/);
+  assert.match(restoreSource, /restoreDraftSubmission\(destinationDraftKey, text, draftImages, quotes\)/);
+});
+
+test("archive-created new drafts do not adopt prompts already attached to another session", () => {
+  const refreshStart = source.indexOf("        const entries = all.filter((entry) =>");
+  const refreshEnd = source.indexOf("        const next =", refreshStart);
+  assert.ok(refreshStart >= 0 && refreshEnd > refreshStart);
+  const refreshSource = source.slice(refreshStart, refreshEnd);
+  assert.match(refreshSource, /isNew && !sid && newSessionCwd && !entry\.sessionId && entry\.createCwd === newSessionCwd/);
+
+  const matchesNewDraftCwd = (entry, isNew, sid, cwd) => Boolean(
+    isNew && !sid && cwd && !entry.sessionId && entry.createCwd === cwd,
+  );
+  assert.equal(matchesNewDraftCwd({ sessionId: "archived-session", createCwd: "/project" }, true, null, "/project"), false);
+  assert.equal(matchesNewDraftCwd({ createCwd: "/project" }, true, null, "/project"), true);
 });
 
 test("streaming submissions cannot be stranded in an idle direct queue", () => {

@@ -68,9 +68,10 @@ export async function writeCodemodePreference(
   preference: CodemodePreference,
   settingsPath = getGlobalSettingsPath(),
 ): Promise<CodemodePreference> {
-  if (await readCodemodePreference(settingsPath) === preference) return preference;
   return updateGlobalSettings(settingsPath, (settings) => {
-    const next = withCodemodePreference(defaultToolEntries(settings), preference);
+    const entries = defaultToolEntries(settings);
+    if (codemodePreferenceOf(entries) === preference) return preference;
+    const next = withCodemodePreference(entries, preference);
     if (next === undefined) delete settings.defaultTools;
     else settings.defaultTools = next;
     return codemodePreferenceOf(next);
@@ -204,9 +205,9 @@ async function writeCodemodeValue<T>(
   setting: (raw: unknown) => T,
   unchanged: (stored: unknown) => boolean = (stored) => stored === value,
 ): Promise<T> {
-  const stored = await readGlobalSettings(settingsPath, (settings) => codemodeValueOf(settings, key));
-  if (unchanged(stored)) return setting(stored);
   return updateGlobalSettings(settingsPath, (settings) => {
+    const stored = codemodeValueOf(settings, key);
+    if (unchanged(stored)) return setting(stored);
     const codemode = settings.codemode;
     if (codemode !== undefined && !isSettingsObject(codemode)) {
       throw new Error("Invalid settings.json: codemode must be an object");

@@ -268,12 +268,18 @@ export async function removeProviderEnabledModels(
   provider: string,
   agentDir = getAgentDir(),
 ): Promise<boolean> {
-  const settingsManager = SettingsManager.create(agentDir, agentDir, { projectTrusted: true });
-  const current = settingsManager.getGlobalSettings().enabledModels;
-  const next = removeProviderPatterns(current, provider);
-  if (next === current) return false;
-  await writeEnabledModels(settingsManager, next, { agentDir });
-  return true;
+  return updateGlobalSettings(getGlobalSettingsPath(agentDir), (settings) => {
+    const current = settings.enabledModels;
+    if (current === undefined) return false;
+    if (!Array.isArray(current) || !current.every((pattern) => typeof pattern === "string")) {
+      throw new Error("Invalid settings.json: enabledModels must be an array of strings");
+    }
+    const next = removeProviderPatterns(current, provider);
+    if (next === current) return false;
+    if (next === undefined) delete settings.enabledModels;
+    else settings.enabledModels = next;
+    return true;
+  });
 }
 
 export async function writeEnabledModels(

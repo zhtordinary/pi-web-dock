@@ -22,6 +22,9 @@ import { matchesSessionStorageScope } from "@/lib/session-storage-scope";
 import type { SessionInfo } from "@/lib/types";
 import { applySubprojectAssignments } from "@/lib/subproject-state";
 import { startServerPerf } from "@/lib/perf";
+import { localDeviceId } from "@/lib/activity-peers";
+import { listArchiveIntents } from "@/lib/session-archive-intent";
+import { pendingArchiveSessionIds } from "@/lib/session-archive-visibility";
 
 export const dynamic = "force-dynamic";
 
@@ -29,7 +32,8 @@ function filterDefaultSessions(sessions: SessionInfo[]): SessionInfo[] {
   const categoryState = readSessionCategoryState();
   const favoriteIds = new Set(readFavoriteState().sessions);
   const hiddenIds = new Set(selectHiddenSessions(sessions).map((session) => session.id));
-  return sessions.filter((session) => matchesSessionStorageScope("normal", {
+  const pendingIds = pendingArchiveSessionIds(listArchiveIntents(localDeviceId()), sessions);
+  return sessions.filter((session) => !pendingIds.has(session.id) && matchesSessionStorageScope("normal", {
     category: sessionCategoryFromState(categoryState, session.id),
     favorite: favoriteIds.has(session.id),
     hidden: hiddenIds.has(session.id),
@@ -59,6 +63,7 @@ export async function GET(req: Request) {
       const sessions = await listArchivedSessions({ force });
       return NextResponse.json(
         {
+          archiveIntentProtocol: 1,
           sessions: applySubprojectAssignments(filterDefaultSessions(sessions)),
           runningSessionIds: getRunningRpcSessionIds(),
           sessionListVersion: getSessionListVersion(),
@@ -76,7 +81,7 @@ export async function GET(req: Request) {
       }
       const sessions = await listProjectSessions(root, getRpcSessionInfos());
       return NextResponse.json(
-        { sessions: applySubprojectAssignments(filterDefaultSessions(sessions)), runningSessionIds: getRunningRpcSessionIds() },
+        { archiveIntentProtocol: 1, sessions: applySubprojectAssignments(filterDefaultSessions(sessions)), runningSessionIds: getRunningRpcSessionIds() },
         { headers: { "Cache-Control": "no-store" } },
       );
     }
@@ -96,6 +101,7 @@ export async function GET(req: Request) {
     );
 
     const payload = {
+      archiveIntentProtocol: 1,
       sessions,
       sessionListVersion,
       runningSessionIds: getRunningRpcSessionIds(),

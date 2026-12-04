@@ -1,10 +1,13 @@
 import { readCatalogMetadata } from "@/lib/catalog-metadata";
 import { projectSessionRuns } from "@/lib/session-run-projection";
 import { readActivityConfig, localDeviceIdentity, configuredPeerList, peerUrlForChannel } from "@/lib/activity-peers";
-import { statSync } from "node:fs";
 import { NextResponse } from "next/server";
-import { attachSessionProjectInfo, listAllSessions, listArchivedSessions, getSessionListVersion, mergeSessionLists, resolveSessionPath, readSessionHeader, resolveSessionIdByPath, readScannedSessionActivityMetadata, recordScannedSessionActivityMetadata } from "@/lib/session-reader";
-import { readSessionTailEntries } from "@/lib/session-tail-reader";
+import { attachSessionProjectInfo, mergeSessionLists, readSessionCatalogRows, readSessionIdentityLookup, readSessionInfoReadOnly, resolveParentSessionIdReadOnly, SessionInventoryError, SessionPathConflictError } from "@/lib/session-reader";
+import { listArchiveIntents } from "@/lib/session-archive-intent";
+import { pendingArchiveSessionIds } from "@/lib/session-archive-visibility";
+import { isSessionArchiveIntentView } from "@/lib/session-activity-types";
+import { recordScannedSessionActivityMetadata, type ScannedSessionActivityMetadata } from "@/lib/session-list-scanner";
+import { getSessionTailReadAsync } from "@/lib/session-tail-reader";
 import { lineageParentId, resolveNearestLineageAncestorAsync } from "@/lib/session-lineage";
 import { isHiddenRelation } from "@/lib/session-family";
 import { getRpcSession, getRpcSessionInfos, getWaitingForUserRpcSessionIds, getWaitingForUserRequests, getRunningRpcSessionIds, restorePersistedQuestionAnalysisJobs } from "@/lib/rpc-manager";
@@ -30,6 +33,7 @@ import type {
   SessionActivityDevice,
   SessionActivityItem,
   SessionActivityResponse,
+  SessionArchiveIntentView,
   SessionRecapSummary,
   SessionRunRecord,
   SessionActivitySubproject,
@@ -45,6 +49,8 @@ interface PeerResult {
   metadataWarnings?: SessionActivityResponse["metadataWarnings"];
   device: SessionActivityDevice;
   sessions: SessionActivityItem[];
+  archiveIntents: SessionArchiveIntentView[];
+  archiveStatusUnavailable?: boolean;
   knownProjects: KnownProjectEntry[];
   subprojects: SessionActivitySubproject[];
   subprojectSortSettings: NonNullable<SessionActivityResponse["subprojectSortSettings"]>;
@@ -59,15 +65,6 @@ const configuredPeers = configuredPeerList;
 // Cost is deliberately omitted here. Activity rows load it from the dedicated
 // cost route only after entering the viewport, so the session list never prices
 // every JSONL file during its initial refresh.
-import {
-  cacheSessionMetadata,
-  readSessionMetadata,
-} from "@/lib/session-caches";
-
-// Bound repeated parsing of large session files while the mtime check detects changes.
-// The cache is bounded so archived or deleted sessions cannot accumulate.
-const SESSION_METADATA_CACHE_TTL_MS = 15_000;
-
 type SessionEntryWithMetadata = {
   type?: string;
   customType?: unknown;
@@ -84,76 +81,56 @@ type SessionEntryWithMetadata = {
   };
 };
 
-
-async function sessionMetadata(session: SessionInfo, persist = true): Promise<{ modelName?: string; lastUserMessage?: string; lastAskedAt?: string; lastRecap?: SessionRecapSummary; hasErrorTail?: boolean }> {
-  // The session list's `modified` only advances on user/assistant message
-  // timestamps; recap entries and other custom entries never move it. Key the
-  // cache on the file stat too so a freshly generated recap is picked up.
-  let fileMtimeMs = 0;
-  let fileSize = -1;
-  try {
-    const fileStat = statSync(session.path);
-    fileMtimeMs = fileStat.mtimeMs;
-    fileSize = fileStat.size;
-  } catch { /* session may vanish between list and read */ }
-  if (fileSize >= 0) {
-    const scanned = readScannedSessionActivityMetadata(session.path, fileSize, fileMtimeMs);
-    if (scanned) return scanned;
-  }
-  const cached = readSessionMetadata(session.id);
-  if (cached && (Date.now() - cached.fetchedAt < SESSION_METADATA_CACHE_TTL_MS || (cached.modified === session.modified && cached.fileMtimeMs === fileMtimeMs))) return cached;
-
+async function sessionMetadata(session: SessionInfo, persist: boolean, scanned?: ScannedSessionActivityMetadata): Promise<ScannedSessionActivityMetadata> {
+  if (scanned) return scanned;
+  if (session.transient) return {};
+  // Old indexes can lack activity metadata. Backfill from a bounded, identity-checked tail.
+  const tail = await getSessionTailReadAsync(session.path).catch(() => undefined);
+  if (!tail || tail.header.id !== session.id) return {};
+  const entries = tail.entries;
   let modelName: string | undefined;
   let lastUserMessage: string | undefined;
   let lastAskedAt: string | undefined;
   let lastRecap: SessionRecapSummary | undefined;
   let newestMessageRole: string | undefined;
   let hasErrorTail = false;
-  let tailReadSucceeded = false;
-  try {
-    const entries = readSessionTailEntries(session.path);
-    tailReadSucceeded = true;
-    for (let index = entries.length - 1; index >= 0; index -= 1) {
-      const entry = entries[index] as SessionEntryWithMetadata;
-      if (!modelName && entry.type === "message" && entry.message?.role === "assistant") {
-        const provider = typeof entry.message.provider === "string" ? entry.message.provider.trim() : "";
-        const model = typeof entry.message.model === "string" ? entry.message.model.trim() : "";
-        if (model) modelName = provider ? `${provider}/${model}` : model;
-      }
-      if (!modelName && entry.type === "model_change" && typeof entry.modelId === "string" && entry.modelId.trim()) {
-        const provider = typeof entry.provider === "string" ? entry.provider.trim() : "";
-        modelName = provider ? `${provider}/${entry.modelId.trim()}` : entry.modelId.trim();
-      }
-      if (!modelName && entry.type === "custom" && entry.customType === "pi-web:subagent" && entry.data && typeof entry.data === "object" && !Array.isArray(entry.data)) {
-        const model = (entry.data as { model?: unknown }).model;
-        if (typeof model === "string" && model.trim()) modelName = model.trim();
-      }
-      if (!lastRecap) lastRecap = readSessionRecap(entry);
-      if (entry.type !== "message" || !entry.message) continue;
-      // The newest message decides whether the session is stuck behind a
-      // failed assistant turn: an assistant error entry newer than the last
-      // user message means the tail is a pending retry (auto or manual), not
-      // a fresh turn already answered by a newer user message.
-      if (newestMessageRole === undefined) {
-        newestMessageRole = String(entry.message.role);
-        hasErrorTail = entry.message.role === "assistant" && entry.message.stopReason === "error";
-      }
-      if (!lastUserMessage && entry.message.role === "user") {
-        const message = textContent(entry.message.content);
-        if (message && !isContinuationPrompt(message)) {
-          lastUserMessage = message;
-          if (typeof entry.timestamp === "string") lastAskedAt = entry.timestamp;
-        }
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index] as SessionEntryWithMetadata;
+    if (!modelName && entry.type === "message" && entry.message?.role === "assistant") {
+      const provider = typeof entry.message.provider === "string" ? entry.message.provider.trim() : "";
+      const model = typeof entry.message.model === "string" ? entry.message.model.trim() : "";
+      if (model) modelName = provider ? `${provider}/${model}` : model;
+    }
+    if (!modelName && entry.type === "model_change" && typeof entry.modelId === "string" && entry.modelId.trim()) {
+      const provider = typeof entry.provider === "string" ? entry.provider.trim() : "";
+      modelName = provider ? `${provider}/${entry.modelId.trim()}` : entry.modelId.trim();
+    }
+    if (!modelName && entry.type === "custom" && entry.customType === "pi-web:subagent" && entry.data && typeof entry.data === "object" && !Array.isArray(entry.data)) {
+      const model = (entry.data as { model?: unknown }).model;
+      if (typeof model === "string" && model.trim()) modelName = model.trim();
+    }
+    if (!lastRecap) lastRecap = readSessionRecap(entry);
+    if (entry.type !== "message" || !entry.message) continue;
+    // The newest message decides whether the session is stuck behind a
+    // failed assistant turn: an assistant error entry newer than the last
+    // user message means the tail is a pending retry (auto or manual), not
+    // a fresh turn already answered by a newer user message.
+    if (newestMessageRole === undefined) {
+      newestMessageRole = String(entry.message.role);
+      hasErrorTail = entry.message.role === "assistant" && entry.message.stopReason === "error";
+    }
+    if (!lastUserMessage && entry.message.role === "user") {
+      const message = textContent(entry.message.content);
+      if (message && !isContinuationPrompt(message)) {
+        lastUserMessage = message;
+        if (typeof entry.timestamp === "string") lastAskedAt = entry.timestamp;
       }
     }
-  } catch {
-    // A session can disappear between list and read; the row remains usable without metadata.
   }
-  const metadata = { modified: session.modified, fileMtimeMs, modelName, lastUserMessage, lastAskedAt, lastRecap, hasErrorTail, fetchedAt: Date.now() };
-  cacheSessionMetadata(session.id, metadata);
-  if (persist && tailReadSucceeded && fileSize >= 0) {
-    recordScannedSessionActivityMetadata(session.path, fileSize, fileMtimeMs, { modelName, lastUserMessage, lastAskedAt, lastRecap, hasErrorTail });
-  }
+  const metadata = { modelName, lastUserMessage, lastAskedAt, lastRecap, hasErrorTail };
+  if (persist) recordScannedSessionActivityMetadata(session.path, {
+    size: tail.fileSize, mtimeMs: tail.fileMtimeMs, ctimeMs: tail.fileCtimeMs, dev: tail.fileDev, ino: tail.fileIno,
+  }, metadata);
   return metadata;
 }
 
@@ -265,37 +242,9 @@ function sessionActivity(
   };
 }
 
-const archivedAncestorParentCache = new Map<string, string | undefined>();
-
-async function getStoredParentSessionId(id: string): Promise<string | undefined> {
-  if (archivedAncestorParentCache.has(id)) return archivedAncestorParentCache.get(id);
-  try {
-    const filePath = await resolveSessionPath(id, { archived: true });
-    if (!filePath) {
-      archivedAncestorParentCache.set(id, undefined);
-      return undefined;
-    }
-    const header = readSessionHeader(filePath);
-    if (!header) {
-      archivedAncestorParentCache.set(id, undefined);
-      return undefined;
-    }
-    let parentId = header.contextSourceSessionId?.trim();
-    if (!parentId && header.parentSession) {
-      parentId = await resolveSessionIdByPath(header.parentSession);
-    }
-    const result = parentId?.trim() || undefined;
-    archivedAncestorParentCache.set(id, result);
-    return result;
-  } catch {
-    archivedAncestorParentCache.set(id, undefined);
-    return undefined;
-  }
-}
-
 type LocalActivityScope = "local" | "hidden" | "favorites" | "to_discuss" | "to_revise" | "completed";
 
-async function buildLocalResponse(includeArchived: boolean, scope: LocalActivityScope, force = false, observeOnly = false, completionView = false, retries = 0): Promise<SessionActivityResponse> {
+async function buildLocalResponse(includeArchived: boolean, scope: LocalActivityScope, force = false, observeOnly = false, completionView = false, peersSettled?: Promise<unknown>): Promise<SessionActivityResponse> {
   const generatedAt = new Date().toISOString();
   const config = readConfig();
   const device = localDevice(config, generatedAt);
@@ -305,25 +254,32 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
     try { preliminaryFavorites = new Set(readFavoriteState().sessions); } catch { /* catalog reports the final read failure */ }
   }
   const listOptions = { force, ...(observeOnly ? { readOnly: true } : {}), ...(preliminaryFavorites ? { projectSessionIds: preliminaryFavorites } : {}) };
-  const listing = includeArchived ? listArchivedSessions(listOptions) : listAllSessions(listOptions);
-  const listVersion = getSessionListVersion();
-  const [persistedSessions, runtimeSessions] = await Promise.all([
-    listing,
+  const [catalog, runtimeSessions] = await Promise.all([
+    readSessionCatalogRows(includeArchived, listOptions),
     includeArchived ? Promise.resolve([]) : attachSessionProjectInfo(getRpcSessionInfos(), preliminaryFavorites ?? undefined),
   ]);
-  const sessions = applySubprojectAssignments(mergeSessionLists(persistedSessions, runtimeSessions, { includeArchived }));
+  const sessions = applySubprojectAssignments(mergeSessionLists(catalog.sessions, runtimeSessions, { includeArchived }));
+  const loadMetadata = (session: SessionInfo) => sessionMetadata(session, !observeOnly, catalog.activity.get(session.path));
 
   // Reparent orphaned active sessions to their nearest active ancestor if the
   // direct parent was archived or removed, preserving session hierarchy.
   const activeIds = new Set(sessions.map((session) => session.id));
   const nearestAncestorByMissingId = new Map<string, string | undefined>();
+  let storedParents: ReturnType<typeof readSessionIdentityLookup> | undefined;
+  const parentPaths = new Map<string, string | null>();
+  const storedParent = async (id: string) => {
+    const lookup = await (storedParents ??= readSessionIdentityLookup(true));
+    const parent = lookup.find(id);
+    return parent?.contextSourceSessionId || (parent?.parentSessionPath
+      ? resolveParentSessionIdReadOnly(parent.parentSessionPath, undefined, parentPaths) : undefined);
+  };
   for (const session of sessions) {
     const directParentId = lineageParentId(session);
     if (!directParentId || activeIds.has(directParentId)) continue;
     if (!nearestAncestorByMissingId.has(directParentId)) {
       const nearest = await resolveNearestLineageAncestorAsync(
         directParentId,
-        getStoredParentSessionId,
+        storedParent,
         (id) => activeIds.has(id),
       );
       nearestAncestorByMissingId.set(directParentId, nearest);
@@ -338,7 +294,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   }
   // Favorites are the only sessions that can appear in this view.
   const metadataSessions = preliminaryFavorites ? sessions.filter((session) => preliminaryFavorites.has(session.id)) : sessions;
-  const metadataById = new Map(await Promise.all(metadataSessions.map(async session => [session.id, await sessionMetadata(session, !observeOnly)] as const)));
+  const metadataById = new Map(await Promise.all(metadataSessions.map(async session => [session.id, await loadMetadata(session)] as const)));
   let siblingObservation = await readSiblingExecution();
   const metadata = readCatalogMetadata(device.id, {hidden:readHiddenState, favorites:readFavoriteState, categories:readSessionCategoryState, viewed:readViewedState});
   const visibilityAvailable = metadata.hidden !== null;
@@ -352,15 +308,17 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
       for (let index = 0; index < sessions.length; index += 1) {
         sessions[index] = enrichedById.get(sessions[index].id) ?? sessions[index];
       }
-      await Promise.all(enriched.map(async (session) => metadataById.set(session.id, await sessionMetadata(session, !observeOnly))));
+      await Promise.all(enriched.map(async (session) => metadataById.set(session.id, await loadMetadata(session))));
       siblingObservation = await readSiblingExecution();
     }
   }
-  // A move during asynchronous enrichment must not return an obsolete session path.
-  if (getSessionListVersion() !== listVersion) {
-    if (retries >= 2) throw new Error("Session activity changed while loading; retry");
-    return buildLocalResponse(includeArchived, scope, false, observeOnly, completionView, retries + 1);
-  }
+  // Check after all waits, including peer aggregation and new-favorite enrichment.
+  await peersSettled;
+  const archiveLookup = storedParents && await storedParents;
+  if (archiveLookup && !await archiveLookup.isCurrent()) throw new SessionInventoryError("changed");
+  await catalog.verify();
+  const intents = listArchiveIntents(device.id);
+  const pendingIds = pendingArchiveSessionIds(intents, sessions);
   // Complete asynchronous enrichment before taking the runtime/queue/run-history cut.
   const siblingExecution = siblingObservation.execution;
   const categoryState = metadata.categories;
@@ -390,7 +348,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
       if (session.relation?.kind === "fork") session.relation.originSessionId = parentId;
     }
   }
-  if (!observeOnly && !includeArchived) void restorePersistedQuestionAnalysisJobs(scopedSessions.map(session => ({ id: session.id, path: session.path })));
+  if (!observeOnly && !includeArchived) void restorePersistedQuestionAnalysisJobs(scopedSessions.filter(session => !pendingIds.has(session.id)).map(session => ({ id: session.id, path: session.path })));
   const deviceHidden = hidden.devices.includes(device.id);
   const records = getSessionRunRecords();
   const unattendedSessionIds = new Set(listPersistedUnattendedStates().map(({ sessionId }) => sessionId));
@@ -412,7 +370,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
     });
     return { item, classification };
   })
-    .filter(({ classification }) => visibilityAvailable && (completionView || classification === storageScope))
+    .filter(({ item, classification }) => !pendingIds.has(item.session.id) && visibilityAvailable && (completionView || classification === storageScope))
     .map(({ item, classification }) => ({
       ...item,
       projectHidden: hidden.projects.includes(item.projectKey),
@@ -420,6 +378,16 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
       category: isSessionStorageCategory(classification) ? classification : undefined,
     }))
     .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+
+  const archiveIntents = (await Promise.all(intents.map(async (intent): Promise<SessionArchiveIntentView | null> => {
+    const session = byId.get(intent.sessionId) ?? await readSessionInfoReadOnly(intent.sessionId).catch(() => null);
+    const projectKey = session?.projectKey ?? (session?.cwd ? projectIdentityKey(session.cwd) : "");
+    const classification = sessionStorageScopeFor({ category: categoryBySessionId.get(intent.sessionId),
+      favorite: favoriteSessionIds.has(intent.sessionId), hidden: isHiddenInState(hidden, device.id, intent.sessionId, projectKey) });
+    if (!visibilityAvailable || (!completionView && classification !== storageScope)) return null;
+    return { operationId: intent.operationId, sessionId: intent.sessionId, deviceId: intent.deviceId, phase: intent.phase,
+      revision: intent.revision, createdAt: intent.createdAt, updatedAt: intent.updatedAt, ...(intent.reason ? { reason: intent.reason } : {}), session, device };
+  }))).filter((intent): intent is SessionArchiveIntentView => intent !== null);
 
   const scopedProjectKeys = new Set(
     activities
@@ -452,6 +420,8 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   return {
     metadataWarnings: [
       ...metadata.warnings,
+      ...(catalog.hasHeaderlessMetadata || archiveLookup?.hasHeaderlessMetadata
+        ? [{ deviceId: device.id, domain: "inventory" as const, code: "headerless_session_metadata" as const }] : []),
       ...(siblingObservation.complete ? [] : [{ deviceId: device.id, domain: "execution" as const, code: "execution_observation_incomplete" as const }]),
     ],
     schemaVersion: 1,
@@ -461,6 +431,8 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
     device,
     devices: [device],
     sessions: activities,
+    archiveIntents,
+    archiveStatusUnavailable: [],
     knownProjects,
     subprojects: (visibilityAvailable ? listSubprojects() : []).map((subproject) => ({ ...subproject, deviceId: device.id })),
     subprojectSortSettings: (visibilityAvailable ? listSubprojectSortSettings() : []).map((setting) => ({ ...setting, deviceId: device.id })),
@@ -525,10 +497,14 @@ async function fetchPeer(peer: { id: string; name: string; url: string }, fetchU
         throw new Error("peer observe-only contract unavailable");
       }
       const onlineDevice = { ...device, online: true, lastSeenAt: new Date().toISOString() };
+      const archiveStatusAvailable = Array.isArray(payload.archiveIntents)
+        && payload.archiveIntents.every((intent) => isSessionArchiveIntentView(intent, peer.id));
       const result: PeerResult = {
         device: onlineDevice,
         metadataWarnings: (payload.metadataWarnings ?? []).filter(warning => warning.deviceId === peer.id),
-        sessions: payload.sessions.map((item) => ({ ...item, device: onlineDevice })),
+        sessions: archiveStatusAvailable ? payload.sessions.map((item) => ({ ...item, device: onlineDevice })) : [],
+        archiveIntents: archiveStatusAvailable ? payload.archiveIntents!.map((intent) => ({ ...intent, device: onlineDevice })) : [],
+        ...(!archiveStatusAvailable ? { archiveStatusUnavailable: true } : {}),
         knownProjects: (payload.knownProjects ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
         subprojects: (payload.subprojects ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
         subprojectSortSettings: (payload.subprojectSortSettings ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
@@ -544,6 +520,8 @@ async function fetchPeer(peer: { id: string; name: string; url: string }, fetchU
           error: error instanceof Error && error.name === "AbortError" ? "timeout" : "offline",
         },
         sessions: [],
+        archiveIntents: [],
+        archiveStatusUnavailable: true,
         knownProjects: [],
         subprojects: [],
         subprojectSortSettings: [],
@@ -621,7 +599,7 @@ export async function GET(req: Request) {
       )))
       : null;
     const local = {
-      ...await buildLocalResponse(includeArchived, localScope, force, observeOnly, completionView),
+      ...await buildLocalResponse(includeArchived, localScope, force, observeOnly, completionView, peerPromise ?? undefined),
       ...(observation ? { observation } : {}),
     };
     perf?.span("local");
@@ -645,6 +623,8 @@ export async function GET(req: Request) {
       return {
         device: { id: peer.id, name: peer.name, url: peer.url, online: false, error: "offline" },
         sessions: [],
+        archiveIntents: [],
+        archiveStatusUnavailable: true,
         knownProjects: [],
         subprojects: [],
         subprojectSortSettings: [],
@@ -687,6 +667,8 @@ export async function GET(req: Request) {
       scope,
       devices,
       sessions,
+      archiveIntents: [...(local.archiveIntents ?? []), ...normalizedPeerResults.flatMap((result) => result.archiveIntents)],
+      archiveStatusUnavailable: normalizedPeerResults.filter((result) => result.archiveStatusUnavailable).map((result) => result.device.id),
       knownProjects,
       subprojects,
       subprojectSortSettings,
@@ -696,9 +678,16 @@ export async function GET(req: Request) {
     perf?.span("assemble");
     return perf?.attach(output) ?? output;
   } catch (error) {
+    const inventoryCode = error instanceof SessionInventoryError || error instanceof SessionPathConflictError ? error.code : undefined;
+    const status = inventoryCode === "session_inventory_unavailable" ? 503 : inventoryCode ? 409 : 500;
+    // Do not include file paths or JSON from session/state parsing in observer diagnostics.
+    const errorKind = error instanceof SyntaxError ? "invalid_json"
+      : error instanceof Error && "code" in error && typeof error.code === "string" && /^E[A-Z_]+$/.test(error.code)
+        ? error.code : "unexpected_failure";
+    console.error("[pi-web] /api/session-runs", inventoryCode ?? errorKind);
     const output = NextResponse.json(
-      { error: observeOnly ? "Reader session catalog unavailable" : String(error), ...(observation ? { observation } : {}) },
-      { status: 500, headers: { "Cache-Control": "no-store" } },
+      { error: observeOnly ? "Reader session catalog unavailable" : String(error), ...(inventoryCode ? { code: inventoryCode } : {}), ...(observation ? { observation } : {}) },
+      { status, headers: { "Cache-Control": "no-store" } },
     );
     perf?.span("error");
     return perf?.attach(output) ?? output;

@@ -473,6 +473,7 @@ export function ExplorerSection({
                 <FileActionMenuItem kind="folder" label={t("files.newFolder")} onClick={() => { setFileActionMenuOpen(false); explorerRef.current?.openCreate("folder", cwd ?? explorerCwd ?? undefined); }} />
                 <FileActionMenuItem kind="file" label={t("files.newDocument")} onClick={() => { setFileActionMenuOpen(false); explorerRef.current?.openCreate("file", cwd ?? explorerCwd ?? undefined); }} />
                 <FileActionMenuItem kind="upload" label={t("sidebar.uploadFiles")} disabled={uploadBusy} onClick={() => { setFileActionMenuOpen(false); explorerRef.current?.openUploadPicker(cwd ?? explorerCwd ?? undefined); }} />
+                <FileActionMenuItem kind="upload" label={t("files.uploadFolder")} disabled={uploadBusy} onClick={() => { setFileActionMenuOpen(false); explorerRef.current?.openUploadPicker(cwd ?? explorerCwd ?? undefined, true); }} />
               </div>
             )}
           </div>

@@ -1,4 +1,4 @@
-import { validateSessionMutationCommand, isSessionMutationReceipt, unknownSessionMutation, type SessionMutationAction, type SessionMutationCommand, type SessionMutationReceipt } from "./session-mutation-command";
+import { validateSessionMutationCommand, isSessionMutationReceipt, sessionMutationWireCommand, unknownSessionMutation, type SessionMutationAction, type SessionMutationCommand, type SessionMutationReceipt } from "./session-mutation-command";
 import { isSessionMutationBridgeAuthenticationRequired, openSessionMutationBridge, type SessionMutationChannel } from "./session-mutation-bridge";
 
 type Transport = SessionMutationChannel["request"];
@@ -27,24 +27,25 @@ export async function reconcileSessionMutation(command: SessionMutationCommand, 
   const request = async (mode: "query" | "execute") => {
     try { return await transport(mode, command); } catch { return unknownSessionMutation(command); }
   };
+  const observe = async (result: SessionMutationReceipt): Promise<RemoteMutationResult> => {
+    if (result.status !== "unknown" || result.archivePhase || bridge) return result;
+    try { bridge = await dependencies.openBridge(); transport = bridge.request; }
+    catch (error) { return isSessionMutationBridgeAuthenticationRequired(error) ? { ...result, authenticationRequired: true } : result; }
+    // A lost submission or poll permits only reading the original receipt.
+    return request("query");
+  };
   try {
-    let result = await request(dependencies.resume ? "query" : "execute");
-    if (result.status === "unknown") {
-      try { bridge = await dependencies.openBridge(); transport = bridge.request; }
-      catch (error) { return isSessionMutationBridgeAuthenticationRequired(error) ? { ...result, authenticationRequired: true } : result; }
-      // The first POST may still be executing. Observe its original receipt.
-      result = await request("query");
-    }
+    let result = await observe(await request(dependencies.resume ? "query" : "execute"));
     // Absence is an observation, not permission to retry. Only the explicit
     // continuation action can submit the saved command again. Atomic admission
     // of the SAME ID also covers an original request arriving after this read.
-    if (result.status === "not_found" && dependencies.resume && dependencies.continueOriginal) result = await request("execute");
-    while (["accepted", "running"].includes(result.status) && now() < deadline) {
+    if (result.status === "not_found" && dependencies.resume && dependencies.continueOriginal) result = await observe(await request("execute"));
+    while (command.op !== "archive" && ["accepted", "running"].includes(result.status) && now() < deadline) {
       await sleep(Math.min(500, Math.max(0, deadline - now())));
-      result = await request("query");
+      result = await observe(await request("query"));
       if (result.status === "not_found") return unknownSessionMutation(command);
     }
-    return ["accepted", "running"].includes(result.status) ? unknownSessionMutation(command) : result;
+    return ["accepted", "running"].includes(result.status) && command.op !== "archive" ? unknownSessionMutation(command) : result;
   } finally { bridge?.close(); }
 }
 
@@ -54,7 +55,7 @@ export function createRemoteSessionMutationClient(options: {
   legacyStorage?: Pick<Storage, "getItem" | "setItem">;
   uuid?: () => string;
   proxy?: Transport;
-  capability?: (target: MutationTarget) => Promise<Capability>;
+  capability?: (target: MutationTarget, op?: SessionMutationAction) => Promise<Capability>;
   discovery?: (target: MutationTarget, after?: string) => Promise<SessionMutationRecoveryPage>;
   acknowledge?: (target: MutationTarget, identity: SessionMutationIdentity, reviewedUnknown: boolean) => Promise<boolean>;
   openBridge?: (deviceId: string, origin: string) => Promise<SessionMutationChannel>;
@@ -120,20 +121,23 @@ export function createRemoteSessionMutationClient(options: {
     const value: unknown = await response.json().catch(() => null);
     return { response, value };
   };
-  const capability = options.capability ?? (async (target: MutationTarget): Promise<Capability> => {
+  const capability = options.capability ?? (async (target: MutationTarget, op?: SessionMutationAction): Promise<Capability> => {
     try {
       const { response, value } = await fetchJson(target, { capabilities: "1" });
-      const data = value as { protocol?: number; deviceId?: string; error?: string } | null;
-      if (response.ok && data?.protocol === SESSION_MUTATION_PROTOCOL && data.deviceId === target.id) return "supported";
+      const data = value as { protocol?: number; deviceId?: string; error?: string; archiveIntent?: number; archiveBarrier?: number } | null;
+      if (response.ok && data?.protocol === SESSION_MUTATION_PROTOCOL && data.deviceId === target.id) {
+        return op === "archive" && (data.archiveIntent !== 1 || data.archiveBarrier !== 2) ? "upgrade_required" : "supported";
+      }
       if ([404, 405].includes(response.status) || (response.ok && data?.protocol !== SESSION_MUTATION_PROTOCOL)
         || data?.error === "Mutation receipt unavailable") return "upgrade_required";
     } catch { /* Browser direct transport may still reach the same device. */ }
-    try { const channel = await bridge(target); const supported = channel.protocol === SESSION_MUTATION_PROTOCOL; channel.close(); return supported ? "supported" : "upgrade_required"; }
+    try { const channel = await bridge(target); const supported = channel.protocol === SESSION_MUTATION_PROTOCOL
+      && (op !== "archive" || (channel.archiveIntent === 1 && channel.archiveBarrier === 2)); channel.close(); return supported ? "supported" : "upgrade_required"; }
     catch (error) { return isSessionMutationBridgeAuthenticationRequired(error) ? "authentication_required"
       : (error as { code?: string }).code === "UPGRADE_REQUIRED" ? "upgrade_required" : "unavailable"; }
   });
   const transport = (target: MutationTarget): Transport => options.proxy ?? (async (mode, command) => {
-    const { response, value } = await fetchJson(target, mode === "query" ? { operationId: command.operationId, deviceId: command.deviceId, sessionId: command.sessionId } : {}, mode === "execute" ? command : undefined);
+    const { response, value } = await fetchJson(target, mode === "query" ? { operationId: command.operationId, deviceId: command.deviceId, sessionId: command.sessionId } : {}, mode === "execute" ? sessionMutationWireCommand(command) : undefined);
     return response.ok && isSessionMutationReceipt(value, command) ? value : unknownSessionMutation(command);
   });
   const discovery = options.discovery ?? (async (target: MutationTarget, after = "") => {
@@ -205,7 +209,7 @@ export function createRemoteSessionMutationClient(options: {
     item.busy = true;
     const persisted = save();
     const task = (async (): Promise<RemoteMutationResult> => {
-      const supported = await capability(item.target);
+      const supported = await capability(item.target, item.command.op);
       if (supported !== "supported") return { ...item.receipt, notSent: true,
         notSentReason: supported === "authentication_required" ? "authenticationRequired" : supported === "upgrade_required" ? "upgrade" : "unavailable",
         authenticationRequired: supported === "authentication_required", upgradeRequired: supported === "upgrade_required" };
@@ -225,7 +229,7 @@ export function createRemoteSessionMutationClient(options: {
     const prior = blocked();
     if (prior) return { ...await query(prior.command.operationId, target.id), previousOperation: true };
     // No POST and no pending reservation are made on an old/unreachable peer.
-    const supported = await capability(target);
+    const supported = await capability(target, op);
     const notSent = (notSentReason: RemoteMutationResult["notSentReason"], error: string, upgradeRequired = false): RemoteMutationResult => ({ ...unknownSessionMutation({ ...intent, operationId: "not-sent" }, error), status: "failed", notSent: true, notSentReason, upgradeRequired, ...(notSentReason === "authenticationRequired" ? { authenticationRequired: true } : {}) });
     if (supported !== "supported") return notSent(supported === "authentication_required" ? "authenticationRequired" : supported === "upgrade_required" ? "upgrade" : "unavailable", "Target capability is unavailable; no mutation was sent", supported === "upgrade_required");
     try { await discover(target); } catch (error) { return notSent(isSessionMutationBridgeAuthenticationRequired(error) ? "authenticationRequired" : "recoveryUnavailable", "Recovery records are unavailable; no mutation was sent"); }

@@ -413,6 +413,14 @@ async function findFileRepositoryRoot(cwd: string, filePath: string): Promise<st
   return (await findRepositoryRoot(directory)) ?? (await findRepositoryRoot(cwd));
 }
 
+async function hasHeadBlob(repositoryRoot: string, gitPath: string, gitConfig: readonly string[]): Promise<boolean> {
+  try {
+    return (await git(repositoryRoot, [...gitConfig, "cat-file", "-t", `HEAD:${gitPath}`])).trim() === "blob";
+  } catch {
+    return false;
+  }
+}
+
 export async function getGitFileDiff(cwd: string, filePath: string): Promise<GitFileDiffResponse> {
   const repositoryRoot = await findFileRepositoryRoot(cwd, filePath);
   if (!repositoryRoot) return { supported: false };
@@ -449,19 +457,26 @@ export async function getGitFileDiff(cwd: string, filePath: string): Promise<Git
   } catch {
     return { supported: false };
   }
-  if (!stat.isFile() || stat.size > TEXT_PREVIEW_MAX_BYTES) return { supported: false };
+  if (!stat.isFile()) return { supported: false };
 
-  const currentBuffer = fs.readFileSync(resolvedFilePath);
-  if (hasNullByte(currentBuffer)) return { supported: false };
-  const newContent = currentBuffer.toString("utf8");
+  const hasHeadFile = status !== "untracked"
+    && await hasHeadBlob(physicalRepositoryRoot, entry.originalPath ?? relativePath, gitConfig);
+  let newContent: string | undefined;
+  if (!hasHeadFile) {
+    if (stat.size > TEXT_PREVIEW_MAX_BYTES) return { supported: false };
+    const currentBuffer = fs.readFileSync(resolvedFilePath);
+    if (hasNullByte(currentBuffer)) return { supported: false };
+    newContent = currentBuffer.toString("utf8");
+  }
 
   let patch: string;
   if (status === "untracked") {
+    if (newContent === undefined) return { supported: false };
     patch = createAddedFilePatch(relativePath, newContent);
   } else {
     const trackedPatch = await createTrackedFilePatch(physicalRepositoryRoot, relativePath, entry.originalPath, gitConfig);
     if (trackedPatch === null) {
-      if (status !== "added") return { supported: false };
+      if (status !== "added" || newContent === undefined) return { supported: false };
       patch = createAddedFilePatch(relativePath, newContent);
     } else {
       patch = trackedPatch;

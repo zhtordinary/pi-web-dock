@@ -82,6 +82,11 @@ export class ModelsConfigRevisionConflictError extends Error {
   }
 }
 
+export function modelsConfigEditorDocument(data: Record<string, unknown>): Record<string, unknown> {
+  const { collapsedProviders: _, ...editable } = data;
+  return editable;
+}
+
 export function modelsConfigRevision(data: Record<string, unknown>): string {
   return createHash("sha256").update(JSON.stringify(data)).digest("hex");
 }
@@ -185,11 +190,13 @@ export function updateModelsConfigAtRevision<T>(
   expectedRevision: string,
   edit: (document: Record<string, unknown>) => T,
   modelsPath = getModelsConfigPath(),
+  scope: "full" | "editor" = "full",
 ): { value: T; revision: string } {
+  const revision = (data: Record<string, unknown>) => modelsConfigRevision(scope === "editor" ? modelsConfigEditorDocument(data) : data);
   return updateModelsConfig((current) => {
-    if (modelsConfigRevision(current) !== expectedRevision) throw new ModelsConfigRevisionConflictError();
+    if (revision(current) !== expectedRevision) throw new ModelsConfigRevisionConflictError();
     const value = edit(current);
-    return { value, revision: modelsConfigRevision(current) };
+    return { value, revision: revision(current) };
   }, modelsPath);
 }
 

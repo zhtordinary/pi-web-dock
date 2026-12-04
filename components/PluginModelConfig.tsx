@@ -8,20 +8,23 @@ import { getThinkingChoices, type ThinkingSelection } from "@/lib/thinking-level
 import { SKILL_TRIGGER_ANALYSIS_PLUGIN_ID } from "@/lib/api-types";
 import type { PluginModelSettingsRow } from "@/lib/plugin-model-settings";
 import { ReaderFloatingSelect } from "./ReaderFloatingSelect";
+import { ResponseSpeedSelect } from "./ChatResponseSpeed";
+import { allowsResponseSpeed, readResponseSpeedSetting, type FastModeSelection, type ResponseSpeedCapabilities } from "@/lib/fast-mode";
 import { ConfigButton, ConfigDetailStack, ConfigDetailTitle, ConfigNotice } from "./SettingsUi";
 import { readApiJson } from "./models-config-helpers";
 import type { SettingsPanelController } from "./UnifiedSettingsModal";
 import { useHiddenModelProviders } from "@/hooks/useHiddenModelProviders";
 import { filterHiddenProviderNames } from "@/lib/model-visibility-preference";
 
-interface AvailableModel extends CompactionModelSelection {
+interface AvailableModel extends CompactionModelSelection, ResponseSpeedCapabilities {
   name: string;
   contextWindow: number;
   thinkingLevels?: string[];
   thinkingLevelMap?: Record<string, string | null>;
 }
 type PluginError = { id: string; label: string; error: string };
-type Rows = { compaction: CompactionModelSelection | null; compactionThinking: ThinkingSelection | null; plugins: PluginModelSettingsRow[] };
+type Rows = { compaction: CompactionModelSelection | null; compactionThinking: ThinkingSelection | null; compactionSpeed: FastModeSelection; plugins: PluginModelSettingsRow[] };
+const PLUGIN_MODEL_FIELDS = "minmax(70px, 0.8fr) minmax(82px, 1fr) minmax(104px, 1.4fr) minmax(88px, 0.85fr) minmax(104px, 1fr)";
 const MIXED = "__mixed__";
 const UNRESOLVED = "__unresolved__";
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -40,7 +43,7 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
   const { t } = useI18n();
   const mobile = useIsMobile();
   const hiddenModelProviders = useHiddenModelProviders();
-  const [rows, setRows] = useState<Rows>({ compaction: null, compactionThinking: null, plugins: [] });
+  const [rows, setRows] = useState<Rows>({ compaction: null, compactionThinking: null, compactionSpeed: "default", plugins: [] });
   const [models, setModels] = useState<AvailableModel[]>([]);
   const [pluginErrors, setPluginErrors] = useState<PluginError[]>([]);
   const [pluginLoadError, setPluginLoadError] = useState<string | null>(null);
@@ -57,13 +60,13 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
     requestScope.current = scope;
     snapshot.current = undefined;
     setLoading(true); setError(null); setPluginLoadError(null); setSavedOk(false);
-    setRows({ compaction: null, compactionThinking: null, plugins: [] }); setModels([]); setPluginErrors([]);
+    setRows({ compaction: null, compactionThinking: null, compactionSpeed: "default", plugins: [] }); setModels([]); setPluginErrors([]);
     void (async () => {
       try {
         const response = await fetch(apiFor(remotePeer, `compaction-model${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`), { signal: scope.signal, cache: "no-store" });
-        const data = await readApiJson<{ model?: unknown; thinkingLevel?: unknown; models?: AvailableModel[]; error?: string }>(response);
+        const data = await readApiJson<{ model?: unknown; thinkingLevel?: unknown; fastMode?: unknown; models?: AvailableModel[]; error?: string }>(response);
         if (!response.ok || data.error || !("model" in data) || !Array.isArray(data.models)) throw new Error(data.error ?? `HTTP ${response.status}`);
-        const initial: Rows = { compaction: parseCompactionModel(data.model), compactionThinking: parseCompactionThinking(data.thinkingLevel), plugins: [] };
+        const initial: Rows = { compaction: parseCompactionModel(data.model), compactionThinking: parseCompactionThinking(data.thinkingLevel), compactionSpeed: readResponseSpeedSetting(data.fastMode), plugins: [] };
         try {
           const pluginResponse = await fetch(apiFor(remotePeer, "plugin-models"), { signal: scope.signal, cache: "no-store" });
           const pluginData = await readApiJson<{ rows?: Array<PluginModelSettingsRow | PluginError>; error?: string }>(pluginResponse);
@@ -85,9 +88,9 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
 
   const isDirty = useCallback(() => {
     const saved = snapshot.current;
-    return !!saved && (!same(rows.compaction, saved.compaction) || rows.compactionThinking !== saved.compactionThinking || rows.plugins.some((row) => {
+    return !!saved && (!same(rows.compaction, saved.compaction) || rows.compactionThinking !== saved.compactionThinking || rows.compactionSpeed !== saved.compactionSpeed || rows.plugins.some((row) => {
       const before = saved.plugins.find((item) => item.id === row.id);
-      return before && (!same(row.model, before.model) || row.thinking !== before.thinking);
+      return before && (!same(row.model, before.model) || row.thinking !== before.thinking || row.fastMode !== before.fastMode);
     }));
   }, [rows]);
   const discard = useCallback(() => {
@@ -99,26 +102,32 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
     const before = snapshot.current;
     if (!scope || scope.signal.aborted || loading || saving || !before) return false;
     setSaving(true); setError(null); setSavedOk(false);
-    let saved = { compaction: before.compaction, compactionThinking: before.compactionThinking, plugins: [...before.plugins] };
+    let saved = { ...before, plugins: [...before.plugins] };
     try {
-      if (!same(rows.compaction, saved.compaction) || rows.compactionThinking !== saved.compactionThinking) {
+      const speedChanged = rows.compactionSpeed !== before.compactionSpeed;
+      if (!same(rows.compaction, saved.compaction) || rows.compactionThinking !== saved.compactionThinking || speedChanged) {
         const response = await fetch(apiFor(remotePeer, "compaction-model"), { method: "PUT",
           headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: rows.compaction, thinkingLevel: rows.compactionThinking,
-            expected: { model: before.compaction, thinkingLevel: before.compactionThinking }, ...(cwd ? { cwd } : {}) }), signal: scope.signal });
-        const data = await readApiJson<{ model?: unknown; thinkingLevel?: unknown; error?: string }>(response);
-        if (!response.ok || data.error || !("model" in data) || !("thinkingLevel" in data)) throw new Error(data.error ?? `HTTP ${response.status}`);
-        saved = { ...saved, compaction: parseCompactionModel(data.model), compactionThinking: parseCompactionThinking(data.thinkingLevel) };
+            ...(speedChanged ? { fastMode: rows.compactionSpeed } : {}),
+            expected: { model: before.compaction, thinkingLevel: before.compactionThinking, fastMode: before.compactionSpeed }, ...(cwd ? { cwd } : {}) }), signal: scope.signal });
+        const data = await readApiJson<{ model?: unknown; thinkingLevel?: unknown; fastMode?: unknown; error?: string }>(response);
+        if (!response.ok || data.error || !("model" in data) || !("thinkingLevel" in data)
+          || (speedChanged && !("fastMode" in data))) throw new Error(data.error ?? `HTTP ${response.status}`);
+        saved = { ...saved, compaction: parseCompactionModel(data.model), compactionThinking: parseCompactionThinking(data.thinkingLevel),
+          compactionSpeed: "fastMode" in data ? readResponseSpeedSetting(data.fastMode) : before.compactionSpeed };
         snapshot.current = saved;
       }
       for (const row of rows.plugins) {
         const old = saved.plugins.find((item) => item.id === row.id);
         if (!old) continue;
         const modelChanged = !same(row.model, old.model), thinkingChanged = row.thinking !== old.thinking;
-        if (!modelChanged && !thinkingChanged) continue;
+        const speedChanged = row.fastMode !== old.fastMode;
+        if (!modelChanged && !thinkingChanged && !speedChanged) continue;
         const response = await fetch(apiFor(remotePeer, "plugin-models"), { method: "PUT",
           headers: { "Content-Type": "application/json" }, signal: scope.signal,
           body: JSON.stringify({ id: row.id, revision: old.revision,
-            ...(modelChanged ? { model: row.model } : {}), ...(thinkingChanged ? { thinking: row.thinking } : {}) }) });
+            ...(modelChanged ? { model: row.model } : {}), ...(thinkingChanged ? { thinking: row.thinking } : {}),
+            ...(speedChanged ? { fastMode: row.fastMode } : {}) }) });
         const data = await readApiJson<{ row?: PluginModelSettingsRow; error?: string }>(response);
         if (!response.ok || data.error || !data.row) throw new Error(data.error ?? `HTTP ${response.status}`);
         saved = { ...saved, plugins: saved.plugins.map((item) => item.id === row.id ? data.row! : item) };
@@ -148,7 +157,8 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
   };
   const renderModelRow = (label: string, model: CompactionModelSelection | null | "mixed", thinking: string,
     options: string[], onModel: (next: CompactionModelSelection | null) => void, onThinking?: (next: string) => void,
-    autoBehavior?: "model" | "session", followLabel = t("compactionModel.follow")) => {
+    autoBehavior?: "model" | "session", followLabel = t("compactionModel.follow"),
+    speed?: { value: FastModeSelection | "mixed"; onChange: (mode: FastModeSelection) => void }) => {
     const selected = model && model !== "mixed" ? model : null;
     const providers = [...new Set(models.map((item) => item.provider))].sort();
     if (selected?.provider && !providers.includes(selected.provider)) providers.push(selected.provider);
@@ -166,16 +176,17 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
     if (unsupported) thinkingOptions.unshift(thinking);
     const changeModel = (next: CompactionModelSelection | null) => {
       onModel(next);
+      const nextModel = models.find((item) => item.provider === next?.provider && item.modelId === next?.modelId);
+      if (speed?.value === "mixed" || (speed && !allowsResponseSpeed(speed.value, nextModel))) speed.onChange("default");
       if (!onThinking || thinking === "mixed") return;
       const fallback = options.includes("session-default") ? "session-default" : options.includes("auto") ? "auto" : "off";
       if (!next) { if (thinking !== fallback) onThinking(fallback); return; }
-      const nextModel = models.find((item) => item.provider === next.provider && item.modelId === next.modelId);
       if (!nextModel?.thinkingLevels) return;
       const allowed = thinking === "session-default" || thinking === "auto" || nextModel.thinkingLevels.includes(thinking);
       if (!allowed) onThinking(options.includes("auto") ? "auto" : fallback);
     };
     return (
-      <div key={label} style={{ display: "grid", gridTemplateColumns: mobile ? "repeat(2, minmax(0, 1fr))" : "minmax(100px, 0.8fr) minmax(120px, 1fr) minmax(180px, 1.5fr) minmax(112px, 0.75fr)", gap: 8, alignItems: "center", padding: "9px 0", borderBottom: "1px solid var(--border)" }}>
+      <div key={label} style={{ display: "grid", gridTemplateColumns: mobile ? "repeat(2, minmax(0, 1fr))" : PLUGIN_MODEL_FIELDS, gap: 8, alignItems: "center", padding: "9px 0", borderBottom: "1px solid var(--border)" }}>
         <span style={{ gridColumn: mobile ? "1 / -1" : undefined, fontSize: 12, fontWeight: 600, color: "var(--text)" }}>{label}</span>
         <ReaderFloatingSelect appearance="field" ariaLabel={`${label} ${t("modelRouting.provider")}`} containerStyle={{ minWidth: 0, width: "100%" }}
           value={model === "mixed" ? MIXED : selected && !selected.provider ? UNRESOLVED : selected?.provider ?? ""} disabled={disabled}
@@ -194,7 +205,7 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
             ...(unavailable ? [{ value: selected.modelId, label: selected.modelId }] : []),
           ] : [{ value: "", label: model === "mixed" ? t("pluginModels.mixed") : followLabel }]}
           onChange={(modelId) => selected && changeModel({ ...selected, modelId })} />
-        <ReaderFloatingSelect appearance="field" ariaLabel={`${label} ${t("pluginModels.thinking")}`} containerStyle={{ minWidth: 0, width: "100%", gridColumn: mobile ? "1 / -1" : undefined }}
+        <ReaderFloatingSelect appearance="field" ariaLabel={`${label} ${t("pluginModels.thinking")}`} containerStyle={{ minWidth: 0, width: "100%", gridColumn: mobile && !speed ? "1 / -1" : undefined }}
           value={thinking} disabled={disabled || !onThinking || model === "mixed"}
           options={thinkingOptions.map((level) => {
             const mapped = current?.thinkingLevelMap?.[level];
@@ -205,6 +216,9 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
             return { value: level, label, disabled: level === "mixed" || (unsupported && level === thinking) };
           })}
           onChange={(level) => onThinking?.(level)} />
+        {speed && <ResponseSpeedSelect value={speed.value === "mixed" ? undefined : speed.value} mixed={speed.value === "mixed"}
+          capabilities={current} disabled={disabled || model === "mixed"} label={`${label} ${t("chat.responseSpeed")}`}
+          containerStyle={{ minWidth: 0, width: "100%" }} onChange={speed.onChange} />}
         {unavailable && <div style={{ gridColumn: "1 / -1" }}><ConfigNotice>{t(onThinking ? "pluginModels.modelUnavailable" : "compactionModel.unavailable")}</ConfigNotice></div>}
       </div>
     );
@@ -213,10 +227,10 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
     && !models.some((item) => item.provider === model.provider && item.modelId === model.modelId);
   const compactionModel = rows.compaction && models.find((item) => item.provider === rows.compaction?.provider && item.modelId === rows.compaction?.modelId);
   const inheritedCompactionThinking = rows.compaction ? compactionModel?.thinkingLevels?.[0] ?? "off" : "session-default";
-  const invalid = !!snapshot.current && (((!same(rows.compaction, snapshot.current.compaction) || rows.compactionThinking !== snapshot.current.compactionThinking) && isUnavailable(rows.compaction))
+  const invalid = !!snapshot.current && (((!same(rows.compaction, snapshot.current.compaction) || rows.compactionThinking !== snapshot.current.compactionThinking || rows.compactionSpeed !== snapshot.current.compactionSpeed) && isUnavailable(rows.compaction))
     || rows.plugins.some((row) => {
       const before = snapshot.current?.plugins.find((item) => item.id === row.id);
-      return !!before && (!same(row.model, before.model) || row.thinking !== before.thinking) && isUnavailable(row.model);
+      return !!before && (!same(row.model, before.model) || row.thinking !== before.thinking || row.fastMode !== before.fastMode) && isUnavailable(row.model);
     }));
 
   return (
@@ -226,19 +240,21 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
           <ConfigDetailTitle>{t("models.tabPluginModels")}</ConfigDetailTitle>
           <p style={{ margin: 0, fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>{t("pluginModels.description")}</p>
           {loading ? <ConfigNotice>{t("i18n.loading")}</ConfigNotice> : snapshot.current && <>
-            {!mobile && <div aria-hidden="true" style={{ display: "grid", gridTemplateColumns: "minmax(100px, 0.8fr) minmax(120px, 1fr) minmax(180px, 1.5fr) minmax(112px, 0.75fr)", gap: 8, fontSize: 11, color: "var(--text-dim)" }}><span>{t("pluginModels.plugin")}</span><span>{t("modelRouting.provider")}</span><span>{t("modelRouting.model")}</span><span>{t("pluginModels.thinking")}</span></div>}
+            {!mobile && <div aria-hidden="true" style={{ display: "grid", gridTemplateColumns: PLUGIN_MODEL_FIELDS, gap: 8, fontSize: 11, color: "var(--text-dim)" }}><span>{t("pluginModels.plugin")}</span><span>{t("modelRouting.provider")}</span><span>{t("modelRouting.model")}</span><span>{t("pluginModels.thinking")}</span><span>{t("chat.responseSpeed")}</span></div>}
             {renderModelRow(t("compactionModel.name"), rows.compaction, rows.compactionThinking ?? inheritedCompactionThinking,
               [...(!rows.compaction ? ["session-default"] : []), ...(rows.compaction ? getThinkingChoices(undefined) : ["auto", "off"])], changeCompaction,
-              (thinking) => { setRows((current) => ({ ...current, compactionThinking: thinking === "session-default" ? null : thinking as ThinkingSelection })); setSavedOk(false); setError(null); }, "model")}
+              (thinking) => { setRows((current) => ({ ...current, compactionThinking: thinking === "session-default" ? null : thinking as ThinkingSelection })); setSavedOk(false); setError(null); }, "model", undefined,
+              { value: rows.compactionSpeed, onChange: (compactionSpeed) => { setRows((current) => ({ ...current, compactionSpeed })); setSavedOk(false); setError(null); } })}
             {rows.plugins.map((row) => renderModelRow(
               row.id === SKILL_TRIGGER_ANALYSIS_PLUGIN_ID ? t("pluginModels.skillAnalysis") : row.label,
               row.model,
               row.thinking,
               row.thinkingOptions,
               (model) => updateRow(row.id, { model }),
-              row.id === SKILL_TRIGGER_ANALYSIS_PLUGIN_ID ? undefined : (thinking) => updateRow(row.id, { thinking }),
+              (thinking) => updateRow(row.id, { thinking }),
               row.thinkingAutoBehavior,
               row.id === SKILL_TRIGGER_ANALYSIS_PLUGIN_ID ? t("pluginModels.followDefault") : undefined,
+              row.fastMode === undefined ? undefined : { value: row.fastMode, onChange: (fastMode) => updateRow(row.id, { fastMode }) },
             ))}
             {pluginErrors.map((row) => <div key={row.id} role="alert"><strong>{row.label}</strong>: {row.error}</div>)}
             {pluginLoadError && <ConfigNotice>{t("pluginModels.unavailable")}: {pluginLoadError}</ConfigNotice>}

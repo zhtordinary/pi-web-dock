@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import ts from "typescript";
 import * as imageAttachments from "../../../lib/image-attachments.ts";
+import * as responseSpeed from "../../../packages/reader-usage-pricing/response-speed.ts";
 
 const commandSource = await readFile(new URL("./[id]/route.ts", import.meta.url), "utf8");
 const eventsSource = await readFile(new URL("./[id]/events/route.ts", import.meta.url), "utf8");
@@ -13,7 +14,7 @@ function fixture({ live = false, trusted = true, startError } = {}) {
     "next/server": { NextResponse: { json: (body, init) => Response.json(body, init) } },
     "@/lib/rpc-manager": {
       getRpcSession: () => live ? runtime : undefined,
-      startRpcSession: async () => { calls.start++; if (startError) throw startError; return { session: runtime }; },
+      startRpcSession: async (_id, _file, _cwd, options) => { calls.start++; calls.startOptions = options; if (startError) throw startError; return { session: runtime }; },
       assertRpcSessionRuntimeBinding: async () => { calls.binding++; },
     },
     "@/lib/session-reader": { resolveSessionPath: async () => "/fixture/session.jsonl", resolveSessionPathReadOnly: async () => { calls.fileReads++; return "/fixture/session.jsonl"; } },
@@ -22,6 +23,7 @@ function fixture({ live = false, trusted = true, startError } = {}) {
     "@/lib/missing-cwd": { cwdMissingBody: () => ({}), missingCwdFromError: () => undefined },
     "@/lib/agent-event-stream": { createAgentEventStream: (_req, _id, session, file) => { calls.stream++; calls.observedSession = session; calls.observedFile = file; return new ReadableStream({ start(c) { c.close(); } }); } },
     "@/lib/image-attachments": imageAttachments,
+    "@/lib/fast-mode": responseSpeed,
     "@/lib/queue-recall-store": {}, "@/lib/session-tool-selection": {}, "@/lib/branch-navigation": {},
     "@/lib/activity-peers": {}, "@/lib/paths": {}, "@/lib/reader-control-receipts": {},
   };
@@ -35,7 +37,7 @@ function fixture({ live = false, trusted = true, startError } = {}) {
   const params = { params: Promise.resolve({ id: "fixture" }) };
   return { calls, get: (query = "") => route.GET(new Request(`http://reader.invalid/api/agent/fixture${query}`), params),
     events: () => events.GET(new Request("http://reader.invalid/api/agent/fixture/events"), params),
-    post: type => route.POST(new Request("http://reader.invalid/api/agent/fixture", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type }) }), params) };
+    post: (type, fields = {}) => route.POST(new Request("http://reader.invalid/api/agent/fixture", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type, ...fields }) }), params) };
 }
 
 for (const type of ["get_unattended", "get_tools", "get_commands", "get_state", "get_session_stats", "get_last_assistant_text", "get_future_read"]) {
@@ -82,6 +84,16 @@ test("explicit runtime initialization is trusted JSON only and returns actual st
   const f = fixture(); const response = await f.post("initialize_runtime"); assert.equal(response.status, 200);
   assert.equal(f.calls.start, 1); assert.deepEqual(f.calls.send, ["get_state"]);
 });
+test("cold model switching passes the speed to startup and rejects malformed speed before starting", async () => {
+  const f = fixture();
+  const model = { provider: "openai", modelId: "gpt-6.2-sol" };
+  assert.equal((await f.post("set_model", { ...model, fastMode: "arbitrary" })).status, 400);
+  assert.equal(f.calls.start, 0);
+  assert.equal((await f.post("set_model", { ...model, thinkingLevel: "low", fastMode: "ultrafast" })).status, 200);
+  assert.deepEqual(f.calls.startOptions, { initialModel: model, fastMode: "ultrafast" });
+  assert.deepEqual(f.calls.commands, [{ type: "set_model", ...model, thinkingLevel: "low", fastMode: "ultrafast" }]);
+});
+
 test("ownership rejection preserves stable code and proven owner instead of generic prompt_rejected", async () => {
   const owner = { pid: 1234, entry: "reader", bootId: "fixture-generation" };
   const f = fixture({ startError: Object.assign(new Error("Session is owned by another Reader runtime"), { code: "session_runtime_owned", owner }) });

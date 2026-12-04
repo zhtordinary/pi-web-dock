@@ -39,6 +39,7 @@ const [chatInput, idRoute, activityPanel, fileExplorer, explorerSection, floatin
   readFile(new URL("./SessionContextMenu.tsx", import.meta.url), "utf8"),
   readFile(new URL("./WorktreeSessionBuckets.tsx", import.meta.url), "utf8"),
 ]);
+const chatResponseSpeed = await readFile(new URL("./ChatResponseSpeed.tsx", import.meta.url), "utf8");
 const worktreeShell = await readFile(new URL("./app-shell-worktree.tsx", import.meta.url), "utf8");
 const sessionTopBarStats = await readFile(new URL("./SessionTopBarStats.tsx", import.meta.url), "utf8");
 const resourceToolbar = await readFile(new URL("./app-shell-resource-toolbar.tsx", import.meta.url), "utf8");
@@ -61,11 +62,12 @@ test("generation and activity selectors use one floating checked-menu pattern", 
   assert.match(chatInput, /aria-label=\{ariaLabel\}[\s\S]*aria-haspopup="listbox"[\s\S]*aria-expanded=\{open\}/);
   assert.match(chatInput, /renderTrigger=\{\(\{ triggerRef, open, disabled, onToggle \}\)/);
   assert.doesNotMatch(chatInput, /announceReaderMenuOpen\("chat-fast-mode"\)/);
-  assert.match(chatInput, /aria-pressed=\{isActive\}/);
-  assert.match(chatInput, /disabled=\{disabled\}/);
+  assert.match(chatInput, /<ChatResponseSpeed status=\{fastMode\}/);
+  assert.match(chatResponseSpeed, /aria-pressed=\{active\}/);
+  assert.match(chatResponseSpeed, /disabled=\{disabled\}/);
   assert.match(chatInput, /role="listbox"\s+aria-label=\{t\("chat\.changeModel"\)\}/);
   assert.match(chatInput, /role="group"\s+aria-label=\{group\.provider\}/);
-  assert.match(chatInput, /role="group"\s+aria-label=\{t\("chat\.responseSpeed"\)\}/);
+  assert.match(chatResponseSpeed, /role="group"\s+aria-label=\{t\("chat\.responseSpeed"\)\}/);
   assert.match(chatInput, /role="listbox"\s+aria-label=\{t\("chat\.changeReasoningLabel"\)\}/);
   assert.match(chatInput, /role="listbox"\s+aria-label=\{t\("chat\.changeToolPreset"\)\}/);
   assert.match(selectorRow, /role="option"[\s\S]*aria-selected=\{active\}/);
@@ -277,7 +279,7 @@ test("activity sort lists 最后提问时间 first with asked metadata plumbing"
   assert.match(en, /"chat\.genRequest": "Request"/);
   // Server plumbing: metadata follows the latest substantive user question;
   // continuation prompts remain activity-only.
-  assert.match(sessionRunsRoute, /lastAskedAt\?: string/);
+  assert.match(sessionRunsRoute, /lastAskedAt: metadata\.lastAskedAt/);
   assert.match(sessionRunsRoute, /if \(message && !isContinuationPrompt\(message\)\) \{/);
   assert.match(sessionRunsRoute, /if \(typeof entry\.timestamp === "string"\) lastAskedAt = entry\.timestamp;/);
 });
@@ -910,7 +912,8 @@ test("keyboard menus recover after IME or focus interruption", () => {
 test("archive mutations cannot wait forever on stale runtime or peer state", () => {
   assert.match(archiveRoute, /await closeIdleSession\(bundleId, source\)/);
   assert.match(archiveRoute, /await controlSiblingSession\(bundleId, "shutdown"\)/);
-  assert.match(archiveRoute, /sessionArchiveFiles\(source\)/);
+  assert.match(archiveRoute, /readSessionArchiveMembers\(oldParent, bundleId\)/);
+  assert.match(archiveRoute, /readSessionArchiveMembers\(targetParent, bundleId\)/);
   assert.match(archiveRoute, /acquireStateWriteLock\(file\)/);
   assert.match(remoteRoute, /isLongRunningRemoteRequest\(path, method\)/);
   assert.match(remoteRoute, /AbortSignal\.timeout\(REMOTE_LONG_OPERATION_TIMEOUT_MS\)/);
@@ -921,7 +924,7 @@ test("archive mutations cannot wait forever on stale runtime or peer state", () 
 test("archive refreshes bypass stale session and activity snapshots", () => {
   assert.match(sessionSidebar, /showArchived \? `\/api\/sessions\?archived=1\$\{force \? "&force=1" : ""\}`/);
   assert.equal((sessionSidebar.match(/onSessionArchived=\{\(id\) => \{ onSessionDeleted\?\.\(id\); loadSessions\(false, true\); \}\}/g) ?? []).length, 1); // one shared virtual renderer covers flat, subproject, and worktree paths
-  assert.match(sessionReader, /export async function listArchivedSessions\(options: \{ force\?: boolean[^}]*\} = \{\}\)/);
+  assert.match(sessionReader, /function listArchivedSessions\(options: SessionListOptions[\s\S]*return listSessionInventory\(true, options\)/);
   assert.equal((activityPanel.match(/onChanged=\{\(\) => void activity\.refresh\(item\.device\.id, true\)\}/g) ?? []).length, 2);
 });
 
@@ -1150,7 +1153,7 @@ test("session lineage preserves hierarchy across missing intermediate nodes", ()
   assert.match(activityPanel, /function registerSessionLineage\(/);
   assert.match(activityPanel, /for \(const \[key, parentKey\] of knownSessionParents\) \{\s*parentOf\.set\(key, parentKey\);\s*\}/);
   assert.match(sessionRunsRoute, /resolveNearestLineageAncestorAsync/);
-  assert.match(sessionRunsRoute, /getStoredParentSessionId/);
+  assert.match(sessionRunsRoute, /storedParents \?\?= readSessionIdentityLookup\(true\)/);
   assert.match(sessionRunsRoute, /session\.parentSessionId = nearest/);
 });
 

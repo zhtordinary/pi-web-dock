@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readActivityConfig, type ActivityConfig } from "./activity-peers";
-import { isApiRequestHostAllowed } from "./request-security";
+import { applyPreviewPeerPort } from "./activity-peer-ports";
+import { getRequestOrigin, isApiRequestHostAllowed } from "./request-security";
 
 export const SESSION_MUTATION_BRIDGE_PATH = "/api/session-mutations/bridge";
 
@@ -18,14 +19,18 @@ export function isSessionMutationBridgeRequestAllowed(request: Request, config?:
   if ((mode && mode !== "navigate") || (destination && destination !== "iframe")) return false;
   const origin = request.headers.get("origin");
   if (origin && origin !== parentOrigin) return false;
-  const allowed = new Set([url.origin]);
-  for (const peer of (config ?? readActivityConfig()).peers ?? []) {
+  if (parentOrigin === getRequestOrigin(request)) return true;
+  const peers = (config ?? readActivityConfig()).peers;
+  if (!Array.isArray(peers)) return false;
+  return peers.some(peer => {
     try {
       const peerUrl = new URL(peer.url);
-      if (["http:", "https:"].includes(peerUrl.protocol)) allowed.add(peerUrl.origin);
-    } catch { /* Invalid configuration grants no capability. */ }
-  }
-  return allowed.has(parentOrigin);
+      if (!["http:", "https:"].includes(peerUrl.protocol)) return false;
+      // Inbound trust follows the process's bound port, never caller-supplied routing headers.
+      if (process.env.PI_WEB_BOUND_PORT === "30142") applyPreviewPeerPort(peerUrl);
+      return parentOrigin === peerUrl.origin;
+    } catch { return false; }
+  });
 }
 
 /** No transport authority is granted by this diagnostic document. Keep the 401,

@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { stringify as stringifyYaml } from "yaml";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { parseFrontmatter } from "./frontmatter";
+import { parseFastModeSelection } from "./fast-mode";
 import { parseReaderNativeProfile, parseUnifiedSubagentDefaults } from "./subagent-profile-reader";
 import { writePrivateFileAtomicSync } from "./atomic-file";
 import { isExistingPathWithinRoots } from "./path-security";
@@ -256,7 +257,7 @@ function nativeProjection(
   rawModel: string | undefined,
   rawThinking: string | undefined,
   settings: NativeSettings,
-): Pick<SubagentProfile, "model" | "modelId" | "modelProvider" | "modelSource" | "modelSourceScope" | "modelOverride" | "thinking" | "thinkingOverride"> {
+): Pick<SubagentProfile, "model" | "modelId" | "modelProvider" | "modelSource" | "modelSourceScope" | "modelOverride" | "thinking" | "thinkingOverride" | "fastMode"> {
   const directOverride = settings.overrides[name] ?? {};
   const sourceFields = settings.overrideSources[name] ?? {};
   let model = rawModel;
@@ -303,6 +304,7 @@ function nativeProjection(
     ...(modelSourceScope ? { modelSourceScope } : {}),
     ...(typeof directUserModel === "string" ? { modelOverride: directUserModel } : {}),
     ...(directUserThinking !== undefined ? { thinkingOverride: directUserThinking } : {}),
+    ...(editableOverride.fastMode ? { fastMode: editableOverride.fastMode } : {}),
     ...(thinking ? { thinking } : {}),
   };
 }
@@ -335,9 +337,8 @@ function scanProfileDir(dir: string, scope: AgentScope, cwd: string, nativeSetti
         const runnerType = data?.runner && typeof data.runner === "object" && !Array.isArray(data.runner)
           ? (data.runner as Record<string, unknown>).type
           : undefined;
-        const runtimeKind = scope === "runtime"
-          ? runnerType === "external-cli" ? "external-cli" : runnerType === "external-job" ? "external-job" : "native"
-          : undefined;
+        const runtimeKind = runnerType === "external-cli" || runnerType === "external-job"
+          ? runnerType : scope === "runtime" ? "native" : undefined;
         const inheritSkills = runtimeKind === "native"
           ? true
           : optionalBoolean(data?.inheritSkills ?? data?.inherit_skills)
@@ -350,7 +351,8 @@ function scanProfileDir(dir: string, scope: AgentScope, cwd: string, nativeSetti
         const native = scope === "runtime" && runtimeKind === "native" && nativeSettings
           ? nativeProjection(name, rawModel, rawThinking, nativeSettings)
           : {};
-        const external = scope === "runtime" && runtimeKind !== "native";
+        const external = runtimeKind === "external-cli" || runtimeKind === "external-job";
+        const fastMode = !external && (native.fastMode ?? parseFastModeSelection(data?.responseSpeed));
         const reader = parseReaderNativeProfile(data, runtimeKind === "native");
 
         profiles.push({
@@ -367,6 +369,7 @@ function scanProfileDir(dir: string, scope: AgentScope, cwd: string, nativeSetti
           filePath: fullPath,
           ...(runtimeKind ? { runtimeKind } : {}),
           ...(external ? {} : native),
+          ...(fastMode ? { fastMode } : {}),
           ...(reader ? { reader } : {}),
           ...(!external && scope !== "runtime" && rawModel ? { model: rawModel, modelId: splitModel(rawModel).id, modelProvider: splitModel(rawModel).provider, modelSource: "profile" as const } : {}),
           ...(!external && scope !== "runtime" && rawThinking ? { thinking: rawThinking } : {}),
@@ -393,6 +396,7 @@ function withReaderBuiltinOverride(profile: SubagentProfile): SubagentProfile {
     ...profile,
     ...(override.model ? { model: override.model, modelId: splitModel(override.model).id, modelProvider: splitModel(override.model).provider, modelSource: "override" as const, modelOverride: override.model } : { modelSource: "parent" as const }),
     ...(override.thinking ? { thinking: override.thinking, thinkingOverride: override.thinking } : {}),
+    ...(override.fastMode ? { fastMode: override.fastMode } : {}),
   };
 }
 
@@ -511,6 +515,8 @@ function saveSubagentProfileUnlocked(
 ): SubagentProfile {
   const name = validateAgentName(profile.name);
   const tools = [...new Set(profile.tools.map((tool) => String(tool).trim()).filter(Boolean))];
+  const fastMode = parseFastModeSelection(profile.fastMode);
+  if (profile.fastMode !== undefined && !fastMode) throw new Error("Invalid response speed");
   if (profile.thinking && !isValidThinking(profile.thinking)) {
     throw new Error(`Invalid thinking level: ${profile.thinking}`);
   }
@@ -586,6 +592,14 @@ function saveSubagentProfileUnlocked(
   else delete frontmatter.model;
   if (profile.thinking) frontmatter.thinking = profile.thinking;
   else delete frontmatter.thinking;
+  if (fastMode && fastMode !== "default") {
+    if (frontmatter.runner && isRecord(frontmatter.runner) && ["external-cli", "external-job"].includes(String(frontmatter.runner.type))) {
+      throw new Error("External subagents own their response speed");
+    }
+    frontmatter.responseSpeed = fastMode;
+    // An explicit Reader mode replaces the legacy native boolean, not other profiles' tier.
+    if (frontmatter.fast === true) frontmatter.fast = false;
+  } else if (fastMode === "default") delete frontmatter.responseSpeed;
   if (profile.acceptanceRole) frontmatter.acceptanceRole = profile.acceptanceRole;
   if (reader) {
     const savedReader: Record<string, unknown> = { ...(isRecord(existingFrontmatter.reader) ? existingFrontmatter.reader : {}), ...reader };

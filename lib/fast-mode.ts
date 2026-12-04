@@ -1,86 +1,17 @@
-import type { ExtensionAPI, InlineExtension, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { Agent } from "@earendil-works/pi-agent-core";
+import type { InlineExtension, SessionManager } from "@earendil-works/pi-coding-agent";
 import { observeResponseServiceTier } from "../packages/reader-usage-pricing/discovery";
 import { BUILTIN_RUNTIME_EXTENSION_NAMES } from "./builtin-runtime-extensions";
 
-export type FastModeSelection = "default" | "fast" | "standard";
+import { applyFastModeToPayload, parseFastModeSelection, registerResponseSpeedBridge, type FastModeSelection } from "../packages/reader-usage-pricing/response-speed";
 
-export interface FastModeStatus {
-  mode: FastModeSelection;
-  enabled: boolean;
-  supported: boolean;
-}
-
-export interface FastModeModelLike {
-  id?: string;
-  api?: string;
-  samplingParams?: Record<string, unknown>;
-}
+export {
+  allowsResponseSpeed, applyFastModeToPayload, assertFastModeAvailable, fastModeStatus, fastModeStatusForCapabilities, getModelResponseSpeedSelection,
+  isFastModeDefault, isFastModeSupported, isUltrafastSupported, modelResponseSpeedCapabilities, parseFastModeSelection, readResponseSpeedSetting, setModelResponseSpeed, FAST_MODE_SERVICE_TIER,
+} from "../packages/reader-usage-pricing/response-speed";
+export type { ResponseSpeed, FastModeSelection, FastModeStatus, FastModeModelLike, ResponseSpeedCapabilities } from "../packages/reader-usage-pricing/response-speed";
 
 export const FAST_MODE_CUSTOM_TYPE = "pi-web:fast-mode";
-export const FAST_MODE_SERVICE_TIER = "priority";
-const FAST_MODE_SELECTIONS = new Set<FastModeSelection>(["default", "fast", "standard"]);
-
-export function isFastModeSupported(model: FastModeModelLike | null | undefined): boolean {
-  return (model?.api === "openai-responses" || model?.api === "openai-codex-responses")
-    && (model?.id ?? "").toLowerCase().includes("gpt");
-}
-
-export function isFastModeDefault(model: FastModeModelLike | null | undefined): boolean {
-  if (!isFastModeSupported(model)) return false;
-  const serviceTier = model?.samplingParams?.service_tier;
-  return serviceTier === FAST_MODE_SERVICE_TIER || serviceTier === "fast";
-}
-
-export function fastModeStatus(
-  mode: FastModeSelection,
-  model: FastModeModelLike | null | undefined,
-): FastModeStatus {
-  const supported = isFastModeSupported(model);
-  return {
-    mode,
-    supported,
-    enabled: supported && (mode === "fast" || (mode === "default" && isFastModeDefault(model))),
-  };
-}
-
-export function parseFastModeSelection(value: unknown): FastModeSelection | undefined {
-  return typeof value === "string" && FAST_MODE_SELECTIONS.has(value as FastModeSelection)
-    ? value as FastModeSelection
-    : undefined;
-}
-
-export function setFastModeDefault<T extends FastModeModelLike>(model: T, enabled: boolean): T {
-  const samplingParams = { ...(model.samplingParams ?? {}) };
-  if (enabled) samplingParams.service_tier = FAST_MODE_SERVICE_TIER;
-  else delete samplingParams.service_tier;
-  return {
-    ...model,
-    samplingParams: Object.keys(samplingParams).length > 0 ? samplingParams : undefined,
-  };
-}
-
-export function applyFastModeToPayload(
-  payload: unknown,
-  mode: FastModeSelection,
-  model: FastModeModelLike | null | undefined,
-): unknown {
-  if (mode === "default") {
-    if (isFastModeSupported(model) && typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
-      const currentTier = (payload as Record<string, unknown>).service_tier;
-      if (currentTier === "fast") {
-        return { ...(payload as Record<string, unknown>), service_tier: FAST_MODE_SERVICE_TIER };
-      }
-    }
-    return payload;
-  }
-  if (!isFastModeSupported(model) || typeof payload !== "object" || payload === null || Array.isArray(payload)) {
-    return payload;
-  }
-  const next = { ...(payload as Record<string, unknown>) };
-  if (mode === "fast") next.service_tier = FAST_MODE_SERVICE_TIER;
-  else delete next.service_tier;
-  return next;
-}
 
 export function readSessionFastMode(entries: readonly unknown[]): FastModeSelection {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -101,15 +32,23 @@ export function appendSessionFastMode(sessionManager: SessionManager, mode: Fast
   sessionManager.appendCustomEntry(FAST_MODE_CUSTOM_TYPE, { version: 1, mode });
 }
 
-export function createFastModeExtension(state: { mode: FastModeSelection }): InlineExtension {
+export function installFastModePayloadHook(agent: Pick<Agent, "onPayload">, state: { mode: FastModeSelection }): void {
+  const previous = agent.onPayload;
+  // Use the adapter's actual request model, not the model currently selected in the session.
+  agent.onPayload = async (payload, model) => {
+    const { mode } = state;
+    const transformed = await previous?.(payload, model);
+    return applyFastModeToPayload(transformed === undefined ? payload : transformed, mode, model);
+  };
+}
+
+export function createFastModeExtension(): InlineExtension {
   return {
     name: BUILTIN_RUNTIME_EXTENSION_NAMES.fastMode,
     hidden: true,
-    factory: (pi: ExtensionAPI) => {
+    factory(pi) {
       observeResponseServiceTier(pi);
-      pi.on("before_provider_request", (event, context) =>
-        applyFastModeToPayload(event.payload, state.mode, context.model)
-      );
+      registerResponseSpeedBridge(pi);
     },
   };
 }

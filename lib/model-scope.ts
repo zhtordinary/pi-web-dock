@@ -7,6 +7,7 @@ import {
 import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
 import { resolveDefaultThinkingLevel } from "./thinking-level";
 import { isLegacyOpenAIProvider } from "./openai-provider-aliases";
+import { subscriptionModelPreferences } from "./subscription-model-preferences";
 
 const THINKING_LEVEL_SUFFIXES = new Set<ThinkingLevel>([
   "off",
@@ -43,6 +44,7 @@ export interface ModelScopeResult {
 /** The provider/model order saved by the Models settings editor. */
 export interface ModelOrderConfig {
   providers?: Record<string, unknown>;
+  subscriptionModels?: unknown;
 }
 
 export interface InitialModelScopeOptions {
@@ -165,6 +167,10 @@ export function orderSelectorModels(
         ))
       : [];
     modelOrder.set(provider, new Map(models.map((model, index) => [model.id, index])));
+  }
+
+  for (const [provider, preference] of Object.entries(subscriptionModelPreferences(config.subscriptionModels))) {
+    modelOrder.set(provider, new Map(preference.order.map((id, index) => [id, index])));
   }
 
   const originalProviderOrder = new Map<string, number>();

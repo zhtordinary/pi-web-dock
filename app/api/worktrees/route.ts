@@ -14,9 +14,9 @@ import {
 import { isExistingDirectory } from "@/lib/file-access";
 import { projectIdentityKey } from "@/lib/project-identity";
 import { filterHiddenSessions } from "@/lib/hidden-filter";
-import { listSessionSummaries } from "@/lib/session-reader";
+import { readSessionSummaries } from "@/lib/session-reader";
 import { assertWorktreeRemovalSafe } from "@/lib/worktree-removal-safety";
-import { scanWorktreeAssociations } from "@/lib/worktree-association-scan";
+import { readWorktreeAssociationSlice, verifyWorktreeAssociationResult } from "@/lib/worktree-association-reader";
 import { readWorktreeAssociationHints, saveWorktreeAssociationHints } from "@/lib/worktree-association-index";
 import { readRecentManagedBindings } from "@/lib/worktree-recent-bindings";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
@@ -95,28 +95,21 @@ export async function GET(req: Request) {
     const projectKey = projectIdentityKey(project.projectRoot);
     if (searchParams.get("creationHistory") === "1") {
       if (!isGit) return NextResponse.json({ error: "Not a Git repository" }, { status: 400 });
-      let inventoryIncomplete = false;
-      let summaries: Awaited<ReturnType<typeof listSessionSummaries>>;
-      try {
-        summaries = await listSessionSummaries({ readOnly: true, requireComplete: true });
-      } catch (error) {
-        if (!(error instanceof Error) || error.message !== "Session inventory is incomplete") throw error;
-        inventoryIncomplete = true;
-        summaries = await listSessionSummaries({ readOnly: true });
-      }
-      const sessions = filterHiddenSessions(summaries)
+      const summaries = await readSessionSummaries({ readOnly: true });
+      const sessions = filterHiddenSessions(summaries.sessions)
         .filter((session) => (session.projectKey ?? projectIdentityKey(session.projectRoot ?? session.cwd)) === projectKey);
       const paths = worktrees.map((worktree) => worktree.path);
       const prioritySessionId = searchParams.get("sessionId") || undefined;
       const deadline = performance.now() + 80;
-      let history = scanWorktreeAssociations(sessions, project.projectRoot, paths, {
+      let scan = await readWorktreeAssociationSlice(sessions, project.projectRoot, paths, {
         retry: searchParams.get("retry") === "1", prioritySessionId,
       });
-      // Yield between bounded slices and stop promptly for other requests.
-      for (let slice = 1; slice < 16 && history.progress.running && performance.now() < deadline; slice++) {
+      for (let slice = 1; slice < 16 && scan.history.progress.running && performance.now() < deadline; slice++) {
         await new Promise<void>((resolve) => setImmediate(resolve));
-        history = scanWorktreeAssociations(sessions, project.projectRoot, paths, { prioritySessionId });
+        scan = await readWorktreeAssociationSlice(sessions, project.projectRoot, paths, { prioritySessionId });
       }
+      const history = await verifyWorktreeAssociationResult(scan);
+      const inventoryIncomplete = !summaries.complete || !await summaries.isCurrent();
       const prioritySessions = prioritySessionId ? sessions.filter((session) => session.id === prioritySessionId) : [];
       const recent = prioritySessions.length === 1 && (history.priorityPending || history.failure)
         ? readRecentManagedBindings(prioritySessions[0], project.projectRoot, paths) : [];

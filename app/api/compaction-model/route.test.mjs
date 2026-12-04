@@ -35,6 +35,7 @@ const mocks = {
     { provider: "virtual", id: "route", name: "Virtual route", api: "pi-virtual" },
   ] }), disposeModelRuntime: () => { disposed++; } },
   "@/lib/compaction-model": await jiti.import("../../../lib/compaction-model.ts"),
+  "@/lib/fast-mode": await jiti.import("../../../lib/fast-mode.ts"),
   "@/lib/model-scope": await jiti.import("../../../lib/model-scope.ts"),
   "@/lib/model-visibility": await jiti.import("../../../lib/model-visibility.ts"),
   "@/lib/models-config-store": { readModelsConfig: () => ({ hiddenModels: [] }) },

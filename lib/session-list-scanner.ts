@@ -12,13 +12,14 @@
 // necessary.
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
-import { open, readdir, stat } from "node:fs/promises";
+import { lstat, open, readdir, stat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import type { Dirent } from "node:fs";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { writePrivateFileAtomicSync } from "./atomic-file";
 import { findPiSubagentSessionPaths } from "./session-child-tree";
+import { sessionStorageTransitionIdle } from "../bin/session-lifecycle-lease.cjs";
 import { readSessionRecap, type SessionRecapSummary } from "./session-recap";
 import { isContinuationPrompt, textContent } from "./user-question";
 
@@ -45,9 +46,28 @@ export interface ScannedSessionInfo {
 	detailsPending?: boolean;
 }
 
-interface Fingerprint {
-	size: number;
-	mtimeMs: number;
+type Fingerprint = Pick<import("node:fs").Stats, "size" | "mtimeMs" | "ctimeMs" | "dev" | "ino">;
+
+function fingerprintOf({ size, mtimeMs, ctimeMs, dev, ino }: Fingerprint): Fingerprint {
+	return { size, mtimeMs, ctimeMs, dev, ino };
+}
+
+function sameIdentity(a: Fingerprint, b: Fingerprint): boolean {
+	return a.dev === b.dev && a.ino === b.ino;
+}
+
+function sameFingerprint(a: Fingerprint, b: Fingerprint): boolean {
+	return sameIdentity(a, b) && a.ctimeMs === b.ctimeMs && a.mtimeMs === b.mtimeMs && a.size === b.size;
+}
+
+function storedFingerprint(value: RawEntry): Fingerprint | undefined {
+	const { size, mtimeMs, ctimeMs, dev, ino } = value;
+	if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0
+		|| typeof mtimeMs !== "number" || !Number.isFinite(mtimeMs)
+		|| typeof ctimeMs !== "number" || !Number.isFinite(ctimeMs)
+		|| typeof dev !== "number" || !Number.isFinite(dev)
+		|| typeof ino !== "number" || !Number.isFinite(ino)) return undefined;
+	return { size, mtimeMs, ctimeMs, dev, ino };
 }
 
 const SUMMARY_HEADER_MAX_BYTES = 64 * 1024;
@@ -130,23 +150,43 @@ function parseLine(line: string): RawEntry | null {
 	}
 }
 
-/** Read only the first physical line needed to identify a session file. */
-async function readSessionHeaderSummary(filePath: string): Promise<RawEntry | null> {
+function isSessionId(id: unknown): id is string {
+	return typeof id === "string" && id.trim() !== "";
+}
+
+async function isUnbundledFile(filePath: string, fp: Fingerprint): Promise<boolean> {
+	const named = await lstat(filePath);
+	if (!named.isFile() || !sameFingerprint(fp, named)) return false;
+	return lstat(filePath.slice(0, -".jsonl".length)).then(
+		() => false,
+		(error: NodeJS.ErrnoException) => error.code === "ENOENT",
+	);
+}
+
+async function readSessionHeaderSummary(filePath: string, residueFingerprint?: Fingerprint): Promise<{ header?: RawEntry; headerlessMetadata?: true }> {
 	let handle: FileHandle | undefined;
 	try {
 		handle = await open(filePath, "r");
 		const buffer = Buffer.allocUnsafe(SUMMARY_HEADER_MAX_BYTES);
 		const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-		if (bytesRead <= 0) return null;
 		const source = buffer.subarray(0, bytesRead).toString("utf8");
 		for (const line of source.split("\n")) {
 			const entry = parseLine(line.replace(/\r$/, ""));
 			if (!entry) continue;
-			return entry.type === "session" ? entry : null;
+			if (entry.type === "session") return { header: entry };
+			// A late plan-state append can recreate a moved path without any session identity.
+			if (residueFingerprint && bytesRead === residueFingerprint.size && source.indexOf("\n") === source.length - 1
+				&& entry.type === "custom" && entry.customType === "plan-mode-state" && isSessionId(entry.id)
+				&& (entry.parentId === null || typeof entry.parentId === "string")
+				&& typeof entry.timestamp === "string" && Number.isFinite(Date.parse(entry.timestamp)) && isRecord(entry.data)
+				&& sameFingerprint(residueFingerprint, await handle.stat()) && await isUnbundledFile(filePath, residueFingerprint)) {
+				return { headerlessMetadata: true };
+			}
+			break;
 		}
-		return null;
+		return {};
 	} catch {
-		return null;
+		return {};
 	} finally {
 		await handle?.close().catch(() => undefined);
 	}
@@ -156,31 +196,37 @@ function hasMatchingFingerprint(
 	cached: IndexEntry | undefined,
 	fingerprint: Fingerprint,
 ): cached is IndexEntry {
-	return Boolean(
-		cached
-		&& cached.fp.size === fingerprint.size
-		&& cached.fp.mtimeMs === fingerprint.mtimeMs,
-	);
+	return cached !== undefined && sameFingerprint(cached.fp, fingerprint);
 }
 
 /** Only a file larger than at its last scan may resume where that scan stopped. */
 function hasGrown(cached: IndexEntry | undefined, fingerprint: Fingerprint): cached is IndexEntry {
 	return Boolean(
 		cached?.resume
+		&& sameIdentity(cached.fp, fingerprint)
 		&& fingerprint.size > cached.fp.size
 		&& fingerprint.size >= cached.resume.offset,
 	);
 }
 
+export type ScannedSessionIdentity = Pick<ScannedSessionInfo, "path" | "id" | "parentSessionPath" | "contextSourceSessionId">
+	& Partial<Pick<ScannedSessionInfo, "cwd">>;
+
+function sessionIdentity(path: string, header?: RawEntry): ScannedSessionIdentity | undefined {
+	if (!header || !isSessionId(header.id)) return undefined;
+	return {
+		path, id: header.id,
+		cwd: typeof header.cwd === "string" ? header.cwd : undefined,
+		parentSessionPath: typeof header.parentSession === "string" ? header.parentSession : undefined,
+		contextSourceSessionId: typeof header.contextSourceSessionId === "string" ? header.contextSourceSessionId.trim() || undefined : undefined,
+	};
+}
+
 /** Build a session row from the header alone, without parsing the transcript. */
-async function deferredSessionInfo(
-	filePath: string,
-	fingerprint: Fingerprint,
-): Promise<ScannedSessionInfo | null> {
-	const header = await readSessionHeaderSummary(filePath);
+function deferredSessionInfo(filePath: string, fingerprint: Fingerprint, header?: RawEntry): ScannedSessionInfo | null {
 	if (
 		!header
-		|| typeof header.id !== "string"
+		|| !isSessionId(header.id)
 		|| typeof header.cwd !== "string"
 		|| typeof header.timestamp !== "string"
 	) return null;
@@ -259,9 +305,10 @@ interface ScanTotals {
 	hasErrorTail?: boolean;
 }
 
-function readHeader(entry: RawEntry, head: Buffer | undefined): SessionHeader {
+function readHeader(entry: RawEntry, head: Buffer | undefined): SessionHeader | null {
+	if (!isSessionId(entry.id)) return null;
 	return {
-		id: entry.id as string,
+		id: entry.id,
 		cwd: typeof entry.cwd === "string" ? entry.cwd : "",
 		created: new Date(entry.timestamp as string),
 		parentSessionPath: typeof entry.parentSession === "string" ? entry.parentSession : undefined,
@@ -270,9 +317,8 @@ function readHeader(entry: RawEntry, head: Buffer | undefined): SessionHeader {
 				? entry.contextSourceSessionId.trim()
 				: undefined,
 		time: typeof entry.timestamp === "string" ? new Date(entry.timestamp).getTime() : NaN,
-		// A resumed scan rebuilds the header from the row, which holds it
-		// faithfully only for a string id and timestamp.
-		head: typeof entry.id === "string" && typeof entry.timestamp === "string" ? head : undefined,
+		// A resumed scan rebuilds the header from the row.
+		head: typeof entry.timestamp === "string" ? head : undefined,
 	};
 }
 
@@ -490,6 +536,7 @@ async function scanSessionFile(
 					// Only a header on the file's first line is sampled for resuming.
 					const firstLine = end !== null && end === bytes.length + 1;
 					header = readHeader(entry, firstLine ? Buffer.concat([bytes, NEWLINE]) : undefined);
+					if (!header) return false;
 					headerEnd = firstLine ? end : 0;
 					continue;
 				}
@@ -557,48 +604,82 @@ export async function scanSessionFileInfo(
 	return (await scanSessionFile(filePath))?.info ?? null;
 }
 
-async function enumerateSessionFiles(sessionsDir: string, requireComplete = false): Promise<string[]> {
-	let dirs: Dirent[];
-	try {
-		const entries = await readdir(sessionsDir, { withFileTypes: true });
-		dirs = entries.filter(
-			(entry) => entry.isDirectory() || entry.isSymbolicLink(),
-		);
-	} catch (error) {
-		if (requireComplete && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		return [];
-	}
+interface SessionFileInventory {
+	files: string[];
+	complete: boolean;
+	isCurrent(): Promise<boolean>;
+}
 
-	const files: string[] = [];
-	const parentRootCandidates = new Map<string, string>();
-	for (const dir of dirs) {
-		const dirPath = join(sessionsDir, dir.name);
-		try {
-			for (const entry of await readdir(dirPath, { withFileTypes: true })) {
-				if (entry.name.endsWith(".jsonl")) {
-					const filePath = join(dirPath, entry.name);
-					files.push(filePath);
-					const bundleDir = filePath.slice(0, -".jsonl".length);
-					if (existsSync(bundleDir)) parentRootCandidates.set(bundleDir, filePath);
-				} else if (entry.isDirectory() && entry.name !== "subagent-artifacts") {
-					// Archived or pruned parents can leave active/legacy subagent bundles behind in sessionsDir.
-					const bundleDir = join(dirPath, entry.name);
-					parentRootCandidates.set(bundleDir, `${bundleDir}.jsonl`);
-				}
-			}
-		} catch (error) {
-			if (requireComplete) throw error;
-			// unreadable project dir: same skip-as-absent semantics as the SDK
-		}
+const inventories = new Map<string, SessionFileInventory>();
+const inventoryReads = new Map<string, Promise<SessionFileInventory>>();
+
+async function directoryVersion(path: string): Promise<string | null> {
+	try {
+		const stats = await stat(path, { bigint: true });
+		if (!stats.isDirectory()) throw new Error("Session storage member is not a directory");
+		return `${stats.dev}:${stats.ino}:${stats.mtimeNs}:${stats.ctimeNs}`;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
 	}
-	const children = await Promise.all([...parentRootCandidates.values()].map(async (parentPath) => {
-		try { return await findPiSubagentSessionPaths(parentPath, { requireComplete }); }
-		catch (error) {
-			if (requireComplete) throw error;
+}
+
+async function enumerateSessionFiles(sessionsDir: string): Promise<SessionFileInventory> {
+	const directories = new Map<string, string | null>();
+	let complete = true;
+	const readDirectory = async (path: string): Promise<Dirent[]> => {
+		try {
+			const before = await directoryVersion(path);
+			directories.set(path, before);
+			if (before === null && path === sessionsDir) return [];
+			return await readdir(path, { withFileTypes: true });
+		} catch {
+			complete = false;
 			return [];
 		}
-	}));
-	return [...new Set([...files, ...children.flat()])];
+	};
+	const files: string[] = [];
+	for (const project of await readDirectory(sessionsDir)) {
+		if (!project.isDirectory() && !project.isSymbolicLink()) continue;
+		const path = join(sessionsDir, project.name);
+		for (const entry of await readDirectory(path)) {
+			const member = join(path, entry.name);
+			if (entry.name.endsWith(".jsonl")) files.push(member);
+			else if (entry.isDirectory() && entry.name !== "subagent-artifacts") {
+				files.push(...await findPiSubagentSessionPaths(`${member}.jsonl`, readDirectory));
+			}
+		}
+	}
+	return {
+		files: [...new Set(files)],
+		complete,
+		async isCurrent() {
+			let current = complete;
+			await runPool([...directories], async ([path, version]) => {
+				if (current && await directoryVersion(path).catch(() => undefined) !== version) current = false;
+			});
+			return current;
+		},
+	};
+}
+
+function readFileInventory(sessionsDir: string): Promise<SessionFileInventory> {
+	const pending = inventoryReads.get(sessionsDir);
+	if (pending) return pending;
+	const read = (async () => {
+		const cached = inventories.get(sessionsDir);
+		if (cached && await cached.isCurrent()) return cached;
+		const fresh = await enumerateSessionFiles(sessionsDir);
+		inventories.delete(sessionsDir);
+		if (fresh.complete) inventories.set(sessionsDir, fresh);
+		if (inventories.size > 4) {
+			const oldest = inventories.keys().next().value;
+			if (oldest !== undefined) inventories.delete(oldest);
+		}
+		return fresh;
+	})().finally(() => inventoryReads.delete(sessionsDir));
+	inventoryReads.set(sessionsDir, read);
+	return read;
 }
 
 const MAX_CONCURRENT_SCANS = 10;
@@ -726,14 +807,9 @@ function loadPersistedActivityIndex(): void {
 		const index = getActivityIndex();
 		for (const [pathKey, entry] of Object.entries(parsed.entries)) {
 			if (!isRecord(entry) || !isRecord(entry.fp)) continue;
-			const { fp } = entry;
-			if (
-				typeof fp.size !== "number" || !Number.isSafeInteger(fp.size) || fp.size < 0 ||
-				typeof fp.mtimeMs !== "number" || !Number.isFinite(fp.mtimeMs)
-			) continue;
+			const fp = storedFingerprint(entry.fp);
 			const activity = readPersistedActivity(entry.activity);
-			if (!activity) continue;
-			index.set(pathKey, { fp: { size: fp.size, mtimeMs: fp.mtimeMs }, activity });
+			if (fp && activity) index.set(pathKey, { fp, activity });
 		}
 	} catch {
 		// corrupt activity index => rebuild on demand, never surface an error
@@ -766,12 +842,12 @@ function loadPersistedIndex(): void {
 		const index = getIndex();
 		for (const [pathKey, entry] of Object.entries(parsed.entries)) {
 			if (!isRecord(entry) || !isRecord(entry.fp) || !isRecord(entry.info)) continue;
-			const { fp, info } = entry;
+			const { info } = entry;
+			const fp = storedFingerprint(entry.fp);
 			if (
-				typeof fp.size !== "number" || !Number.isSafeInteger(fp.size) || fp.size < 0 ||
-				typeof fp.mtimeMs !== "number" || !Number.isFinite(fp.mtimeMs) ||
+				!fp ||
 				info.path !== pathKey ||
-				typeof info.id !== "string" ||
+				!isSessionId(info.id) ||
 				typeof info.cwd !== "string" ||
 				typeof info.firstMessage !== "string" ||
 				(info.name !== undefined && typeof info.name !== "string") ||
@@ -784,7 +860,7 @@ function loadPersistedIndex(): void {
 			const modified = new Date(info.modified);
 			if (!Number.isFinite(created.getTime()) || !Number.isFinite(modified.getTime())) continue;
 			index.set(pathKey, {
-				fp: { size: fp.size, mtimeMs: fp.mtimeMs },
+				fp,
 				info: {
 					path: pathKey,
 					id: info.id,
@@ -806,41 +882,23 @@ function loadPersistedIndex(): void {
 	}
 }
 
-export function readScannedSessionActivityMetadata(
-	filePath: string,
-	size: number,
-	mtimeMs: number,
-): ScannedSessionActivityMetadata | undefined {
+export function readScannedSessionActivityMetadata(filePath: string, fingerprint: Fingerprint): ScannedSessionActivityMetadata | undefined {
 	loadPersistedActivityIndex();
 	const index = getActivityIndex();
 	const cached = index.get(filePath) ?? index.get(resolve(filePath));
-	if (!cached || cached.fp.size !== size || cached.fp.mtimeMs !== mtimeMs) return undefined;
-	return cached.activity;
+	return cached && sameFingerprint(cached.fp, fingerprint) ? cached.activity : undefined;
 }
 
-export function recordScannedSessionActivityMetadata(
-	filePath: string,
-	size: number,
-	mtimeMs: number,
-	metadata: ScannedSessionActivityMetadata,
-): void {
+export function recordScannedSessionActivityMetadata(filePath: string, fingerprint: Fingerprint, activity: ScannedSessionActivityMetadata): void {
 	loadPersistedActivityIndex();
-	const normalized: ScannedSessionActivityMetadata = {
-		...(metadata.modelName ? { modelName: metadata.modelName } : {}),
-		...(metadata.lastUserMessage ? { lastUserMessage: metadata.lastUserMessage } : {}),
-		...(metadata.lastAskedAt ? { lastAskedAt: metadata.lastAskedAt } : {}),
-		...(metadata.lastRecap ? { lastRecap: metadata.lastRecap } : {}),
-		hasErrorTail: metadata.hasErrorTail === true,
-	};
-	getActivityIndex().set(filePath, { fp: { size, mtimeMs }, activity: normalized });
-	const targetPath = activityIndexFilePath();
-	if (globalThis.__piWebActivityIndexDirtyPath === targetPath) return;
-	globalThis.__piWebActivityIndexDirtyPath = targetPath;
+	getActivityIndex().set(filePath, { fp: fingerprintOf(fingerprint), activity });
+	const target = activityIndexFilePath();
+	if (globalThis.__piWebActivityIndexDirtyPath === target) return;
+	globalThis.__piWebActivityIndexDirtyPath = target;
 	queueMicrotask(() => {
-		const path = globalThis.__piWebActivityIndexDirtyPath;
-		if (!path) return;
+		if (globalThis.__piWebActivityIndexDirtyPath !== target) return;
 		globalThis.__piWebActivityIndexDirtyPath = undefined;
-		persistActivityIndex(path);
+		persistActivityIndex(target);
 	});
 }
 
@@ -884,25 +942,53 @@ function queueIndexPersist(path: string): void {
 
 /**
  * Incremental equivalent of SessionManager.listAll(): rescans only files whose
- * (size, mtimeMs) changed since the last pass. Output ordering matches the SDK
+ * file fingerprint changed since the last pass. Output ordering matches the SDK
  * catalogue (modified descending).
  */
-export async function listSessionsIncremental(
-	options: { deferDetails?: boolean; sessionsDir?: string; readOnly?: boolean; requireComplete?: boolean } = {},
-): Promise<ScannedSessionInfo[]> {
+type SessionScanOptions = { deferDetails?: boolean; sessionsDir?: string; readOnly?: boolean; requireComplete?: boolean };
+
+interface SessionScan {
+	rows: ScannedSessionInfo[];
+	complete: boolean;
+	identityComplete: boolean;
+	hasHeaderlessMetadata: boolean;
+	identities: ReadonlyMap<string, ScannedSessionIdentity>;
+	activity: ReadonlyMap<string, ScannedSessionActivityMetadata>;
+	isCurrent(): Promise<boolean>;
+}
+
+const scanReads = new Map<string, Promise<SessionScan>>();
+const observedRows = new Map<string, IndexEntry>();
+const observedActivity = new Map<string, ActivityIndexEntry>();
+
+export function readSessionScan(options: SessionScanOptions = {}): Promise<SessionScan> {
+	const agentDir = getAgentDir();
+	const sessionsDir = resolve(options.sessionsDir ?? join(agentDir, "sessions"));
+	const key = JSON.stringify([sessionsDir, Boolean(options.readOnly), Boolean(options.deferDetails)]);
+	const pending = scanReads.get(key);
+	if (pending) return pending;
+	const scan = scanInventory(agentDir, sessionsDir, options).finally(() => scanReads.delete(key));
+	scanReads.set(key, scan);
+	return scan;
+}
+
+export async function listSessionsIncremental(options: SessionScanOptions = {}): Promise<ScannedSessionInfo[]> {
+	const scan = await readSessionScan(options);
+	if (options.requireComplete && (!scan.complete || !await scan.isCurrent())) throw new Error("Session inventory is incomplete");
+	return scan.rows;
+}
+
+async function scanInventory(agentDir: string, sessionsDir: string, options: SessionScanOptions): Promise<SessionScan> {
 	loadPersistedIndex();
 	loadPersistedActivityIndex();
+	const inventory = await readFileInventory(sessionsDir);
+	const { files } = inventory;
+	if (sessionsDir === resolve(agentDir, "sessions") && inventory.complete) globalThis.__piSessionMembership = { files: new Set(files) };
+
+	// Observe-only snapshots do not change an index that a UI request may persist.
+	const index = options.readOnly ? observedRows : getIndex();
+	const activityIndex = options.readOnly ? observedActivity : getActivityIndex();
 	const deferDetails = options.deferDetails ?? false;
-
-	const agentDir = getAgentDir();
-	const sessionsDir = options.sessionsDir ?? join(agentDir, "sessions");
-	const files = await enumerateSessionFiles(sessionsDir, options.requireComplete);
-	globalThis.__piSessionMembership = { files: new Set(files) };
-
-	// Observe-only callers may reuse fingerprints but must not mutate the map
-	// that another UI request could already have queued for persistence.
-	const index = options.readOnly ? new Map(getIndex()) : getIndex();
-	const activityIndex = options.readOnly ? new Map(getActivityIndex()) : getActivityIndex();
 	const present = new Set(files);
 	const normalizedSessionsDir = resolve(sessionsDir);
 	const stale: string[] = [];
@@ -912,6 +998,7 @@ export async function listSessionsIncremental(
 		if (belongsToRoot && !present.has(known)) stale.push(known);
 	}
 	for (const pathKey of stale) index.delete(pathKey);
+	let indexMutated = stale.length > 0;
 	let activityMutated = false;
 	for (const known of [...activityIndex.keys()]) {
 		const normalizedKnown = resolve(known);
@@ -922,19 +1009,11 @@ export async function listSessionsIncremental(
 		}
 	}
 
-	const fingerprints = await Promise.all(
-		files.map(async (filePath) => {
-			try {
-				const s = await stat(filePath);
-				return {
-					filePath,
-					fp: { size: s.size, mtimeMs: s.mtimeMs } as Fingerprint,
-				};
-			} catch {
-				return { filePath, fp: null as Fingerprint | null };
-			}
-		}),
-	);
+	const fingerprints: Array<{ filePath: string; fp: Fingerprint | null }> = [];
+	await runPool(files, async (filePath) => {
+		const stats = await stat(filePath).catch(() => undefined);
+		fingerprints.push({ filePath, fp: stats?.isFile() ? fingerprintOf(stats) : null });
+	});
 
 	// Match SDK discovery order before its stable modified-time sort.
 	fingerprints.sort((a, b) =>
@@ -945,20 +1024,27 @@ export async function listSessionsIncremental(
 	const deferred: Array<{ filePath: string; fp: Fingerprint; resultIndex: number }> = [];
 	const changed: Array<{ filePath: string; fp: Fingerprint; resultIndex: number; previous?: IndexEntry }> = [];
 	const results: (ScannedSessionInfo | null)[] = new Array(files.length).fill(null);
+	const identities = new Map<string, ScannedSessionIdentity>();
+	let headerlessMetadataCount = 0;
+	const residueFingerprint = (filePath: string, fp: Fingerprint) =>
+		fp.size <= SUMMARY_HEADER_MAX_BYTES && dirname(dirname(filePath)) === sessionsDir ? fp : undefined;
 	const mtimes: number[] = new Array(files.length).fill(Number.NEGATIVE_INFINITY);
 	for (const [resultIndex, { filePath, fp }] of fingerprints.entries()) {
 		if (!fp) {
-			index.delete(filePath);
+			if (index.delete(filePath)) indexMutated = true;
 			continue;
 		}
 		mtimes[resultIndex] = fp.mtimeMs;
+		const committed = options.readOnly ? getIndex().get(filePath) : undefined;
 		const cached = index.get(filePath);
-		if (hasMatchingFingerprint(cached, fp)) {
+		const matching = hasMatchingFingerprint(cached, fp) ? cached : hasMatchingFingerprint(committed, fp) ? committed : undefined;
+		if (matching) {
 			// Complete details are already in memory and the index is persisted
 			// across restarts, so on the common warm path every unchanged file
 			// can paint its real count and first message immediately. Blanking
 			// them would cost a request to get back what we are already holding.
-			results[resultIndex] = cached.info;
+			results[resultIndex] = matching.info;
+			identities.set(filePath, matching.info);
 			continue;
 		}
 		if (deferDetails) {
@@ -968,24 +1054,26 @@ export async function listSessionsIncremental(
 			continue;
 		}
 		// A running session's file grows on every append: parse only the tail.
-		changed.push({ filePath, fp, resultIndex, previous: hasGrown(cached, fp) ? cached : undefined });
+		const base = cached ?? committed;
+		changed.push({ filePath, fp, resultIndex, previous: hasGrown(base, fp) ? base : undefined });
 	}
 
 	await runPool(deferred, async ({ filePath, fp, resultIndex }) => {
-		const summary = await deferredSessionInfo(filePath, fp);
+		const { header, headerlessMetadata } = await readSessionHeaderSummary(filePath, residueFingerprint(filePath, fp));
+		if (headerlessMetadata) headerlessMetadataCount++;
+		const identity = sessionIdentity(filePath, header);
+		if (identity) identities.set(filePath, identity);
+		const summary = deferredSessionInfo(filePath, fp, header);
 		if (summary) results[resultIndex] = summary;
-		else index.delete(filePath);
+		else if (index.delete(filePath)) indexMutated = true;
 	});
 
 	await runPool(changed, async ({ filePath, fp, resultIndex, previous }) => {
-		const prevActivityEntry = previous ? activityIndex.get(filePath) : undefined;
-		const previousActivity = previous && prevActivityEntry
-			&& prevActivityEntry.fp.size === previous.fp.size
-			&& prevActivityEntry.fp.mtimeMs === previous.fp.mtimeMs
-			? prevActivityEntry.activity
-			: undefined;
+		const previousActivity = previous && [activityIndex.get(filePath), getActivityIndex().get(filePath)]
+			.find(entry => entry && sameFingerprint(entry.fp, previous.fp))?.activity;
 		const scanned = await scanSessionFile(filePath, previous, previousActivity);
 		if (scanned) {
+			indexMutated = true;
 			index.set(filePath, { fp, info: scanned.info, ...(scanned.resume ? { resume: scanned.resume } : {}) });
 			if (scanned.activity) {
 				activityIndex.set(filePath, { fp, activity: scanned.activity });
@@ -994,22 +1082,29 @@ export async function listSessionsIncremental(
 				activityMutated = true;
 			}
 			results[resultIndex] = scanned.info;
+			identities.set(filePath, scanned.info);
 		} else {
-			index.delete(filePath);
+			const candidate = residueFingerprint(filePath, fp);
+			if (candidate && (await readSessionHeaderSummary(filePath, candidate)).headerlessMetadata) headerlessMetadataCount++;
+			if (index.delete(filePath)) indexMutated = true;
 			if (activityIndex.delete(filePath)) activityMutated = true;
 		}
 	});
 
-	if (options.requireComplete && results.some((result) => result === null)) throw new Error("Session inventory is incomplete");
-	if (!options.readOnly && (changed.length > 0 || stale.length > 0)) queueIndexPersist(indexFilePath(agentDir));
-	if (!options.readOnly && activityMutated) {
-		globalThis.__piWebActivityIndexDirtyPath = undefined;
-		persistActivityIndex(activityIndexFilePath(agentDir));
+	if (options.readOnly) {
+		while (index.size > 2_000) {
+			const oldest = index.keys().next().value;
+			if (oldest === undefined) break;
+			index.delete(oldest);
+			activityIndex.delete(oldest);
+		}
 	}
+	if (!options.readOnly && indexMutated) queueIndexPersist(indexFilePath(agentDir));
+	if (!options.readOnly && activityMutated) persistActivityIndex(activityIndexFilePath(agentDir));
 
 	// Preserve catalogue order for timestamp ties, independently of cache hits
 	// and the order in which concurrent file reads complete.
-	return results
+	const rows = results
 		.flatMap((info, resultIndex) => (info ? [{ info, mtimeMs: mtimes[resultIndex] }] : []))
 		.sort((a, b) =>
 			b.info.modified.getTime() - a.info.modified.getTime()
@@ -1017,6 +1112,34 @@ export async function listSessionsIncremental(
 			|| basename(b.info.path).localeCompare(basename(a.info.path)),
 		)
 		.map(({ info }) => info);
+	const activity = new Map<string, ScannedSessionActivityMetadata>();
+	for (const { filePath, fp } of fingerprints) {
+		if (!fp || !identities.has(filePath)) continue;
+		const meta = [activityIndex.get(filePath), getActivityIndex().get(filePath)]
+			.find(entry => entry && sameFingerprint(entry.fp, fp));
+		if (meta) activity.set(filePath, meta.activity);
+	}
+	return {
+		rows,
+		complete: inventory.complete && rows.length + headerlessMetadataCount === files.length,
+		identityComplete: inventory.complete && identities.size + headerlessMetadataCount === files.length,
+		hasHeaderlessMetadata: headerlessMetadataCount > 0,
+		identities,
+		activity,
+		async isCurrent() {
+			let current = true;
+			await runPool(fingerprints, async ({ filePath, fp }) => {
+				if (!current || !fp) return;
+				const stats = await stat(filePath).catch(() => undefined);
+				if (!stats || !sameIdentity(fp, stats)) current = false;
+				else if (!sameFingerprint(fp, stats)) {
+					const identity = identities.get(filePath);
+					if (!identity || (await readSessionHeaderSummary(filePath)).header?.id !== identity.id) current = false;
+				}
+			});
+			return current && await inventory.isCurrent() && sessionStorageTransitionIdle(agentDir);
+		},
+	};
 }
 
 /** Test seam: write a pending index save now instead of after its delay. */
@@ -1026,6 +1149,9 @@ export function flushSessionScanIndexForTests(): void {
 
 /** Test seam: drop all in-memory index state and any pending index save. */
 export function resetSessionScanIndexForTests(): void {
+	inventories.clear();
+	observedRows.clear();
+	observedActivity.clear();
 	clearTimeout(globalThis.__piWebScanIndexSave?.timer);
 	globalThis.__piWebScanIndex = undefined;
 	globalThis.__piWebScanIndexFormatVersion = undefined;
@@ -1033,7 +1159,6 @@ export function resetSessionScanIndexForTests(): void {
 	globalThis.__piWebScanIndexSave = undefined;
 	globalThis.__piWebActivityIndex = undefined;
 	globalThis.__piWebActivityIndexLoaded = undefined;
-	globalThis.__piWebActivityIndexDirtyPath = undefined;
 	globalThis.__piSessionMembership = undefined;
 	globalThis.__piSessionMembershipCheck = undefined;
 }
@@ -1067,8 +1192,9 @@ export function checkSessionMembership(
 	if (!known || state.busy || now - state.at < SESSION_MEMBERSHIP_CHECK_MS) return undefined;
 	state.busy = true;
 	state.at = now;
-	return enumerateSessionFiles(sessionsDir)
-		.then((files) => {
+	return readFileInventory(resolve(sessionsDir))
+		.then(({ files, complete }) => {
+			if (!complete) return;
 			// A scan recorded while this read ran replaces the baseline: drop this
 			// result, the next check compares against the scan's own listing.
 			if (globalThis.__piSessionMembership !== known) return;

@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { useEffect, useState, useRef, useCallback, useMemo, type CSSProperties, type MouseEvent, type RefObject, type UIEventHandler } from "react";
+import { useEffect, useState, useRef, useCallback, useMemo, type CSSProperties, type MouseEvent, type PointerEvent as ReactPointerEvent, type RefObject, type UIEventHandler } from "react";
 import {
   Prism as SyntaxHighlighter,
   createElement as renderSyntaxNode,
@@ -44,6 +44,7 @@ import { parsePdfPageFragment, resolveLocalFileHref, shouldOpenLocalFileInApp } 
 import {
   markdownPreviewRehypePlugins,
   markdownPreviewRemarkPlugins,
+  markdownSafeUrlTransform,
   markdownUrlTransform,
   normalizeDisplayMath,
   normalizeMathMarkdown,
@@ -103,6 +104,7 @@ interface FileData {
 }
 
 const SOURCE_HIGHLIGHT_MAX_LINES = 1_000;
+const SOURCE_MINIMAP_MIN_LINES = 24;
 const DISPLAY_MODE_LABELS: Record<DisplayMode, string> = {
   source: "Source",
   preview: "Preview",
@@ -225,7 +227,6 @@ function SourceCodeRenderer({ rows, stylesheet, useInlineStyles, wrapLines }: So
     const firstChildClasses = children[0]?.properties?.className;
     const hasLineNumber = Array.isArray(firstChildClasses)
       && firstChildClasses.includes("react-syntax-highlighter-line-number");
-    const lineNumberNode = hasLineNumber ? children[0] : null;
     const contentNodes = hasLineNumber ? children.slice(1) : children;
 
     return (
@@ -235,12 +236,13 @@ function SourceCodeRenderer({ rows, stylesheet, useInlineStyles, wrapLines }: So
         key={`source-line-${lineIndex}`}
         style={{ display: "flex", minWidth: "100%" }}
       >
-        {lineNumberNode && renderSyntaxNode({
-          node: lineNumberNode,
-          stylesheet,
-          useInlineStyles,
-          key: `source-line-number-${lineIndex}`,
-        })}
+        <span
+          aria-hidden="true"
+          className="file-source-line-number"
+          style={FILE_PINNED_LINE_NUMBER_STYLE}
+        >
+          {lineIndex + 1}
+        </span>
         <span
           className="file-source-line-content"
           style={{
@@ -260,6 +262,140 @@ function SourceCodeRenderer({ rows, stylesheet, useInlineStyles, wrapLines }: So
       </span>
     );
   });
+}
+
+interface SourceMinimapProps {
+  lines: readonly string[];
+  scrollRef: RefObject<HTMLDivElement | null>;
+  layoutKey: boolean;
+}
+
+interface SourceScrollMetrics {
+  clientHeight: number;
+  scrollHeight: number;
+  scrollTop: number;
+}
+
+function SourceMinimap({ lines, scrollRef, layoutKey }: SourceMinimapProps) {
+  const minimapRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{ pointerId: number; startY: number; startScrollTop: number } | null>(null);
+  const [metrics, setMetrics] = useState<SourceScrollMetrics>({ clientHeight: 0, scrollHeight: 0, scrollTop: 0 });
+  const maxLineLength = useMemo(
+    () => lines.reduce((longest, line) => Math.max(longest, line.length), 1),
+    [lines],
+  );
+
+  const syncMetrics = useCallback(() => {
+    const content = scrollRef.current;
+    if (!content) return;
+    const next = {
+      clientHeight: content.clientHeight,
+      scrollHeight: content.scrollHeight,
+      scrollTop: content.scrollTop,
+    };
+    setMetrics((current) => (
+      current.clientHeight === next.clientHeight
+        && current.scrollHeight === next.scrollHeight
+        && current.scrollTop === next.scrollTop
+        ? current
+        : next
+    ));
+  }, [scrollRef]);
+
+  useEffect(() => {
+    const content = scrollRef.current;
+    if (!content) return;
+    content.addEventListener("scroll", syncMetrics, { passive: true });
+    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncMetrics);
+    resizeObserver?.observe(content);
+    syncMetrics();
+    return () => {
+      content.removeEventListener("scroll", syncMetrics);
+      resizeObserver?.disconnect();
+    };
+  }, [layoutKey, lines, scrollRef, syncMetrics]);
+
+  const maxScrollTop = Math.max(0, metrics.scrollHeight - metrics.clientHeight);
+  const canScroll = lines.length >= SOURCE_MINIMAP_MIN_LINES && maxScrollTop > 0;
+  if (!canScroll) return null;
+
+  const thumbHeight = Math.max(4, Math.min(100, (metrics.clientHeight / metrics.scrollHeight) * 100));
+  const thumbTop = maxScrollTop > 0
+    ? (metrics.scrollTop / maxScrollTop) * (100 - thumbHeight)
+    : 0;
+
+  const scrollToRatio = (ratio: number) => {
+    const content = scrollRef.current;
+    if (!content) return;
+    content.scrollTop = Math.max(0, Math.min(maxScrollTop, ratio * maxScrollTop));
+  };
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const content = scrollRef.current;
+    if (!content) return;
+    const target = event.target instanceof Element
+      ? event.target.closest("[data-file-source-minimap-thumb]")
+      : null;
+    if (target) {
+      dragRef.current = { pointerId: event.pointerId, startY: event.clientY, startScrollTop: content.scrollTop };
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    scrollToRatio((event.clientY - rect.top) / Math.max(1, rect.height));
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    const content = scrollRef.current;
+    if (!drag || drag.pointerId !== event.pointerId || !content) return;
+    const travel = Math.max(1, event.currentTarget.clientHeight * (1 - thumbHeight / 100));
+    const nextTop = drag.startScrollTop + ((event.clientY - drag.startY) / travel) * maxScrollTop;
+    content.scrollTop = Math.max(0, Math.min(maxScrollTop, nextTop));
+  };
+
+  const stopDragging = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragRef.current?.pointerId !== event.pointerId) return;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    dragRef.current = null;
+  };
+
+  return (
+    <div
+      ref={minimapRef}
+      className="file-source-minimap"
+      aria-hidden="true"
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={stopDragging}
+      onPointerCancel={stopDragging}
+      onWheel={(event) => {
+        const content = scrollRef.current;
+        if (!content) return;
+        event.preventDefault();
+        content.scrollTop += event.deltaY;
+        content.scrollLeft += event.deltaX;
+      }}
+    >
+      <div className="file-source-minimap-lines">
+        {lines.map((line, index) => (
+          <span
+            key={index}
+            className="file-source-minimap-line"
+            style={{
+              top: `${((index + 0.5) / lines.length) * 100}%`,
+              width: `${Math.max(2, Math.min(100, (line.length / maxLineLength) * 100))}%`,
+            }}
+          />
+        ))}
+      </div>
+      <span
+        data-file-source-minimap-thumb
+        className="file-source-minimap-thumb"
+        style={{ top: `${thumbTop}%`, height: `${thumbHeight}%` }}
+      />
+    </div>
+  );
 }
 
 function getFileApiUrl(
@@ -471,6 +607,8 @@ function DiffView({ patch }: { patch: string }) {
               }}
             >
               <span
+                aria-hidden="true"
+                className="file-source-line-number"
                 style={FILE_LINE_NUMBER_STYLE}
               >
                 {line.type === "removed" ? line.oldLineNo : line.newLineNo}
@@ -1582,6 +1720,7 @@ function TextFileViewer({
   const editDraftRef = useRef<FileEditDraft | undefined>(initialState?.editDraft);
   const editBaselineRef = useRef("");
   const editVersionRef = useRef("");
+  const savingRef = useRef(false);
   const autoDiffAppliedRef = useRef(false);
   const defaultPreviewEligibleRef = useRef(
     initialState === undefined && initialDisplayMode === undefined,
@@ -1740,7 +1879,7 @@ function TextFileViewer({
   }, [isSaving]);
 
   const saveEditing = useCallback(async () => {
-    if (!data || isSaving || !dirty) return;
+    if (!data || isSaving || savingRef.current || !dirty) return;
     if (!data.editable) {
       setEditError(t("files.editUnavailable"));
       return;
@@ -1759,6 +1898,7 @@ function TextFileViewer({
       return;
     }
 
+    savingRef.current = true;
     setIsSaving(true);
     setEditError(null);
     try {
@@ -1791,6 +1931,7 @@ function TextFileViewer({
     } catch (error) {
       setEditError(error instanceof Error ? error.message : String(error));
     } finally {
+      savingRef.current = false;
       setIsSaving(false);
     }
   }, [data, dirty, editText, filePath, isSaving, remotePeer, sourceSessionId, t]);
@@ -1987,7 +2128,7 @@ function TextFileViewer({
         key={`source-line-${lineIndex}`}
         style={{ display: "flex", minWidth: "100%" }}
       >
-        <span aria-hidden="true" style={FILE_LINE_NUMBER_STYLE}>
+        <span aria-hidden="true" className="file-source-line-number" style={FILE_LINE_NUMBER_STYLE}>
           {lineIndex + 1}
         </span>
         <span
@@ -2125,7 +2266,15 @@ function TextFileViewer({
     : `${language} · ${lineCount} lines · ${formatSize(data!.size)}`;
 
   return (
-    <div className="file-viewer-shell" style={{ position: "relative", display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
+    <div
+      className="file-viewer-shell"
+      onKeyDown={(event) => {
+        if (!isEditing || !panelOpen || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.altKey || event.shiftKey || (!event.metaKey && !event.ctrlKey) || (event.key.toLowerCase() !== "s" && event.code !== "KeyS")) return;
+        event.preventDefault();
+        if (!event.repeat) void saveEditing();
+      }}
+      style={{ position: "relative", display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}
+    >
       <div
         className="file-viewer-toolbar"
         style={{
@@ -2461,8 +2610,9 @@ function TextFileViewer({
                   type="button"
                   onClick={() => void saveEditing()}
                   disabled={!dirty || isSaving || !data?.editable}
-                  title={t("files.save")}
+                  title={`${t("files.save")} (⌘S / Ctrl+S)`}
                   aria-label={t("files.save")}
+                  aria-keyshortcuts="Meta+S Control+S"
                   className="file-viewer-icon-button"
                   style={{ color: dirty && !isSaving && data?.editable ? "var(--accent)" : "var(--text-muted)" }}
                 >
@@ -2595,15 +2745,16 @@ function TextFileViewer({
 
       {/* Content area */}
 
-      <div
-        ref={isMarkdown && effectiveDisplayMode === "preview" ? undefined : contentRef}
-        className="file-viewer-content"
-        onScroll={(event) => {
-          viewerStateRef.current.scrollTop = event.currentTarget.scrollTop;
-          viewerStateRef.current.scrollLeft = event.currentTarget.scrollLeft;
-        }}
-        style={{ flex: 1, overflow: isMarkdown && effectiveDisplayMode === "preview" ? "hidden" : "auto", background: "var(--bg)", minHeight: 0 }}
-      >
+      <div className="file-viewer-content-row">
+        <div
+          ref={isMarkdown && effectiveDisplayMode === "preview" ? undefined : contentRef}
+          className="file-viewer-content"
+          onScroll={(event) => {
+            viewerStateRef.current.scrollTop = event.currentTarget.scrollTop;
+            viewerStateRef.current.scrollLeft = event.currentTarget.scrollLeft;
+          }}
+          style={{ flex: 1, overflow: isMarkdown && effectiveDisplayMode === "preview" ? "hidden" : "auto", background: "var(--bg)", minHeight: 0 }}
+        >
         {isEditing ? (
           <div style={{ width: "100%", height: "100%", overflow: "hidden", background: "var(--bg)" }}>
             <textarea
@@ -2743,6 +2894,10 @@ function TextFileViewer({
         ) : (
           highlightedSource
         )}
+        </div>
+        {!isEditing && !isBinary && effectiveDisplayMode === "source" && sourceLines.length >= SOURCE_MINIMAP_MIN_LINES && (
+          <SourceMinimap lines={sourceLines} scrollRef={contentRef} layoutKey={wrapLines} />
+        )}
       </div>
     </div>
   );
@@ -2843,7 +2998,7 @@ function MarkdownPreviewWithToc({
             key={normalized}
             remarkPlugins={markdownPreviewRemarkPlugins}
             rehypePlugins={markdownPreviewRehypePlugins}
-            urlTransform={markdownUrlTransform}
+            urlTransform={onOpenFile ? markdownUrlTransform : markdownSafeUrlTransform}
             components={markdownComponents}
           >
             {normalized}

@@ -12,6 +12,8 @@ const { isSessionStorageCategory, sessionStorageScopeFor } = await createJiti(im
 import {readCatalogMetadata} from "../../../../lib/catalog-metadata.ts";
 import {projectSessionRuns} from "../../../../lib/session-run-projection.ts";
 import { isHiddenRelation } from "../../../../lib/session-family.ts";
+import { pendingArchiveSessionIds } from "../../../../lib/session-archive-visibility.ts";
+import { isSessionArchiveIntentView } from "../../../../lib/session-activity-types.ts";
 const { isHiddenInState } = await createJiti(import.meta.url).import("../../../../lib/hidden-state.ts");
 
 const base = new URL("../../session-runs/route.ts", import.meta.url);
@@ -40,6 +42,9 @@ function fixture({ versioned = false, failedMetadata, withProject = false, sessi
   };
   const dependencies = {
     "@/lib/catalog-metadata": {readCatalogMetadata},
+    "@/lib/session-archive-intent": { listArchiveIntents: () => [] },
+    "@/lib/session-archive-visibility": { pendingArchiveSessionIds },
+    "@/lib/session-activity-types": { isSessionArchiveIntentView },
     "@/lib/session-channel-control": { readSiblingExecution: async () => siblingExecution },
     "node:crypto": {createHash: () => ({update(){return this},digest(){return "fixture"}})},
     "@/lib/activity-events": {activityCursor: () => ({bootId:"fixture",seq:runtimeSeq})},
@@ -48,18 +53,20 @@ function fixture({ versioned = false, failedMetadata, withProject = false, sessi
     "next/server": { NextResponse: { json: Response.json } },
     "@/lib/session-run-projection": {projectSessionRuns},
     "@/lib/activity-peers": { readActivityConfig: () => ({device:{id:"local"},peers:[{id:"peer",name:"peer",url:peerUrl}]}), localDeviceIdentity: () => ({id:"local",name:"local",online:true}), configuredPeerList: config => config.peers, peerUrlForChannel },
-    "@/lib/session-tail-reader": { readSessionTailEntries: () => [] },
+    "@/lib/session-tail-reader": { getSessionTailReadAsync: async () => undefined },
+    "@/lib/session-list-scanner": { recordScannedSessionActivityMetadata: () => {} },
     "@/lib/session-reader": {
-      listAllSessions: async (options) => { listOptions.push(options); if (onListAll) await onListAll(); if (versioned) { await Promise.resolve(); runtimeSeq = 3; } return sessions; },
-      listArchivedSessions: async (options) => { listOptions.push(options); if (versioned) { await Promise.resolve(); runtimeSeq = 3; } return sessions; },
-      getSessionListVersion: () => 0,
+      readSessionCatalogRows: async (archived, options) => {
+        listOptions.push(options);
+        if (!archived && onListAll) await onListAll();
+        if (versioned) { await Promise.resolve(); runtimeSeq = 3; }
+        return { sessions, activity: new Map(), verify: async () => {} };
+      },
       attachSessionProjectInfo: async (items) => items,
+      readSessionInfoReadOnly: async () => null,
       mergeSessionLists: (persisted, runtime) => [...new Map([...runtime, ...persisted].map((session) => [session.id, session])).values()],
-      resolveSessionPath: async () => undefined,
-      readSessionHeader: () => null,
-      resolveSessionIdByPath: async () => undefined,
-      readScannedSessionActivityMetadata: () => undefined,
-      recordScannedSessionActivityMetadata: () => {},
+      SessionInventoryError: class extends Error {},
+      SessionPathConflictError: class extends Error {},
     },
     "@/lib/session-lineage": {
       lineageParentId: () => undefined,
@@ -76,14 +83,14 @@ function fixture({ versioned = false, failedMetadata, withProject = false, sessi
     "@/lib/subproject-state": { applySubprojectAssignments: (sessions) => sessions, listSubprojects: () => [], listSubprojectSortSettings: () => [] },
     "@/lib/session-category-state": { filterSessionsByCategory, sessionCategoryFromState, readSessionCategoryState: () => categories },
     "@/lib/session-storage-scope": { isSessionStorageCategory, sessionStorageScopeFor },
-    "@/lib/session-recap": {}, "@/lib/user-question": {}, "@/lib/perf": { startServerPerf: () => null }, "@/lib/session-caches": { readSessionMetadata: () => ({ fetchedAt: Date.now() }) },
+    "@/lib/session-recap": {}, "@/lib/user-question": {}, "@/lib/perf": { startServerPerf: () => null },
   };
   const fixtureModule = { exports: {} };
   const fakeFetch = async (url, init) => {
     fetches.push(url);
     if (onFetch) return onFetch(url, init);
     if (versioned) runtimeSeq = 99;
-    return Response.json({ schemaVersion: 1, ...(peerId ? { device: { id: peerId } } : {}), sessions: peerSessions, ...(new URL(url).searchParams.get("view") === "completion" && peerCompletionView ? { view: "completion" } : {}), ...(versioned ? { snapshotVersions: {peer: {runtime: {bootId:"peer-boot",seq:7},domains:{catalog:"peer-catalog"}}} } : {}), ...(peerSafe ? { observation: {
+    return Response.json({ schemaVersion: 1, ...(peerId ? { device: { id: peerId } } : {}), sessions: peerSessions, archiveIntents: [], ...(new URL(url).searchParams.get("view") === "completion" && peerCompletionView ? { view: "completion" } : {}), ...(versioned ? { snapshotVersions: {peer: {runtime: {bootId:"peer-boot",seq:7},domains:{catalog:"peer-catalog"}}} } : {}), ...(peerSafe ? { observation: {
       schemaVersion: 1, readOnly: true, runtimeStartAttempted: false, writeSideEffects: false,
     } } : {}) });
   };
@@ -282,7 +289,7 @@ test("session-runs overlaps peer fetches with local assembly, shares in-flight p
       if (!localDone) peerStartedBeforeLocalResolved = true;
       if (releasePeer) await releasePeer;
       if (failPeer) throw Object.assign(new Error("timed out"), { name: "AbortError" });
-      return Response.json({ schemaVersion: 1, device: { id: "peer" }, sessions: [] });
+      return Response.json({ schemaVersion: 1, device: { id: "peer" }, sessions: [], archiveIntents: [] });
     },
   });
   let finishPeer;

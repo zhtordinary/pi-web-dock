@@ -172,7 +172,7 @@ async function checkGitPackage(
 }
 
 function isOffline(): boolean {
-  return /^(1|true|yes)$/i.test(process.env.PI_OFFLINE ?? "");
+  return process.env.PI_OFFLINE !== undefined;
 }
 
 export async function checkPluginUpdates(
@@ -203,7 +203,7 @@ export async function checkPluginUpdates(
       return result(pkg, "unsupported", "Pinned or local packages cannot be checked automatically.");
     }
     if (isOffline()) {
-      return result(pkg, "error", "Update checks are disabled while PI_OFFLINE=1.");
+      return result(pkg, "error", "Update checks are disabled while PI_OFFLINE is set.");
     }
     try {
       return parseNpmSource(pkg.source)

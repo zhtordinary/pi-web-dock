@@ -175,7 +175,7 @@ function parsePatternLiteral(part: string): PatternLiteral | null {
 }
 
 /** Parse only the literal negative patterns emitted by this editor. */
-function parseLiteralExclusionPattern(pattern: string): string[] | null {
+export function parseLiteralExclusionPattern(pattern: string): string[] | null {
   if (!pattern.startsWith("!")) return null;
   const body = pattern.slice(1);
   const parts = body.startsWith("{") && body.endsWith("}")

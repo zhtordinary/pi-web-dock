@@ -7,6 +7,8 @@ import { ImagePreview } from "./ImagePreview";
 import { imageSource } from "./MessageView";
 import { MarkdownBody } from "./MarkdownBody";
 import { SelectorRow } from "./SelectorRow";
+import { ChatResponseSpeed } from "./ChatResponseSpeed";
+import { allowsResponseSpeed, fastModeStatusForCapabilities, parseFastModeSelection, type FastModeSelection, type FastModeStatus, type ResponseSpeed, type ResponseSpeedCapabilities } from "@/lib/fast-mode";
 import { copyText } from "@/lib/clipboard";
 import {
   compressImageFile,
@@ -44,7 +46,7 @@ const SIDEKICK_WIDTH = 410;
 const SIDE_PROXY_BODY_LIMIT_BYTES = 128 * 1024 * 1024;
 
 type Translate = ReturnType<typeof useI18n>["t"];
-type ModelOption = { id: string; name: string; provider: string };
+type ModelOption = { id: string; name: string; provider: string; responseSpeedDefault?: ResponseSpeed } & ResponseSpeedCapabilities;
 type SidekickDisplayImage = { previewUrl: string };
 type SidekickImage = Base64ImageAttachment & SidekickDisplayImage;
 type SideSessionInfo = SessionInfo & {
@@ -68,8 +70,11 @@ type SideThread = {
   provider?: string;
   modelId?: string;
   thinkingLevel?: string;
+  fastMode?: FastModeSelection;
   imageStoreKey?: string;
   composerError?: string;
+  pendingQuestion?: string;
+  pendingImages?: SidekickImage[];
 };
 
 type SavedSideDraft = {
@@ -83,6 +88,7 @@ type SavedSideDraft = {
   provider?: string;
   modelId?: string;
   thinkingLevel?: string;
+  fastMode?: FastModeSelection;
   imageStoreKey?: string;
 };
 
@@ -119,6 +125,7 @@ type Props = {
   modelThinkingLevels?: Record<string, string[]>;
   modelThinkingLevelMaps?: Record<string, Record<string, string | null>>;
   defaultThinkingLevel?: string | null;
+  defaultFastMode?: FastModeStatus;
 };
 
 const sidekickActionButtonStyle: React.CSSProperties = {
@@ -326,6 +333,7 @@ function sideDraftRevision(draft: SavedSideDraft): string {
     provider: draft.provider ?? null,
     modelId: draft.modelId ?? null,
     thinkingLevel: draft.thinkingLevel ?? null,
+    ...(draft.fastMode ? { fastMode: draft.fastMode } : {}),
   }));
 }
 
@@ -337,6 +345,7 @@ function sideDraftContentRevision(draft: SavedSideDraft): string {
     provider: draft.provider ?? null,
     modelId: draft.modelId ?? null,
     thinkingLevel: draft.thinkingLevel ?? null,
+    ...(draft.fastMode ? { fastMode: draft.fastMode } : {}),
   }));
 }
 
@@ -497,6 +506,7 @@ function readStoredSideDraftStore(sessionId: string, remotePeer?: string | null,
       if (!value || typeof value !== "object") return [];
       const draft = value as Partial<SavedSideDraft>;
       const images = storedSideImages(draft.images);
+      const fastMode = parseFastModeSelection(draft.fastMode);
       const imageStoreKey = typeof draft.imageStoreKey === "string" ? draft.imageStoreKey : undefined;
       if (typeof draft.draft !== "string" || (!draft.draft.trim() && !images.length && typeof draft.operationKey !== "string" && !imageStoreKey)) return [];
       const storedDraft: SavedSideDraft = {
@@ -509,6 +519,7 @@ function readStoredSideDraftStore(sessionId: string, remotePeer?: string | null,
         ...(typeof draft.provider === "string" ? { provider: draft.provider } : {}),
         ...(typeof draft.modelId === "string" ? { modelId: draft.modelId } : {}),
         ...(typeof draft.thinkingLevel === "string" ? { thinkingLevel: draft.thinkingLevel } : {}),
+        ...(fastMode ? { fastMode } : {}),
         ...(imageStoreKey ? { imageStoreKey } : {}),
       };
       return [{ threadId, draft: {
@@ -862,6 +873,18 @@ export function SidekickQuestion({ question, images, onQuote }: { question: stri
   );
 }
 
+function PendingSideQuestion({ question, images }: { question: string; images: SidekickImage[] }) {
+  const { t } = useI18n();
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <SidekickQuestion question={question} images={images} />
+      <div role="status" aria-live="polite" style={{ alignSelf: "flex-start", width: "100%", boxSizing: "border-box", background: "var(--bg)", border: "1px dashed rgba(59,130,246,0.4)", borderRadius: 8, padding: "10px 12px", color: "var(--text-muted)", fontSize: 12 }}>
+        {t("sidekick.starting")}
+      </div>
+    </div>
+  );
+}
+
 function SidekickAnswer({ messages }: { messages: readonly AssistantMessage[] }) {
   const { t } = useI18n();
   const text = assistantText(messages);
@@ -971,6 +994,8 @@ function SidekickComposer({
   currentModel,
   thinkingLevels,
   thinkingLevel,
+  fastMode,
+  onFastModeChange,
   onModelChange,
   onThinkingChange,
   onStop,
@@ -988,6 +1013,8 @@ function SidekickComposer({
   currentModel?: { provider: string; modelId: string } | null;
   thinkingLevels?: Record<string, string[]>;
   thinkingLevel?: string | null;
+  fastMode?: FastModeStatus;
+  onFastModeChange?: (mode: FastModeSelection) => void;
   onModelChange?: (provider: string, modelId: string) => void;
   onThinkingChange?: (level: ThinkingLevelOption) => void;
   onStop?: () => void;
@@ -1101,9 +1128,14 @@ function SidekickComposer({
       </div>
     </div>, document.body,
   ) : null;
+  const speedAvailable = fastMode && (fastMode.supported || fastMode.mode !== "default") && onFastModeChange;
+  const thinkingWidth = speedAvailable ? 248 : 124;
   const thinkingPortal = thinkingOpen && thinkingMenuPos && typeof document !== "undefined" ? createPortal(
-    <div ref={thinkingPanelRef} role="listbox" aria-label={t("sidekick.selectThinkingLevel")} data-sidekick-interaction="true" style={{ position: "fixed", bottom: thinkingMenuPos.bottom, left: Math.min(thinkingMenuPos.left, window.innerWidth - 140), minWidth: 110, background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 6, boxShadow: "0 -4px 16px rgba(0,0,0,0.15)", zIndex: 10000, padding: 4 }}>
+    <div ref={thinkingPanelRef} data-sidekick-interaction="true" style={{ position: "fixed", bottom: thinkingMenuPos.bottom, left: Math.max(4, Math.min(thinkingMenuPos.left, window.innerWidth - thinkingWidth - 8)), width: thinkingWidth, maxWidth: "calc(100vw - 8px)", boxSizing: "border-box", maxHeight: "55dvh", overflowY: "auto", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 6, boxShadow: "0 -4px 16px rgba(0,0,0,0.15)", zIndex: 10000, padding: 4 }}>
+      {speedAvailable && fastMode && <ChatResponseSpeed status={fastMode} onChange={(mode) => { onFastModeChange(mode); setThinkingOpen(false); }} />}
+      <div role="listbox" aria-label={t("sidekick.selectThinkingLevel")}>
       {availableThinkingLevels.map((level) => <button key={level} type="button" role="option" aria-selected={selectedThinkingLevel === level} data-sidekick-interaction="true" onClick={() => { onThinkingChange?.(level as ThinkingLevelOption); setThinkingOpen(false); }} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", padding: "5px 8px", fontSize: 11, textAlign: "left", border: 0, borderRadius: 4, background: selectedThinkingLevel === level ? "var(--bg-selected)" : "transparent", color: selectedThinkingLevel === level ? "var(--accent)" : "var(--text)", cursor: "pointer" }}>{level}{selectedThinkingLevel === level && <Check size={11} />}</button>)}
+      </div>
     </div>, document.body,
   ) : null;
 
@@ -1370,7 +1402,7 @@ function SideSessionThread({
         {entry.needsAssignment && t("chat.promptSubprojectNeedsReview")}
         {(entry.phase === "rejected" || entry.foreign || entry.needsAssignment) && <button type="button" onClick={() => void agent.retryPromptRecovery(entry.id)}>{t(entry.foreign ? "chat.promptOpenSaved" : entry.needsAssignment ? "chat.promptCheckAssignment" : "chat.promptRestoreSaved")}</button>}
       </div>)}
-      <SidekickComposer draft={draft} setDraft={setDraft} images={images} setImages={setImages} error={composerError} onError={setComposerError} onSend={() => void send()} disabled={busy} modelList={agent.modelList as ModelOption[]} modelNames={agent.modelNames} currentModel={agent.currentModel} thinkingLevels={agent.modelThinkingLevels} thinkingLevel={agent.thinkingLevel} onModelChange={(provider, modelId) => void agent.handleModelChange(provider, modelId)} onThinkingChange={(level) => void agent.handleThinkingLevelChange(level)} onStop={() => void agent.handleAbort()} />
+      <SidekickComposer draft={draft} setDraft={setDraft} images={images} setImages={setImages} error={composerError} onError={setComposerError} onSend={() => void send()} disabled={busy} modelList={agent.modelList as ModelOption[]} modelNames={agent.modelNames} currentModel={agent.currentModel} thinkingLevels={agent.modelThinkingLevels} thinkingLevel={agent.thinkingLevel} onModelChange={(provider, modelId) => void agent.handleModelChange(provider, modelId)} onThinkingChange={(level) => void agent.handleThinkingLevelChange(level)} fastMode={agent.fastMode} onFastModeChange={(mode) => void agent.handleFastModeChange(mode)} onStop={() => void agent.handleAbort()} />
     </div>
   );
 }
@@ -1418,6 +1450,7 @@ export function SidekickDrawer({
   defaultModel,
   modelThinkingLevels,
   defaultThinkingLevel,
+  defaultFastMode,
 }: Props) {
   const { t } = useI18n();
   const [threads, setThreads] = useState<SideThread[]>([]);
@@ -1575,6 +1608,7 @@ export function SidekickDrawer({
         ...(draft.provider ? { provider: draft.provider } : {}),
         ...(draft.modelId ? { modelId: draft.modelId } : {}),
         ...(draft.thinkingLevel ? { thinkingLevel: draft.thinkingLevel } : {}),
+        ...(draft.fastMode ? { fastMode: draft.fastMode } : {}),
         ...(draft.imageStoreKey ? { imageStoreKey: draft.imageStoreKey } : {}),
         ...(draft.error ? { composerError: draft.error } : {}),
       }));
@@ -1597,16 +1631,19 @@ export function SidekickDrawer({
       });
       setSideSessionCount(persisted.length);
       const recoveredActiveId = recoveredDrafts.find(({ threadId, info }) => threadId === activeIdRef.current && info)?.info?.id;
-      const preferredId = activeIdRef.current && (persisted.some((thread) => thread.id === activeIdRef.current) || restoredDraftThreads.some((thread) => thread.id === activeIdRef.current))
+      // An in-memory empty draft is only a fallback: unreadable stored drafts must still block sending.
+      const localDrafts = threadsRef.current.filter((thread) => !thread.info && !recoveredThreadIds.has(thread.id));
+      const available = [...persisted, ...restoredDraftThreads];
+      const preferredId = available.some((thread) => thread.id === activeIdRef.current)
         ? activeIdRef.current
-        : recoveredActiveId ?? (hydrated.storageUnavailable ? restoredDraftThreads[0]?.id : undefined) ?? persisted[0]?.id ?? restoredDraftThreads[0]?.id;
-      const preferredDraft = restoredDraftThreads.find((thread) => thread.id === preferredId);
+        : recoveredActiveId ?? (hydrated.storageUnavailable ? restoredDraftThreads[0]?.id : undefined) ?? available[0]?.id
+          ?? localDrafts.find((thread) => thread.id === activeIdRef.current)?.id ?? localDrafts[0]?.id;
+      const preferredDraft = restoredDraftThreads.find((thread) => thread.id === preferredId)
+        ?? localDrafts.find((thread) => thread.id === preferredId);
       setSelectedModel(preferredDraft?.provider && preferredDraft.modelId ? { provider: preferredDraft.provider, modelId: preferredDraft.modelId } : (defaultModelRef.current ?? null));
       setSelectedThinkingLevel(preferredDraft?.thinkingLevel ?? defaultThinkingLevelRef.current ?? "auto");
       const emptyThread = newThread(1);
-      const nextActiveId = activeIdRef.current && (persisted.some((thread) => thread.id === activeIdRef.current) || restoredDraftThreads.some((thread) => thread.id === activeIdRef.current))
-        ? activeIdRef.current
-        : recoveredActiveId ?? (hydrated.storageUnavailable ? restoredDraftThreads[0]?.id : undefined) ?? persisted[0]?.id ?? restoredDraftThreads[0]?.id ?? emptyThread.id;
+      const nextActiveId = preferredId ?? emptyThread.id;
       const quoteTargetId = nextActiveId;
       const withPendingQuotes = <T extends SideThread>(thread: T): T => pendingQuotes.length && thread.id === quoteTargetId
         ? { ...thread, draft: pendingQuotes.reduce(appendSideQuote, thread.draft) }
@@ -1617,7 +1654,7 @@ export function SidekickDrawer({
       setThreads((previous) => {
         const previousById = new Map(previous.map((thread) => [thread.id, thread]));
         const restoredDraftIds = new Set(quotedRestoredDraftThreads.map((thread) => thread.id));
-        const drafts = [...previous.filter((thread) => !thread.info && !recoveredThreadIds.has(thread.id) && !restoredDraftIds.has(thread.id))];
+        const drafts = previous.filter((thread) => !thread.info && !recoveredThreadIds.has(thread.id) && !restoredDraftIds.has(thread.id)).map(withPendingQuotes);
         for (const restored of quotedRestoredDraftThreads) {
           if (!drafts.some((thread) => thread.id === restored.id)) drafts.push(restored);
         }
@@ -1720,7 +1757,7 @@ export function SidekickDrawer({
         if (!busyThreads.has(activeId) || draft || storedImages.length) {
           setStoredSessionDraft(sessionDraftKey(current.info.id, remotePeer), { value: draft, images: storedImages });
         }
-      } else if (!current.storageUnavailable && creationInFlightRef.current !== activeId) {
+      } else if (!current.storageUnavailable && current.pendingQuestion === undefined && creationInFlightRef.current !== activeId) {
         const nextDraft: SavedSideDraft = {
           draft,
           images: storedImages,
@@ -1731,6 +1768,7 @@ export function SidekickDrawer({
           ...(current.imageStoreKey ? { imageStoreKey: current.imageStoreKey } : {}),
           ...(selectedModel ? { provider: selectedModel.provider, modelId: selectedModel.modelId } : {}),
           ...(selectedThinkingLevel ? { thinkingLevel: selectedThinkingLevel } : {}),
+          ...(current.fastMode ? { fastMode: current.fastMode } : {}),
         };
         if (!knownDraftRevisionsRef.current.has(activeId)) knownDraftRevisionsRef.current.set(activeId, current.draftRevision ?? null);
         void queueSideDraftPersistence(activeId, async (expectedDraftRevision) => ({
@@ -1746,7 +1784,7 @@ export function SidekickDrawer({
         ...(!thread.info && selectedThinkingLevel ? { thinkingLevel: selectedThinkingLevel } : {}),
       } : thread);
     });
-  }, [activeId, busyThreads, draft, images, remotePeer, selectedModel, selectedThinkingLevel, sessionId]);
+  }, [activeId, activeThread?.fastMode, busyThreads, draft, images, remotePeer, selectedModel, selectedThinkingLevel, sessionId]);
 
   // ChatWindow keeps this drawer mounted while closed; install before paint so its same-commit toolbar event cannot race the listener.
   useLayoutEffect(() => {
@@ -1865,7 +1903,7 @@ export function SidekickDrawer({
     const scope = sideScopeKey;
     if (sideScopeRef.current !== scope) return;
     for (const thread of threads) {
-      if (thread.info || thread.storageUnavailable) continue;
+      if (thread.info || thread.storageUnavailable || thread.pendingQuestion !== undefined) continue;
       const nextDraft: SavedSideDraft = {
         draft: thread.draft,
         images: thread.images.map(({ data, mimeType }) => ({ data, mimeType })),
@@ -1876,6 +1914,7 @@ export function SidekickDrawer({
         ...(thread.imageStoreKey ? { imageStoreKey: thread.imageStoreKey } : {}),
         ...(thread.provider && thread.modelId ? { provider: thread.provider, modelId: thread.modelId } : {}),
         ...(thread.thinkingLevel ? { thinkingLevel: thread.thinkingLevel } : {}),
+        ...(thread.fastMode ? { fastMode: thread.fastMode } : {}),
       };
       if (!knownDraftRevisionsRef.current.has(thread.id)) knownDraftRevisionsRef.current.set(thread.id, thread.draftRevision ?? null);
       void queueSideDraftPersistence(thread.id, async (expectedDraftRevision) => ({
@@ -1902,6 +1941,7 @@ export function SidekickDrawer({
       ...(thread.imageStoreKey ? { imageStoreKey: thread.imageStoreKey } : {}),
       ...(model ? { provider: model.provider, modelId: model.modelId } : {}),
       ...(thinking ? { thinkingLevel: thinking } : {}),
+      ...(thread.fastMode ? { fastMode: thread.fastMode } : {}),
     };
     if (!knownDraftRevisionsRef.current.has(thread.id)) knownDraftRevisionsRef.current.set(thread.id, thread.draftRevision ?? null);
     void queueSideDraftPersistence(thread.id, async (expectedDraftRevision) => ({
@@ -2029,6 +2069,21 @@ export function SidekickDrawer({
     }
     if (!draftThreadId) return;
     const requestScopeKey = sideDraftStorageKey(sessionId, remotePeer);
+    const requestScopeIsCurrent = () => mountedRef.current && sideScopeRef.current === requestScopeKey;
+    const restoreOptimisticCreation = () => {
+      if (!requestScopeIsCurrent()) return;
+      setThreads((previous) => previous.map((thread) => thread.id === draftThreadId ? {
+        ...thread,
+        draft: submittedMessage,
+        images: submittedImages,
+        pendingQuestion: undefined,
+        pendingImages: undefined,
+      } : thread));
+      if (activeIdRef.current === draftThreadId) {
+        setDraft(submittedMessage);
+        setImages(submittedImages);
+      }
+    };
     quoteRejectionThreadRef.current = null;
     if (activeThread.composerError) {
       setThreads((previous) => previous.map((thread) => thread.id === draftThreadId
@@ -2042,6 +2097,7 @@ export function SidekickDrawer({
       ...(submittedImages.length ? { images: submittedImages.map(({ data, mimeType }) => ({ type: "image", data, mimeType })) } : {}),
       ...(selectedModel ? { provider: selectedModel.provider, modelId: selectedModel.modelId } : {}),
       ...(selectedThinkingLevel !== "auto" ? { thinkingLevel: selectedThinkingLevel } : {}),
+      ...(activeThread.fastMode ? { fastMode: activeThread.fastMode } : {}),
     };
     const operationFingerprint = sideOperationFingerprint(body);
     if (activeThread.operationKey && activeThread.safeToRetry !== true && activeThread.operationFingerprint !== operationFingerprint) {
@@ -2059,6 +2115,7 @@ export function SidekickDrawer({
       operationFingerprint,
       ...(selectedModel ? { provider: selectedModel.provider, modelId: selectedModel.modelId } : {}),
       ...(selectedThinkingLevel ? { thinkingLevel: selectedThinkingLevel } : {}),
+      ...(activeThread.fastMode ? { fastMode: activeThread.fastMode } : {}),
     };
     const candidateRequestBody = { ...body, idempotencyKey: candidateOperationKey };
     if (serializedBodyBytes(candidateRequestBody) > SIDE_PROXY_BODY_LIMIT_BYTES) {
@@ -2067,6 +2124,21 @@ export function SidekickDrawer({
       return;
     }
     if (!knownDraftRevisionsRef.current.has(draftThreadId)) knownDraftRevisionsRef.current.set(draftThreadId, activeThread.draftRevision ?? null);
+    if (requestScopeIsCurrent()) {
+      const pendingImages = submittedImages.map((image) => ({ ...image }));
+      setThreads((previous) => previous.map((thread) => thread.id === draftThreadId ? {
+        ...thread,
+        draft: "",
+        images: [],
+        pendingQuestion: submittedMessage,
+        pendingImages,
+        composerError: undefined,
+      } : thread));
+      if (activeIdRef.current === draftThreadId) {
+        setDraft("");
+        setImages([]);
+      }
+    }
     setCreating(draftThreadId);
     const releasePending = () => {
       if (creationInFlightRef.current === draftThreadId) creationInFlightRef.current = null;
@@ -2087,30 +2159,29 @@ export function SidekickDrawer({
           : { ok: false, draftRevision: expectedDraftRevision, status: "storage-error" };
       });
     } catch (error) {
-      releasePending();
       const current = threadsRef.current.find((thread) => thread.id === draftThreadId);
-      if (mountedRef.current && sideScopeRef.current === requestScopeKey && current?.draft === submittedMessage && sameSideImages(current.images, submittedImages)) {
-        setThreadComposerError(draftThreadId, error instanceof Error ? error.message : String(error));
-      }
+      if (requestScopeIsCurrent() && current) setThreadComposerError(draftThreadId, error instanceof Error ? error.message : String(error));
+      restoreOptimisticCreation();
+      releasePending();
       return;
     }
     if (!reservation.ok || !reservation.operationKey) {
-      releasePending();
-      const current = threadsRef.current.find((thread) => thread.id === draftThreadId);
-      if (mountedRef.current && sideScopeRef.current === requestScopeKey && current?.draft === submittedMessage && sameSideImages(current.images, submittedImages)) {
+      if (requestScopeIsCurrent() && threadsRef.current.some((thread) => thread.id === draftThreadId)) {
         setThreadComposerError(draftThreadId, "This Side draft changed in another tab or could not be saved safely. Keep your local input, reload the draft, or start a new topic; enable browser storage and storage locking before sending.");
       }
+      restoreOptimisticCreation();
+      releasePending();
       return;
     }
     const operationKey = reservation.operationKey;
     const requestBody = { ...body, idempotencyKey: operationKey };
     const storedDraft: SavedSideDraft = { ...candidateDraft, operationKey };
-    const requestScopeIsCurrent = () => mountedRef.current && sideScopeRef.current === requestScopeKey;
     const requestDraftIsMounted = () => {
       if (!requestScopeIsCurrent()) return false;
       const current = threadsRef.current.find((thread) => thread.id === draftThreadId);
       return Boolean(current && !current.info && (!current.operationKey || current.operationKey === operationKey)
-        && current.draft === submittedMessage && sameSideImages(current.images, submittedImages));
+        && ((current.draft === submittedMessage && sameSideImages(current.images, submittedImages))
+          || (current.pendingQuestion === submittedMessage && sameSideImages(current.pendingImages ?? [], submittedImages))));
     };
     const canReportCreationFailure = () => {
       if (!requestDraftIsMounted()) return false;
@@ -2198,7 +2269,7 @@ export function SidekickDrawer({
             : thread);
         }
         return previous.map((thread) => thread.id === draftThreadId
-          ? { ...thread, id: info.id, sessionId: info.id, info, draft: "", images: [], count: info.sideMessageCount ?? 1, operationKey: undefined, operationFingerprint: undefined, safeToRetry: undefined }
+          ? { ...thread, id: info.id, sessionId: info.id, info, draft: "", images: [], pendingQuestion: undefined, pendingImages: undefined, count: info.sideMessageCount ?? 1, operationKey: undefined, operationFingerprint: undefined, safeToRetry: undefined }
           : thread);
       });
       const wasActive = activeIdRef.current === draftThreadId;
@@ -2220,8 +2291,9 @@ export function SidekickDrawer({
       const visibleMessage = failurePersistenceAttempted && !failurePersistenceSucceeded && !finalizationError
         ? `${message} The failure could not be saved safely; keep this draft open and verify browser storage before retrying.`
         : message;
-      if (!finalizationError && canReportCreationFailure()) setThreadComposerError(draftThreadId, visibleMessage);
-      else if (finalizationError && requestScopeIsCurrent()) setThreadComposerError(draftThreadId, visibleMessage);
+      const canReport = !finalizationError && canReportCreationFailure();
+      restoreOptimisticCreation();
+      if (canReport || (finalizationError && requestScopeIsCurrent())) setThreadComposerError(draftThreadId, visibleMessage);
     } finally {
       releasePending();
     }
@@ -2257,6 +2329,13 @@ export function SidekickDrawer({
   const activeSideBusy = activeThread ? busyThreads.has(activeThread.id) : false;
   const canPromote = Boolean(activeThread?.info && (activeThread.info.sideMessageCount ?? 0) > 0 && !activeSideBusy);
   const activeModel = activeThread?.info ? null : selectedModel;
+  const sideModel = modelList?.find((entry) => entry.provider === activeModel?.provider && entry.id === activeModel?.modelId);
+  const inheritsParentModel = activeModel?.provider === defaultModel?.provider && activeModel?.modelId === defaultModel?.modelId;
+  const draftSpeed = fastModeStatusForCapabilities(activeThread?.fastMode ?? (inheritsParentModel ? defaultFastMode?.mode : undefined) ?? "default", {
+    supported: sideModel?.fastModeSupported ?? (inheritsParentModel && defaultFastMode?.supported === true),
+    ultrafastSupported: sideModel?.ultrafastSupported ?? (inheritsParentModel && defaultFastMode?.ultrafastSupported === true),
+    defaultMode: sideModel?.responseSpeedDefault ?? (inheritsParentModel ? defaultFastMode?.defaultMode : undefined),
+  });
   const headerThreads = threads.map((thread, index) => ({ id: thread.id, label: thread.label || `${index + 1}`, count: thread.count }));
   const headerElement = <SidekickHeader threads={headerThreads} activeThreadId={activeThread?.id ?? ""} busyThreads={busyThreads} pendingThreadIds={creating ? new Set([creating]) : undefined} mainBusy={mainBusy} expanded={expanded} rightPanel={isRightPanelPlacement} canFork={canPromote} isForking={promoting} isPortal={Boolean(shouldPortalToTopbar && topbarTarget)} onSelect={selectThread} onCloseThread={closeThread} onDelete={(event, id) => void deleteThread(event, id)} onCreate={createThread} onFork={() => void promoteActiveSideSession()} onExpand={() => setExpanded((value) => !value)} onClose={onClose} />;
   const activeContent = activeThread?.info ? (
@@ -2277,7 +2356,11 @@ export function SidekickDrawer({
     />
   ) : (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, background: "var(--bg-panel)" }}>
-      <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "14px 14px" }}><HowItWorks /></div>
+      <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "14px 14px" }}>
+        {activeThread?.pendingQuestion !== undefined && creating === activeThread.id
+          ? <PendingSideQuestion question={activeThread.pendingQuestion} images={activeThread.pendingImages ?? []} />
+          : <HowItWorks />}
+      </div>
       <SidekickComposer
         draft={draft}
         setDraft={setDraft}
@@ -2292,15 +2375,26 @@ export function SidekickDrawer({
         currentModel={activeModel}
         thinkingLevels={modelThinkingLevels}
         thinkingLevel={selectedThinkingLevel}
+        fastMode={draftSpeed}
+        onFastModeChange={(mode) => {
+          if (activeThread?.operationKey && activeThread.safeToRetry !== true) {
+            setActiveComposerError(t("sidekick.speedChangeUnknown"));
+            return;
+          }
+          setThreads((previous) => previous.map((thread) => thread.id === activeId && !thread.info ? { ...thread, fastMode: mode } : thread));
+        }}
         onModelChange={(provider, modelId) => {
           const unresolved = activeThread?.operationKey && activeThread.safeToRetry !== true;
           if (unresolved) {
             setActiveComposerError("The previous Side question result is unknown. Keep its original model to retry, or start a new topic.");
             return;
           }
+          const target = modelList?.find((model) => model.provider === provider && model.id === modelId);
+          const retainedSpeed = allowsResponseSpeed(draftSpeed.mode, target) ? draftSpeed.mode : "default";
           setSelectedModel({ provider, modelId });
           setThreads((previous) => previous.map((thread) => thread.id === activeId && !thread.info
-            ? { ...thread, ...(thread.operationKey ? { safeToRetry: true } : { operationKey: undefined, operationFingerprint: undefined, safeToRetry: undefined }), provider, modelId }
+            ? { ...thread, ...(thread.operationKey ? { safeToRetry: true } : { operationKey: undefined, operationFingerprint: undefined, safeToRetry: undefined }), provider, modelId,
+                fastMode: retainedSpeed }
             : thread));
         }}
         onThinkingChange={(level) => {

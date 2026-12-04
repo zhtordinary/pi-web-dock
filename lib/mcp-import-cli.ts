@@ -103,17 +103,45 @@ const MANAGEMENT_CLIS = new Set(["pi", "claude", "codex", "gemini"]);
 /** `pi install npm:…` and the other package commands of pi's own CLI. */
 const PI_PACKAGE_COMMANDS = new Set(["install", "remove", "uninstall", "update", "list", "config"]);
 
+function commandStart(words: ShellWord[]): number | { error: McpImportNote } {
+  let index = 0;
+  const skipAssignments = () => {
+    while (words[index] && shellAssignment(words[index])) index++;
+  };
+  skipAssignments();
+  if (words[index]?.text === "env") {
+    index++;
+    if (words[index]?.text.startsWith("-")) {
+      return { error: { code: "cli-unknown-option", params: { cli: "env", option: words[index].text } } };
+    }
+    skipAssignments();
+  }
+  return index;
+}
+
 /** Reads one command line already split into words. */
 export function readCommandLine(words: ShellWord[]): CommandLineServers {
+  const start = commandStart(words);
+  if (typeof start !== "number") return start;
+  return readCliForm(words.slice(start)) ?? single(readServerCommand(words, start));
+}
+
+function readCliForm(words: ShellWord[]): CommandLineServers | undefined {
   let start = 0;
   let cli = programName(words[0]);
   if (["npx", "bunx", "pnpx"].includes(cli)) {
     let index = 1;
-    while (words[index]?.text.startsWith("-")) index++;
-    const pkg = words[index]?.text.replace(/^(@?[^@]+)@.*$/, "$1");
-    if (pkg && CLI_PACKAGES[pkg] && words[index + 1]?.text === "mcp") {
-      start = index;
-      cli = CLI_PACKAGES[pkg];
+    let declaredPackage: string | undefined;
+    while (words[index]?.text.startsWith("-")) {
+      const option = words[index++].text;
+      if (option === "-p" || option === "--package") declaredPackage = words[index++]?.text;
+      else if (option.startsWith("--package=")) declaredPackage = option.slice("--package=".length);
+    }
+    const pkg = (declaredPackage ?? words[index]?.text)?.replace(/^(@?[^@]+)@.*$/, "$1");
+    const packageCli = pkg && CLI_PACKAGES[pkg];
+    if (packageCli && (!declaredPackage || programName(words[index]) === packageCli)) {
+      start = declaredPackage ? index : (programName(words[index + 1]) === packageCli ? index + 1 : index);
+      cli = packageCli;
     }
   }
   const rest = words.slice(start + 1);
@@ -138,7 +166,7 @@ export function readCommandLine(words: ShellWord[]): CommandLineServers {
   if (["code", "code-insiders", "codium", "cursor"].includes(cli) && words.some((word) => word.text === "--add-mcp" || word.text.startsWith("--add-mcp="))) {
     return readCodeAddMcp(words.slice(1));
   }
-  return single(readServerCommand(words));
+  return undefined;
 }
 
 function single(outcome: EntryOutcome | { error: McpImportNote }): CommandLineServers {
@@ -148,24 +176,12 @@ function single(outcome: EntryOutcome | { error: McpImportNote }): CommandLineSe
 // ---------------------------------------------------------------------------
 // A server's own command line
 
-function readServerCommand(words: ShellWord[]): EntryOutcome | { error: McpImportNote } {
+function readServerCommand(words: ShellWord[], index: number): EntryOutcome | { error: McpImportNote } {
   const draft = new ServerDraft("command-line", false);
   draft.transport = "stdio";
-  let index = 0;
-  const assign = () => {
-    for (; index < words.length; index++) {
-      const assignment = shellAssignment(words[index]);
-      if (!assignment) break;
-      draft.env.push([assignment.name, wordSegments(assignment.value, LITERAL_GRAMMAR, true)]);
-    }
-  };
-  assign();
-  if (words[index]?.text === "env") {
-    index++;
-    if (words[index]?.text.startsWith("-")) {
-      return { error: { code: "cli-unknown-option", params: { cli: "env", option: words[index].text } } };
-    }
-    assign();
+  for (const word of words.slice(0, index)) {
+    const assignment = shellAssignment(word);
+    if (assignment) draft.env.push([assignment.name, wordSegments(assignment.value, LITERAL_GRAMMAR, true)]);
   }
   const command = words[index];
   if (!command) return { error: { code: "no-command-or-url" } };

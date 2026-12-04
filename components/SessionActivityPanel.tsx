@@ -30,6 +30,7 @@ import { statusSoundRequestId, useAudio, tryPlaySoundRequest, waitSoundRequestId
 import { announceReaderMenuOpen, ReaderFloatingMultiSelect, ReaderFloatingSelect, type ReaderSelectOption } from "./ReaderFloatingSelect";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { SessionSearchInput } from "./SessionSearchInput";
+import { ArchivePendingGroup } from "./ArchivePendingGroup";
 import { SessionSubprojectMenu } from "./SessionSubprojectMenu";
 import { SessionContextMenu } from "./SessionContextMenu";
 import type { SessionStorageCategory } from "@/lib/session-category-state";
@@ -53,6 +54,7 @@ import { ACTIVITY_TIME_RANGE_VALUES, isWithinActivityTimeRange, sessionActivityD
 import { isSubagentCompletionConfirmed } from "@/lib/session-activity-status";
 import { lineageParentId } from "@/lib/session-lineage";
 import { isHiddenRelation } from "@/lib/session-family";
+import { archiveIntentSnapshot, mergeArchiveIntentSnapshots } from "@/lib/session-archive-snapshots";
 import { sessionDisplayTitle, sessionModelLabel, sessionModelValue } from "@/lib/session-display";
 import { useSubagentVisibility, setSubagentVisibility } from "@/hooks/useSubagentVisibility";
 
@@ -1995,7 +1997,12 @@ function useSessionActivityData({
         // SSE 已经先行投影过的事件不能被请求开始前的旧快照覆盖。
         // 事件触发的 waitForCurrent 刷新会在旧请求结束后再取一次。
         if (eventRevisionAtRequest !== activityRevisionRef.current) return;
-        setData(body);
+        let previousIntents: unknown;
+        const archiveKey = `pi-web.archive-pending.v1:${body.device.id}:${activityScope}`;
+        try { previousIntents = JSON.parse(window.localStorage.getItem(archiveKey) ?? "[]"); } catch { /* Device warnings still show an unavailable status. */ }
+        const archiveIntents = mergeArchiveIntentSnapshots(body, previousIntents);
+        try { window.localStorage.setItem(archiveKey, JSON.stringify(archiveIntentSnapshot(archiveIntents))); } catch { /* Current server state remains authoritative. */ }
+        setData({ ...body, archiveIntents });
         setSnapshotKey(stateKey);
         if (body.sessions) registerSessionLineage(body.sessions);
         if (body.viewedAt) onViewedAtChange?.(body.viewedAt);
@@ -2268,9 +2275,10 @@ function useSessionActivityData({
   const unavailableDevices = hasCurrentSnapshot
     ? (data?.devices ?? []).filter((device) => device.online === false && matchesActivityDevice(device.id, filters.device, activityScope))
     : [];
-  const incompleteSnapshot = unavailableDevices.length > 0 || (hasCurrentSnapshot && (data?.metadataWarnings ?? []).some(
-    (warning) => matchesActivityDevice(warning.deviceId, filters.device, activityScope),
-  ));
+  const metadataWarnings = hasCurrentSnapshot
+    ? (data?.metadataWarnings ?? []).filter((warning) => matchesActivityDevice(warning.deviceId, filters.device, activityScope))
+    : [];
+  const incompleteSnapshot = unavailableDevices.length > 0 || metadataWarnings.length > 0;
 
   // 隐藏页视图：被隐藏的设备对象（下拉/区块渲染 + 取消隐藏）。
   const hiddenDevices = useMemo(() => {
@@ -2667,7 +2675,7 @@ function useSessionActivityData({
   }, [data?.device.id, refresh]);
 
   return {
-    data, loading, error, hasCurrentSnapshot, incompleteSnapshot, unavailableDevices, refresh, devices, projects, timeFiltered, filtered, subagentParents, groups: hasCurrentSnapshot ? groups : [],
+    data, loading, error, hasCurrentSnapshot, incompleteSnapshot, unavailableDevices, metadataWarnings, refresh, devices, projects, timeFiltered, filtered, subagentParents, groups: hasCurrentSnapshot ? groups : [],
     showProjectDeviceGroups, projectFilterLabel, formatTime, formatDuration, statusLabel,
     handleDeleteKnownProject,
     projectBuckets,
@@ -2979,6 +2987,9 @@ export function SessionActivityPanel({
           <Icon name="activity" size={16} />
           <strong style={{ fontSize: 13, fontWeight: 650, whiteSpace: "nowrap" }}>{t("sessionActivity.title")}</strong>
           <span style={{ color: "var(--text-dim)", fontSize: 11, whiteSpace: "nowrap" }}>{activity.filtered.length}/{activity.data?.sessions.length ?? 0}</span>
+          {activity.hasCurrentSnapshot && state.archiveView === "active" && (activity.data?.archiveIntents ?? []).some((intent) => matchesActivityDevice(intent.deviceId, state.device, activityScope)) && <button type="button" onClick={() => updateState({ archiveView: "archived" })}>
+            {t("archivePending.title")} {(activity.data?.archiveIntents ?? []).filter((intent) => matchesActivityDevice(intent.deviceId, state.device, activityScope)).length}
+          </button>}
         </div>
         <span style={{ flex: 1, minWidth: 0 }} />
         {activityScope !== "local" && (
@@ -3097,12 +3108,13 @@ export function SessionActivityPanel({
       </div>
 
       <div ref={scrollRef} onScroll={(event) => updateState({ scrollTop: event.currentTarget.scrollTop })} style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
+        {activity.hasCurrentSnapshot && state.archiveView === "archived" && <ArchivePendingGroup
+          intents={(activity.data?.archiveIntents ?? []).filter((intent) => matchesActivityDevice(intent.deviceId, state.device, activityScope))}
+          localDeviceId={localDeviceId} onChanged={() => { clearSessionActivityCache(); void activity.refresh(undefined, true, true); }} />}
+        {activity.hasCurrentSnapshot && (activity.data?.archiveStatusUnavailable ?? []).filter((id) => matchesActivityDevice(id, state.device, activityScope)).length > 0
+          && <div role="status" style={emptyStyle}>{t("archivePending.statusUnavailable")}: {(activity.data?.archiveStatusUnavailable ?? []).filter((id) => matchesActivityDevice(id, state.device, activityScope)).join(", ")}</div>}
         {activity.loading && (!activity.hasCurrentSnapshot || !activity.data || activity.data.sessions.length === 0) && <div style={emptyStyle}>{t("sessionActivity.loading")}</div>}
-        {(activity.data?.metadataWarnings?.length ?? 0) > 0 && <div role="status" style={{ ...emptyStyle, color: "var(--warning, #a16207)" }}>
-          {t(activity.data!.metadataWarnings!.some(warning => warning.domain === "hidden") ? "sessionActivity.visibilityUnavailable" : "sessionActivity.metadataUnavailable")}
-          {" "}{activity.data!.metadataWarnings!.map(warning => `${warning.deviceId}: ${warning.domain}`).join(", ")}
-          <button type="button" onClick={() => void activity.refresh()} style={iconButtonStyle}>{t("sessionActivity.refresh")}</button>
-        </div>}
+        <ActivityMetadataNotices warnings={activity.metadataWarnings} devices={activity.devices} />
         {!activity.loading && activity.error && !activity.hasCurrentSnapshot && <div style={{ ...emptyStyle, color: "#dc2626" }}>{t("sessionActivity.loadFailed")}: {activity.error}</div>}
         {activity.unavailableDevices.length > 0 && <div role="status" style={emptyStyle}>{t("sessionActivity.loadFailed")}: {activity.unavailableDevices.map((device) => `${deviceLabel(device.name)} (${t("sessionActivity.offline")})`).join(", ")}</div>}
         {/* Offline state is surfaced in the device filter selector labels, not as a separate banner row. */}
@@ -4632,6 +4644,33 @@ const selectStyle: React.CSSProperties = {
 
 const emptyStyle: React.CSSProperties = { padding: "28px 14px", color: "var(--text-dim)", fontSize: 12, textAlign: "center" };
 
+type ActivityMetadataWarnings = NonNullable<SessionActivityResponse["metadataWarnings"]>;
+
+function activityNoticeMessage({ domain, code }: ActivityMetadataWarnings[number]): string {
+  if (code === "headerless_session_metadata") return "sessionActivity.skippedPlanState";
+  if (code === "execution_observation_incomplete") return "sessionActivity.runStatusUnavailable";
+  switch (domain) {
+    case "hidden": return "sessionActivity.visibilityUnavailable";
+    case "favorites": return "sessionActivity.favoritesUnavailable";
+    case "categories": return "sessionActivity.categoriesUnavailable";
+    case "viewed": return "sessionActivity.readStatusUnavailable";
+    default: return "sessionActivity.listDetailsUnavailable";
+  }
+}
+
+function ActivityMetadataNotices({ warnings, devices }: { warnings: ActivityMetadataWarnings; devices: SessionActivityDevice[] }) {
+  const { t } = useI18n();
+  if (warnings.length === 0) return null;
+  return (
+    <div role="status" style={{ ...emptyStyle, display: "grid", gap: 4, padding: "8px 14px", textAlign: "start", overflowWrap: "anywhere", color: "var(--text-muted)" }}>
+      {warnings.map((warning) => {
+        const device = deviceLabel(devices.find(({ id }) => id === warning.deviceId)?.name ?? warning.deviceId);
+        return <div key={`${warning.deviceId}:${warning.domain}:${warning.code}`}>{t(activityNoticeMessage(warning), { device })}</div>;
+      })}
+    </div>
+  );
+}
+
 interface SessionActivitySidebarProps {
   selectedSessionId: string | null;
   selectedSessionKey?: string | null;
@@ -4993,6 +5032,14 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
       </div>
       {!headerOnly && (
       <div ref={scrollRef} style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
+        {activity.hasCurrentSnapshot && filters.archiveView === "active" && (activity.data?.archiveIntents ?? []).some((intent) => matchesActivityDevice(intent.deviceId, filters.device, activityScope)) && <button type="button" onClick={() => setFilters({ archiveView: "archived" })}>
+          {t("archivePending.title")} {(activity.data?.archiveIntents ?? []).filter((intent) => matchesActivityDevice(intent.deviceId, filters.device, activityScope)).length}
+        </button>}
+        {activity.hasCurrentSnapshot && filters.archiveView === "archived" && <ArchivePendingGroup
+          intents={(activity.data?.archiveIntents ?? []).filter((intent) => matchesActivityDevice(intent.deviceId, filters.device, activityScope))}
+          localDeviceId={localDeviceId} onChanged={() => { clearSessionActivityCache(); void activity.refresh(undefined, true, true); }} />}
+        {activity.hasCurrentSnapshot && (activity.data?.archiveStatusUnavailable ?? []).filter((id) => matchesActivityDevice(id, filters.device, activityScope)).length > 0
+          && <div role="status" style={emptyStyle}>{t("archivePending.statusUnavailable")}: {(activity.data?.archiveStatusUnavailable ?? []).filter((id) => matchesActivityDevice(id, filters.device, activityScope)).join(", ")}</div>}
         {hidden && activity.hiddenDevices.length > 0 && (
           <section>
             <div style={{ ...activitySidebarGroupHeaderStyle, width: "100%", justifyContent: "space-between" }}>
@@ -5077,10 +5124,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
           ))
         )}
         {searchQuery.trim().length === 0 && activity.loading && (!activity.hasCurrentSnapshot || !activity.data || activity.data.sessions.length === 0) && <div style={emptyStyle}>{t("sessionActivity.loading")}</div>}
-        {(activity.data?.metadataWarnings?.length ?? 0) > 0 && <div role="status" style={emptyStyle}>
-          {t(activity.data!.metadataWarnings!.some(warning => warning.domain === "hidden") ? "sessionActivity.visibilityUnavailable" : "sessionActivity.metadataUnavailable")}
-          <button type="button" onClick={() => void activity.refresh()} style={iconButtonStyle}>{t("sessionActivity.refresh")}</button>
-        </div>}
+        <ActivityMetadataNotices warnings={activity.metadataWarnings} devices={activity.devices} />
         {searchQuery.trim().length === 0 && !activity.loading && activity.error && !activity.hasCurrentSnapshot && <div style={{ ...emptyStyle, color: "#dc2626" }}>{t("sessionActivity.loadFailed")}</div>}
         {activity.unavailableDevices.length > 0 && <div role="status" style={emptyStyle}>{t("sessionActivity.loadFailed")}: {activity.unavailableDevices.map((device) => `${deviceLabel(device.name)} (${t("sessionActivity.offline")})`).join(", ")}</div>}
         {searchQuery.trim().length === 0 && !activity.loading && activity.hasCurrentSnapshot && !activity.incompleteSnapshot && activity.groups.length === 0 && (

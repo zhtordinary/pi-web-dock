@@ -24,10 +24,11 @@ test("ModelRoutingConfig provides one-click manual switch for all non-idle sessi
   // Filters sessions whose status is NOT idle
   assert.match(source, /filter\(\(s\)\s*=>\s*s\.status\s*&&\s*s\.status\s*!==\s*"idle"\)/);
 
-  // Dispatches set_model and thinkingLevel
+  // The target model, reasoning and speed must change together on the target runtime.
   assert.match(source, /sendAgentCommand\(\s*item\.session\.id,\s*\{[\s\S]*?type:\s*"set_model"/);
   assert.match(source, /thinkingLevel:\s*route\.thinkingLevel/);
-  assert.match(source, /type:\s*"set_thinking_level",\s*level:\s*route\.thinkingLevel/);
+  assert.match(source, /fastMode:\s*route\.fastMode \?\? "default"/);
+  assert.doesNotMatch(source, /type:\s*"set_thinking_level"/);
 
   // Exposes non-idle count in header
   assert.match(source, /t\("modelRouting\.nonIdleCount", \{ count: nonIdleCount \}\)/);
@@ -88,7 +89,7 @@ const saveSource = source.slice(source.indexOf("  const handleSave = useCallback
 
 function routeHarness() {
   const original = [
-    { id: "a", provider: "one", model: "model-a", thinkingLevel: "high", maxAttempts: 3 },
+    { id: "a", provider: "one", model: "model-a", thinkingLevel: "high", fastMode: "ultrafast", maxAttempts: 3 },
     { id: "b", provider: "two", model: "model-b", thinkingLevel: "max", maxAttempts: 4 },
     { id: "c", provider: "three", model: "model-c", thinkingLevel: "low", maxAttempts: 2 },
   ];

@@ -49,20 +49,25 @@ export function getFileExt(filePath: string): string {
   return getBaseName(filePath).toLowerCase().split(".").pop() ?? "";
 }
 
+export function getExtensionMime(types: Record<string, string>, filePath: string): string | null {
+  const extension = getFileExt(filePath);
+  return Object.hasOwn(types, extension) ? types[extension] : null;
+}
+
 export function getImageMime(filePath: string): string | null {
-  return IMAGE_EXT_TO_MIME[getFileExt(filePath)] ?? null;
+  return getExtensionMime(IMAGE_EXT_TO_MIME, filePath);
 }
 
 export function getAudioMime(filePath: string): string | null {
-  return AUDIO_EXT_TO_MIME[getFileExt(filePath)] ?? null;
+  return getExtensionMime(AUDIO_EXT_TO_MIME, filePath);
 }
 
 export function getVideoMime(filePath: string): string | null {
-  return VIDEO_EXT_TO_MIME[getFileExt(filePath)] ?? null;
+  return getExtensionMime(VIDEO_EXT_TO_MIME, filePath);
 }
 
 export function getDocumentMime(filePath: string): string | null {
-  return DOCUMENT_EXT_TO_MIME[getFileExt(filePath) as DocumentPreviewKind] ?? null;
+  return getExtensionMime(DOCUMENT_EXT_TO_MIME, filePath);
 }
 
 export function documentPreviewKind(filePath: string): DocumentPreviewKind | null {

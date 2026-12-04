@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createPiWebBuiltinExtensions } from "./builtin-extensions";
 import { createReaderAgentSessionServices } from "./model-runtime";
+import { appendSessionFastMode, assertFastModeAvailable, createFastModeExtension, installFastModePayloadHook, type FastModeSelection } from "./fast-mode";
 import { createCompactionModelExtension } from "./compaction-model-extension";
 import { createProjectCommandPowerShellExtension, preferUserPowerShellExtension } from "./project-command-env";
 import { acquireSessionRuntimeOwnership, type SessionRuntimeOwnership } from "./session-runtime-ownership";
@@ -28,6 +29,7 @@ import {
   readSubagentSessionResources,
   resolveSubagentProfile,
   subagentExtensionLoaderOptions,
+  configuredPackageRoots,
   subagentToolOptions,
   SUBAGENT_CONTROL_TOOL_NAMES,
   SUBAGENT_META_TYPE,
@@ -45,6 +47,7 @@ import { buildSubagentPromptPlan } from "./subagent-prompt";
 import { createSubagentSkillsBinding } from "./subagent-skills";
 import { appendSubagentInputFiles, loadSubagentInputFiles, subagentInputLimits } from "./subagent-input";
 import { getProjectTrustStatus } from "./project-trust";
+import { prepareLegacySettingsProjection } from "./project-resource-policy";
 import { createSubagentMcpPolicyExtension } from "./mcp-read-only-policy";
 import { resolveShellTools } from "./powershell-settings";
 import {
@@ -80,6 +83,7 @@ export interface HostSession {
   isRunning(): boolean;
   isStopRequested?(): boolean;
   waitUntilReady(): Promise<void>;
+  waitForCompactionContinuation?(): Promise<void> | undefined;
   admitSubagentExecution?(completion: Promise<unknown>, cancel: () => void): void;
   prepareMcpForRun?(signal: AbortSignal): Promise<boolean>;
 }
@@ -100,6 +104,7 @@ export interface SubagentRuntimeDependencies {
       projectTrusted?: boolean;
       runtimeOwnership?: SessionRuntimeOwnership;
       agentDir?: string;
+      fastModeState?: { mode: FastModeSelection };
     },
   ): HostSession | void;
   reopenSession(sessionId: string, sessionFile: string, parentSessionId?: string): Promise<HostSession>;
@@ -230,6 +235,21 @@ interface TurnLimitGuard {
   dispose(): void;
 }
 
+type SteeringOverride = { forced: boolean; restore: "one-at-a-time" | "all" };
+declare global {
+  var __piSubagentSteeringOverrides: WeakMap<AgentSessionLike, SteeringOverride> | undefined;
+}
+
+function steeringOverrides(): WeakMap<AgentSessionLike, SteeringOverride> {
+  return globalThis.__piSubagentSteeringOverrides ??= new WeakMap();
+}
+
+export function applySessionSteeringMode(inner: AgentSessionLike, mode: "one-at-a-time" | "all"): void {
+  const override = steeringOverrides().get(inner);
+  if (override) override.restore = mode;
+  if (!override?.forced) inner.agent.steeringMode = mode;
+}
+
 function installTurnLimitGuard(
   inner: AgentSessionLike,
   turnLimit: number | undefined,
@@ -244,7 +264,8 @@ function installTurnLimitGuard(
     hasQueuedMessages?: () => boolean;
   };
   const previousFinishTurn = turnLimitAgent.finishTurn;
-  const previousSteeringMode = turnLimitAgent.steeringMode;
+  const steeringOverride = { forced: false, restore: inner.agent.steeringMode };
+  steeringOverrides().set(inner, steeringOverride);
   const terminatingTools = new Set<string>();
   let turnCount = 0;
   let hardLimitReached = false;
@@ -277,6 +298,7 @@ function installTurnLimitGuard(
       undelivered = [...queue.steering, ...queue.followUp];
       return { action: "end" };
     }
+    steeringOverride.forced = true;
     turnLimitAgent.steeringMode = "all";
     await inner.steer(TURN_LIMIT_INSTRUCTION);
     return decision;
@@ -286,7 +308,8 @@ function installTurnLimitGuard(
     undelivered: () => undelivered,
     dispose: () => {
       turnLimitAgent.finishTurn = previousFinishTurn;
-      turnLimitAgent.steeringMode = previousSteeringMode;
+      turnLimitAgent.steeringMode = steeringOverride.restore;
+      if (steeringOverrides().get(inner) === steeringOverride) steeringOverrides().delete(inner);
       unsubscribeTools();
     },
   };
@@ -609,6 +632,7 @@ export function createSubagentController(
         ? parent.inner.settingsManager.isProjectTrusted()
         : getProjectTrustStatus(parent.cwd, agentDir).trusted;
       const settingsManager = SettingsManager.create(childCwd, agentDir, { projectTrusted });
+      await prepareLegacySettingsProjection(settingsManager, childCwd);
       const childSkillRuntimeContext = await createSubagentSkillRuntimeContext({
         cwd: childCwd,
         agentDir,
@@ -675,6 +699,7 @@ export function createSubagentController(
       if (!chatOnly) initTheme();
       const childExtensionFactories = [
         createCompactionModelExtension(settingsManager),
+        createFastModeExtension(),
         ...(resolveShellTools(effectiveProfileTools, settingsManager.getDefaultTools()).includes("powershell")
           ? [createProjectCommandPowerShellExtension({ cwd: childCwd })] : []),
         ...childBuiltinFactories,
@@ -685,7 +710,10 @@ export function createSubagentController(
           ...(mcpScope.allExtensionTools ? { allExtensionTools: true } : {}),
         }))] : []),
       ];
-      const childExtensionOptions = subagentExtensionLoaderOptions({ ...profile, mcp: mcpEnabled, codemode: codemodeEnabled });
+      const childExtensionOptions = subagentExtensionLoaderOptions(
+        { ...profile, mcp: mcpEnabled, codemode: codemodeEnabled },
+        configuredPackageRoots(childCwd, agentDir, settingsManager),
+      );
       const services = await createReaderAgentSessionServices({
         cwd: childCwd,
         agentDir,
@@ -790,6 +818,10 @@ export function createSubagentController(
         ...subagentToolOptions({ tools: activeTools, allExtensionTools, mcp: mcpEnabled }),
       });
       unregisteredInner = inner;
+      const fastModeState = { mode: profile.fastMode ?? "default" as const };
+      assertFastModeAvailable(fastModeState.mode, inner.model);
+      if (fastModeState.mode !== "default") appendSessionFastMode(sessionManager, fastModeState.mode);
+      installFastModePayloadHook(inner.agent, fastModeState);
       childInnerRef.current = inner;
       if (parentRemoteHost) {
         childRemoteHost = (await installRemoteClaudeHost({
@@ -830,6 +862,7 @@ export function createSubagentController(
         projectTrusted,
         runtimeOwnership: childOwnership,
         agentDir,
+        fastModeState,
       });
       if (!childSession) runtimeOwnership = childOwnership;
       const initialRun: SubagentRunInfo = {
@@ -891,6 +924,8 @@ export function createSubagentController(
           await prepareChildMcp(childSession, stored);
           if (stored.abortRequested) throw new Error("Stopped before subagent prompt");
           await inner.prompt(delegatedTask, { source: "rpc" });
+          const continuation = childSession?.waitForCompactionContinuation?.();
+          if (continuation) await continuation;
           const text = runResultText(sessionManager, runBaselineEntryCount);
           const stop = stored.abortRequested ? undefined : lastAssistantStop(sessionManager);
           const aborted = stored.abortRequested || stop?.aborted === true;
@@ -1113,6 +1148,8 @@ export function createSubagentController(
         await prepareChildMcp(wrapper, stored);
         if (stored.abortRequested) throw new Error("Stopped before subagent prompt");
         await wrapper!.inner.prompt(request.task, { source: "rpc" });
+        const continuation = wrapper!.waitForCompactionContinuation?.();
+        if (continuation) await continuation;
         const text = runResultText(manager, runBaselineEntryCount);
         const stop = stored.abortRequested ? undefined : lastAssistantStop(manager);
         const aborted = stored.abortRequested || stop?.aborted === true;

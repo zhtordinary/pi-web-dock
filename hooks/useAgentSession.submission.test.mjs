@@ -190,6 +190,36 @@ test("a storage failure never dispatches a prompt or removes the draft", async (
   assert.equal(h.notices.length, 1);
 });
 
+test("rejected submissions restore the original quote draft, not its formatted prompt", async () => {
+  for (const failure of ["busy", "storage", "rejected"]) {
+    const h = harness(), c = h.context;
+    const quote = { id: "quote-1", text: "quoted text", reply: "comment" };
+    const images = [{ data: "AAAA", mimeType: "image/png", previewUrl: "fixture" }];
+    const draft = { value: "question", images: [{ data: "AAAA", mimeType: "image/png" }], quotes: [quote], intentId: "intent" };
+    if (failure === "busy") c.agentRunningRef.current = true;
+    if (failure === "storage") c.reservePendingPrompt = async () => { throw new Error("storage unavailable"); };
+    if (failure === "rejected") c.submitSavedPrompt = async () => ({ status: "rejected", reason: "denied" });
+    const result = await actual("handleSend", c)("> quoted text\n\nquestion", images, undefined, draft);
+    assert.ok(["rejected", "early-return"].includes(result.status), failure);
+    assert.equal(h.restored.length, 1, failure);
+    assert.equal(h.restored[0][0], "question");
+    assert.equal(h.restored[0][1], images);
+    assert.equal(h.restored[0][2], "draft");
+    assert.equal(h.restored[0][3], draft.quotes);
+  }
+});
+
+test("an unknown submission keeps its saved identity without restoring or replaying it", async () => {
+  const h = harness();
+  h.context.submitSavedPrompt = async () => ({ status: "pending", reason: "transport" });
+  const draft = { value: "question", images: [], quotes: [{ id: "q", text: "quote" }], intentId: "intent" };
+  const result = await actual("handleSend", h.context)("> quote\n\nquestion", undefined, undefined, draft);
+  assert.equal(result.status, "unknown");
+  assert.equal(h.restored.length, 0);
+  assert.equal(h.saved.draft.quotes, draft.quotes);
+  assert.equal(h.commands.length, 0);
+});
+
 test("idle connected, restore and reconciliation cannot settle an unaccepted local submission", async () => {
   const h = harness(), c = h.context;
   const send = actual("handleSend", c);

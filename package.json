@@ -1,6 +1,6 @@
 {
   "name": "@zhtordinary/pi-web-dock",
-  "version": "0.18.1",
+  "version": "0.20.0",
   "description": "Web workbench for the pi coding agent: sessions, files, worktrees and multi-device activity in one browser UI",
   "homepage": "https://github.com/zhtordinary/pi-web-dock#readme",
   "repository": {
@@ -20,6 +20,9 @@
   "publishConfig": {
     "access": "public"
   },
+  "bundleDependencies": [
+    "@earendil-works/pi-coding-agent"
+  ],
   "files": [
     "bin",
     ".next",
@@ -36,7 +39,7 @@
     "packages/reader-usage-pricing"
   ],
   "scripts": {
-    "postinstall": "node bin/prepare-terminal.js",
+    "postinstall": "node bin/prepare-terminal.js && node bin/patch-sdk-settings.mjs",
     "dev": "next dev --webpack -H 127.0.0.1 -p 30141",
     "dev:lan": "next dev --webpack -H 0.0.0.0 -p 30141",
     "build": "node scripts/build-reader.mjs",
@@ -54,14 +57,14 @@
     "test:e2e:mcp": "node e2e/reader-mcp.mjs"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "1.6.0",
-    "@earendil-works/pi-ai": "1.6.0",
-    "@earendil-works/pi-codemode": "1.6.0",
-    "@earendil-works/pi-coding-agent": "1.6.0",
-    "@earendil-works/pi-mcp": "1.6.0",
-    "@earendil-works/pi-schema": "1.6.0",
-    "@earendil-works/pi-telemetry": "1.6.0",
-    "@earendil-works/pi-tui": "1.6.0",
+    "@earendil-works/pi-agent-core": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-codemode": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-mcp": "1.7.0",
+    "@earendil-works/pi-schema": "1.7.0",
+    "@earendil-works/pi-telemetry": "1.7.0",
+    "@earendil-works/pi-tui": "1.7.0",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "ansi_up": "^6.0.6",

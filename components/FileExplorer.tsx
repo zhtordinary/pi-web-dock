@@ -14,6 +14,7 @@ import {
   normalizeFilePathSlashes,
 } from "@/lib/file-paths";
 import { apiPathForPeer } from "@/lib/file-api";
+import { droppedUpload, pickedDirectoryUpload, pickedFolderUpload, type UploadSelection } from "@/lib/folder-upload-client";
 import { createLatestFileListing } from "@/lib/file-explorer-listing";
 import type { GitCommitDetail, GitCommitSummary, GitFileStatus, GitFileStatusKind, GitStatusResponse } from "@/lib/git-types";
 import type { GitHubReadOnlySnapshot, GitHubUnavailableReason } from "@/lib/git-github";
@@ -96,7 +97,7 @@ interface Props {
 export type FileNavigationDirection = "next" | "previous";
 
 export interface FileExplorerHandle {
-  openUploadPicker: (directory?: string) => void;
+  openUploadPicker: (directory?: string, folder?: boolean) => void;
   openCreate: (kind: CreateKind, directory?: string) => void;
   openFilterSettings: () => void;
   toggleFilterSettings: () => void;
@@ -137,6 +138,7 @@ interface UploadResponse {
   errors?: UploadError[];
   conflicts?: string[];
   nonReplaceable?: string[];
+  targetBinding?: string;
   error?: string;
 }
 
@@ -173,10 +175,13 @@ interface RenameResponse {
 
 interface PendingConflict {
   context: FileExplorerRequestContext;
-  files: File[];
+  selection: UploadSelection;
   conflicts: string[];
   nonReplaceable: string[];
+  targetBinding?: string;
 }
+
+type UploadTarget = Omit<FileExplorerRequestContext, "requestId">;
 
 async function responseError(res: Response, fallback: string): Promise<Error> {
   let message = `${fallback} (HTTP ${res.status})`;
@@ -363,16 +368,20 @@ function uploadFiles(
   strategy: UploadConflictStrategy,
   onProgress: (progress: number) => void,
   peer?: string,
+  tree?: UploadSelection["tree"],
+  targetBinding?: string,
 ): Promise<{ status: number; data: UploadResponse }> {
   return new Promise((resolve, reject) => {
     const formData = new FormData();
+    if (tree) formData.set("tree", JSON.stringify(tree));
     files.forEach((file) => formData.append("files", file, file.name));
 
     const xhr = new XMLHttpRequest();
     xhr.open(
       "POST",
-      apiFor(peer, `files/${encodeFilePathForApi(targetDirectory)}?type=upload&conflict=${strategy}`),
+      apiFor(peer, `files/${encodeFilePathForApi(targetDirectory)}?type=${tree ? "upload-tree" : "upload"}&conflict=${strategy}`),
     );
+    if (targetBinding) xhr.setRequestHeader("If-Match", targetBinding);
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) {
         onProgress(Math.round((event.loaded / event.total) * 100));
@@ -525,9 +534,9 @@ export function TreeNode({
   deleteConfirmation?: FileDeleteConfirmation;
   onRequestRename: (node: FileNode) => void;
   onRequestCreate: (directory: string, kind: CreateKind) => void;
-  onRequestUpload: (directory: string) => void;
+  onRequestUpload: (directory: string, folder?: boolean) => void;
   dropTargetPath?: string | null;
-  onDropFiles?: (directory: string, files: File[]) => void;
+  onDropFiles?: (directory: string, transfer: DataTransfer) => void;
   onDropTargetChange?: (path: string | null) => void;
   onChildrenLoaded: (directory: string, entries: FileNode[]) => void;
   onChildrenLoadSettled: (directory: string) => void;
@@ -756,9 +765,9 @@ export function TreeNode({
     setOpenMenuView("main");
     setContextMenu({
       x: Math.min(event.clientX, Math.max(8, window.innerWidth - 218)),
-      y: Math.min(event.clientY, Math.max(8, window.innerHeight - 205)),
+      y: Math.min(event.clientY, Math.max(8, window.innerHeight - (node.isDir ? 235 : 205))),
     });
-  }, []);
+  }, [node.isDir]);
   const [allowedLinkTarget, setAllowedLinkTarget] = useState<string | null>(null);
   const [allowingLink, setAllowingLink] = useState(false);
   const [allowLinkError, setAllowLinkError] = useState<string | null>(null);
@@ -866,7 +875,7 @@ export function TreeNode({
           event.preventDefault();
           event.stopPropagation();
           onDropTargetChange?.(null);
-          onDropFiles?.(node.fullPath, Array.from(event.dataTransfer.files));
+          onDropFiles?.(node.fullPath, event.dataTransfer);
         } : undefined}
         onKeyDown={(event) => {
           if (confirmingDelete && event.key === "Escape" && !confirmingDelete.busy) {
@@ -1112,6 +1121,7 @@ export function TreeNode({
               <FileActionMenuItem kind="folder" label={t("files.newFolder")} onClick={() => { setContextMenu(null); onRequestCreate(node.fullPath, "folder"); }} />
               <FileActionMenuItem kind="file" label={t("files.newDocument")} onClick={() => { setContextMenu(null); onRequestCreate(node.fullPath, "file"); }} />
               <FileActionMenuItem kind="upload" label={t("files.uploadHere")} onClick={() => { setContextMenu(null); onRequestUpload(node.fullPath); }} />
+              <FileActionMenuItem kind="upload" label={t("files.uploadFolder")} onClick={() => { setContextMenu(null); onRequestUpload(node.fullPath, true); }} />
               <div style={{ margin: "4px 0", borderTop: "1px solid var(--border)" }} />
             </>
           )}
@@ -1444,7 +1454,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   const { t, locale } = useI18n();
   const remotePeerRef = useRef(remotePeer);
   remotePeerRef.current = remotePeer;
-  const uploadTargetRef = useRef(cwd);
+  const uploadTargetRef = useRef<(UploadTarget & { folder: boolean }) | null>(null);
   const uploadRequestRef = useRef(0);
   const workspaceRef = useRef({ cwd, peer: remotePeer, generation: 0 });
   if (workspaceRef.current.cwd !== cwd || workspaceRef.current.peer !== remotePeer) {
@@ -1454,7 +1464,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       generation: workspaceRef.current.generation + 1,
     };
     uploadRequestRef.current += 1;
-    uploadTargetRef.current = cwd;
+    uploadTargetRef.current = null;
   }
   const currentWorkspaceRef = useRef<RenameWorkspace>({ cwd, peer: remotePeer });
   currentWorkspaceRef.current = { cwd, peer: remotePeer };
@@ -1596,11 +1606,13 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   useEffect(() => () => {
     renameRequestRef.current += 1;
     uploadRequestRef.current += 1;
+    uploadTargetRef.current = null;
     deleteRequestRef.current = null;
   }, []);
 
   const prevWorkspaceRef = useRef<{ cwd: string; peer?: string } | null>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
+  const folderUploadInputRef = useRef<HTMLInputElement>(null);
   const refreshToken = `${refreshKey ?? 0}:${treeRefreshKey}`;
   const uploadBusy = uploadPhase !== "idle";
   const filterProjectKey = getExplorerFilterProjectKey(cwd);
@@ -1711,26 +1723,24 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     setPendingCreate({ directory, kind });
   }, [createBusy, cwd, t]);
 
-  const requestUpload = useCallback((directory: string) => {
-    if (uploadBusy) return;
-    uploadTargetRef.current = directory;
-    uploadInputRef.current?.click();
-  }, [uploadBusy]);
+  const captureUploadContext = useCallback((target: string | UploadTarget): FileExplorerRequestContext => {
+    uploadTargetRef.current = null;
+    const { cwd, peer, generation, targetDirectory } = typeof target === "string"
+      ? { ...workspaceRef.current, targetDirectory: target }
+      : target;
+    return { cwd, peer, generation, targetDirectory, requestId: ++uploadRequestRef.current };
+  }, []);
 
   const handleRequestCreate = useCallback((directory: string, kind: CreateKind) => {
     requestCreate(kind, directory);
   }, [requestCreate]);
-
-  const handleRequestUpload = useCallback((directory: string) => {
-    requestUpload(directory);
-  }, [requestUpload]);
 
   const handleRootContextMenu = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
     event.stopPropagation();
     setRootContextMenu({
       x: Math.min(event.clientX, Math.max(8, window.innerWidth - 226)),
-      y: Math.min(event.clientY, Math.max(8, window.innerHeight - 116)),
+      y: Math.min(event.clientY, Math.max(8, window.innerHeight - 146)),
     });
   }, []);
 
@@ -2053,12 +2063,6 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     setNavigationRevision((value) => value + 1);
   }, []);
 
-  const captureUploadContext = useCallback((targetDirectory: string): FileExplorerRequestContext => ({
-    ...workspaceRef.current,
-    requestId: ++uploadRequestRef.current,
-    targetDirectory,
-  }), []);
-
   const isUploadContextCurrent = useCallback((context: FileExplorerRequestContext) => (
     isFileExplorerRequestCurrent(context, {
       ...workspaceRef.current,
@@ -2080,9 +2084,10 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   }, [isUploadContextCurrent]);
 
   const performUpload = useCallback(async (
-    files: File[],
+    selection: UploadSelection,
     strategy: UploadConflictStrategy,
     context: FileExplorerRequestContext,
+    targetBinding?: string,
   ) => {
     if (!isUploadContextCurrent(context)) return;
     setPendingConflict(null);
@@ -2091,15 +2096,17 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     setUploadPhase("uploading");
 
     try {
+      const { files, tree } = selection;
       const onProgress = createUploadProgressHandler(context, isUploadContextCurrent, setUploadProgress);
-      const { status, data } = await uploadFiles(context.targetDirectory, files, strategy, onProgress, context.peer);
+      const { status, data } = await uploadFiles(context.targetDirectory, files, strategy, onProgress, context.peer, tree, targetBinding);
       if (!isUploadContextCurrent(context)) return;
       if (status === 409 && data.conflicts?.length) {
         setPendingConflict({
           context,
-          files,
+          selection,
           conflicts: data.conflicts,
           nonReplaceable: data.nonReplaceable ?? [],
+          targetBinding: data.targetBinding,
         });
         return;
       }
@@ -2117,8 +2124,11 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     }
   }, [applyUploadResult, isUploadContextCurrent]);
 
-  const prepareUpload = useCallback(async (files: File[], context: FileExplorerRequestContext) => {
-    if (files.length === 0 || uploadBusy || !isUploadContextCurrent(context)) return;
+  const prepareUpload = useCallback(async (
+    selected: File[] | (() => UploadSelection | Promise<UploadSelection>),
+    context: FileExplorerRequestContext,
+  ) => {
+    if (uploadBusy || !isUploadContextCurrent(context)) return;
     setUploadSummary(null);
     setHighlightedPaths(new Set());
     setPendingConflict(null);
@@ -2127,12 +2137,19 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     setUploadPhase("checking");
 
     try {
+      const selection = Array.isArray(selected) ? { files: selected } : await selected();
+      if (!isUploadContextCurrent(context)) return;
+      if (selection.tree) {
+        await performUpload(selection, "error", context);
+        return;
+      }
+      if (selection.files.length === 0) return;
       const res = await fetch(
         `${apiFor(context.peer, `files/${encodeFilePathForApi(context.targetDirectory)}?type=upload-check`)}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ fileNames: files.map((file) => file.name) }),
+          body: JSON.stringify({ fileNames: selection.files.map((file) => file.name) }),
         },
       );
       const data = await res.json().catch(() => ({})) as UploadResponse;
@@ -2142,14 +2159,14 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       if (data.conflicts?.length) {
         setPendingConflict({
           context,
-          files,
+          selection,
           conflicts: data.conflicts,
           nonReplaceable: data.nonReplaceable ?? [],
         });
         return;
       }
 
-      await performUpload(files, "error", context);
+      await performUpload(selection, "error", context);
     } catch (uploadFailure) {
       if (isUploadContextCurrent(context)) {
         setUploadError(uploadFailure instanceof Error ? uploadFailure.message : String(uploadFailure));
@@ -2158,6 +2175,34 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       if (isUploadContextCurrent(context)) setUploadPhase("idle");
     }
   }, [performUpload, uploadBusy, isUploadContextCurrent]);
+
+  const requestUpload = useCallback((directory: string, folder = false) => {
+    if (uploadBusy) return;
+    const input = (folder ? folderUploadInputRef : uploadInputRef).current;
+    if (!input) return;
+    const target = { ...workspaceRef.current, targetDirectory: directory, folder };
+    uploadTargetRef.current = target;
+    const fallback = () => {
+      if (uploadTargetRef.current !== target) return;
+      if (!folder || window.confirm(t("files.folderPickerIncomplete"))) input.click();
+      else uploadTargetRef.current = null;
+    };
+    const picker = (window as Window & { showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker;
+    if (!folder || !picker) { fallback(); return; }
+    const failed = (error: unknown) => {
+      if (uploadTargetRef.current !== target) return;
+      if (error instanceof DOMException && error.name === "SecurityError") { fallback(); return; }
+      uploadTargetRef.current = null;
+      if (!(error instanceof DOMException && error.name === "AbortError")) setUploadError(error instanceof Error ? error.message : String(error));
+    };
+    try {
+      void picker.call(window).then(handle => {
+        if (uploadTargetRef.current !== target || target.generation !== workspaceRef.current.generation) return;
+        uploadTargetRef.current = null;
+        void prepareUpload(() => pickedDirectoryUpload(handle), captureUploadContext(target));
+      }, failed);
+    } catch (error) { failed(error); }
+  }, [captureUploadContext, prepareUpload, t, uploadBusy]);
 
   const resetFileDrag = useCallback(() => {
     fileDragDepthRef.current = 0;
@@ -2187,17 +2232,17 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     }
   }, [resetFileDrag]);
 
-  const handleDropFiles = useCallback((directory: string, files: File[]) => {
+  const handleDropFiles = useCallback((directory: string, transfer: DataTransfer) => {
     resetFileDrag();
-    if (files.length === 0) return;
-    void prepareUpload(files, captureUploadContext(directory));
-  }, [captureUploadContext, prepareUpload, resetFileDrag]);
+    if (uploadBusy) return;
+    void prepareUpload(() => droppedUpload(transfer), captureUploadContext(directory));
+  }, [captureUploadContext, prepareUpload, resetFileDrag, uploadBusy]);
 
   const handleExplorerDrop = useCallback((event: React.DragEvent) => {
     if (!event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
     event.stopPropagation();
-    handleDropFiles(dropTargetPath ?? cwd, Array.from(event.dataTransfer.files));
+    handleDropFiles(dropTargetPath ?? cwd, event.dataTransfer);
   }, [cwd, dropTargetPath, handleDropFiles]);
 
   const handleDropTargetChange = useCallback((path: string | null) => {
@@ -2205,15 +2250,23 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   }, []);
 
   const handleUploadInput = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.target.files ?? []);
-    event.target.value = "";
-    if (files.length === 0) return;
-    void prepareUpload(files, captureUploadContext(uploadTargetRef.current));
-  }, [captureUploadContext, prepareUpload]);
+    const input = event.currentTarget;
+    const folder = input === folderUploadInputRef.current;
+    const files = Array.from(input.files ?? []);
+    input.value = "";
+    if (!uploadTargetRef.current || uploadTargetRef.current.folder !== folder) return;
+    if (!files.length || uploadBusy || uploadTargetRef.current.generation !== workspaceRef.current.generation) {
+      uploadTargetRef.current = null;
+      return;
+    }
+    if (folder) void prepareUpload(() => pickedFolderUpload(files), captureUploadContext(uploadTargetRef.current));
+    else void prepareUpload(files, captureUploadContext(uploadTargetRef.current));
+    uploadTargetRef.current = null;
+  }, [captureUploadContext, prepareUpload, uploadBusy]);
 
   useImperativeHandle(ref, () => ({
-    openUploadPicker(directory = cwd) {
-      requestUpload(directory);
+    openUploadPicker(directory = cwd, folder = false) {
+      requestUpload(directory, folder);
     },
     openCreate(kind, directory = cwd) {
       requestCreate(kind, directory);
@@ -2268,7 +2321,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       setUploadProgress(0);
       setUploadPhase("idle");
       uploadRequestRef.current += 1;
-      uploadTargetRef.current = cwd;
+      uploadTargetRef.current = null;
     }
 
     if (!filterReady || filterScope !== filterProjectKey) return;
@@ -2585,13 +2638,15 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
 
   return (
     <div
-      style={{ minHeight: "100%" }}
+      style={{ display: "flex", flexDirection: "column", minHeight: "100%" }}
       onDragEnter={handleExplorerDragEnter}
       onDragOver={handleExplorerDragOver}
       onDragLeave={handleExplorerDragLeave}
       onDrop={handleExplorerDrop}
     >
       <input ref={uploadInputRef} type="file" multiple hidden onChange={handleUploadInput} />
+      <input ref={folderUploadInputRef} type="file" hidden onChange={handleUploadInput}
+        {...({ webkitdirectory: "" } as React.InputHTMLAttributes<HTMLInputElement>)} />
       {showUploadFeedback && (
         <div style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)" }}>
         {uploadBusy && (
@@ -2621,7 +2676,9 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
         {pendingConflict && (
           <div role="alert" style={{ padding: 7, border: "1px solid color-mix(in srgb, #f59e0b 55%, var(--border))", borderRadius: 4, background: "color-mix(in srgb, #f59e0b 9%, var(--bg-panel))" }}>
             <div style={{ fontSize: 11, color: "var(--text)", lineHeight: 1.35, overflowWrap: "anywhere" }}>
-              {t("files.conflictSummary", { count: pendingConflict.conflicts.length, countSuffix: pendingConflict.conflicts.length === 1 ? "" : "s", files: pendingConflict.conflicts.join(", ") })}
+              {pendingConflict.selection.tree
+                ? t("files.folderUploadConflict", { files: pendingConflict.conflicts.join(", ") })
+                : t("files.conflictSummary", { count: pendingConflict.conflicts.length, countSuffix: pendingConflict.conflicts.length === 1 ? "" : "s", files: pendingConflict.conflicts.join(", ") })}
             </div>
             {pendingConflict.nonReplaceable.length > 0 && (
               <div style={{ marginTop: 3, fontSize: 10, color: "#f59e0b", lineHeight: 1.35, overflowWrap: "anywhere" }}>
@@ -2629,10 +2686,13 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
               </div>
             )}
             <div style={{ display: "flex", gap: 5, marginTop: 7 }}>
-              <button type="button" onClick={() => void performUpload(pendingConflict.files, "overwrite", pendingConflict.context)} style={{ height: 22, padding: "0 7px", border: "1px solid #ef4444", borderRadius: 4, background: "transparent", color: "#ef4444", cursor: "pointer", fontSize: 10 }}>
-                {t("files.replace")}
-              </button>
-              <button type="button" onClick={() => void performUpload(pendingConflict.files, "skip", pendingConflict.context)} style={{ height: 22, padding: "0 7px", border: "1px solid var(--border)", borderRadius: 4, background: "var(--bg-panel)", color: "var(--text)", cursor: "pointer", fontSize: 10 }}>
+              {!pendingConflict.selection.tree && (
+                <button type="button" onClick={() => void performUpload(pendingConflict.selection, "overwrite", pendingConflict.context)} style={{ height: 22, padding: "0 7px", border: "1px solid #ef4444", borderRadius: 4, background: "transparent", color: "#ef4444", cursor: "pointer", fontSize: 10 }}>
+                  {t("files.replace")}
+                </button>
+              )}
+              <button type="button" disabled={!!pendingConflict.selection.tree && !pendingConflict.targetBinding}
+                onClick={() => void performUpload(pendingConflict.selection, "skip", pendingConflict.context, pendingConflict.targetBinding)} style={{ height: 22, padding: "0 7px", border: "1px solid var(--border)", borderRadius: 4, background: "var(--bg-panel)", color: "var(--text)", cursor: "pointer", fontSize: 10 }}>
                 {t("files.skipExisting")}
               </button>
               <button type="button" onClick={() => setPendingConflict(null)} style={{ height: 22, padding: "0 7px", border: "none", borderRadius: 4, background: "transparent", color: "var(--text-muted)", cursor: "pointer", fontSize: 10 }}>
@@ -3462,7 +3522,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
                 deleteConfirmation={deleteConfirmation}
                 onRequestRename={handleRequestRename}
                 onRequestCreate={handleRequestCreate}
-                onRequestUpload={handleRequestUpload}
+                onRequestUpload={requestUpload}
                 dropTargetPath={dropTargetPath}
                 onDropFiles={handleDropFiles}
                 onDropTargetChange={handleDropTargetChange}
@@ -3487,6 +3547,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
           <FileActionMenuItem kind="folder" label={t("files.newFolder")} onClick={() => { setRootContextMenu(null); requestCreate("folder", cwd); }} />
           <FileActionMenuItem kind="file" label={t("files.newDocument")} onClick={() => { setRootContextMenu(null); requestCreate("file", cwd); }} />
           <FileActionMenuItem kind="upload" label={t("files.uploadToRoot")} onClick={() => { setRootContextMenu(null); requestUpload(cwd); }} />
+          <FileActionMenuItem kind="upload" label={t("files.uploadFolder")} onClick={() => { setRootContextMenu(null); requestUpload(cwd, true); }} />
         </div>
       )}
       {pendingGitWrite && pendingGitWrite.generation === workspaceRef.current.generation && (
@@ -3810,6 +3871,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
             position: "sticky",
             bottom: 0,
             zIndex: 1,
+            marginTop: "auto",
             display: "flex",
             alignItems: "center",
             gap: 6,

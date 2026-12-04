@@ -5,7 +5,9 @@ import { Script } from "node:vm";
 import ts from "typescript";
 import test from "node:test";
 import React from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
+import { JSDOM } from "jsdom";
 import { createJiti } from "jiti";
 import { installEnglishTestLocale, markupText, testTranslator } from "./test-locale.mjs";
 
@@ -430,18 +432,11 @@ test("offers insert terms beside the extracted terminology", () => {
   assert.match(chatInputSource, /appendTermsToDraft\(valueRef\.current, terms\)/);
 });
 
-test("keeps Fast mode as a compact Standard/Fast control at the top of the reasoning menu", () => {
-  assert.match(chatInputSource, /showFastModeSetting/);
-  assert.match(chatInputSource, /onFastModeChange/);
+test("keeps response speeds as a compact control above the reasoning choices", () => {
+  assert.match(chatInputSource, /showFastModeSetting && fastMode && onFastModeChange/);
+  assert.match(chatInputSource, /<ChatResponseSpeed status=\{fastMode\} onChange=/);
   assert.doesNotMatch(chatInputSource, /chat-fast-mode/);
-  assert.match(chatInputSource, /role="group"[\s\S]*aria-label=\{t\("chat\.responseSpeed"\)\}/);
-  assert.match(chatInputSource, /display: "flex"/);
-  assert.match(chatInputSource, /\["standard", "fast"\]/);
-  assert.match(chatInputSource, /aria-pressed=\{isActive\}/);
-  assert.match(chatInputSource, /onFastModeChange\(mode === defaultMode \? "default" : mode\)/);
-  assert.match(chatInputSource, /canResetToDefault = isActive && fastMode\.mode !== "default" && mode === defaultMode/);
-  assert.match(chatInputSource, /disabled=\{disabled\}/);
-  const speedMenuStart = chatInputSource.indexOf('aria-label={t("chat.responseSpeed")}');
+  const speedMenuStart = chatInputSource.indexOf("<ChatResponseSpeed ");
   const thinkingChoicesStart = chatInputSource.indexOf("{getThinkingChoices(availableThinkingLevels)");
   assert.ok(speedMenuStart >= 0 && speedMenuStart < thinkingChoicesStart, "speed control stays at the top of the menu");
   assert.doesNotMatch(chatInputSource, /\["default", "standard", "fast"\]/);
@@ -455,8 +450,6 @@ test("shares the 12px ChatInput trigger while keeping each selector menu behavio
   assert.match(chatInputSource, /<ChatInputSelectTrigger[\s\S]*onToggle=\{\(\) => \{[\s\S]*announceReaderMenuOpen\("chat-model"\)/);
   assert.match(chatInputSource, /<ChatInputSelectTrigger[\s\S]*onToggle=\{\(\) => \{[\s\S]*announceReaderMenuOpen\("chat-thinking"\)/);
   assert.doesNotMatch(chatInputSource, /announceReaderMenuOpen\("chat-fast-mode"\)/);
-  assert.match(chatInputSource, /aria-pressed=\{isActive\}/);
-  assert.match(chatInputSource, /t\("chat\.responseSpeed"\)/);
   assert.match(chatInputSource, /<SelectorRow[\s\S]*onToolPresetChange\(preset\)/);
 });
 test("keeps reasoning and Fast mode available from the combined settings menu while streaming", () => {
@@ -840,34 +833,85 @@ test("admission confirmation does not clear a changed composer a second time", a
   }
 });
 
-test("accepted quote submissions clear only the quote that was sent", async () => {
-  const run = async (result, replacementQuotes) => {
-    const images = [];
-    const submittedQuotes = [{ id: "quote-1", text: "selected text" }];
-    const quotesRef = { current: submittedQuotes };
-    let clearedQuotes;
-    let context;
-    context = {
-      value: "ask about this", valueRef: { current: "ask about this" },
-      attachedImages: images, attachedImagesRef: { current: images }, quotes: submittedQuotes, quotesRef,
-      setQuotes(value) { clearedQuotes = value; },
-      formatQuoteItemsToMarkdown(items) { assert.equal(items, submittedQuotes); return "> selected text"; },
-      t: en, withQuoteContext, onAudioUnlock() {}, isStreaming: false, statePending: false,
-      builtinCommandPendingRef: { current: false }, draftAnalysis: { status: "idle" },
-      draftAnalysisQuestionRef: { current: null }, draftRewrite: { status: "idle" },
-      offersBuiltinSlashCommandWhileStreaming, runBuiltinCommand: async () => false,
-      clearInput() {}, onSend: async () => {
-        if (replacementQuotes) quotesRef.current = replacementQuotes;
-        return result;
-      },
-    };
-    await chatInputCallback("handleSend", context)();
-    return clearedQuotes === undefined ? undefined : Array.from(clearedQuotes);
-  };
+test("a delayed submission detaches its quotes together with text and images", async () => {
+  const images = [], quotes = [{ id: "quote-1", text: "selected text" }];
+  const quotesRef = { current: quotes };
+  const response = deferred();
+  let visibleQuotes = quotes;
+  const handleSend = chatInputCallback("handleSend", {
+    value: "ask", valueRef: { current: "ask" }, attachedImages: images, attachedImagesRef: { current: images },
+    quotes, quotesRef, setQuotes(value) { visibleQuotes = value; },
+    formatQuoteItemsToMarkdown: () => "> selected text", t: en, withQuoteContext,
+    onAudioUnlock() {}, isStreaming: false, statePending: false, builtinCommandPendingRef: { current: false },
+    draftAnalysis: { status: "idle" }, draftAnalysisQuestionRef: { current: null }, draftRewrite: { status: "idle" },
+    offersBuiltinSlashCommandWhileStreaming, runBuiltinCommand: async () => false,
+    clearInput() {}, onSend: () => response.promise,
+  });
+  const pending = handleSend();
+  await nextTurn();
+  assert.deepEqual(Array.from(visibleQuotes), [], "quotes leave the composer before admission settles");
+  assert.deepEqual(Array.from(quotesRef.current), []);
+  response.resolve({ status: "confirmed" });
+  await pending;
+});
 
-  assert.deepEqual(await run({ status: "confirmed" }), []);
-  assert.equal(await run({ status: "rejected", reason: "server-rejected" }), undefined);
-  assert.equal(await run({ status: "confirmed" }, [{ id: "quote-2", text: "new draft quote" }]), undefined);
+test("a late submission outcome never clears newer quote drafts", async () => {
+  for (const result of [{ status: "confirmed" }, { status: "unknown" }, { status: "rejected" }]) {
+    const images = [], submittedQuotes = [{ id: "quote-1", text: "selected text" }];
+    const quotesRef = { current: submittedQuotes };
+    const nextQuotes = [{ id: "quote-2", text: "new draft quote" }];
+    let visibleQuotes = submittedQuotes;
+    const handleSend = chatInputCallback("handleSend", {
+      value: "ask", valueRef: { current: "ask" }, attachedImages: images, attachedImagesRef: { current: images },
+      quotes: submittedQuotes, quotesRef, setQuotes(value) { visibleQuotes = value; },
+      formatQuoteItemsToMarkdown: () => "> selected text", t: en, withQuoteContext,
+      onAudioUnlock() {}, isStreaming: false, statePending: false, builtinCommandPendingRef: { current: false },
+      draftAnalysis: { status: "idle" }, draftAnalysisQuestionRef: { current: null }, draftRewrite: { status: "idle" },
+      offersBuiltinSlashCommandWhileStreaming, runBuiltinCommand: async () => false,
+      clearInput() {}, onSend: async () => { visibleQuotes = nextQuotes; quotesRef.current = nextQuotes; return result; },
+    });
+    await handleSend();
+    assert.equal(visibleQuotes, nextQuotes, result.status);
+    assert.equal(quotesRef.current, nextQuotes, result.status);
+  }
+});
+
+test("rejected quote drafts merge into the owning composer without formatting or losing newer quotes", () => {
+  const source = ts.createSourceFile("ChatInput.tsx", chatInputSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let method;
+  function visit(node) {
+    if (ts.isMethodDeclaration(node) && node.name.getText(source) === "restoreSubmission") method = node;
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  assert.ok(method);
+  const script = new Script(ts.transpileModule(`({${method.getText(source)}}).restoreSubmission`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText);
+  const submittedQuote = { id: "old", text: "quoted", reply: "comment" };
+  const newerQuote = { id: "new", text: "new quote" };
+  for (const detached of [false, true]) {
+    const currentKey = sessionDraftKey("current"), targetKey = detached ? sessionDraftKey("other") : currentKey;
+    const original = { value: "new text", images: [], quotes: [newerQuote] };
+    let value = original.value, quotes = original.quotes, images = [], saved;
+    const context = {
+      draftKeyRef: { current: currentKey }, valueRef: { current: value }, attachedImagesRef: { current: [] }, quotesRef: { current: quotes },
+      getDraft: () => original, setDraft: (_key, draft) => { saved = draft; }, sameDraftKey, imageToDraftImage: image => image,
+      mergeRestoredSubmissionDraft, mergeRestoredSubmissionText, draftImagesToAttachedImages: images => images,
+      setValue: update => { value = typeof update === "function" ? update(value) : update; },
+      setQuotes: update => { quotes = typeof update === "function" ? update(quotes) : update; },
+      setAttachedImages: update => { images = typeof update === "function" ? update(images) : update; },
+      setAtQuery() {}, setHistoryMenuOpen() {}, requestAnimationFrame() {},
+    };
+    const submittedImages = [{ data: "AAAA", mimeType: "image/png" }];
+    script.runInNewContext(context)("original text", submittedImages, targetKey, [submittedQuote]);
+    assert.equal(saved.value, "original text\n\nnew text");
+    assert.deepEqual(saved.quotes, [newerQuote, submittedQuote]);
+    assert.equal(JSON.stringify(saved.images), JSON.stringify(submittedImages));
+    assert.equal(value, detached ? "new text" : saved.value);
+    assert.deepEqual(quotes, detached ? [newerQuote] : [newerQuote, submittedQuote]);
+    assert.equal(JSON.stringify(images), JSON.stringify(detached ? [] : submittedImages));
+  }
 });
 
 test("persists only explicit generation options into each session", () => {
@@ -1133,7 +1177,7 @@ function chatInputCallback(name, context) {
   return new Script(ts.transpileModule(findCallback(source).getText(source), {
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
   }).outputText).runInNewContext({ composerMountedRef: { current: true }, draftKeyRef: { current: undefined }, draftIntentRef: { current: "draft-intent" },
-    imageToDraftImage: ({ data, mimeType }) => ({ data, mimeType }), setDraft: () => true, removePendingPrompt: async () => {},
+    imageToDraftImage: ({ data, mimeType }) => ({ data, mimeType }), setDraft: () => true, setQuotes: () => {}, removePendingPrompt: async () => {},
     sameDraftKey, sessionDraftKey, remotePeer: undefined, ...context });
 }
 
@@ -1581,6 +1625,58 @@ test("streaming model reasoning and Fast settings remain enabled until a configu
   assert.doesNotMatch(html, /aria-label="Change tool preset"/);
 });
 
+test("the response speed menu offers and selects Ultrafast only for compatible models", async () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://reader.test/" });
+  dom.window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  const globals = { window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
+    Node: dom.window.Node, Element: dom.window.Element, HTMLElement: dom.window.HTMLElement,
+    CustomEvent: dom.window.CustomEvent, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, value });
+  const container = dom.window.document.getElementById("root");
+  const root = createRoot(container);
+  const modes = [];
+  const props = { onSend() {}, onThinkingLevelChange() {}, onFastModeChange: mode => modes.push(mode) };
+  const render = (fastMode) => React.act(async () => root.render(React.createElement(I18nProvider, { initialLocale: "en" },
+    React.createElement(ChatInput, { ...props, fastMode })
+  )));
+  const selector = `[aria-label="${en("chat.changeReasoningLabel")}"]`;
+  const click = target => React.act(async () => target.click());
+  const group = () => container.querySelector(`[role="group"][aria-label="${en("chat.responseSpeed")}"]`);
+  const speeds = () => [...group().querySelectorAll("button")];
+  const labels = () => speeds().map(button => button.textContent.trim());
+  try {
+    const compatible = { mode: "default", enabled: false, supported: true, ultrafastSupported: true, defaultMode: "standard" };
+    await render(compatible);
+    await click(container.querySelector(`button${selector}`));
+    assert.deepEqual(labels(), ["Standard", "Fast", "Ultrafast"]);
+    assert.match(container.querySelector(`[id="${group().getAttribute("aria-describedby")}"]`).textContent, /eligible account/);
+    await click(speeds()[2]);
+    assert.deepEqual(modes, ["ultrafast"]);
+    await render({ ...compatible, mode: "ultrafast" });
+    await click(container.querySelector(`button${selector}`));
+    assert.equal(speeds()[2].getAttribute("aria-pressed"), "true");
+    await click(speeds()[0]);
+    assert.deepEqual(modes, ["ultrafast", "standard"]);
+    await render({ ...compatible, mode: "standard" });
+    await click(container.querySelector(`button${selector}`));
+    const reset = [...container.querySelectorAll("button")].find(button => button.textContent.trim() === en("chat.fastModeUseModelDefault"));
+    await click(reset);
+    assert.deepEqual(modes, ["ultrafast", "standard", "default"]);
+    await render({ ...compatible, ultrafastSupported: false });
+    await click(container.querySelector(`button${selector}`));
+    assert.deepEqual(labels(), ["Standard", "Fast"]);
+    assert.doesNotMatch(container.textContent, /eligible account/);
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});
+
 test("user draft injection focuses committed value and explicitly selects its final character", () => {
   const effect = chatInputSource.slice(chatInputSource.indexOf("    const pending = pendingDraftFocusRef.current;"), chatInputSource.indexOf("  useImperativeHandle(ref"));
   assert.match(effect, /!sameDraftKey\(pending.key, draftKey\) \|\| pending.value !== value/);
@@ -1703,7 +1799,7 @@ test("opens slash command details as an independent modal, not an inserted card"
 
 test("lets the host drop a centered composer when an upward menu opens", () => {
   assert.match(chatInputSource, /onUpwardMenuOpenChange\?\.\(upwardMenuOpen\)/);
-  assert.match(chatInputSource, /const upwardMenuOpen = slashMenuOpen \|\| atMenuOpen \|\| historyMenuOpen;/);
+  assert.match(chatInputSource, /const upwardMenuOpen = slashMenuOpen \|\| atMenuOpen \|\| historyMenuOpen \|\| argumentCompletion\.visible;/);
   const chatWindowSource = chatWindowSourceForTest;
   assert.match(chatWindowSource, /onUpwardMenuOpenChange=\{setComposerMenuOpen\}/);
   assert.match(chatWindowSource, /composerMenuOpen \? "justify-end pb-4 pt-2" : "justify-center py-8"/);
@@ -1914,7 +2010,7 @@ test("queues selected conversation without typed text", () => {
     hasStreamingMessagePayload,
     onAudioUnlock() {},
     clearInput() { cleared++; },
-    setQuotes(value) { clearedQuotes = value; },
+    setQuotes(value) { clearedQuotes = typeof value === "function" ? value(quotes) : value; },
     formatQuoteItemsToMarkdown(items, translate) {
       assert.deepEqual(items, quotes);
       assert.equal(translate, en);
@@ -1931,6 +2027,32 @@ test("queues selected conversation without typed text", () => {
   assert.equal(cleared, 1);
   assert.ok(Array.isArray(clearedQuotes));
   assert.deepEqual(Array.from(clearedQuotes), []);
+});
+
+test("queued admission removes only the sent quotes, preserving edits and other sessions", async () => {
+  for (const outcome of ["accepted", "rejected", "switched"]) {
+    const submitted = { id: "old", text: "sent" }, newer = { id: "new", text: "new" };
+    const quotes = [submitted], images = [], quotesRef = { current: quotes };
+    const draftKeyRef = { current: sessionDraftKey("original") }, response = deferred();
+    let visibleQuotes = quotes, clears = 0;
+    const context = {
+      value: "question", valueRef: { current: "question" }, attachedImages: images, attachedImagesRef: { current: images },
+      quotes, quotesRef, draftKeyRef, sameDraftKey, hasStreamingMessagePayload, withQuoteContext,
+      formatQuoteItemsToMarkdown: () => "> sent", t: en, onAudioUnlock() {},
+      setQuotes(update) { visibleQuotes = typeof update === "function" ? update(visibleQuotes) : update; },
+      clearInput() { clears++; }, onBuiltinCommand: null, onPromptWithStreamingBehavior: null,
+      onSteer: () => response.promise, onFollowUp() {},
+    };
+    chatInputCallback("sendQueued", context)("steer");
+    visibleQuotes = [submitted, newer];
+    quotesRef.current = visibleQuotes;
+    context.valueRef.current = "new text";
+    if (outcome === "switched") draftKeyRef.current = sessionDraftKey("other");
+    response.resolve(outcome !== "rejected");
+    await nextTurn();
+    assert.deepEqual(Array.from(visibleQuotes), outcome === "accepted" ? [newer] : [submitted, newer]);
+    assert.equal(clears, 0);
+  }
 });
 
 test("queues a message with only an attached image", () => {

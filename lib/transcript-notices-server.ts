@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { AgentUsage, SessionEntry } from "./types";
 import { withTranscriptNotices, type TranscriptNotice } from "./transcript-notices";
 
-// The notices pi's TUI shows when `showCacheMissNotices` is on (#1265), derived
+// The notices pi's TUI shows when `notices.cacheMisses` is on, derived
 // from session entries so a reload, a reconnect or an older page shows the same
 // ones: cache misses are never persisted, the TUI re-derives them too.
 // `scanCacheMisses()` ports the SDK's core/cache-stats.js, which the package
@@ -156,22 +156,37 @@ function cacheMissNotice(miss: CacheMiss): TranscriptNotice | undefined {
   };
 }
 
-/** Thinking blocks Anthropic dropped from the request that produced `message`. */
-export function countDroppedThinkingBlocks(message: unknown): number {
-  if (!isRecord(message) || !Array.isArray(message.diagnostics)) return 0;
-  let count = 0;
-  for (const diagnostic of message.diagnostics) {
-    if (!isRecord(diagnostic) || diagnostic.type !== "anthropic_input_transformations") continue;
-    const transformations = isRecord(diagnostic.details) ? diagnostic.details.transformations : undefined;
-    if (!Array.isArray(transformations)) continue;
-    count += transformations.filter((t) => isRecord(t) && t.type === "thinking_dropped").length;
-  }
-  return count;
+interface DroppedReasoning {
+  provider: "anthropic" | "openai";
+  count: number;
+  reasons: string[];
 }
 
-/** Shown only when more were dropped than for the previous response, as the TUI does. */
-function thinkingDroppedNotice(dropped: number, previousDropped: number): TranscriptNotice | undefined {
-  return dropped > previousDropped ? { kind: "thinking_dropped", count: dropped } : undefined;
+/** Read the first provider diagnostic that reports reasoning withheld from the request. */
+export function getDroppedReasoning(message: unknown): DroppedReasoning | undefined {
+  if (!isRecord(message) || !Array.isArray(message.diagnostics)) return undefined;
+  for (const diagnostic of message.diagnostics) {
+    if (!isRecord(diagnostic)) continue;
+    const provider = diagnostic.type === "anthropic_input_transformations" ? "anthropic"
+      : diagnostic.type === "openai_input_transformations" ? "openai" : undefined;
+    if (!provider) continue;
+    const transformations = isRecord(diagnostic.details) ? diagnostic.details.transformations : undefined;
+    if (!Array.isArray(transformations)) continue;
+    const dropped = transformations.filter((item): item is Record<string, unknown> => isRecord(item)
+      && item.type === (provider === "anthropic" ? "thinking_dropped" : "reasoning"));
+    if (dropped.length === 0) continue;
+    const reasons = [...new Set(dropped.flatMap((item) => typeof item.reason === "string" && item.reason ? [item.reason] : []))];
+    return { provider, count: dropped.length, reasons };
+  }
+  return undefined;
+}
+
+function reasoningDroppedNotice(dropped: DroppedReasoning, previous?: DroppedReasoning): TranscriptNotice | undefined {
+  if (previous?.provider === dropped.provider && dropped.count <= previous.count) return undefined;
+  const reasons = dropped.reasons.length ? { reasons: dropped.reasons } : {};
+  return dropped.provider === "anthropic"
+    ? { kind: "thinking_dropped", count: dropped.count, ...reasons }
+    : { kind: "reasoning_dropped", provider: "openai", count: dropped.count, ...reasons };
 }
 
 function summaryCostNotice(source: "compaction" | "branch_summary", usage: unknown): TranscriptNotice | undefined {
@@ -245,11 +260,11 @@ export function collectTranscriptNotices(
         if (!message || message.stopReason === "aborted" || message.stopReason === "error") break;
         const miss = misses.get(entry.id);
         if (miss) pushNotice(notices, entry.id, cacheMissNotice(miss));
-        const dropped = countDroppedThinkingBlocks(message);
-        if (dropped > 0) {
+        const dropped = getDroppedReasoning(message);
+        if (dropped) {
           const previous = ancestor(entry, (candidate) => Boolean(assistantMessageOf(candidate)));
-          const previousDropped = previous?.type === "message" ? countDroppedThinkingBlocks(previous.message) : 0;
-          pushNotice(notices, entry.id, thinkingDroppedNotice(dropped, previousDropped));
+          const previousDropped = previous?.type === "message" ? getDroppedReasoning(previous.message) : undefined;
+          pushNotice(notices, entry.id, reasoningDroppedNotice(dropped, previousDropped));
         }
         break;
       }
@@ -298,16 +313,16 @@ export function collectLiveAssistantNotices(
   const missNotice = miss ? cacheMissNotice(miss) : undefined;
   if (missNotice) notices.push(missNotice);
 
-  const dropped = countDroppedThinkingBlocks(message);
-  if (dropped > 0) {
-    let previousDropped = 0;
+  const dropped = getDroppedReasoning(message);
+  if (dropped) {
+    let previousDropped: DroppedReasoning | undefined;
     for (let i = branch.length - 1; i >= 0; i--) {
       const entry = branch[i];
       if (isThis(entry) || !assistantMessageOf(entry) || entry.type !== "message") continue;
-      previousDropped = countDroppedThinkingBlocks(entry.message);
+      previousDropped = getDroppedReasoning(entry.message);
       break;
     }
-    const droppedNotice = thinkingDroppedNotice(dropped, previousDropped);
+    const droppedNotice = reasoningDroppedNotice(dropped, previousDropped);
     if (droppedNotice) notices.push(droppedNotice);
   }
   return notices;
@@ -321,12 +336,17 @@ interface CachedSetting {
 const SETTING_CACHE_LIMIT = 200;
 const settingCache = new Map<string, CachedSetting>();
 
-/**
- * One settings file's `showCacheMissNotices`, read without pi's file lock:
- * `SettingsManager.create()` locks each file (a `settings.json.lock` directory
- * in the project) and busy-waits when another writer holds it, which every
- * history read and every reply would pay. Cached until the file changes.
- */
+/** A native Pi notices key overrides the legacy switch; absence permits inheritance. */
+export function cacheMissNoticeSetting(settings: unknown): boolean | undefined {
+  if (!isRecord(settings)) return undefined;
+  const notices = settings.notices;
+  if (isRecord(notices) && Object.hasOwn(notices, "cacheMisses")) {
+    return typeof notices.cacheMisses === "boolean" ? notices.cacheMisses : undefined;
+  }
+  return typeof settings.showCacheMissNotices === "boolean" ? settings.showCacheMissNotices : undefined;
+}
+
+/** One settings file's preference, cached until it changes without taking the writer lock. */
 function readSettingFile(path: string): boolean | undefined {
   let stamp: string;
   try {
@@ -341,8 +361,7 @@ function readSettingFile(path: string): boolean | undefined {
   let value: boolean | undefined;
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
-    const raw = isRecord(parsed) ? parsed.showCacheMissNotices : undefined;
-    value = typeof raw === "boolean" ? raw : undefined;
+    value = cacheMissNoticeSetting(parsed);
   } catch {
     // pi skips a file it cannot parse, keeping the other one.
     value = undefined;
@@ -353,7 +372,7 @@ function readSettingFile(path: string): boolean | undefined {
   return value;
 }
 
-/** pi's `showCacheMissNotices` for a folder: project settings over global, off by default. */
+/** Pi's cache-miss setting for a folder: project settings over global, off by default. */
 export function readShowCacheMissNotices(cwd: string, agentDir: string = getAgentDir()): boolean {
   return readSettingFile(join(cwd, ".pi", "settings.json"))
     ?? readSettingFile(join(agentDir, "settings.json"))

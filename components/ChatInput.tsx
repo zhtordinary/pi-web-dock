@@ -3,7 +3,7 @@
 import { QueueRecoveryPanel } from "./QueueRecoveryPanel";
 import { ChatInputRecoveryStatus } from "./ChatInputRecovery";
 import React, { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useImperativeHandle, forwardRef, KeyboardEvent } from "react";
-import { ChevronDown, Info, Paperclip, Search, Star, X, Zap } from "lucide-react";
+import { ChevronDown, Info, Paperclip, Search, Star, X } from "lucide-react";
 import { sendAgentCommand } from "@/lib/agent-client";
 import type { BuiltinSlashCommandResult, CompactResultInfo, PromptSendResult, QueuedMessages, SlashCommandInfo } from "@/hooks/useAgentSession";
 import type { ContinueUiState } from "@/hooks/useContinueController";
@@ -53,11 +53,13 @@ import { GEN_CONFIG_CHANGED_EVENT } from "./ImageGenConfig";
 import { FolderIcon, getFileIcon } from "./FileIcons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useEnterSendMode } from "@/hooks/useEnterSendMode";
+import { ArgumentCompletionMenu, getEditorSuggestionSuffix, handleArgumentCompletionKey, useChatInputArgumentCompletions, type ChatInputArgumentCompletionProps } from "./chat-input-argument-completions";
 import { QuoteCardGroup } from "./QuoteCardGroup";
 import { type QuoteContextItem, formatQuoteItemsToMarkdown } from "@/lib/quote-context";
 import { getMarkdownListContinuation as getMarkdownListEdit } from "@/lib/markdown-list-continuation";
 import { isBareMcpCommand, isBuiltinMcpCommand } from "@/lib/mcp-command";
 import { SelectorRow } from "./SelectorRow";
+import { ChatResponseSpeed } from "./ChatResponseSpeed";
 import { useI18n } from "@/hooks/useI18n";
 import { useChatAppearance } from "@/hooks/useChatAppearance";
 import { apiPathForPeer, fileApiPath } from "@/lib/file-api";
@@ -83,17 +85,17 @@ interface ModelOption {
 }
 
 import {
-  createDraftPromptRequestController,
-  resetDraftPromptRequest,
+  appendTermsToDraft, createDraftPromptRequestController, resetDraftPromptRequest,
   stripTrailingTerms,
   type DraftAnalysisState,
   type DraftRewriteState,
 } from "./chat-input-draft-prompts";
 
-export { createDraftPromptRequestController, resetDraftPromptRequest, stripTrailingTerms } from "./chat-input-draft-prompts";
+export { appendTermsToDraft, createDraftPromptRequestController, resetDraftPromptRequest, stripTrailingTerms } from "./chat-input-draft-prompts";
+export { getEditorSuggestionSuffix } from "./chat-input-argument-completions";
 export type { DraftAnalysisState, DraftRewriteState } from "./chat-input-draft-prompts";
 
-interface Props {
+interface Props extends ChatInputArgumentCompletionProps {
   onSend: (message: string, images?: AttachedImage[], questionAnalysis?: QuestionAnalysisPromptMetadata, draft?: ChatDraft) => Promise<PromptSendResult | false>;
   onAbort: () => void;
   onSteer?: (message: string, images?: AttachedImage[]) => void | Promise<boolean | void>;
@@ -200,7 +202,7 @@ export interface ChatInputHandle {
   prependQueuedDraft: (text: string, images: ChatDraftImage[], operationId?: string) => boolean;
   addImages: (files: File[]) => void;
   rekeyDraft: (previousKey: DraftKey, nextKey: DraftKey) => void;
-  restoreSubmission: (text: string, images?: ChatDraftImage[], targetDraftKey?: DraftKey) => void;
+  restoreSubmission: (text: string, images?: ChatDraftImage[], targetDraftKey?: DraftKey, quotes?: QuoteContextItem[]) => void;
 }
 
 interface ImageGenState {
@@ -437,12 +439,6 @@ export function insertAtSelection(
   };
 }
 
-export function getEditorSuggestionSuffix(value: string, suggestion?: string | null): string {
-  const normalizedSuggestion = suggestion?.trim() ?? "";
-  if (!normalizedSuggestion || value.includes("\n") || !normalizedSuggestion.startsWith(value)) return "";
-  return normalizedSuggestion.slice(value.length);
-}
-
 export function getMarkdownListContinuation(text: string, selectionStart: number, selectionEnd: number): string {
   const start = Math.max(0, Math.min(text.length, selectionStart));
   const end = Math.max(start, Math.min(text.length, selectionEnd));
@@ -456,16 +452,6 @@ export function getMarkdownListContinuation(text: string, selectionStart: number
   const match = currentLine.match(/^([ \t]*)(\d+)([.)])([ \t]+)(\S.*)$/);
   if (!match) return "\n";
   return `\n${match[1]}${Number(match[2]) + 1}${match[3]}${match[4]}`;
-}
-
-// Terms are appended after the whole draft so the same text stays useful
-// whether the user applies the rewrite or keeps the original question.
-export function appendTermsToDraft(draft: string, terms: string): string {
-  const base = draft.trimEnd();
-  const block = terms.trim();
-  if (!base) return block;
-  if (!block) return base;
-  return `${base}\n${block}`;
 }
 
 export function getUpwardMenuMaxHeight(menuBottom: number, visibleTop: number, gap = ANCHORED_MENU_GAP): number {
@@ -1292,7 +1278,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   fastMode, onFastModeChange,
   retryInfo, queuedMessages, inputHistory = [], onRecallQueue,
   continueUi, unattended, onContinue, onUnattendedChange,
-  slashCommands, slashCommandsLoading, slashCommandsReloadKey = 0, onLoadSlashCommands,
+  slashCommands, slashCommandsLoading, slashCommandsReloadKey = 0, onLoadSlashCommands, onGetArgumentCompletions,
+  argumentCompletionScope, getArgumentCompletionScope, extensionUiOpen = false,
   onBuiltinCommand,
   soundEnabled, onSoundToggle, onAudioUnlock,
   onPromptWithStreamingBehavior,
@@ -1465,12 +1452,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const slashCommandsRequestedRef = useRef(false);
   const customPromptRequestIdRef = useRef(0);
 
-  const upwardMenuOpen = slashMenuOpen || atMenuOpen || historyMenuOpen;
-  useEffect(() => {
-    onUpwardMenuOpenChange?.(upwardMenuOpen);
-  }, [onUpwardMenuOpenChange, upwardMenuOpen]);
-  useEffect(() => () => onUpwardMenuOpenChange?.(false), [onUpwardMenuOpenChange]);
-
   const slashMenuRef = useRef<HTMLDivElement>(null);
   const slashToggleButtonRef = useRef<HTMLButtonElement>(null);
   const slashSearchRef = useRef<HTMLInputElement>(null);
@@ -1502,6 +1483,20 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const draftPromptRequestRef = useRef(0);
   const pendingImageCountRef = useRef(0);
   valueRef.current = value;
+  const applyArgumentValue = useCallback((next: string) => {
+    valueRef.current = next;
+    setValue(next);
+    if (textareaRef.current) resizeChatInput(textareaRef.current);
+  }, []);
+  const argumentCompletion = useChatInputArgumentCompletions({
+    value, draftKey, sessionId, remotePeer, argumentCompletionScope, getArgumentCompletionScope, onGetArgumentCompletions,
+    extensionUiOpen, readOnly: Boolean(readOnlyReason), composing: isComposingRef, textarea: textareaRef, commands: slashCommands, onApply: applyArgumentValue,
+  });
+  const upwardMenuOpen = slashMenuOpen || atMenuOpen || historyMenuOpen || argumentCompletion.visible;
+  useEffect(() => {
+    onUpwardMenuOpenChange?.(upwardMenuOpen);
+  }, [onUpwardMenuOpenChange, upwardMenuOpen]);
+  useEffect(() => () => onUpwardMenuOpenChange?.(false), [onUpwardMenuOpenChange]);
   attachedImagesRef.current = attachedImages;
 
   const [dismissedLegacyDraft, setDismissedLegacyDraft] = useState<string | null>(null);
@@ -2203,8 +2198,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       setAtQuery(null);
       setHistoryMenuOpen(false);
     },
-    restoreSubmission(text: string, images?: ChatDraftImage[], targetDraftKey?: DraftKey) {
-      if (!text.trim() && !images?.length) return;
+    restoreSubmission(text: string, images?: ChatDraftImage[], targetDraftKey?: DraftKey, submittedQuotes?: QuoteContextItem[]) {
+      if (!text.trim() && !images?.length && !submittedQuotes?.length) return;
 
       // Persist synchronously so a rejected or detached submission can recover
       // even when this composer is about to unmount.
@@ -2217,7 +2212,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       const sameCurrentSubmission = targetsCurrentComposer
         && valueRef.current.trim() === text.trim()
         && (images?.length ?? 0) === attachedImagesRef.current.length
-        && (images ?? []).every((image, index) => image.data === attachedImagesRef.current[index]?.data && image.mimeType === attachedImagesRef.current[index]?.mimeType);
+        && (images ?? []).every((image, index) => image.data === attachedImagesRef.current[index]?.data && image.mimeType === attachedImagesRef.current[index]?.mimeType)
+        && (!submittedQuotes || JSON.stringify(submittedQuotes) === JSON.stringify(quotesRef.current));
       if (sameCurrentSubmission) {
         if (destinationDraftKey) setDraft(destinationDraftKey, { value: valueRef.current, images: attachedImagesRef.current.map(imageToDraftImage), quotes: quotesRef.current });
         return;
@@ -2229,6 +2225,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         targetsCurrentComposer
           ? attachedImagesRef.current.map(imageToDraftImage)
           : (storedDraft?.images ?? []),
+        submittedQuotes,
+        targetsCurrentComposer ? quotesRef.current : storedDraft?.quotes,
       );
       // Persist synchronously so recovery is not lost if this instance is the
       // one being unmounted while the server resolves the submission.
@@ -2241,6 +2239,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       // functional updates below, so update the imperative snapshot first.
       valueRef.current = restoredDraft.value;
       attachedImagesRef.current = restoredImages;
+      quotesRef.current = restoredDraft.quotes ?? [];
+      if (submittedQuotes?.length) setQuotes((current) => {
+        const next = mergeRestoredSubmissionDraft("", undefined, "", [], submittedQuotes, current).quotes ?? [];
+        quotesRef.current = next;
+        return next;
+      });
       setValue((current) => {
         const restored = mergeRestoredSubmissionText(text, current);
         valueRef.current = restored;
@@ -2786,7 +2790,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     if (isStreaming) return;
 
     const submittedImages = attachedImages.length ? attachedImages : undefined;
-    const submittedQuotes = quotes;
     const quoteMarkdown = quotes.length > 0 ? formatQuoteItemsToMarkdown(quotes, t) : "";
     const effectiveMsg = withQuoteContext(msg, quoteMarkdown);
 
@@ -2803,14 +2806,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         };
       }
     }
-    const submittedDraft = { value, images: attachedImages.map(imageToDraftImage), quotes: submittedQuotes, intentId: submittedIntentId };
+    const submittedDraft = { value, images: attachedImages.map(imageToDraftImage), quotes, intentId: submittedIntentId };
     if (submittedDraftKey) setDraft(submittedDraftKey, submittedDraft);
+    quotesRef.current = [];
+    setQuotes([]);
     clearInput();
-    const result = await onSend(effectiveMsg, submittedImages, questionAnalysis, submittedDraft);
-    if (result && result.status === "confirmed" && quotesRef.current === submittedQuotes) {
-      quotesRef.current = [];
-      setQuotes([]);
-    }
+    await onSend(effectiveMsg, submittedImages, questionAnalysis, submittedDraft);
   }, [value, attachedImages, quotes, statePending, onAudioUnlock, isStreaming, runBuiltinCommand, draftAnalysis, draftRewrite, clearInput, onSend, t]);
 
   const slashCommandCandidates = [
@@ -3334,15 +3335,17 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     if (!hasStreamingMessagePayload(msg, attachedImages.length, quotes.length)) return;
     onAudioUnlock?.();
     const images = attachedImages.length ? attachedImages : undefined;
-    const clearQueuedInput = (effectiveMsg = msg) => {
-      if (
-        valueRef.current.trim() === msg
+    const submittedDraftKey = draftKeyRef.current;
+    const clearQueuedInput = () => {
+      if (!sameDraftKey(draftKeyRef.current, submittedDraftKey)) return;
+      const unchanged = valueRef.current.trim() === msg
         && attachedImagesRef.current === attachedImages
-        && quotesRef.current === quotes
-      ) {
-        if (effectiveMsg !== msg) setQuotes([]);
-        clearInput();
+        && quotesRef.current === quotes;
+      if (quotes.length) {
+        quotesRef.current = quotesRef.current.filter((quote) => !quotes.includes(quote));
+        setQuotes((current) => current.filter((quote) => !quotes.includes(quote)));
       }
+      if (unchanged) clearInput();
     };
     const queue = async () => {
       const streamingBehavior = mode === "steer" ? "steer" : "followUp";
@@ -3359,9 +3362,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       // failure is ambiguous; the handler restores it instead of replaying.
       if (submit && typeof (submit as Promise<boolean | void>).then === "function") {
         const accepted = await submit;
-        if (accepted !== false) clearQueuedInput(effectiveMsg);
+        if (accepted !== false) clearQueuedInput();
       } else {
-        clearQueuedInput(effectiveMsg);
+        clearQueuedInput();
       }
     };
     if (!attachedImages.length && onBuiltinCommand && canRunBuiltinSlashCommandWhileStreaming(msg)) {
@@ -3486,6 +3489,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         isComposingRef.current ||
         nativeEvent.isComposing ||
         nativeEvent.keyCode === 229;
+
+      if (extensionUiOpen || handleArgumentCompletionKey(e, argumentCompletion, isComposing, recentlyComposed, acceptShortcut)) return;
 
       if (!isComposing && showEditorSuggestion && (e.key === "Tab" || e.key === "ArrowRight" || e.key === " ")
         && acceptEditorSuggestion()) {
@@ -3634,7 +3639,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         }
       }
     },
-    [isMobile, enterSendMode, isStreaming, canStop, stopping, onSteer, onFollowUp, onAbort, closeSlashCommandMenu, slashMenuOpen, slashMenuQuery, slashMenuOpenedByButton, displayedSlashCommands, slashActiveIndex, applySlashCommand, sendQueued, handleSend, getNextSlashIndex, atMenuOpen, atQuery, atMatches, atActiveIndex, applyAtCompletion, historyMenuOpen, inputHistory, historyActiveIndex, applyHistoryInput, value, insertAsciiSlash, insertNewline, acceptEditorSuggestion, showEditorSuggestion]
+    [isMobile, enterSendMode, isStreaming, canStop, stopping, onSteer, onFollowUp, onAbort, extensionUiOpen, argumentCompletion, closeSlashCommandMenu, slashMenuOpen, slashMenuQuery, slashMenuOpenedByButton, displayedSlashCommands, slashActiveIndex, applySlashCommand, sendQueued, handleSend, getNextSlashIndex, atMenuOpen, atQuery, atMatches, atActiveIndex, applyAtCompletion, historyMenuOpen, inputHistory, historyActiveIndex, applyHistoryInput, value, insertAsciiSlash, insertNewline, acceptEditorSuggestion, showEditorSuggestion]
   );
 
   const handleInput = useCallback(() => {
@@ -3883,6 +3888,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     return thinkingLevelMap[lvl] ?? lvl;
   })();
   const showFastModeSetting = Boolean(fastMode && (fastMode.supported || fastMode.mode !== "default") && onFastModeChange);
+  const showUltrafastMode = showFastModeSetting && fastMode?.ultrafastSupported === true;
   const toolPresetKey = Object.entries(TOOL_PRESET_MAP).find(([, v]) => v === (toolPreset ?? "default"))?.[0] ?? "default";
   const toolPresetLabel = toolPresetKey === "configured" ? t("chat.configuredTools") : toolPresetKey;
 
@@ -4465,6 +4471,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               </div>
             </div>
           )}
+          <ArgumentCompletionMenu completion={argumentCompletion} label={t("chat.slashCommands", { label: argumentCompletion.items.length })} errorMessage={t("chat.argumentCompletionError")} />
           {slashMenuOpen && slashMenuQuery !== null && (
             <div
               ref={slashMenuRef}
@@ -5037,6 +5044,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 && input.inputType === "insertText" && (input.data === " " || input.data == null)
                 && e.target.value === `${valueRef.current} ` && acceptEditorSuggestion()) return;
               valueRef.current = e.target.value;
+              argumentCompletion.invalidate(true);
               setSlashMenuOpenedByButton(false);
               setActiveSlashTab("customPrompt");
               setSlashCaret(e.target.selectionStart);
@@ -5046,6 +5054,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             }}
             onSelect={(e) => {
               const el = e.currentTarget;
+              argumentCompletion.invalidate();
               setSlashCaret(el.selectionStart);
               updateAtQuery(el.value, el.selectionStart);
             }}
@@ -5066,6 +5075,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             onBeforeInput={handleBeforeInput}
             onCompositionStart={() => {
               isComposingRef.current = true;
+              argumentCompletion.invalidate();
             }}
             onBlur={() => {
               isComposingRef.current = false;
@@ -5073,6 +5083,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             }}
             onCompositionEnd={(e) => {
               isComposingRef.current = false;
+              argumentCompletion.invalidate(true);
               lastCompositionEndAtRef.current = Date.now();
               const el = e.currentTarget;
               setSlashCaret(el.selectionStart);
@@ -5646,7 +5657,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               } : null),
             }}>
             {onThinkingLevelChange && (
-              <div ref={thinkingDropdownRef} style={{ position: "relative" }}>
+              <div ref={thinkingDropdownRef} style={{ position: isMobile && showUltrafastMode ? "static" : "relative" }}>
                 <ChatInputSelectTrigger
                   label={thinkingDisplayLabel}
                   icon={
@@ -5679,60 +5690,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                     aria-label={t("chat.changeReasoningLabel")}
                     style={{
                       position: "absolute", bottom: "calc(100% + 6px)",
-                      ...(isMobile ? { left: 0 } : { right: 0 }),
+                      ...(isMobile && !showUltrafastMode ? { left: 0 } : { right: 0 }),
                       zIndex: 100, background: "var(--bg)", border: "1px solid var(--border)",
                       borderRadius: 8, boxShadow: "0 -4px 16px rgba(0,0,0,0.10)",
-                      overflow: "hidden", minWidth: showFastModeSetting ? 190 : 110,
+                      overflow: "hidden",
+                      minWidth: showUltrafastMode ? (isMobile ? "min(240px, 100%)" : 240) : showFastModeSetting ? 190 : 110,
+                      ...(isMobile && showUltrafastMode ? { maxWidth: "100%" } : null),
                     }}>
                     {showFastModeSetting && fastMode && onFastModeChange && (
-                      <div
-                        role="group"
-                        aria-label={t("chat.responseSpeed")}
-                        style={{
-                          display: "flex",
-                          gap: 4,
-                          padding: 4,
-                          borderBottom: "1px solid var(--border)",
-                        }}
-                      >
-                        {(["standard", "fast"] as const).map((mode) => {
-                          const defaultMode = fastMode.enabled ? "fast" : "standard";
-                          const selectedMode = fastMode.mode === "default" ? defaultMode : fastMode.mode;
-                          const isActive = selectedMode === mode;
-                          const disabled = mode === "fast" && !fastMode.supported;
-                          const label = mode === "fast" ? t("chat.fastMode") : t("chat.standardMode");
-                          return (
-                            <button
-                              key={mode}
-                              type="button"
-                              aria-pressed={isActive}
-                              disabled={disabled}
-                              title={fastMode.mode === "default" && isActive ? t("chat.fastModeUseModelDefault") : label}
-                              onClick={() => {
-                                const canResetToDefault = isActive && fastMode.mode !== "default" && mode === defaultMode;
-                                if (disabled || (isActive && !canResetToDefault)) return;
-                                setThinkingDropdownOpen(false);
-                                onFastModeChange(mode === defaultMode ? "default" : mode);
-                              }}
-                              style={{
-                                display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
-                                flex: "1 1 0", minWidth: 0, padding: "6px 8px",
-                                border: "none", borderRadius: 6,
-                                background: isActive ? "var(--bg-selected)" : "transparent",
-                                color: isActive
-                                  ? "var(--text)"
-                                  : mode === "fast" ? "var(--warning, #f59e0b)" : "var(--text-muted)",
-                                cursor: disabled ? "not-allowed" : "pointer",
-                                opacity: disabled ? 0.5 : 1,
-                                fontSize: 12, fontWeight: isActive ? 600 : 500,
-                              }}
-                            >
-                              {mode === "fast" && <Zap size={12} strokeWidth={2} aria-hidden="true" />}
-                              <span>{label}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                      <ChatResponseSpeed status={fastMode} onChange={(mode) => {
+                        setThinkingDropdownOpen(false);
+                        onFastModeChange(mode);
+                      }} />
                     )}
                     {getThinkingChoices(availableThinkingLevels).map((lvl) => {
                       const isActive = lvl === "auto"

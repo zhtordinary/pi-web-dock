@@ -33,4 +33,27 @@ function acquireSessionLifecycleLease(agentDir, sessionId, mode = "shared") {
     try { db.exec("ROLLBACK"); } finally { db.close(); }
   };
 }
-module.exports = { acquireSessionLifecycleLease };
+const STORAGE_TRANSITION = "reader:session-storage-transition";
+
+function acquireSessionStorageTransition(agentDir) {
+  return acquireSessionLifecycleLease(agentDir, STORAGE_TRANSITION, "exclusive");
+}
+
+// A read-only probe must not create the mutex or a journal on an untouched installation.
+function sessionStorageTransitionIdle(agentDir) {
+  const file = path.join(agentDir, "session-lifecycle-locks", `${createHash("sha256").update(STORAGE_TRANSITION).digest("hex")}.sqlite`);
+  let stat;
+  try { stat = fs.lstatSync(file); }
+  catch (error) { if (error.code === "ENOENT") return true; throw error; }
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error("Invalid session storage transition lock");
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout=0; SELECT name FROM sqlite_schema LIMIT 1");
+    return true;
+  } catch (error) {
+    if (error.errcode === 5 || error.errcode === 6) return false;
+    throw error;
+  } finally { db.close(); }
+}
+
+module.exports = { acquireSessionLifecycleLease, acquireSessionStorageTransition, sessionStorageTransitionIdle };

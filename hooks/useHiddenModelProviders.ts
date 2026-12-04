@@ -5,8 +5,8 @@ import {
   COLLAPSED_PROVIDERS_CHANGED_EVENT,
   COLLAPSED_PROVIDERS_REQUEST_EVENT,
   COLLAPSED_PROVIDERS_SYNC_EVENT,
+  mirrorCollapsedProviderNames,
   readCollapsedProviderNames,
-  writeCollapsedProviderNames,
 } from "@/lib/model-visibility-preference";
 
 /** Keep model pickers aligned with the provider visibility set in ModelsConfig. */
@@ -24,8 +24,8 @@ export function useHiddenModelProviders(): ReadonlySet<string> {
       const data = event.data as { type?: unknown; providers?: unknown } | null;
       if (data?.type !== COLLAPSED_PROVIDERS_SYNC_EVENT || !Array.isArray(data.providers)) return;
       const names = data.providers.filter((name): name is string => typeof name === "string" && name.trim().length > 0);
-      writeCollapsedProviderNames(names);
-      setHiddenProviders(new Set(names));
+      mirrorCollapsedProviderNames(names);
+      setHiddenProviders(new Set(readCollapsedProviderNames()));
     };
 
     window.addEventListener("storage", refresh);

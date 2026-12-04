@@ -15,6 +15,7 @@ function readStoredMode(): EnterSendMode {
 }
 
 let mode: EnterSendMode | null = null;
+let unsaved = false;
 const listeners = new Set<() => void>();
 
 function getSnapshot(): EnterSendMode {
@@ -22,16 +23,36 @@ function getSnapshot(): EnterSendMode {
   return mode;
 }
 
+function onStorage(event: StorageEvent): void {
+  if (event.key !== null && event.key !== ENTER_SEND_MODE_STORAGE_KEY) return;
+  unsaved = false;
+  const next = readStoredMode();
+  if (next === mode) return;
+  mode = next;
+  listeners.forEach((listener) => listener());
+}
+
 function subscribe(listener: () => void): () => void {
+  if (listeners.size === 0) {
+    window.addEventListener("storage", onStorage);
+    if (!unsaved) mode = readStoredMode();
+  }
   listeners.add(listener);
-  return () => { listeners.delete(listener); };
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) window.removeEventListener("storage", onStorage);
+  };
 }
 
 export function setEnterSendMode(next: EnterSendMode): void {
+  if (next === getSnapshot()) return;
   mode = next;
   try {
     window.localStorage.setItem(ENTER_SEND_MODE_STORAGE_KEY, next);
-  } catch {}
+    unsaved = false;
+  } catch {
+    unsaved = true;
+  }
   listeners.forEach((listener) => listener());
 }
 

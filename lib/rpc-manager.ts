@@ -10,7 +10,7 @@ import {
   type Model as PiModel,
   type ModelsSimpleStreamOptions,
 } from "@earendil-works/pi-ai";
-import { createAgentSessionFromServices, getAgentDir, initTheme, SessionManager, SettingsManager, Theme, type AgentSession, type SessionEntry as PiSessionEntry, type SessionMessageEntry as NativeSessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import { createAgentSessionFromServices, createEventBus, getAgentDir, initTheme, SessionManager, SettingsManager, Theme, type AgentSession, type EventBus, type SessionEntry as PiSessionEntry, type SessionMessageEntry as NativeSessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { createReaderAgentSessionServices, invalidateModelRuntimeWithExtensions } from "./model-runtime";
 import { installCodexCacheAffinityTransport } from "./codex-cache-affinity";
 import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
@@ -82,6 +82,8 @@ import {
   type QuestionDraftEntryData,
 } from "./question-analysis-jobs";
 import { orderModelScope, resolveVisibleModels, selectInitialModelScope, type InitialModelScopeResult } from "./model-scope";
+import { applySubscriptionModelPreferences } from "./subscription-model-preferences";
+import { configuredManagedModelPreferences } from "./provider-listing-runtime";
 import { isLegacyOpenAIProvider } from "./openai-provider-aliases";
 import { resolveDefaultThinkingLevel } from "./thinking-level";
 import {
@@ -117,10 +119,12 @@ import {
   readSubagentRun,
   readSubagentSessionResources,
   subagentExtensionLoaderOptions,
+  configuredPackageRoots,
   subagentToolOptions,
 } from "./subagents";
 import {
   createSubagentController,
+  applySessionSteeringMode,
   activeSubagentIdsForParent,
   createSubagentSkillRuntimeContext,
   permittedSubagentSkillNames,
@@ -138,11 +142,13 @@ import {
 import { getSubagentSettingsPath, isBuiltInSubagentsEnabled } from "./subagent-settings";
 import { getSessionBackgroundRunIds } from "./subagent-activity";
 import { assertSessionFileExecutable } from "./session-archive";
+import { assertArchiveRuntimeAllowed } from "./session-archive-admission";
+import { requestArchiveBarrier, type ArchiveRuntimeBarrier } from "./session-archive-barrier";
 import { createSubagentStopBridge } from "./subagent-stop-bridge";
 import { sessionExecutionState, stopSessionExecution } from "./session-execution";
 import { cacheSessionPath, invalidateSessionListCache, readLatestSessionEntryId, resolveSessionPath } from "./session-reader";
 import { hasActiveSessionLivenessProvider, registerSessionLivenessProvider } from "./session-liveness";
-import { getSessionReadSnapshot, invalidateSessionReadCache } from "./session-read-cache";
+import { getSessionReadCustomEntries, invalidateSessionReadCache } from "./session-read-cache";
 import { SESSION_DISPLAY_INPUT_CUSTOM_TYPE, sessionDisplayInputs } from "./session-hover-preview";
 import { firstSessionControlDisplayText } from "./session-control-display";
 import { clearSessionCaches } from "./session-caches";
@@ -163,7 +169,7 @@ import { createCompactionModelExtension } from "./compaction-model-extension";
 import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./chat-only";
 import { createExactSystemPromptExtension } from "./exact-system-prompt";
 import { createImageGenerationOutputExtension } from "./image-generation-output-extension";
-import { appendSessionFastMode, createFastModeExtension, fastModeStatus, isFastModeSupported, parseFastModeSelection, readSessionFastMode } from "./fast-mode";
+import { allowsResponseSpeed, appendSessionFastMode, assertFastModeAvailable, createFastModeExtension, fastModeStatus, installFastModePayloadHook, modelResponseSpeedCapabilities, parseFastModeSelection, readSessionFastMode } from "./fast-mode";
 import { applyRuntimeCompactionOverride, buildTransientSessionRecreationOptions } from "./session-runtime";
 import { appendSessionAutoCompaction, readSessionAutoCompaction } from "./session-auto-compaction";
 import {
@@ -172,10 +178,11 @@ import {
   readModelRoutingConfig,
   resolveNextRoute,
 } from "./model-routing";
-import type { FastModeModelLike, FastModeSelection, FastModeStatus } from "./fast-mode";
+import type { FastModeSelection, FastModeStatus } from "./fast-mode";
 import { appendClearedSessionToolSelection, appendSessionToolSelection, readSessionToolSelection, readSessionToolSelectionPolicy, validateSessionToolSelection } from "./session-tool-selection";
-import { appendLiveEvent, LIVE_EVENT_BOOT_ID, LIVE_EVENT_MAX_BYTES, LIVE_EVENT_ROUTE_ENVELOPE_BYTES, LIVE_EVENT_SNAPSHOT_MIN_BYTES, publicLiveAgentEvent, redactLiveValue, sliceLiveEvents, type LiveAgentEventRecord } from "./live-agent-events";
-import { appendDurableLiveEvent, readDurableLiveEventRecords } from "./live-event-ledger";
+import { LIVE_EVENT_BOOT_ID, LIVE_EVENT_MAX_BYTES, LIVE_EVENT_ROUTE_ENVELOPE_BYTES, LIVE_EVENT_SNAPSHOT_MIN_BYTES, publicLiveAgentEvent, redactLiveValue, sliceLiveEvents, type LiveAgentEventRecord } from "./live-agent-events";
+import { readDurableLiveEventRecords } from "./live-event-ledger";
+import { drainLiveEventReplay, enqueueLiveEvent, readLiveEventReplay } from "./live-event-replay";
 import { updateControlReceipt } from "./reader-control-receipts";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { persistExplicitStartupPreferences } from "./startup-preferences";
@@ -223,7 +230,7 @@ import {
   type RuntimeSkillPolicyContext,
 } from "./skill-runtime-policy";
 import { getSkillInvocationModes } from "./skill-policy";
-import { migrateLegacyProjectOverrides, migrateProjectWebStateKeys } from "./project-resource-policy";
+import { prepareLegacySettingsProjection, projectLegacySettingsInMemory } from "./project-resource-policy";
 import {
   createProjectPluginSettingsManager,
   reloadProjectPluginSettings,
@@ -642,7 +649,7 @@ async function forkPersistedSessionWithManager({
     }
 
     if (isFirstMessage) {
-      invalidateSessionListCache();
+      invalidateSessionListCache({ contentOnly: true });
       return { cancelled: false, restoreMessage: entry.message };
     }
 
@@ -781,6 +788,7 @@ export class AgentSessionWrapper {
 
   private activeCustomUis = new Map<string, ActiveCustomUi>();
   private extensionUiAbortController = new AbortController();
+  private pendingForkHooks = 0;
   private extensionStatuses = new Map<string, string>();
   private extensionUsages = new Map<string, ExtensionUsageItem>();
   private extensionWidgets = new Map<string, ExtensionWidgetItem>();
@@ -819,6 +827,9 @@ export class AgentSessionWrapper {
   private extensionWidgetGenerations = new Map<string, number>();
   private extensionWidgetsResetting = false;
   private pendingPromptCount = 0;
+  private readonly pendingArgumentCompletions = new Set<Promise<unknown>>();
+  private readonly manualCompactionWork = new Set<Promise<void>>();
+  private readonly compactWithoutContinuation: AgentSessionLike["compact"] | undefined;
   private promptAdmissionCount = 0;
   private questionAnalysisJobs = new Set<string>();
   private questionTaskControllers = new Set<AbortController>();
@@ -897,17 +908,21 @@ export class AgentSessionWrapper {
   /** Bounded in-process projection for read-only live inspection. */
   private readonly liveEventBootId = `${LIVE_EVENT_BOOT_ID}:${randomUUID()}`;
   private liveEventCursor = 0;
+  private confirmedLiveEventCursor = 0;
+  private failedLiveEventCursor = 0;
+  private liveEventDeviceId?: string;
   /** Queue mutation identity is independent of assistant/tool event traffic. */
   private queueMutationVersion = 0;
   private queueIdentityTracker: ReaderQueueIdentity | null = null;
   private managedSettingPending = false;
-  private readonly liveEventRecords: LiveAgentEventRecord[] = [];
   private readonly strictToolAllowlist: boolean;
   private readonly exactSystemPrompt?: () => string;
   readonly agentDir?: string;
   private preserveUnattendedStateOnShutdown = false;
   private readonly runtimeOwnership?: SessionRuntimeOwnership;
+  private readonly archiveEventBus?: EventBus;
   private bashExecution?: Promise<unknown>;
+  private catalogPersistedPath?: string;
   private subagentExecution?: { completion: Promise<unknown>; cancel: () => void };
   private stopAllPromise: ReturnType<typeof stopSessionExecution> | null = null;
   private stopAllRequested = false;
@@ -925,23 +940,41 @@ export class AgentSessionWrapper {
     runtimeOwnership?: SessionRuntimeOwnership;
     agentDir?: string;
     projectTrusted?: boolean;
+    archiveEventBus?: EventBus;
   } = {}) {
     this.agentDir = mcpOptions.agentDir;
+    this.archiveEventBus = mcpOptions.archiveEventBus;
     this.exactSystemPrompt = mcpOptions.exactSystemPrompt;
     this.runtimeOwnership = mcpOptions.runtimeOwnership;
     this.projectTrusted = mcpOptions.projectTrusted;
+    if (this.sessionFile && existsSync(this.sessionFile)) this.catalogPersistedPath = this.sessionFile;
     const persistedCompaction = readSessionAutoCompaction(inner.sessionManager?.getEntries?.() ?? []);
     if (persistedCompaction !== undefined) this.setAutoCompactionEnabledRuntimeOnly(persistedCompaction);
     this.projectSkillRuntime = projectSkillRuntime;
     const sendCustom = inner.sendCustomMessage;
     if (typeof sendCustom === "function") {
-      inner.sendCustomMessage = (message, options) => sendCustom.call(inner, message, this.stopAllRequested
-        ? { ...options, deliverAs: "nextTurn", triggerTurn: false } : options);
+      inner.sendCustomMessage = (message, options) => {
+        if (this.shuttingDown) return Promise.reject(new Error("Session is shutting down"));
+        return sendCustom.call(inner, message, this.isStopRequested()
+          ? { ...options, deliverAs: "nextTurn", triggerTurn: false } : options);
+      };
       this.restoreStoppedCustomMessageAdmission = () => { inner.sendCustomMessage = sendCustom; };
     }
     this.stopBackgroundRun = mcpOptions.stopBackgroundRun;
     this.skillRuntimeContext = mcpOptions.skillRuntimeContext;
     this.skillRuntimeAdmissionRestore = this.installSkillRuntimeAdmission();
+    const compact = inner.compact?.bind(inner);
+    this.compactWithoutContinuation = compact;
+    if (compact) inner.compact = (...args) => this.trackManualCompactionWork(compact(...args));
+    const prompt = inner.prompt?.bind(inner);
+    if (prompt) inner.prompt = (...args) => {
+      const continuation = this.manualCompactionWork.size > 0 && !inner.isCompacting;
+      if (continuation && (this.isStopRequested() || this.shuttingDown)) {
+        return Promise.reject(new Error("Session execution was stopped; a new user input is required"));
+      }
+      const operation = prompt(...args);
+      return continuation ? this.trackManualCompactionWork(operation) : operation;
+    };
     this.controlQueueCaptureRestore = this.installControlQueueCapture();
     try {
       this.queueIdentityTracker = new ReaderQueueIdentity(this.inner.agent, this.liveEventBootId, () => this.emitQueueUpdate());
@@ -975,6 +1008,34 @@ export class AgentSessionWrapper {
         error: error instanceof Error ? error.message : String(error),
       }),
     );
+  }
+
+  private trackManualCompactionWork<T>(operation: Promise<T>): Promise<T> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.manualCompactionWork.add(promise);
+    notifyRunningChange();
+    const finish = () => {
+      this.manualCompactionWork.delete(promise);
+      resolve();
+      this.resetIdleTimer();
+      notifyRunningChange();
+    };
+    // Let the SDK's compact callback enqueue its continuation before declaring the work idle.
+    queueMicrotask(() => { void operation.then(finish, finish); });
+    return operation;
+  }
+
+  waitForCompactionContinuation(): Promise<void> | undefined {
+    if (this.manualCompactionWork.size === 0) return;
+    return this.drainManualCompactionWork();
+  }
+
+  private async drainManualCompactionWork(): Promise<void> {
+    for (;;) {
+      if (this.manualCompactionWork.size > 0) await Promise.all(this.manualCompactionWork);
+      else if (this.inner.isStreaming) await this.inner.waitForIdle();
+      else return;
+    }
   }
 
   get sessionId(): string {
@@ -1027,7 +1088,17 @@ export class AgentSessionWrapper {
   }
 
   private getFastModeStatus(): FastModeStatus {
-    return fastModeStatus(this.fastModeState.mode, this.inner.model as unknown as FastModeModelLike);
+    return fastModeStatus(this.fastModeState.mode, this.inner.model);
+  }
+
+  private setResponseSpeed(mode: FastModeSelection): FastModeStatus {
+    if (mode !== this.fastModeState.mode) {
+      appendSessionFastMode(this.inner.sessionManager, mode);
+      this.fastModeState.mode = mode;
+    }
+    const status = this.getFastModeStatus();
+    this.emit({ type: "fast_mode_changed", fastMode: status });
+    return status;
   }
 
   private async estimateSystemPromptCost(
@@ -1071,7 +1142,7 @@ export class AgentSessionWrapper {
    * the bounded, redacted live-event ledger across prior runtime boots; it
    * never reads the durable transcript.
    */
-  readLiveEvents(options: {
+  async readLiveEvents(options: {
     cursor?: number;
     limit?: number;
     maxBytes?: number;
@@ -1087,15 +1158,12 @@ export class AgentSessionWrapper {
       LIVE_EVENT_SNAPSHOT_MIN_BYTES,
       Math.floor(snapshotBudget / 3),
     );
-    const deviceId = localDeviceId();
-    const durable = readDurableLiveEventRecords(this.sessionId, { deviceId, cursor: options.cursor });
-    const recordsByCursor = new Map<number, LiveAgentEventRecord>();
-    for (const record of durable.records) recordsByCursor.set(record.cursor, record);
-    for (const record of this.liveEventRecords) recordsByCursor.set(record.cursor, record);
-    const projectedRecords = [...recordsByCursor.values()].sort((a, b) => a.cursor - b.cursor);
-    const effectiveCursor = Math.max(this.liveEventCursor, projectedRecords.at(-1)?.cursor ?? 0);
+    const deviceId = this.liveEventDeviceId ??= localDeviceId();
+    const durable = await readLiveEventReplay(this.sessionId, { deviceId, cursor: options.cursor });
+    const writeFailureObserved = durable.writeFailureObserved || this.failedLiveEventCursor > 0;
+    const effectiveCursor = durable.lastPersistedCursor ?? 0;
     const slice = sliceLiveEvents(
-      projectedRecords,
+      durable.records.filter(record => record.cursor <= effectiveCursor),
       effectiveCursor,
       options.cursor ?? 0,
       options.limit ?? 50,
@@ -1119,7 +1187,7 @@ export class AgentSessionWrapper {
       || activeToolEvents.length < rawActiveToolEvents.length
       || (rawStreamingMessage !== undefined && streamingMessage === undefined);
     const requestedCursor = Number.isSafeInteger(options.cursor)
-      ? Math.max(0, Math.min(this.liveEventCursor, options.cursor as number))
+      ? Math.max(0, Math.min(effectiveCursor, options.cursor as number))
       : 0;
     const queueIdentity = this.getQueueIdentity();
     const createSnapshot = () => ({
@@ -1141,8 +1209,8 @@ export class AgentSessionWrapper {
       queueCounts: queueIdentity.counts,
       durableLedger: {
         available: durable.durableAvailable,
-        coverageComplete: durable.coverageComplete,
-        writeFailureObserved: durable.writeFailureObserved,
+        coverageComplete: durable.coverageComplete && !writeFailureObserved,
+        writeFailureObserved,
         lastPersistedCursor: durable.lastPersistedCursor,
         ...(durable.gap ? { gap: durable.gap } : {}),
         replay: true,
@@ -1184,7 +1252,7 @@ export class AgentSessionWrapper {
         ? this.inner.sessionManager.getLeafId()
         : null,
     })).digest("hex");
-    return { bootId: this.liveEventBootId, cursor: this.liveEventCursor, revision };
+    return { bootId: this.liveEventBootId, cursor: this.confirmedLiveEventCursor, revision };
   }
 
   /** Bounded settings inventory, read directly from this already-live wrapper. */
@@ -1948,6 +2016,17 @@ export class AgentSessionWrapper {
     return this.shuttingDown;
   }
 
+  getRuntimeGeneration(): string {
+    return this.liveEventBootId;
+  }
+
+  archiveBarrier(action: "prepare" | "release", operationId: string): ArchiveRuntimeBarrier {
+    const observation = !this._alive || this.shuttingDown
+      ? { status: "unavailable" as const, reason: "session_runtime_shutting_down" }
+      : requestArchiveBarrier({ bus: this.archiveEventBus, ...this.inner.resourceLoader.getExtensions(), action, operationId, sessionId: this.sessionId });
+    return { runtimeGeneration: this.liveEventBootId, observation, execution: this.getExecutionState() };
+  }
+
   /** Wait until teardown has released the SDK runtime, when a caller needs a replacement. */
   async waitUntilDisposed(): Promise<boolean> {
     if (this.disposed) return true;
@@ -2033,7 +2112,12 @@ export class AgentSessionWrapper {
   /** Reader's queue owns writes before and after the SDK prompt, including queued cancellation. */
   admitSubagentExecution(completion: Promise<unknown>, cancel: () => void): void {
     this.assertWriteOpen();
-    if (this.subagentExecution) throw new Error("Subagent is already running");
+    if (this.subagentExecution || this.manualCompactionWork.size > 0) throw new Error("Subagent is already running");
+    if (this.stopAllPromise) throw new Error("Session execution is stopping");
+    // A new explicit child run may start after Stop; old compaction work cannot cross this boundary.
+    this.stopAllRequested = false;
+    this.abortRequested = false;
+    if (this.extensionUiAbortController.signal.aborted) this.extensionUiAbortController = new AbortController();
     const releaseLiveness = registerSessionLivenessProvider({
       name: "pi-web-subagent-execution", sessionId: this.sessionId, sessionFile: this.sessionFile,
       isActive: () => true,
@@ -2052,14 +2136,14 @@ export class AgentSessionWrapper {
   isRunning(): boolean {
     // Runtime ownership comes from the SDK and Reader's already-durable work
     // queues. UI attachment or lifecycle observation must not affect it.
-    return this._alive && (this.bashExecution !== undefined || this.managedSettingPending || (this.schedulerState?.active === true && !this.unattendedResumeRequired) || this.promptAdmissionCount > 0 || this.pendingPromptCount > 0 || this.questionAnalysisJobs.size > 0 || this.promptRunning || this.deferredCompactionPrompts.length > 0 || this.mcpPromptWait !== null || this.inner.isStreaming || this.inner.isCompacting || this.inner.isBashRunning);
+    return this._alive && (this.bashExecution !== undefined || this.managedSettingPending || this.pendingForkHooks > 0 || this.pendingArgumentCompletions.size > 0 || (this.schedulerState?.active === true && !this.unattendedResumeRequired) || this.promptAdmissionCount > 0 || this.pendingPromptCount > 0 || this.questionAnalysisJobs.size > 0 || this.promptRunning || this.manualCompactionWork.size > 0 || this.deferredCompactionPrompts.length > 0 || this.mcpPromptWait !== null || this.inner.isStreaming || this.inner.isCompacting || this.inner.isBashRunning);
   }
 
   isStopRequested(): boolean { return this.abortRequested || this.stopAllRequested; }
 
   getExecutionState() {
     return sessionExecutionState({
-      parentActive: this.isPromptRunning || this.inner.isStreaming || this.inner.isBashRunning || this.inner.isCompacting
+      parentActive: this.isPromptRunning || this.pendingForkHooks > 0 || this.pendingArgumentCompletions.size > 0 || this.inner.isStreaming || this.inner.isBashRunning || this.inner.isCompacting || this.manualCompactionWork.size > 0
         || this.questionAnalysisJobs.size > 0 || this.questionTaskControllers.size > 0 || this.promptAdmissionCount > 0 || this.mcpPromptWait !== null,
       retrying: !this.inner.isStreaming && (this.isRetryInFlight() || this.getSchedulerState()?.active === true),
       unattended: this.unattendedEnabled,
@@ -2108,7 +2192,7 @@ export class AgentSessionWrapper {
     if (!diskLatestId || this.inner.sessionManager.getEntry(diskLatestId)) return false;
     if (this.isRunning()) return false;
     this.destroy();
-    invalidateSessionListCache();
+    invalidateSessionListCache({ contentOnly: true });
     return true;
   }
 
@@ -2601,10 +2685,13 @@ export class AgentSessionWrapper {
       currentModel.id,
       (this.inner.agent.state?.thinkingLevel as string | undefined) ?? "max",
       this.routingTriedProviders,
-      (provider) => {
+      (provider, speed) => {
         const mr = this.inner.modelRuntime as unknown as { getModels?: (p: string) => Array<{ id: string }> };
         const models = typeof mr.getModels === "function" ? mr.getModels(provider) : [];
-        return models.map((m: { id: string }) => m.id);
+        if (speed !== "ultrafast" && speed !== "fast") return models.map((model) => model.id);
+        return models.filter((candidate) => allowsResponseSpeed(speed, modelResponseSpeedCapabilities(
+          this.inner.modelRuntime.getModel(provider, candidate.id),
+        ))).map((candidate) => candidate.id);
       },
     );
 
@@ -2624,13 +2711,14 @@ export class AgentSessionWrapper {
 
     this.assertWriteOpen();
     await this.inner.setModel(nextModel);
+    this.setResponseSpeed(resolution.fastMode ?? "default");
     await this.refreshRemoteClaudeHostBinding();
     this.inner.setThinkingLevel(resolution.thinkingLevel);
     this.routingTriedProviders.add(resolution.provider);
     this.routingCurrentProviderRetries = 0;
 
     invalidateModelsCache();
-    invalidateSessionListCache();
+    invalidateSessionListCache({ contentOnly: true });
 
     this.emit({
       type: "model_changed",
@@ -2703,9 +2791,10 @@ export class AgentSessionWrapper {
   }
 
   start(): void {
-    const deviceId = localDeviceId();
+    const deviceId = this.liveEventDeviceId ??= localDeviceId();
     const durable = readDurableLiveEventRecords(this.sessionId, { deviceId });
-    this.liveEventCursor = durable.records.reduce((maximum, record) => Math.max(maximum, record.cursor), this.liveEventCursor);
+    this.confirmedLiveEventCursor = durable.lastPersistedCursor ?? 0;
+    this.liveEventCursor = durable.records.at(-1)?.cursor ?? this.confirmedLiveEventCursor;
     this.unsubscribe = this.inner.subscribe((event: AgentEvent) => {
       let clearRunIdAfterEmit = false;
       this.updateActiveToolEvents(event);
@@ -2727,7 +2816,8 @@ export class AgentSessionWrapper {
           const sessionId = this.inner.sessionId;
           queueMicrotask(() => {
             if (messageRole === "user") this.persistSessionFileNow();
-            invalidateSessionListCache();
+            this.notePersistedSessionPath();
+            invalidateSessionListCache({ contentOnly: true });
             emitActivityEvent({ kind: "session", sessionId });
           });
         }
@@ -2827,10 +2917,10 @@ export class AgentSessionWrapper {
         }
       }
       if (event.type === "agent_end") {
-        invalidateSessionListCache();
+        invalidateSessionListCache({ contentOnly: true });
       }
       if (event.type === "session_info_changed") {
-        invalidateSessionListCache();
+        invalidateSessionListCache({ contentOnly: true });
         emitActivityEvent({ kind: "session", sessionId: this.inner.sessionId });
       }
       if (IDLE_RESET_EVENT_TYPES.has(event.type)) this.resetIdleTimer();
@@ -3103,6 +3193,7 @@ export class AgentSessionWrapper {
       || type === "retry_continue"
       || type === "retry_continue_only"
       || type === "get_commands"
+      || type === "get_argument_completions"
       || type === "set_fast_mode";
   }
 
@@ -3159,20 +3250,23 @@ export class AgentSessionWrapper {
       : withRunId;
     const projected = publicLiveAgentEvent(deliveredEvent);
     if (projected) {
-      const deviceId = localDeviceId();
-      const persisted = appendDurableLiveEvent({
+      const cursor = ++this.liveEventCursor;
+      void enqueueLiveEvent({
         sessionId: this.sessionId,
-        deviceId,
+        deviceId: this.liveEventDeviceId ??= localDeviceId(),
         bootId: this.liveEventBootId,
-        cursor: this.liveEventCursor + 1,
+        cursor,
         runId: this.currentRunId ?? trailingRunId,
         event: projected,
+        recordedAt: new Date().toISOString(),
+      }).then((confirmed) => {
+        if (confirmed === undefined) this.failedLiveEventCursor = Math.max(this.failedLiveEventCursor, cursor);
+        else {
+          this.liveEventCursor = Math.max(this.liveEventCursor, confirmed);
+          this.confirmedLiveEventCursor = confirmed;
+          if (cursor > this.failedLiveEventCursor) this.failedLiveEventCursor = 0;
+        }
       });
-      // The ledger allocates cursors under its existing per-session lock.
-      // A failed append remains a local cursor hole and an explicit health
-      // failure; it must not be presented as a completely durable stream.
-      const nextCursor = persisted.cursor ?? this.liveEventCursor + 1;
-      this.liveEventCursor = appendLiveEvent(this.liveEventRecords, nextCursor - 1, projected);
     }
     const replayableNotice = deliveredEvent.type === "extension_ui_request"
       && deliveredEvent.method === "notify"
@@ -3247,8 +3341,14 @@ export class AgentSessionWrapper {
     }, SESSION_IDLE_TIMEOUT_MS);
   }
 
-  /**
+  private notePersistedSessionPath(): void {
+    const path = this.sessionFile;
+    if (!path || this.catalogPersistedPath === path || !existsSync(path)) return;
+    this.catalogPersistedPath = path;
+    invalidateSessionListCache();
+  }
 
+  /**
    * Persist a session once it has durable conversation entries.
    * Draft-only runtimes remain in memory until a message is sent; bash-only
    * sessions may opt in because the command itself is durable user work.
@@ -3276,7 +3376,7 @@ export class AgentSessionWrapper {
     if (leafId === null) manager.resetLeaf();
     else if (manager.getLeafId() !== leafId) manager.branch(leafId);
     cacheSessionPath(this.inner.sessionId, sessionFile);
-
+    this.notePersistedSessionPath();
   }
 
   onEvent(listener: EventListener): () => void {
@@ -4152,7 +4252,7 @@ export class AgentSessionWrapper {
         input: pending.input,
       });
       invalidateSessionReadCache(this.sessionFile);
-      invalidateSessionListCache();
+      invalidateSessionListCache({ contentOnly: true });
     } catch (error) {
       console.error("[pi-web] failed to persist original prompt-template input:", error instanceof Error ? error.message : error);
     }
@@ -4207,7 +4307,7 @@ export class AgentSessionWrapper {
       try {
         this.persistSessionFileNow();
         this.inner.sessionManager.appendCustomEntry(QUESTION_DRAFT_CUSTOM_TYPE, draftQuestionAnalysisData(snapshot));
-        invalidateSessionListCache();
+        invalidateSessionListCache({ contentOnly: true });
       } catch (error) {
         console.error("[pi-web] failed to persist draft question analysis:", error instanceof Error ? error.message : error);
       }
@@ -4219,7 +4319,7 @@ export class AgentSessionWrapper {
     if (this.shuttingDown) throw new Error("Session is shutting down");
     this.persistSessionFileNow();
     this.inner.sessionManager.appendCustomEntry(QUESTION_ANALYSIS_CUSTOM_TYPE, data);
-    invalidateSessionListCache();
+    invalidateSessionListCache({ contentOnly: true });
   }
 
   private scheduleQuestionAnalysisJob(job: QuestionAnalysisJob): void {
@@ -4688,17 +4788,22 @@ export class AgentSessionWrapper {
             throw error;
           }
 
-          void prompt.then(() => {
+          void prompt.then(async () => {
             // Compatibility fallback if a future SDK resolves without invoking
             // the internal callback. This waits for the run, but never acks early.
             acceptPreflight();
-            finishPrompt();
-            if (!streamingBehavior) this.emitPromptDone(typeof command.clientMessageId === "string" ? command.clientMessageId : undefined);
+            try {
+              const continuation = this.waitForCompactionContinuation();
+              if (continuation) await continuation;
+            } finally {
+              finishPrompt();
+              if (!streamingBehavior) this.emitPromptDone(typeof command.clientMessageId === "string" ? command.clientMessageId : undefined);
+            }
           }, (error) => {
             const errorMessage = error instanceof Error ? error.message : String(error);
             rejectPreflight(error);
             finishPrompt();
-            invalidateSessionListCache();
+            invalidateSessionListCache({ contentOnly: true });
             // A preflight rejection is returned by the POST itself. Only an
             // unexpected failure after acceptance needs the asynchronous event.
             if (preflightAccepted) {
@@ -4798,7 +4903,7 @@ export class AgentSessionWrapper {
             }).catch((promptError) => {
               this.promptRunning = false;
               this.resetIdleTimer();
-              invalidateSessionListCache();
+              invalidateSessionListCache({ contentOnly: true });
               this.emit({
                 type: "prompt_error",
                 errorMessage: promptError instanceof Error ? promptError.message : String(promptError),
@@ -4810,7 +4915,7 @@ export class AgentSessionWrapper {
           }
           this.promptRunning = false;
           this.resetIdleTimer();
-          invalidateSessionListCache();
+          invalidateSessionListCache({ contentOnly: true });
           this.emit({
             type: "prompt_error",
             errorMessage: message,
@@ -4911,6 +5016,8 @@ export class AgentSessionWrapper {
 
       case "set_model": {
         this.resetModelRoutingCycle();
+        const requestedSpeed = parseFastModeSelection(command.fastMode);
+        if (command.fastMode !== undefined && !requestedSpeed) throw new Error("Invalid response speed");
         const { provider, modelId, thinkingLevel: requestedThinkingLevel } = command as {
           provider: string;
           modelId: string;
@@ -4922,8 +5029,11 @@ export class AgentSessionWrapper {
           model = this.inner.modelRuntime.getModel(provider, modelId);
         }
         if (!model) throw new Error(`Model not found: ${provider}/${modelId}`);
+        assertFastModeAvailable(requestedSpeed, model);
         this.assertWriteOpen();
         await this.inner.setModel(model);
+        const keepSpeed = allowsResponseSpeed(this.fastModeState.mode, modelResponseSpeedCapabilities(model));
+        this.setResponseSpeed(requestedSpeed ?? (keepSpeed ? this.fastModeState.mode : "default"));
         await this.refreshRemoteClaudeHostBinding();
         const reference = `${model.provider}/${model.id}`;
         const thinkingDefaults = getModelThinkingDefaults(readModelsConfig());
@@ -4949,7 +5059,7 @@ export class AgentSessionWrapper {
         }
         invalidateSessionReadCache(this.sessionFile);
         invalidateModelsCache();
-        invalidateSessionListCache();
+        invalidateSessionListCache({ contentOnly: true });
         clearSessionCaches(this.sessionId);
         emitActivityEvent({ kind: "session", sessionId: this.sessionId });
         return { id: model.id, provider: model.provider, thinkingLevel: this.inner.agent?.state?.thinkingLevel, fastMode: this.getFastModeStatus() };
@@ -4964,6 +5074,50 @@ export class AgentSessionWrapper {
 
         if (!sessionManager.isPersisted()) return { cancelled: true };
         if (!currentSessionFile) throw new Error("Persisted session is missing a session file");
+
+        const entryId = command.entryId as string;
+        const entry = sessionManager.getEntry(entryId);
+        const restoresFirstMessage = entry?.type === "message" && entry.message.role !== "assistant"
+          && entry.id === sessionManager.getEntries().find((candidate) => candidate.type === "message")?.id;
+        if (entry?.type === "message" && !restoresFirstMessage) {
+          if (this.extensionUiAbortController.signal.aborted) this.extensionUiAbortController = new AbortController();
+          const stopSignal = this.extensionUiAbortController.signal;
+          const stopGeneration = this.inputStopGeneration;
+          this.pendingForkHooks += 1;
+          notifyRunningChange();
+          try {
+            try {
+              await this.waitForExtensionsBound(stopGeneration);
+            } catch (error) {
+              if (stopSignal.aborted || stopGeneration !== this.inputStopGeneration) return { cancelled: true };
+              throw error;
+            }
+            const runner = this.inner.extensionRunner;
+            if (runner?.hasHandlers?.("session_before_fork")) {
+              if (!runner.emit) throw new Error("Fork extension hook is unavailable");
+              let hookResult: unknown;
+              try {
+                hookResult = await runner.emit({
+                  type: "session_before_fork",
+                  entryId,
+                  position: entry.message.role === "assistant" ? "at" : "before",
+                });
+              } catch (error) {
+                if (stopSignal.aborted || stopGeneration !== this.inputStopGeneration) return { cancelled: true };
+                throw error;
+              }
+              if ((hookResult as { cancel?: unknown } | undefined)?.cancel === true) return { cancelled: true };
+            }
+            if (stopSignal.aborted || stopGeneration !== this.inputStopGeneration) return { cancelled: true };
+            if (!this.isAlive() || this.inner.sessionManager !== sessionManager || this.inner.sessionFile !== currentSessionFile) {
+              throw new Error("Session changed while waiting to fork");
+            }
+            if (this.inner.isBashRunning) throw new Error("Cannot fork while a shell command is running");
+          } finally {
+            this.pendingForkHooks -= 1;
+            notifyRunningChange();
+          }
+        }
 
         const result = await forkPersistedSessionWithManager({
           sourceSessionId: this.sessionId,
@@ -5060,14 +5214,8 @@ export class AgentSessionWrapper {
       case "set_fast_mode": {
         const mode = parseFastModeSelection(command.mode);
         if (!mode) throw new Error(`Invalid Fast mode: ${String(command.mode)}`);
-        if (mode === "fast" && !isFastModeSupported(this.inner.model as unknown as FastModeModelLike)) {
-          throw new Error("Fast mode is not available for this model");
-        }
-        this.fastModeState.mode = mode;
-        appendSessionFastMode(this.inner.sessionManager, mode);
-        const status = this.getFastModeStatus();
-        this.emit({ type: "fast_mode_changed", fastMode: status });
-        return status;
+        assertFastModeAvailable(mode, this.inner.model);
+        return this.setResponseSpeed(mode);
       }
 
       case "set_thinking_level": {
@@ -5096,7 +5244,7 @@ export class AgentSessionWrapper {
           const effectiveLevel = this.inner.agent.state?.thinkingLevel as ThinkingLevel | undefined;
           if (effectiveLevel !== undefined) sessionManager.appendThinkingLevelChange(effectiveLevel);
         }
-        invalidateSessionListCache();
+        invalidateSessionListCache({ contentOnly: true });
         return { thinkingLevel: this.inner.agent.state?.thinkingLevel };
       }
 
@@ -5105,10 +5253,10 @@ export class AgentSessionWrapper {
           return await this.withFinalRunningNotification(() => {
             this.restoreDeferredCompaction();
             this.assertWriteOpen();
-            return this.inner.compact(command.customInstructions as string | undefined);
+            return (this.compactWithoutContinuation ?? this.inner.compact.bind(this.inner))(command.customInstructions as string | undefined);
           });
         } finally {
-          invalidateSessionListCache();
+          invalidateSessionListCache({ contentOnly: true });
         }
       }
 
@@ -5119,7 +5267,7 @@ export class AgentSessionWrapper {
         // An explicit non-empty name is an intentional durable action even
         // without a user message.
         this.persistSessionFileNow(true);
-        invalidateSessionListCache();
+        invalidateSessionListCache({ contentOnly: true });
         return null;
       }
 
@@ -5154,7 +5302,7 @@ export class AgentSessionWrapper {
           throw error;
         }
         invalidateSessionReadCache(this.sessionFile);
-        invalidateSessionListCache();
+        invalidateSessionListCache({ contentOnly: true });
         return null;
       }
 
@@ -5297,6 +5445,34 @@ export class AgentSessionWrapper {
           }));
       }
 
+      case "get_argument_completions": {
+        if (typeof command.name !== "string" || command.name.length > 256 || typeof command.prefix !== "string" || command.prefix.length > 8192) {
+          throw new Error("Invalid argument completion request");
+        }
+        const complete = this.inner.extensionRunner.getCommand?.(command.name)?.getArgumentCompletions;
+        if (!complete) return null;
+        if (this.pendingArgumentCompletions.size >= 4) throw new Error("Extension argument completion is busy");
+        const prefix = command.prefix;
+        const work = Promise.resolve().then(() => complete(prefix));
+        this.pendingArgumentCompletions.add(work);
+        notifyRunningChange();
+        const settled = () => {
+          this.pendingArgumentCompletions.delete(work);
+          if (this._alive) this.resetIdleTimer();
+          notifyRunningChange();
+        };
+        void work.then(settled, settled);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let result: Awaited<ReturnType<typeof complete>>;
+        try {
+          result = await Promise.race([work, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("Extension argument completion timed out")), 5_000); })]);
+        } finally { if (timer) clearTimeout(timer); }
+        if (!Array.isArray(result)) return null;
+        return result.filter((item) => item && typeof item.value === "string" && item.value.length <= 8192
+          && typeof item.label === "string" && item.label.length <= 1024
+          && (item.description === undefined || (typeof item.description === "string" && item.description.length <= 2048))).slice(0, 50);
+      }
+
       case "get_commands": {
         const commands: SlashCommandInfo[] = [];
         for (const registered of this.inner.extensionRunner.getRegisteredCommands()) {
@@ -5393,7 +5569,8 @@ export class AgentSessionWrapper {
         }).finally(() => {
           this.bashExecution = undefined;
           this.resetIdleTimer();
-          invalidateSessionListCache();
+          this.notePersistedSessionPath();
+          invalidateSessionListCache({ contentOnly: true });
           notifyRunningChange();
         });
         this.bashExecution = execution;
@@ -5497,9 +5674,12 @@ export class AgentSessionWrapper {
     this.uiRequestListeners.clear();
     this.activeToolEvents.clear();
     this.skillRuntimeTracker.settleAll(this.currentSystemPrompt());
-    this.skillRuntimeAdmissionRestore?.();
+    // Keep the stopped admission guards on a disposed session while a late compact callback can still run.
+    if (this.manualCompactionWork.size === 0) {
+      this.skillRuntimeAdmissionRestore?.();
+      this.restoreStoppedCustomMessageAdmission?.();
+    }
     this.skillRuntimeAdmissionRestore = null;
-    this.restoreStoppedCustomMessageAdmission?.();
     this.restoreStoppedCustomMessageAdmission = null;
     this.queueIdentityTracker?.dispose();
     this.controlQueueCaptureRestore?.();
@@ -5544,31 +5724,27 @@ export class AgentSessionWrapper {
     const cancelReaderWrites = Promise.resolve().then(() => {
       subagentExecution?.cancel();
       if (this.inner.isBashRunning) this.inner.abortBash();
+      if (this.inner.isCompacting) this.inner.abortCompaction();
     });
     // SDK abort excludes independent bash and Reader's queue/result persistence.
     let writersSettled = false;
     const writerShutdown = Promise.allSettled([extensionShutdown,
       Promise.resolve().then(() => this.runtimeOwnership ? this.inner.abort?.() : undefined),
-      cancelReaderWrites, this.bashExecution, subagentExecution?.completion,
+      cancelReaderWrites, this.bashExecution, subagentExecution?.completion, this.waitForCompactionContinuation(),
+      ...this.pendingArgumentCompletions,
     ]).then((results) => {
-      writersSettled = results[1].status === "fulfilled" && results[2].status === "fulfilled" && results[4].status === "fulfilled";
+      writersSettled = results[1].status === "fulfilled" && results[2].status === "fulfilled" && results[4].status === "fulfilled" && results[5].status === "fulfilled";
       if (!writersSettled) console.error("[pi-web] SDK abort or Reader cancellation failed; retaining runtime ownership until process exit");
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
+    const deadline = new Promise<void>(resolve => {
+      timer = setTimeout(() => { timedOut = true; resolve(); }, SESSION_SHUTDOWN_DEADLINE_MS);
+      timer.unref?.();
+    });
     try {
-      await Promise.race([
-        extensionShutdown,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            resolve();
-          }, SESSION_SHUTDOWN_DEADLINE_MS);
-          timer.unref?.();
-        }),
-      ]);
+      await Promise.race([extensionShutdown, deadline]);
     } finally {
-      if (timer) clearTimeout(timer);
       if (timedOut) {
         console.warn(
           `[pi-web] did not finish session_shutdown for session ${this.inner.sessionId} within ${SESSION_SHUTDOWN_DEADLINE_MS} ms`,
@@ -5577,8 +5753,12 @@ export class AgentSessionWrapper {
         // after the wrapper has been disposed so it cannot become unhandled.
         void writerShutdown.catch(() => undefined);
       }
-      try { this.disposeNow(); }
-      finally {
+      try {
+        this.disposeNow();
+        // No SDK listeners can queue more events after disposal. Use the same shutdown deadline.
+        await Promise.race([drainLiveEventReplay(this.liveEventBootId), deadline]);
+      } finally {
+        if (timer) clearTimeout(timer);
         // UI disposal is bounded; admitted writers keep ownership until their real completion.
         if (writersSettled) this.runtimeOwnership?.release();
         else void writerShutdown.then(() => { if (writersSettled) this.runtimeOwnership?.release(); })
@@ -6277,13 +6457,7 @@ export class AgentSessionWrapper {
     const skillSettingsManager = unwrapProjectSkillSettingsManager(this.inner.settingsManager);
     const settingsManager = unwrapProjectPluginSettingsManager(skillSettingsManager);
     await reloadProjectPluginSettings(settingsManager);
-    if (settingsManager.isProjectTrusted()) {
-      const legacyMigrated = migrateLegacyProjectOverrides(settingsManager, this.cwd);
-      const webStateMigrated = migrateProjectWebStateKeys(settingsManager, this.cwd);
-      if (legacyMigrated || webStateMigrated) {
-        await settingsManager.flush();
-      }
-    }
+    if (settingsManager.isProjectTrusted()) await projectLegacySettingsInMemory(settingsManager, this.cwd);
     const effectiveSettingsManager = createProjectPluginSettingsManager(settingsManager, {
       cwd: this.cwd,
       agentDir: getAgentDir(),
@@ -6397,11 +6571,11 @@ export function getSessionExecutionSnapshots() {
 }
 
 /** Replay the existing bounded ledger without resolving a session or creating a runtime. */
-export function readStoppedSessionLiveEvents(sessionId: string, options: { cursor: number; limit: number; maxBytes: number }) {
+export async function readStoppedSessionLiveEvents(sessionId: string, options: { cursor: number; limit: number; maxBytes: number }) {
   const deviceId = localDeviceId();
-  const durable = readDurableLiveEventRecords(sessionId, { deviceId, cursor: options.cursor });
-  const cursor = durable.records.at(-1)?.cursor ?? 0;
-  const slice = sliceLiveEvents(durable.records, cursor, options.cursor, options.limit,
+  const durable = await readLiveEventReplay(sessionId, { deviceId, cursor: options.cursor });
+  const cursor = durable.lastPersistedCursor ?? 0;
+  const slice = sliceLiveEvents(durable.records.filter(record => record.cursor <= cursor), cursor, options.cursor, options.limit,
     Math.max(LIVE_EVENT_SNAPSHOT_MIN_BYTES, options.maxBytes - LIVE_EVENT_ROUTE_ENVELOPE_BYTES));
   return {
     ...slice, cursor, bootId: LIVE_EVENT_BOOT_ID, readerBootId: LIVE_EVENT_BOOT_ID, bootScope: "reader-process",
@@ -6550,7 +6724,7 @@ function registerRpcSession(wrapper: AgentSessionWrapper): void {
     if (registry.get(wrapper.sessionId) !== wrapper) return;
     registry.delete(wrapper.sessionId);
     notifyRpcSessionLifecycle({ type: "destroyed", sessionId: wrapper.sessionId });
-    invalidateSessionListCache();
+    invalidateSessionListCache({ contentOnly: true });
   });
   registry.set(wrapper.sessionId, wrapper);
   notifyRpcSessionLifecycle({ type: "registered", sessionId: wrapper.sessionId });
@@ -6566,13 +6740,40 @@ export function getRpcSession(sessionId: string): AgentSessionWrapper | undefine
   return globalThis.__piSessions?.get(sessionId);
 }
 
+export async function applyQueueModesToLiveSessions(changed: readonly ("steeringMode" | "followUpMode")[]): Promise<{ failed: number }> {
+  let failed = 0;
+  await Promise.all([...(globalThis.__piSessions?.values() ?? [])].map(async (wrapper) => {
+    if (!wrapper.isAlive()) return;
+    try {
+      const { settingsManager, agent } = wrapper.inner;
+      // Reloading the live manager clears pending changes and runtime overrides; read global settings separately.
+      const fresh = SettingsManager.create(wrapper.cwd, wrapper.agentDir ?? getAgentDir(), { projectTrusted: false });
+      if (fresh.drainErrors().length) throw new Error("Unable to load queue modes");
+      const globalSettings = fresh.getGlobalSettings();
+      const projectSettings = settingsManager.getProjectSettings();
+      const steeringMode = (projectSettings.steeringMode ?? globalSettings.steeringMode) === "all" ? "all" : "one-at-a-time";
+      const followUpMode = (projectSettings.followUpMode ?? globalSettings.followUpMode) === "all" ? "all" : "one-at-a-time";
+      if (!wrapper.isAlive()) return;
+      settingsManager.applyOverrides({
+        ...(changed.includes("steeringMode") ? { steeringMode } : {}),
+        ...(changed.includes("followUpMode") ? { followUpMode } : {}),
+      });
+      if (changed.includes("steeringMode")) applySessionSteeringMode(wrapper.inner, steeringMode);
+      if (changed.includes("followUpMode")) agent.followUpMode = followUpMode;
+    } catch {
+      failed += 1;
+    }
+  }));
+  return { failed };
+}
+
 const SUBAGENT_CONTROLLER = createSubagentController({
   getSession: (sessionId) => getRpcSession(sessionId),
   getSessionAgentDir: (sessionId) => getRpcSession(sessionId)?.agentDir,
   registerSession: (inner, options) => {
     let wrapper: AgentSessionWrapper | undefined;
     try {
-      wrapper = new AgentSessionWrapper(inner, undefined, { mode: "default" }, {
+      wrapper = new AgentSessionWrapper(inner, undefined, options?.fastModeState ?? { mode: "default" }, {
         ...(options?.mcpHost ? { mcpHost: options.mcpHost } : {}),
         ...(options?.exactSystemPrompt ? { exactSystemPrompt: options.exactSystemPrompt } : {}),
         ...(options?.remoteHost ? { remoteClaudeHost: options.remoteHost } : {}),
@@ -6766,7 +6967,8 @@ export async function initializeQuestionAnalysisRuntime(): Promise<void> {
     for (const session of await listSessionSummaries()) {
       try {
         if (!session.path || !existsSync(session.path)) continue;
-        const jobs = latestQuestionAnalysisJobs(getSessionReadSnapshot(session.path).entries).filter(isResumableQuestionAnalysisJob);
+        const records = await getSessionReadCustomEntries(session.path, QUESTION_ANALYSIS_CUSTOM_TYPE);
+        const jobs = latestQuestionAnalysisJobs(records).filter(isResumableQuestionAnalysisJob);
         if (jobs.length > 0) await startRpcSession(session.id, session.path, undefined);
       } catch (error) {
         console.warn(`[pi-web] terminology job restore failed for ${session.id}:`, error instanceof Error ? error.message : String(error));
@@ -7695,8 +7897,10 @@ export async function startRpcSession(
 
     let sessionManager: SessionManager;
     if (sessionFile) {
+      await assertArchiveRuntimeAllowed(sessionId, sessionFile);
       assertSessionFileExecutable(sessionFile);
       runtimeOwnership = acquireSessionRuntimeOwnership(sessionFile);
+      await assertArchiveRuntimeAllowed(sessionId, sessionFile);
       assertSessionFileExecutable(sessionFile);
       if (!existsSync(sessionFile)) throw new Error("Session file is no longer available");
       sessionManager = SessionManager.open(sessionFile, sessionDir);
@@ -7804,13 +8008,7 @@ export async function startRpcSession(
     const baseSettingsManager = SettingsManager.create(sessionCwd, agentDir, {
       projectTrusted: projectTrust.trusted,
     });
-    if (projectTrust.trusted) {
-      const legacyMigrated = migrateLegacyProjectOverrides(baseSettingsManager, sessionCwd);
-      const webStateMigrated = migrateProjectWebStateKeys(baseSettingsManager, sessionCwd);
-      if (legacyMigrated || webStateMigrated) {
-        await baseSettingsManager.flush();
-      }
-    }
+    await prepareLegacySettingsProjection(baseSettingsManager, sessionCwd);
     const projectPluginSettingsManager = createProjectPluginSettingsManager(baseSettingsManager, {
       cwd: sessionCwd,
       agentDir,
@@ -7896,7 +8094,7 @@ export async function startRpcSession(
         })
       : undefined;
     const subagentLoaderOptions = subagentResources
-      ? subagentExtensionLoaderOptions(subagentResources)
+      ? subagentExtensionLoaderOptions(subagentResources, configuredPackageRoots(sessionCwd, agentDir, settingsManager))
       : undefined;
     const subagentMcpScope = subagentResources
       ? {
@@ -7911,6 +8109,7 @@ export async function startRpcSession(
     ]);
     const subagentBuiltinFactories = builtinResources?.extensions.filter((extension) => subagentBuiltinNames.has(extension.name)) ?? [];
     const subagentStopBridge = createSubagentStopBridge();
+    const archiveEventBus = createEventBus();
     const exactSystemPromptRef: { current?: () => string } = {};
     const services = await createReaderAgentSessionServices({
       cwd: sessionCwd,
@@ -7921,6 +8120,7 @@ export async function startRpcSession(
             ...subagentLoaderOptions,
             ...(subagentSkillsBinding?.loaderOptions ?? {}),
             ...(subagentRuntimeSkillsOverride ? { skillsOverride: subagentRuntimeSkillsOverride } : {}),
+            eventBus: archiveEventBus,
             extensionsOverride: (base) => preferUserPowerShellExtension(subagentLoaderOptions?.extensionsOverride?.(base) ?? base),
             noPromptTemplates: true,
             noThemes: true,
@@ -7930,6 +8130,7 @@ export async function startRpcSession(
               createCompactionModelExtension(settingsManager),
               ...(subagentResources.tools.includes("powershell") ? [createProjectCommandPowerShellExtension({ cwd: sessionCwd })] : []),
               createImageGenerationOutputExtension(),
+              createFastModeExtension(),
               ...subagentBuiltinFactories,
               ...(subagentSkillsBinding?.loaderOptions.extensionFactories ?? []),
               createRemoteClaudeHostGuardExtension(),
@@ -7944,18 +8145,21 @@ export async function startRpcSession(
         : chatOnly
           ? {
               ...CHAT_ONLY_RESOURCE_LOADER_OPTIONS,
+              eventBus: archiveEventBus,
               extensionFactories: [createExactSystemPromptExtension(() => exactSystemPromptRef.current?.()),
                 createCompactionModelExtension(settingsManager),
-                promptCacheLineageExtension],
+                promptCacheLineageExtension, createFastModeExtension()],
             }
         : sideRelation
           ? {
               ...(strictToolAllowlistEnabled ? { noExtensions: true, noSkills: true, noContextFiles: true } : {}),
+              eventBus: archiveEventBus,
               noPromptTemplates: true,
               noThemes: true,
               extensionFactories: [
                 createCompactionModelExtension(settingsManager),
                 promptCacheLineageExtension,
+                createFastModeExtension(),
                 ...(effectiveToolNames?.includes("bash") ? [createProjectCommandBashExtension({ cwd: sessionCwd, settings: settingsManager })] : []),
                 ...(effectiveToolNames?.includes("powershell") ? [createProjectCommandPowerShellExtension({ cwd: sessionCwd })] : []),
                 createImageGenerationOutputExtension(),
@@ -7967,14 +8171,17 @@ export async function startRpcSession(
           ? {
               noExtensions: true,
               noSkills: true,
+              eventBus: archiveEventBus,
               noPromptTemplates: true,
               noThemes: true,
               noContextFiles: true,
               extensionFactories: [createCompactionModelExtension(settingsManager),
                 promptCacheLineageExtension,
+                createFastModeExtension(),
                 createProjectCommandPowerShellExtension({ cwd: sessionCwd })],
             }
           : {
+            eventBus: archiveEventBus,
             // Keep SKILL.md immutable: panel state is applied to the SDK resource
             // objects immediately before prompt construction.
             skillsOverride: (base) => {
@@ -7998,7 +8205,7 @@ export async function startRpcSession(
               ...(builtins?.extensions ?? []),
               promptCacheLineageExtension,
               createReadOnlyMcpPolicyExtension(),
-              createFastModeExtension(fastModeState),
+              createFastModeExtension(),
               createProjectCommandBashExtension({
                 cwd: sessionCwd,
                 settings: settingsManager,
@@ -8031,10 +8238,16 @@ export async function startRpcSession(
     // enabledModels scope or restoring an explicitly requested model.
     await services.modelRuntime.refresh({ allowNetwork: false });
     const modelsConfig = readModelsConfig();
-    const scope = orderModelScope(await resolveVisibleModels(
-      services.modelRuntime,
-      services.settingsManager.getEnabledModels(),
-    ), modelsConfig);
+    const preferences = await configuredManagedModelPreferences(services.modelRuntime, modelsConfig.subscriptionModels);
+    const scope = orderModelScope(applySubscriptionModelPreferences(
+      await resolveVisibleModels(services.modelRuntime, services.settingsManager.getEnabledModels()),
+      await services.modelRuntime.getAvailable(),
+      preferences,
+      () => true,
+    ), { ...modelsConfig, subscriptionModels: preferences });
+    if (scope.visible.length === 0 && Object.keys(preferences).length > 0) {
+      throw new Error("No enabled models are available for this session");
+    }
     const thinkingLevelDefaults = getModelThinkingDefaults(modelsConfig);
     const defaultProvider = services.settingsManager.getDefaultProvider();
     const defaultModelId = services.settingsManager.getDefaultModel();
@@ -8068,6 +8281,7 @@ export async function startRpcSession(
     if (initial.requiresModelSelection) {
       throw new Error(`The saved provider ${defaultProvider} is retired. Select a model before starting a session.`);
     }
+    if (initial.model) assertFastModeAvailable(fastMode, initial.model);
     if (!subagentResources && promptCacheLineage) await installCodexCacheAffinityTransport(services.modelRuntime);
     const { session: inner } = await createAgentSessionFromServices({
       services,
@@ -8098,9 +8312,10 @@ export async function startRpcSession(
       );
       if (level && inner.thinkingLevel !== level) inner.setThinkingLevel(level);
     }
-    if (fastMode === "fast" && !isFastModeSupported(inner.model as unknown as FastModeModelLike)) {
-      throw new Error("Fast mode is not available for this model");
-    }
+    assertFastModeAvailable(fastMode, inner.model);
+    const clearIncompatibleSpeed = !allowsResponseSpeed(fastModeState.mode, modelResponseSpeedCapabilities(inner.model));
+    if (clearIncompatibleSpeed) fastModeState.mode = "default";
+    installFastModePayloadHook(inner.agent, fastModeState);
 
     if (initialModel && !sessionFile) {
       const persistedPreferences = await persistExplicitStartupPreferences(
@@ -8156,6 +8371,7 @@ export async function startRpcSession(
       }
       const wrapper = new AgentSessionWrapper(inner, projectSkillRuntime, fastModeState, {
         agentDir,
+        archiveEventBus,
         ...(exactSystemPrompt ? { exactSystemPrompt } : {}),
         ...((builtinResources?.mcpHost ?? builtins?.mcpHost) ? { mcpHost: builtinResources?.mcpHost ?? builtins?.mcpHost } : {}),
         ...(remoteClaudeHost ? { remoteClaudeHost } : {}),
@@ -8170,11 +8386,9 @@ export async function startRpcSession(
       unregisteredInner = undefined;
       const subagentPolicy = { suppressCompletionNotifications: Boolean(subagentResources) };
       if (subagentPolicy.suppressCompletionNotifications) wrapper.setSuppressCompletionNotifications(true);
-      if (fastMode !== undefined) {
-        // Fast mode is draft configuration for a new runtime. If this is an
-        // existing persisted session, SessionManager appends it immediately;
-        // otherwise the first user message/name/bash event promotes the draft.
-        appendSessionFastMode(inner.sessionManager, fastMode);
+      if (fastMode !== undefined || clearIncompatibleSpeed) {
+        // The SessionManager retains this as draft state until a new session becomes durable.
+        appendSessionFastMode(inner.sessionManager, fastModeState.mode);
       }
       if (effectiveToolNames?.length === 0) {
         wrapper.setForceEmptySystemPrompt(true);

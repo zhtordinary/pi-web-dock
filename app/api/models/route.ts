@@ -3,9 +3,11 @@ import { homedir } from "os";
 import { dirname, join, resolve } from "path";
 import { getAgentDir, type SettingsManager } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import { isFastModeDefault, isFastModeSupported } from "@/lib/fast-mode";
+import { fastModeStatus } from "@/lib/fast-mode";
 import { loadModelsWithCache, withModelRuntimeError, type ModelErrorInfo, type ModelListEntry, type ModelsData } from "@/lib/models-cache";
 import { orderModelScope, resolveVisibleModels, selectInitialModelScope } from "@/lib/model-scope";
+import { applySubscriptionModelPreferences } from "@/lib/subscription-model-preferences";
+import { configuredManagedModelPreferences } from "@/lib/provider-listing-runtime";
 import { filterHiddenModels, normalizeHiddenModelReferences } from "@/lib/model-visibility";
 import { getModelThinkingDefaults, readModelsConfig } from "@/lib/models-config-store";
 import { projectTrustReloadOptions } from "@/lib/project-trust";
@@ -83,28 +85,36 @@ async function loadModels(cwd: string): Promise<ModelsData> {
   const settings: SettingsManager = services.settingsManager;
   // `enabledModels` supports globs and fuzzy patterns, so resolve it the same
   // way the CLI does instead of comparing pattern strings literally (#307).
-  const scope = await resolveVisibleModels(
-    services.modelRuntime,
-    settings.getEnabledModels(),
+  const modelsConfig = readModelsConfig();
+  const preferences = await configuredManagedModelPreferences(services.modelRuntime, modelsConfig.subscriptionModels);
+  const scope = applySubscriptionModelPreferences(
+    await resolveVisibleModels(services.modelRuntime, settings.getEnabledModels()),
+    await services.modelRuntime.getAvailable(),
+    preferences,
+    () => true,
   );
   const { visible, thinkingLevelPins, warnings } = scope;
-  const modelsConfig = readModelsConfig();
   const thinkingLevelDefaults = getModelThinkingDefaults(modelsConfig);
   // Per-model hiding lives in models.json (three-way synced), so chat and
   // vision selectors agree without touching provider or model configuration.
   const shown = filterHiddenModels(visible, normalizeHiddenModelReferences(modelsConfig.hiddenModels));
-  const shownScope = orderModelScope({ ...scope, visible: shown }, modelsConfig);
-  modelList = shownScope.visible.map((m) => ({
-    id: m.id,
-    name: m.name,
-    provider: m.provider,
-    reasoning: m.reasoning,
-    contextWindow: m.contextWindow,
-    maxTokens: m.maxTokens,
-    fastModeSupported: isFastModeSupported(m),
-    fastModeDefault: isFastModeDefault(m),
-    input: m.input,
-  }));
+  const shownScope = orderModelScope({ ...scope, visible: shown }, { ...modelsConfig, subscriptionModels: preferences });
+  modelList = shownScope.visible.map((m) => {
+    const speed = fastModeStatus("default", m);
+    return {
+      id: m.id,
+      name: m.name,
+      provider: m.provider,
+      reasoning: m.reasoning,
+      contextWindow: m.contextWindow,
+      maxTokens: m.maxTokens,
+      fastModeSupported: speed.supported,
+      fastModeDefault: speed.enabled,
+      ultrafastSupported: speed.ultrafastSupported,
+      responseSpeedDefault: speed.defaultMode,
+      input: m.input,
+    };
+  });
   for (const m of shown) {
     const key = `${m.provider}:${m.id}`;
     nameMap.set(key, m.name);

@@ -36,6 +36,15 @@ export function resetDraftPromptRequest(
   setSte100({ status: "idle" });
 }
 
+// Terms belong after the whole draft, whether the user applies the rewrite or keeps the question.
+export function appendTermsToDraft(draft: string, terms: string): string {
+  const base = draft.trimEnd();
+  const block = terms.trim();
+  if (!base) return block;
+  if (!block) return base;
+  return `${base}\n${block}`;
+}
+
 export function stripTrailingTerms(draft: string, terms: string): string {
   const base = draft.trimEnd();
   const block = terms.trim();

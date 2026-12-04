@@ -57,7 +57,7 @@ async function listWithGit(cwd: string, hideGitIgnored: boolean): Promise<FileLi
       ["-C", cwd, "-c", "core.fsmonitor=false", "ls-files", "--cached", "--others", ...ignoreArgs, "-z"],
       { timeout: 10_000, maxBuffer: 64 * 1024 * 1024, env: projectGitEnvironment() },
     );
-    const all = stdout.split("\0").filter((file) => file && !isAlwaysHiddenPath(file));
+    const all = [...new Set(stdout.split("\0").filter((file) => file && !isAlwaysHiddenPath(file)))];
     if (all.length > GIT_HARD_CAP) {
       return { files: all.slice(0, GIT_HARD_CAP), hardTruncated: true };
     }

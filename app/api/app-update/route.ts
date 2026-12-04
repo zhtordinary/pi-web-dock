@@ -67,7 +67,7 @@ async function loadUpdateStatus(): Promise<AppUpdateResponse> {
 }
 
 export async function GET() {
-  if (SKIP_VERSION_CHECK) {
+  if (SKIP_VERSION_CHECK || process.env.PI_OFFLINE !== undefined) {
     return NextResponse.json({
       currentVersion: CURRENT_VERSION,
       latestVersion: CURRENT_VERSION,

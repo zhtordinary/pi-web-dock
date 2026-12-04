@@ -20,7 +20,7 @@ test("inline SVG is served with a script-blocking content security policy", () =
   assert.match(streamBlock, /Content-Security-Policy/);
   assert.match(streamBlock, /default-src 'none'/);
   assert.match(streamBlock, /style-src 'unsafe-inline'/);
-  assert.match(streamBlock, /frame-ancestors 'self'/);
+  assert.match(streamBlock, /frameAncestorsDirective\(\)/);
 });
 
 test("the restrictive headers are applied to every streamFile response shape", () => {
@@ -28,6 +28,10 @@ test("the restrictive headers are applied to every streamFile response shape", (
   const headerObject = streamBlock.indexOf("const headers");
   const firstReturn = streamBlock.indexOf("createFileBodyStream", headerObject);
   assert.ok(headerObject !== -1 && firstReturn > headerObject, "headers must be built before any response");
+});
+
+test("language detection ignores inherited object properties", () => {
+  assert.match(source, /Object\.hasOwn\(EXT_TO_LANGUAGE, ext\) \? EXT_TO_LANGUAGE\[ext\] : "text"/);
 });
 
 test("a binary text preview is never editable", () => {

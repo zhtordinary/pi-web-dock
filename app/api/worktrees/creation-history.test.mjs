@@ -141,13 +141,22 @@ test("creation history reads visible project sessions without executing or expos
   assert.equal(JSON.stringify(largeBody).includes("must-not-run"), false);
   await assert.rejects(stat(marker), { code: "ENOENT" });
 
-  globalThis.__piWorktreeAssociationScans?.delete(repo);
   const lookupStart = performance.now();
-  const resumedResponse = await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&creationHistory=1&sessionId=large-session`));
-  t.diagnostic(`65 MiB session cold indexed response: ${Math.round(performance.now() - lookupStart)} ms`);
-  assert.equal(resumedResponse.status, 200);
-  const resumed = await resumedResponse.json();
+  const coldURL = `http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&creationHistory=1&sessionId=large-session`;
+  // A new process also starts a fresh scan worker while retaining only the disk hints.
+  const { stdout } = await execFileAsync(process.execPath, ["-e", `
+    (async () => {
+      const { createJiti } = require("jiti");
+      const { GET } = await createJiti(${JSON.stringify(import.meta.url)}, { tsconfigPaths: true }).import("./route.ts");
+      const response = await GET(new Request(${JSON.stringify(coldURL)}));
+      process.stdout.write(JSON.stringify({ status: response.status, body: await response.json() }));
+    })();
+  `]);
+  t.diagnostic(`65 MiB session cold indexed response (fresh process): ${Math.round(performance.now() - lookupStart)} ms`);
+  const { status, body: resumed } = JSON.parse(stdout);
+  assert.equal(status, 200);
   assert.equal(resumed.partial, true, "a persisted hint cannot claim an unscanned history is complete");
+  assert.equal(resumed.progress.running, true, "the fresh worker must be scanning, not unavailable");
   assert.deepEqual(resumed.records.filter((record) => record.sessionId === "large-session"), [], "a hint is not a verified record");
   assert.deepEqual(resumed.provisionalRecords.filter((record) => record.sessionId === "large-session").map((record) => record.worktreePath), [linked]);
 
@@ -352,8 +361,7 @@ test("grouped scans yield and never publish a binding rewritten between slices",
   let rewritten = false;
   try {
     globalThis.setImmediate = (callback, ...args) => originalImmediate((...values) => {
-      const scanned = globalThis.__piWorktreeAssociationScans?.get(repo)?.files.get(sessionPath);
-      if (!rewritten && scanned && scanned.offset > 0 && scanned.offset < scanned.target.size) {
+      if (!rewritten) {
         const replacement = Buffer.from('"action":"noop"');
         const offset = Buffer.byteLength(prefix.slice(0, prefix.indexOf(needle)));
         const fd = openSync(sessionPath, "r+");
@@ -372,6 +380,7 @@ test("grouped scans yield and never publish a binding rewritten between slices",
       assert.ok(++requests < 20);
     } while (history.progress.running);
     assert.equal(rewritten, true, "other work must run between grouped slices");
+    assert.equal(globalThis.__piWorktreeAssociationScans?.has(repo) ?? false, false, "transcript scanning stays off the request thread");
     assert.equal(history.state, "unknown", "a malformed binding is not a verified absence");
     appendFileSync(sessionPath, row({ type: "custom", id: "rebind", timestamp: "2026-01-01T00:00:04.000Z", customType: "pi-web:worktree-binding", data: { version: 1, action: "bind", relation: "task-root", projectRoot: repo, worktreePath: linked } }));
     requests = 0;

@@ -496,6 +496,29 @@ html.dark,
   border-top: 1px solid var(--border);
 }
 
+.enabled-models-row[data-subscription-dragging] { opacity: 0.55; }
+.enabled-models-row[data-subscription-drop="before"] { box-shadow: inset 0 2px var(--accent); }
+.enabled-models-row[data-subscription-drop="after"] { box-shadow: inset 0 -2px var(--accent); }
+.subscription-model-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.subscription-model-drag-handle:not(:disabled):active { cursor: grabbing; }
+.subscription-model-drag-handle:disabled { opacity: 0.35; cursor: default; }
+.subscription-model-drag-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 /* Eight digits wide (ch follows the phones' 16px form text), and no taller
    than the name and id beside it, so the row keeps its height. */
 .model-context-input {

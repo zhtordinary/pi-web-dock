@@ -81,6 +81,7 @@ interface Props {
 
 interface SessionListResponse {
   sessions?: SessionInfo[];
+  archiveIntentProtocol?: number;
 }
 
 interface TalkMapResponse {
@@ -702,6 +703,7 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
       if (!sessionsResponse.ok) throw new Error(`Session list HTTP ${sessionsResponse.status}`);
       const boardBody = await boardResponse.json() as TalkMapResponse;
       const sessionsBody = await sessionsResponse.json() as SessionListResponse;
+      if (remotePeer && sessionsBody.archiveIntentProtocol !== 1) throw new Error(t("archivePending.statusUnavailable"));
       if (!boardBody.board) throw new Error(boardBody.error || "Talk Map board unavailable");
       const nextBoard = boardBody.board;
       const nextSessions = (sessionsBody.sessions ?? []).filter((session) => (
@@ -717,10 +719,10 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
       setSelectedEdgeId((current) => current && nextBoard.edges.some((edge) => edge.id === current) ? current : null);
       if (background) setError(null);
     } catch (cause) {
-      if (!background) {
+      if (!background || remotePeer) {
         setError(cause instanceof Error ? cause.message : String(cause));
         sessionsRef.current = [];
-        setBoard(null);
+        if (!background) setBoard(null);
         setSessions([]);
         setSubprojects([]);
         setSubprojectSortSettings([]);
@@ -730,7 +732,7 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
       if (background) backgroundBoardRefreshRef.current = false;
       else setLoading(false);
     }
-  }, [fetchActivities, remotePeer]);
+  }, [fetchActivities, remotePeer, t]);
 
   useEffect(() => {
     if (!open || !projectRoot) return;

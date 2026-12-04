@@ -5,7 +5,7 @@ import { readPendingPrompt, updatePendingPrompt, type PendingPrompt } from "./pr
 export type PromptSubmissionResult =
   | { status: "confirmed"; sessionId: string }
   | { status: "pending"; sessionId?: string; reason: string }
-  | { status: "rejected"; sessionId?: string; reason: string };
+  | { status: "rejected"; sessionId?: string; reason: string; code?: string };
 
 type Receipt = {
   outcome?: string;
@@ -166,7 +166,7 @@ async function submitLockedPrompt(id: string, options: SubmitOptions): Promise<P
   } catch (error) {
     if (error instanceof AgentCommandError && error.accepted === false && !resumed) {
       await update(id, (current) => ({ ...current, phase: "rejected", error: error.message }));
-      return { status: "rejected", sessionId: entry.sessionId, reason: error.message };
+      return { status: "rejected", sessionId: entry.sessionId, reason: error.message, code: error.code };
     }
     await update(id, (current) => ({ ...current, phase: "unknown" }));
     return { status: "pending", sessionId: entry.sessionId, reason: "Message admission is being reconciled" };

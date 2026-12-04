@@ -2,8 +2,8 @@ import { createHash, type Hash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, normalize } from "node:path";
-import { createWorktreeBindingCollector, type WorktreeBindingRecord } from "./worktree-bindings";
-import { createWorktreeCreationCollector, type WorktreeCreationRecord } from "./worktree-creation-history";
+import { createWorktreeBindingCollector, type WorktreeBindingRecord } from "./worktree-bindings.ts";
+import { createWorktreeCreationCollector, type WorktreeCreationRecord } from "./worktree-creation-history.ts";
 import type { SessionEntry, SessionInfo } from "./types";
 
 const BATCH_BYTES = 4 * 1024 * 1024;
@@ -16,7 +16,9 @@ const MAX_RESTARTS = 3;
 class SessionChanged extends Error {}
 class EntryTooLarge extends Error {}
 
-type Session = Pick<SessionInfo, "id" | "path" | "cwd" | "created" | "name">;
+export type WorktreeAssociationSession = Pick<SessionInfo, "id" | "path" | "cwd" | "created" | "name">;
+type Session = WorktreeAssociationSession;
+export type AssociationFileVersion = Pick<Stats, "dev" | "ino" | "size" | "mtimeMs" | "ctimeMs">;
 type Phase = "read" | "verify" | "done" | "error";
 
 interface FileScan {
@@ -235,6 +237,7 @@ export function scanWorktreeAssociations(
   projectRoot: string,
   paths: readonly string[],
   options: { retry?: boolean; maxBytes?: number; prioritySessionId?: string } = {},
+  verified?: (session: Session, fileVersion: AssociationFileVersion) => void,
 ): WorktreeAssociationHistory {
   const cache: Map<string, ProjectScan> = globalThis.__piWorktreeAssociationScans ??= new Map();
   const selectedPaths = new Map(paths.filter(isAbsolute).map((path) => [normalize(path), path]));
@@ -320,6 +323,8 @@ export function scanWorktreeAssociations(
       if (!failure || file.failure === "entry_too_large") failure = file.failure;
     } else if (file.phase !== "done") running = true;
     else {
+      const { dev, ino, size, mtimeMs, ctimeMs } = file.target;
+      verified?.(session, { dev, ino, size, mtimeMs, ctimeMs });
       const name = file.nameSeen ? file.name : session.name;
       const evidence = file.creation.evidence();
       const bindingEvidence = file.bindings.evidence(paths);

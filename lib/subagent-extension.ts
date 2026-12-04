@@ -258,6 +258,13 @@ function withSubagentCandidates(text: string, ctx?: ExtensionContext): string {
   return `${text}\nSubagents seen in this branch (they may no longer be accessible):\n${list}`;
 }
 
+function defaultSubagentProfile(getProfiles: SubagentProfileProvider): string {
+  const names = getProfiles().filter((profile) => profile.enabled).map((profile) => profile.name);
+  const defaultProfile = names.find((name) => name.toLowerCase() === "general-purpose");
+  if (!defaultProfile) throw new Error(`subagent_type is required: general-purpose is not enabled. Available types: ${names.join(", ") || "none"}.`);
+  return defaultProfile;
+}
+
 export function createSubagentExtension(
   runtime: SubagentExtensionRuntime,
   getProfiles: SubagentProfileProvider,
@@ -271,6 +278,7 @@ export function createSubagentExtension(
       const profiles = getProfiles().filter((profile) => profile.enabled);
       const profileNames = profiles.map((profile) => profile.name);
       const availableTypes = profileNames.length > 0 ? profileNames.join(", ") : "none";
+      const defaultType = profileNames.find((name) => name.toLowerCase() === "general-purpose");
       pi.registerTool(defineTool({
         name: "Agent",
         label: "Agent",
@@ -284,7 +292,7 @@ export function createSubagentExtension(
         ],
         executionMode: "parallel",
         parameters: Type.Object({
-          subagent_type: Type.Optional(Type.String({ description: `Configured agent profile. Available types: ${availableTypes}. Default: general-purpose.` })),
+          subagent_type: Type.Optional(Type.String({ description: `Configured agent profile. Available types: ${availableTypes}. ${defaultType ? `Default: ${defaultType}.` : "Required for a new subagent."}` })),
           prompt: Type.String({ description: "The complete task for the subagent." }),
           resume: Type.Optional(Type.String({ description: "Existing session ID to continue with its current profile, model, thinking, and context. Omit new-session options." })),
           input_files: Type.Optional(Type.Array(Type.String(), {
@@ -356,7 +364,7 @@ export function createSubagentExtension(
               : await runtime.start({
               parentContext: ctx,
               parentToolCallId: toolCallId,
-              profile: params.subagent_type ?? "general-purpose",
+              profile: params.subagent_type?.trim() || defaultSubagentProfile(getProfiles),
               task: params.prompt,
               ...(params.input_files ? { inputFiles: params.input_files } : {}),
               description: params.description,

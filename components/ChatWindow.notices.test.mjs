@@ -10,7 +10,7 @@ test("renders temporary notices once in the top floating shelf of the chat colum
   assert.equal(noticeShelfUsages.length, 1);
   assert.match(
     source,
-    /position: "absolute",\s*top: 12,\s*left: 0,\s*right: isMobile \? 0 : CHAT_MINIMAP_WIDTH,[\s\S]*?justifyContent: "center",[\s\S]*?<NoticeShelf notices=\{notices\} floating onHoverChange=\{setNoticesHovered\} onDismissOutside=\{dismissNotices\} \/>/,
+    /position: "absolute",\s*top: 12,\s*bottom: 12,\s*left: 0,\s*right: isMobile \? 0 : CHAT_MINIMAP_WIDTH,[\s\S]*?justifyContent: "center",[\s\S]*?<NoticeShelf notices=\{notices\} floating onHoverChange=\{setNoticesHovered\} onDismissOutside=\{dismissNotices\} \/>/,
   );
 });
 

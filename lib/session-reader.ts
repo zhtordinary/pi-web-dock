@@ -6,7 +6,6 @@ import {
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from "fs";
-import { readdir } from "fs/promises";
 import { basename, isAbsolute, join, normalize as normalizePath, relative, resolve as resolvePath, sep } from "path";
 import { getPiSessionRoots } from "./session-archive";
 import { pruneOrphanedSubprojectAssignments } from "./subproject-state";
@@ -17,10 +16,9 @@ import { getThinkingPreview } from "./message-display";
 import { projectIdentityKey } from "./project-identity";
 import { sessionPathKey } from "./session-path";
 import { readSubagentRun, SUBAGENT_META_TYPE } from "./subagents";
-import { listSessionsIncremental, readScannedSessionActivityMetadata, recordScannedSessionActivityMetadata, type ScannedSessionInfo } from "./session-list-scanner";
+import { listSessionsIncremental, readSessionScan, type ScannedSessionInfo, type ScannedSessionIdentity } from "./session-list-scanner";
 import {
   isPiSubagentSessionPath,
-  findPiSubagentSessionPaths,
   matchesPiSubagentSessionPath,
   inferPiSubagentParentPathFromPath,
 } from "./session-child-tree";
@@ -29,14 +27,13 @@ import { listWorktrees, resolveProject, canonicalizeCaseOnlyPath, type ProjectIn
 import { samePath } from "./paths";
 import { draftViewByTarget, latestQuestionAnalysisJobs, toQuestionAnalysisJobView, type QuestionAnalysisJobView, type QuestionDraftView } from "./question-analysis-jobs";
 import { MAX_TOOL_RESULT_IMAGE_BYTES, TOOL_RESULT_IMAGE_MIMES } from "./tool-result-images";
-import { getSessionReadSnapshot, invalidateSessionReadCache } from "./session-read-cache";
+import { getSessionReadEntry, getSessionReadSnapshot, invalidateSessionReadCache } from "./session-read-cache";
 import { sessionDisplayInputs, SESSION_DISPLAY_INPUT_CUSTOM_TYPE } from "./session-hover-preview";
 import { sessionControlDisplayText } from "./session-control-display";
 import { readSideRelation, sideFirstMessageEntryId, sideUserMessageCount } from "./side-session";
 
 export { readSideRelation, sideFirstMessageEntryId, sideUserMessageCount };
 export { readSubagentRun };
-export { readScannedSessionActivityMetadata, recordScannedSessionActivityMetadata };
 
 export { getAgentDir };
 
@@ -772,8 +769,19 @@ async function loadAllSessions(projectSessionIds?: ReadonlySet<string>): Promise
   }
 }
 
+export async function readSessionSummaries(options: { readOnly?: boolean } = {}) {
+  const scan = await readSessionScan({ deferDetails: true, ...options });
+  const sessions = filterCurrentPersistedSessions(await buildScannedSessionList(scan.rows), false);
+  return { sessions, complete: scan.complete && await scan.isCurrent(), isCurrent: scan.isCurrent };
+}
+
 export async function listSessionSummaries(options: { readOnly?: boolean; requireComplete?: boolean } = {}): Promise<SessionInfo[]> {
-  return filterCurrentPersistedSessions(await buildScannedSessionList(await listSessionsIncremental({ deferDetails: true, ...options })), false);
+  if (!options.requireComplete) {
+    return filterCurrentPersistedSessions(await buildScannedSessionList(await listSessionsIncremental({ deferDetails: true, readOnly: options.readOnly })), false);
+  }
+  const { sessions, complete } = await readSessionSummaries(options);
+  if (!complete) throw new SessionInventoryError("unavailable");
+  return sessions;
 }
 
 interface ArchivedDirCacheEntry {
@@ -896,98 +904,91 @@ async function loadArchivedSessionsFromSdk(projectSessionIds?: ReadonlySet<strin
   return filterCurrentPersistedSessions(await attachSessionProjectInfo(sessions, projectSessionIds), true);
 }
 
-export async function listAllSessions(options: { force?: boolean; readOnly?: boolean; projectSessionIds?: ReadonlySet<string> } = {}): Promise<SessionInfo[]> {
-  if (options.readOnly) {
-    return filterCurrentPersistedSessions(await buildScannedSessionList(await listSessionsIncremental({ readOnly: true }), false, options.projectSessionIds), false);
+type SessionListOptions = { force?: boolean; readOnly?: boolean; projectSessionIds?: ReadonlySet<string> };
+
+export class SessionInventoryError extends Error {
+  readonly code: "session_inventory_changed" | "session_inventory_unavailable";
+
+  constructor(reason: "changed" | "unavailable") {
+    super(reason === "changed" ? "Session inventory changed while loading" : "Session inventory is incomplete");
+    this.code = reason === "changed" ? "session_inventory_changed" : "session_inventory_unavailable";
   }
-  pruneOrphanedSubprojectAssignments();
-  if (options.force) invalidateSessionListCache();
-  const generation = globalThis.__piSessionListGeneration ?? 0;
-
-  // Return cached result if still fresh (avoids re-scanning session files
-  // and re-spawning git processes on every page load).
-  if (globalThis.__piSessionListCache && Date.now() - globalThis.__piSessionListCache.ts < SESSION_LIST_CACHE_TTL_MS) {
-    return filterCurrentPersistedSessions(globalThis.__piSessionListCache.data, false);
-  }
-
-  if (options.projectSessionIds) {
-    const data = await loadAllSessions(options.projectSessionIds);
-    return (globalThis.__piSessionListGeneration ?? 0) === generation
-      ? data : listAllSessions({ projectSessionIds: options.projectSessionIds });
-  }
-
-  // Coalescing dedup: concurrent callers share the same in-flight promise
-  // only while it belongs to the current cache generation.
-  if (globalThis.__piSessionListPromise && globalThis.__piSessionListPromiseGeneration === generation) {
-    return globalThis.__piSessionListPromise;
-  }
-
-  const loadPromise = loadAllSessions().then((data) => {
-    // If a mutation invalidated this scan, make this caller join (or start) a
-    // scan for the current generation. Returning the stale result here made a
-    // refresh race indistinguishable from a successful refresh.
-    if ((globalThis.__piSessionListGeneration ?? 0) !== generation) {
-      return listAllSessions();
-    }
-    globalThis.__piSessionListCache = { data, ts: Date.now() };
-    return data;
-  });
-  const trackedPromise = loadPromise.finally(() => {
-    if (globalThis.__piSessionListPromise === trackedPromise) {
-      globalThis.__piSessionListPromise = undefined;
-      globalThis.__piSessionListPromiseGeneration = undefined;
-    }
-  });
-
-  globalThis.__piSessionListPromise = trackedPromise;
-  globalThis.__piSessionListPromiseGeneration = generation;
-  return trackedPromise;
 }
 
-export async function listArchivedSessions(options: { force?: boolean; readOnly?: boolean; projectSessionIds?: ReadonlySet<string> } = {}): Promise<SessionInfo[]> {
+export async function readSessionCatalogRows(archived: boolean, options: SessionListOptions) {
+  const version = getSessionInventoryVersion();
+  const sessionsDir = archived ? getPiSessionRoots().archivedSessionsDir : undefined;
+  // Catalog reads can share one scan even when they enrich different projects.
+  const scan = await readSessionScan({ sessionsDir, readOnly: options.readOnly });
+  if (!scan.complete) throw new SessionInventoryError("unavailable");
+  const ids = new Set<string>();
+  for (const { id } of scan.rows) {
+    if (ids.has(id)) throw new SessionPathConflictError(id);
+    ids.add(id);
+  }
+  const sessions = await buildScannedSessionList(scan.rows, archived, options.projectSessionIds);
+  return {
+    sessions,
+    activity: scan.activity,
+    hasHeaderlessMetadata: scan.hasHeaderlessMetadata,
+    async verify() {
+      const current = await scan.isCurrent();
+      if (!current || getSessionInventoryVersion() !== version) throw new SessionInventoryError("changed");
+    },
+  };
+}
+
+function readSessionInventory(archived: boolean, options: SessionListOptions, inventoryVersion: number): Promise<SessionInfo[]> {
   if (options.readOnly) {
-    const { archivedSessionsDir } = getPiSessionRoots();
-    return filterCurrentPersistedSessions(await buildScannedSessionList(await listSessionsIncremental({
-      sessionsDir: archivedSessionsDir, readOnly: true,
-    }), true, options.projectSessionIds), true);
+    const sessionsDir = archived ? getPiSessionRoots().archivedSessionsDir : undefined;
+    return listSessionsIncremental({ sessionsDir, readOnly: true })
+      .then(scanned => buildScannedSessionList(scanned, archived, options.projectSessionIds));
   }
-  pruneOrphanedSubprojectAssignments();
-  if (options.force) invalidateSessionListCache();
-  const generation = globalThis.__piSessionListGeneration ?? 0;
-
-  if (globalThis.__piArchivedListCache && Date.now() - globalThis.__piArchivedListCache.ts < SESSION_LIST_CACHE_TTL_MS) {
-    return filterCurrentPersistedSessions(globalThis.__piArchivedListCache.data, true).filter((session) => session.archived === true);
+  const cacheKey = archived ? "__piArchivedListCache" : "__piSessionListCache";
+  const promiseKey = archived ? "__piArchivedListPromise" : "__piSessionListPromise";
+  const versionKey = archived ? "__piArchivedListPromiseGeneration" : "__piSessionListPromiseGeneration";
+  const cached = globalThis[cacheKey];
+  if (!options.force && cached && Date.now() - cached.ts < SESSION_LIST_CACHE_TTL_MS) {
+    return Promise.resolve(cached.data);
   }
+  const load = archived ? loadArchivedSessions : loadAllSessions;
+  // A scoped projection does not wait for projects outside its scope.
+  if (options.projectSessionIds) return load(options.projectSessionIds);
+  const pending = globalThis[promiseKey];
+  if (pending && globalThis[versionKey] === inventoryVersion) return pending;
 
-  if (options.projectSessionIds) {
-    const data = await loadArchivedSessions(options.projectSessionIds);
-    return (globalThis.__piSessionListGeneration ?? 0) === generation
-      ? data : listArchivedSessions({ projectSessionIds: options.projectSessionIds });
-  }
-
-  if (globalThis.__piArchivedListPromise && globalThis.__piArchivedListPromiseGeneration === generation) {
-    return globalThis.__piArchivedListPromise;
-  }
-
-  const loadPromise = loadArchivedSessions().then((data) => {
-    // An archive/unarchive can move a file while this scan is in flight. Do
-    // not return that old snapshot to the caller; retry against new generation.
-    if ((globalThis.__piSessionListGeneration ?? 0) !== generation) {
-      return listArchivedSessions({ force: true });
+  const contentVersion = () => archived ? globalThis.__piArchivedContentVersion ?? 0 : getSessionListVersion();
+  const startVersion = contentVersion();
+  const scan = load().then(data => {
+    if (contentVersion() === startVersion && getSessionInventoryVersion() === inventoryVersion) {
+      globalThis[cacheKey] = { data, ts: Date.now() };
     }
-    globalThis.__piArchivedListCache = { data, ts: Date.now() };
     return data;
-  });
-  const trackedPromise = loadPromise.finally(() => {
-    if (globalThis.__piArchivedListPromise === trackedPromise) {
-      globalThis.__piArchivedListPromise = undefined;
-      globalThis.__piArchivedListPromiseGeneration = undefined;
+  }).finally(() => {
+    if (globalThis[promiseKey] === scan) {
+      globalThis[promiseKey] = undefined;
+      globalThis[versionKey] = undefined;
     }
   });
+  globalThis[promiseKey] = scan;
+  globalThis[versionKey] = inventoryVersion;
+  return scan;
+}
 
-  globalThis.__piArchivedListPromise = trackedPromise;
-  globalThis.__piArchivedListPromiseGeneration = generation;
-  return trackedPromise;
+async function listSessionInventory(archived: boolean, options: SessionListOptions): Promise<SessionInfo[]> {
+  if (!options.readOnly) pruneOrphanedSubprojectAssignments();
+  const version = getSessionInventoryVersion();
+  const data = await readSessionInventory(archived, options, version);
+  if (version !== getSessionInventoryVersion()) throw new SessionInventoryError("changed");
+  return filterCurrentPersistedSessions(data, archived).filter(session => Boolean(session.archived) === archived);
+}
+
+export function listAllSessions(options: SessionListOptions = {}): Promise<SessionInfo[]> {
+  return listSessionInventory(false, options);
+}
+
+export function listArchivedSessions(options: SessionListOptions = {}): Promise<SessionInfo[]> {
+  return listSessionInventory(true, options);
 }
 
 // ============================================================================
@@ -1000,6 +1001,8 @@ declare global {
   var __piSessionListPromise: Promise<SessionInfo[]> | undefined;
   var __piSessionListPromiseGeneration: number | undefined;
   var __piSessionListGeneration: number | undefined;
+  var __piSessionInventoryVersion: number | undefined;
+  var __piArchivedContentVersion: number | undefined;
   var __piSessionListCache: { data: SessionInfo[]; ts: number } | undefined;
   var __piArchivedListCache: { data: SessionInfo[]; ts: number } | undefined;
   var __piArchivedListPromise: Promise<SessionInfo[]> | undefined;
@@ -1021,80 +1024,37 @@ function trimMap<K, V>(map: Map<K, V>, maxEntries: number): void {
   }
 }
 
-export function invalidateSessionListCache(): void {
-  // List freshness is not file-content freshness: another runtime's events or
-  // a classification refresh must not evict unchanged parsed sessions. Reads
-  // validate size/mtime/ctime/inode; path lifecycle changes invalidate below.
-  globalThis.__piSessionListGeneration = (globalThis.__piSessionListGeneration ?? 0) + 1;
-  globalThis.__piSessionListCache = undefined;
-  globalThis.__piArchivedListCache = undefined;
-  globalThis.__piArchivedDirCache?.clear();
-  globalThis.__piFirstMessageCache?.clear();
+export function invalidateSessionListCache({ contentOnly = false, archived = false } = {}): void {
+  globalThis.__piSessionListGeneration = getSessionListVersion() + 1;
+  if (!contentOnly || !archived) globalThis.__piSessionListCache = undefined;
+  if (!contentOnly || archived) {
+    globalThis.__piArchivedContentVersion = (globalThis.__piArchivedContentVersion ?? 0) + 1;
+    globalThis.__piArchivedListCache = undefined;
+    globalThis.__piArchivedDirCache?.clear();
+  }
+  if (!contentOnly) {
+    globalThis.__piSessionInventoryVersion = getSessionInventoryVersion() + 1;
+    globalThis.__piFirstMessageCache?.clear();
+  }
 }
 
 export function getSessionListVersion(): number {
   return globalThis.__piSessionListGeneration ?? 0;
 }
 
-/**
- * Granularly update in-memory active and archived session list caches on move,
- * eliminating the expensive full disk scan (1.2 GB JSONL parse) on archive/unarchive.
- */
-export function updateSessionListCachesForMove(
-  sessionId: string,
-  oldPath: string,
-  newPath: string,
-  archived: boolean,
-): void {
-  invalidateSessionReadCache(oldPath);
-  invalidateSessionReadCache(newPath);
-  invalidateSessionPathCache(sessionId);
-  cacheSessionPath(sessionId, newPath);
+export function getSessionInventoryVersion(): number {
+  return globalThis.__piSessionInventoryVersion ?? 0;
+}
 
-  globalThis.__piArchivedDirCache?.clear();
-
-  const sessionCache = globalThis.__piSessionListCache;
-  const archivedCache = globalThis.__piArchivedListCache;
-
-  if (archived) {
-    let movedSession: SessionInfo | undefined;
-    if (sessionCache) {
-      const idx = sessionCache.data.findIndex((s) => s.id === sessionId || s.path === oldPath);
-      if (idx !== -1) {
-        const [old] = sessionCache.data.splice(idx, 1);
-        movedSession = { ...old, path: newPath, archived: true };
-      }
-    }
-    if (archivedCache && movedSession) {
-      const existingIdx = archivedCache.data.findIndex((s) => s.id === sessionId);
-      if (existingIdx !== -1) archivedCache.data[existingIdx] = movedSession;
-      else archivedCache.data.unshift(movedSession);
-      archivedCache.data.sort((a, b) => b.modified.localeCompare(a.modified));
-    } else if (archivedCache && !movedSession) {
-      globalThis.__piArchivedListCache = undefined;
-    }
-  } else {
-    let movedSession: SessionInfo | undefined;
-    if (archivedCache) {
-      const idx = archivedCache.data.findIndex((s) => s.id === sessionId || s.path === oldPath);
-      if (idx !== -1) {
-        const [old] = archivedCache.data.splice(idx, 1);
-        movedSession = { ...old, path: newPath, archived: undefined };
-      }
-    }
-    if (sessionCache && movedSession) {
-      const existingIdx = sessionCache.data.findIndex((s) => s.id === sessionId);
-      if (existingIdx !== -1) sessionCache.data[existingIdx] = movedSession;
-      else sessionCache.data.unshift(movedSession);
-      sessionCache.data.sort((a, b) => b.modified.localeCompare(a.modified));
-    } else if (sessionCache && !movedSession) {
-      globalThis.__piSessionListCache = undefined;
-    }
+/** Publish only after the complete bundle's target identities and source absence have been verified. */
+export function publishSessionBundleMove(members: readonly { id: string; oldPath: string; path: string }[]): void {
+  for (const { id, oldPath, path } of members) {
+    invalidateSessionReadCache(oldPath);
+    invalidateSessionReadCache(path);
+    invalidateSessionPathCache(id);
+    cacheSessionPath(id, path);
   }
-
-  globalThis.__piSessionListGeneration = (globalThis.__piSessionListGeneration ?? 0) + 1;
-  globalThis.__piSessionListPromise = undefined;
-  globalThis.__piArchivedListPromise = undefined;
+  if (members.length) invalidateSessionListCache();
 }
 
 function getPathCache(): Map<string, string> {
@@ -1121,7 +1081,7 @@ export class SessionPathConflictError extends Error {
   readonly code = "session_path_conflict";
 
   constructor(sessionId: string) {
-    super(`Session ${sessionId} exists in both active and archived storage`);
+    super(`Session ${sessionId} has more than one persisted path`);
     this.name = "SessionPathConflictError";
   }
 }
@@ -1196,76 +1156,24 @@ function getCachedSessionPath(sessionId: string, archived?: boolean): string | u
   return currentCachedPath(getPathCache().get(sessionId), scope, sessionId);
 }
 
-async function findSessionPathById(sessionId: string, archived: boolean): Promise<string | null> {
-  if (!SESSION_ID_PATTERN.test(sessionId)) return null;
-
-  let projectDirs: import("fs").Dirent[];
-  const { sessionsDir: activeSessionsDir, archivedSessionsDir } = getPiSessionRoots();
-  const sessionsDir = resolvePath(archived ? archivedSessionsDir : activeSessionsDir);
-  try {
-    projectDirs = await readdir(sessionsDir, { withFileTypes: true });
-  } catch {
-    return null;
-  }
-
-  const suffix = `_${sessionId}.jsonl`;
-  const projects: Array<{ path: string; files: string[]; dirs: string[] }> = [];
-  for (const projectDir of projectDirs) {
-    if (!projectDir.isDirectory() && !projectDir.isSymbolicLink()) continue;
-    const projectPath = resolvePathWithinDefaultSessions(join(sessionsDir, projectDir.name), sessionsDir);
-    if (!projectPath) continue;
-    try {
-      const entries = await readdir(projectPath, { withFileTypes: true });
-      projects.push({
-        path: projectPath,
-        files: entries.filter((entry) => entry.name.endsWith(".jsonl")).map((entry) => entry.name),
-        dirs: entries.filter((entry) => entry.isDirectory() && entry.name !== "subagent-artifacts").map((entry) => entry.name),
-      });
-    } catch {
-      // A project directory can disappear while the session list is changing.
-    }
-  }
-
-  const inspectTopLevel = (onlyFilenameMatch: boolean): string | undefined => {
-    let match: string | undefined;
-    for (const project of projects) {
-      const files = onlyFilenameMatch
-        ? project.files.filter(file => file.endsWith(suffix))
-        : project.files.filter(file => file.endsWith(".jsonl"));
-      for (const file of files) {
-        const candidate = resolvePathWithinDefaultSessions(join(project.path, file), sessionsDir);
-        if (!candidate) continue;
-        try {
-          if (readSessionHeader(candidate)?.id !== sessionId) continue;
-        } catch {
-          continue;
-        }
-        // Duplicate IDs are unsafe for mutations; do not guess a path.
-        if (match && match !== candidate) throw new SessionPathConflictError(sessionId);
-        match = candidate;
-      }
-    }
-    return match;
+export async function readSessionIdentityLookup(archived: boolean, requireComplete = true) {
+  const version = getSessionInventoryVersion();
+  const { sessionsDir, archivedSessionsDir } = getPiSessionRoots();
+  const scan = await readSessionScan({ sessionsDir: archived ? archivedSessionsDir : sessionsDir, readOnly: true, deferDetails: true });
+  if (requireComplete && !scan.identityComplete) throw new SessionInventoryError("unavailable");
+  const current = await scan.isCurrent();
+  if (!current || getSessionInventoryVersion() !== version) throw new SessionInventoryError("changed");
+  const byId = new Map<string, ScannedSessionIdentity | null>();
+  for (const row of scan.identities.values()) byId.set(row.id, byId.has(row.id) ? null : row);
+  return {
+    hasHeaderlessMetadata: scan.hasHeaderlessMetadata,
+    find(id: string) {
+      const row = byId.get(id);
+      if (row === null) throw new SessionPathConflictError(id);
+      return row;
+    },
+    isCurrent: scan.isCurrent,
   };
-
-  let match = inspectTopLevel(true) ?? inspectTopLevel(false);
-  const parentPaths = [...new Set(projects.flatMap((project) => [
-    ...project.files.filter((file) => file.endsWith(".jsonl")).map((file) => join(project.path, file)),
-    ...project.dirs.map((dir) => join(project.path, `${dir}.jsonl`)),
-  ]))];
-  const childPaths = (await Promise.all(parentPaths.map((parentPath) => findPiSubagentSessionPaths(parentPath)))).flat();
-  for (const childPath of childPaths) {
-    const candidate = resolvePathWithinDefaultSessions(childPath, sessionsDir);
-    if (!candidate) continue;
-    try {
-      if (readSessionHeader(candidate)?.id !== sessionId) continue;
-    } catch {
-      continue;
-    }
-    if (match && match !== candidate) throw new SessionPathConflictError(sessionId);
-    match = candidate;
-  }
-  return match ?? null;
 }
 
 function counterpartSessionPath(filePath: string): string | undefined {
@@ -1337,19 +1245,11 @@ export async function resolveSessionPath(
   const requestedArchived = options.archived;
 
   if (requestedArchived !== undefined) {
-    const cached = getCachedSessionPath(sessionId, requestedArchived);
-    if (cached) return cached;
-
-    const targetedPath = await findSessionPathById(sessionId, requestedArchived);
-    if (targetedPath) {
-      cacheSessionPath(sessionId, targetedPath);
-      return getCachedSessionPath(sessionId, requestedArchived) ?? null;
-    }
-
-    // Cache miss or non-standard layout: scan only requested storage root.
-    if (requestedArchived) await listArchivedSessions();
-    else await listAllSessions();
-    return getCachedSessionPath(sessionId, requestedArchived) ?? null;
+    if (!SESSION_ID_PATTERN.test(sessionId)) return null;
+    const row = (await readSessionIdentityLookup(requestedArchived, false)).find(sessionId);
+    if (!row) return null;
+    cacheSessionPath(sessionId, row.path);
+    return row.path;
   }
 
   // Runtime-owned paths outside Reader's storage roots may be cached before
@@ -1358,26 +1258,9 @@ export async function resolveSessionPath(
   const cachedRuntimePath = getCachedSessionPath(sessionId);
   if (cachedRuntimePath && !sessionPathScope(cachedRuntimePath)) return cachedRuntimePath;
 
-  // No state supplied: resolve both roots on a cache miss, then refuse to
-  // guess if the same id exists in both. Stateful mutations pass `archived`.
-  const active = await findSessionPathById(sessionId, false);
-  const archived = await findSessionPathById(sessionId, true);
-  if (active && archived) throw new SessionPathConflictError(sessionId);
-  if (active) {
-    cacheSessionPath(sessionId, active);
-    return active;
-  }
-  if (archived) {
-    cacheSessionPath(sessionId, archived);
-    return archived;
-  }
-
-  await listAllSessions();
-  const listedActive = getCachedSessionPath(sessionId, false);
-  await listArchivedSessions();
-  const listedArchived = getCachedSessionPath(sessionId, true);
-  if (listedActive && listedArchived) throw new SessionPathConflictError(sessionId);
-  return listedActive ?? listedArchived ?? null;
+  const path = await resolveSessionPathReadOnly(sessionId, {}, false);
+  if (path) cacheSessionPath(sessionId, path);
+  return path;
 }
 
 /**
@@ -1387,13 +1270,22 @@ export async function resolveSessionPath(
  * mutates path/list caches. It is intended for MCP safe-history reads where a
  * missing runtime must remain a pure filesystem observation.
  */
-export async function resolveSessionPathReadOnly(sessionId: string): Promise<string | null> {
-  // Unscoped reads must inspect both roots so a newly-created counterpart
-  // cannot stay hidden behind an older path cache entry.
-  const active = await findSessionPathById(sessionId, false);
-  const archived = await findSessionPathById(sessionId, true);
-  if (active && archived) throw new SessionPathConflictError(sessionId);
-  return active ?? archived;
+export async function resolveSessionPathReadOnly(
+  sessionId: string,
+  options: ResolveSessionPathOptions = {},
+  requireComplete = true,
+): Promise<string | null> {
+  if (!SESSION_ID_PATTERN.test(sessionId)) return null;
+  if (options.archived !== undefined) return (await readSessionIdentityLookup(options.archived, requireComplete)).find(sessionId)?.path ?? null;
+  const version = getSessionInventoryVersion();
+  const [active, archived] = await Promise.all([readSessionIdentityLookup(false, requireComplete), readSessionIdentityLookup(true, requireComplete)]);
+  const a = active.find(sessionId);
+  const b = archived.find(sessionId);
+  if (a && b) throw new SessionPathConflictError(sessionId);
+  // One root may have been captured before a move and the other after it.
+  const current = await Promise.all([active.isCurrent(), archived.isCurrent()]);
+  if (!current.every(Boolean) || version !== getSessionInventoryVersion()) throw new SessionInventoryError("changed");
+  return a?.path ?? b?.path ?? null;
 }
 
 export async function resolveSessionIdByPath(filePath: string): Promise<string | undefined> {
@@ -1407,11 +1299,7 @@ export async function resolveSessionIdByPath(filePath: string): Promise<string |
     getPathToIdCache().delete(pathKey);
   }
 
-  const targetedId = findSessionIdByPath(filePath);
-  if (targetedId) return targetedId;
-
-  await listAllSessions();
-  return getPathToIdCache().get(pathKey);
+  return findSessionIdByPath(filePath);
 }
 
 export function cacheSessionPath(sessionId: string, filePath: string): void {
@@ -1600,6 +1488,10 @@ export function openSessionManager(filePath: string, options: { mutable?: boolea
 
 export function getSessionEntries(filePath: string): SessionEntry[] {
   return [...getSessionReadSnapshot(filePath).entries];
+}
+
+export async function getSessionEntry(filePath: string, entryId: string): Promise<SessionEntry | undefined> {
+  return getSessionReadEntry(filePath, entryId);
 }
 
 export interface BuildSessionContextOptions {

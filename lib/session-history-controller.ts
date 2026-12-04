@@ -15,6 +15,7 @@ function failureFromResponse(status: number, body: unknown): HistoryTransportErr
 function buildHistoryPath(scope: HistoryControllerScope, request: HistoryRequest): string {
   const params = new URLSearchParams({ mode: request.mode });
   if (scope.leafId !== undefined) params.set("leafId", scope.leafId === null ? "" : scope.leafId);
+  if (request.mode === "content" && request.bulk) params.set("bulk", "1");
   // SAFETY: HistoryRequest is a discriminated JSON transport object; this read-only lookup cannot mutate or reinterpret its fields.
   const options = request as unknown as Record<string, unknown>;
   for (const name of ["turns", "from", "to", "limit", "revision", "cursor", "offset", "around", "before", "after", "q", "entryId", "surface", "path", "blockIndex"]) {
@@ -53,8 +54,10 @@ function storePrefetchedHistory(path: string, page: HistoryPage): void {
   }
 }
 
-async function fetchSessionHistoryOnce(scope: HistoryControllerScope, path: string, signal: AbortSignal): Promise<HistoryPage> {
-  const response = await fetch(path, { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]), cache: "no-store", headers: { Accept: "application/json" } });
+async function fetchSessionHistoryOnce(scope: HistoryControllerScope, path: string, signal: AbortSignal, legacyPath?: string): Promise<HistoryPage> {
+  const options: RequestInit = { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]), cache: "no-store", headers: { Accept: "application/json" } };
+  let response = await fetch(path, options);
+  if (response.status === 400 && legacyPath) response = await fetch(legacyPath, options);
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) throw failureFromResponse(response.status, body);
   if (!body || typeof body !== "object" || typeof (body as { kind?: unknown }).kind !== "string") {
@@ -121,7 +124,8 @@ export function fetchSessionHistory(
   let entry = inFlightHistoryRequests.get(path);
   if (!entry) {
     const controller = new AbortController();
-    const promise = fetchSessionHistoryOnce(scope, path, AbortSignal.any([controller.signal, signal])).finally(() => {
+    const legacyPath = request.mode === "content" && request.bulk ? buildHistoryPath(scope, { ...request, bulk: false }) : undefined;
+    const promise = fetchSessionHistoryOnce(scope, path, AbortSignal.any([controller.signal, signal]), legacyPath).finally(() => {
       if (inFlightHistoryRequests.get(path)?.promise === promise) inFlightHistoryRequests.delete(path);
     });
     entry = { controller, promise, waiters: 0 };

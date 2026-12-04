@@ -15,6 +15,7 @@ function readStoredTheme(): TerminalTheme {
 }
 
 let theme: TerminalTheme | null = null;
+let unsaved = false;
 const listeners = new Set<() => void>();
 
 function getSnapshot(): TerminalTheme {
@@ -29,6 +30,7 @@ function notify(): void {
 // Another tab chose; `key` is null when that tab cleared its storage.
 function onStorage(event: StorageEvent): void {
   if (event.key !== null && event.key !== TERMINAL_THEME_STORAGE_KEY) return;
+  unsaved = false;
   const next = readStoredTheme();
   if (next === theme) return;
   theme = next;
@@ -38,8 +40,8 @@ function onStorage(event: StorageEvent): void {
 function subscribe(listener: () => void): () => void {
   if (listeners.size === 0) {
     window.addEventListener("storage", onStorage);
-    // Nobody listened for another tab's choice meanwhile.
-    theme = readStoredTheme();
+    // An unsaved local choice must not be replaced by the older stored value.
+    if (!unsaved) theme = readStoredTheme();
   }
   listeners.add(listener);
   return () => {
@@ -53,8 +55,9 @@ export function setTerminalTheme(next: TerminalTheme): void {
   theme = next;
   try {
     window.localStorage.setItem(TERMINAL_THEME_STORAGE_KEY, next);
+    unsaved = false;
   } catch {
-    // Applies in memory even if the browser cannot save it.
+    unsaved = true;
   }
   notify();
 }

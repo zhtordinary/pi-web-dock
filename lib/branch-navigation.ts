@@ -61,6 +61,8 @@ export class BranchNavigation {
 
   constructor(changed: () => void = () => {}) { this.changed = changed; }
 
+  get revision(): number { return this.generation; }
+
   reset(scope: string, ready = false): void {
     if (scope === this.scope) return;
     this.scope = scope;

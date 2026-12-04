@@ -130,6 +130,108 @@ test("rejects unsafe file names and directory conflicts, while allowing external
   assert.equal(fs.readFileSync(path.join(outside, "direct.txt"), "utf8"), "direct");
 });
 
+async function postTree(target, { paths, directories, files = [], strategy = "error", targetBinding }) {
+  const form = new FormData();
+  form.set("tree", JSON.stringify({ paths, directories }));
+  for (const content of files) form.append("files", new File([content], "item.txt"));
+  const url = new URL("http://localhost:30141/api/files/tree?type=upload-tree");
+  url.searchParams.set("conflict", strategy);
+  const headers = { host: url.host, ...(targetBinding ? { "if-match": targetBinding } : {}) };
+  const request = new Request(url, { method: "POST", headers, body: form });
+  Object.defineProperty(request, "nextUrl", { value: url });
+  return POST(request, { params: Promise.resolve({ path: ["~", "workspace", target] }) });
+}
+
+test("publishes a folder tree with equal leaf names and an empty directory", async () => {
+  const target = fs.mkdtempSync(path.join(workspace, "tree-"));
+  const response = await postTree(path.basename(target), {
+    paths: ["bundle/left/item.txt", "bundle/right/item.txt"],
+    directories: ["bundle", "bundle/empty"], files: ["left", "right"],
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { uploaded: ["bundle"], skipped: [], errors: [] });
+  assert.equal(fs.readFileSync(path.join(target, "bundle/left/item.txt"), "utf8"), "left");
+  assert.equal(fs.readFileSync(path.join(target, "bundle/right/item.txt"), "utf8"), "right");
+  assert.deepEqual(fs.readdirSync(path.join(target, "bundle/empty")), []);
+  assert.deepEqual(fs.readdirSync(target), ["bundle"]);
+});
+
+test("publishes a completely empty folder without placeholder files", async () => {
+  const target = fs.mkdtempSync(path.join(workspace, "tree-empty-"));
+  const response = await postTree(path.basename(target), { paths: [], directories: ["empty"] });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { uploaded: ["empty"], skipped: [], errors: [] });
+  assert.deepEqual(fs.readdirSync(path.join(target, "empty")), []);
+  assert.deepEqual(fs.readdirSync(target), ["empty"]);
+});
+
+test("reports conflicts, skips entire existing roots, and refuses overwrite", async () => {
+  const target = fs.mkdtempSync(path.join(workspace, "tree-conflict-"));
+  fs.mkdirSync(path.join(target, "existing"));
+  fs.writeFileSync(path.join(target, "existing", "item.txt"), "keep");
+  const selection = { paths: ["existing/item.txt", "new/item.txt"], directories: ["existing", "new"], files: ["replace", "add"] };
+  const conflict = await postTree(path.basename(target), selection);
+  assert.equal(conflict.status, 409);
+  const { nonReplaceable, targetBinding } = await conflict.json();
+  assert.deepEqual(nonReplaceable, ["existing"]);
+  assert.match(targetBinding, /^"[\w-]{43}"$/u);
+  assert.equal((await postTree(path.basename(target), { ...selection, strategy: "overwrite" })).status, 400);
+  assert.equal((await postTree(path.basename(target), { ...selection, strategy: "skip" })).status, 409);
+  assert.deepEqual(fs.readdirSync(target), ["existing"]);
+  const otherTarget = fs.mkdtempSync(path.join(workspace, "tree-other-"));
+  const denied = await postTree(path.basename(otherTarget), { ...selection, strategy: "skip", targetBinding });
+  assert.equal(denied.status, 409);
+  assert.deepEqual(fs.readdirSync(otherTarget), []);
+  const skipped = await postTree(path.basename(target), { ...selection, strategy: "skip", targetBinding });
+  assert.deepEqual(await skipped.json(), { uploaded: ["new"], skipped: ["existing"], errors: [] });
+  assert.equal(fs.readFileSync(path.join(target, "existing/item.txt"), "utf8"), "keep");
+  assert.equal(fs.readFileSync(path.join(target, "new/item.txt"), "utf8"), "add");
+  assert.deepEqual(fs.readdirSync(target).sort(), ["existing", "new"]);
+});
+
+test("simultaneous folder uploads never combine or overwrite one another", async () => {
+  const target = fs.mkdtempSync(path.join(workspace, "tree-race-"));
+  const responses = await Promise.all(["left", "right"].map((label) => postTree(path.basename(target), {
+    paths: [`folder/${label}.txt`], directories: ["folder"], files: [label],
+  })));
+  const received = responses.map((result) => result.status);
+  assert.equal(received.filter((status) => status === 200).length, 1);
+  assert.ok(received.some((status) => status === 409 || status === 207));
+  const name = received[0] === 200 ? "left" : "right";
+  assert.deepEqual(fs.readdirSync(path.join(target, "folder")), [`${name}.txt`]);
+  assert.equal(fs.readFileSync(path.join(target, "folder", `${name}.txt`), "utf8"), name);
+  assert.deepEqual(fs.readdirSync(target), ["folder"]);
+});
+
+test("rejects an ambiguous folder tree before writing anything", async () => {
+  const target = fs.mkdtempSync(path.join(workspace, "tree-invalid-"));
+  const result = await postTree(path.basename(target), {
+    paths: ["folder/item", "folder/item"], directories: ["folder"], files: ["first", "second"],
+  });
+  assert.equal(result.status, 400);
+  assert.deepEqual(fs.readdirSync(target), []);
+});
+
+test("aborting a folder request releases its waiting body reader without publishing", { timeout: 10_000 }, async () => {
+  const target = fs.mkdtempSync(path.join(workspace, "tree-abort-"));
+  const { promise: bodyRead, resolve: startedReading } = Promise.withResolvers();
+  const abort = new AbortController();
+  let cancelled = false;
+  const body = new ReadableStream({ pull: startedReading, cancel: () => { cancelled = true; } }, { highWaterMark: 0 });
+  const url = new URL("http://localhost:30141/api/files/tree?type=upload-tree");
+  const request = new Request(url, {
+    method: "POST", headers: { host: url.host, "content-type": "multipart/form-data; boundary=upload" },
+    duplex: "half", body, signal: abort.signal,
+  });
+  Object.defineProperty(request, "nextUrl", { value: url });
+  const result = POST(request, { params: Promise.resolve({ path: ["~", "workspace", path.basename(target)] }) });
+  await bodyRead;
+  abort.abort();
+  assert.equal((await result).status, 400);
+  assert.ok(cancelled);
+  assert.deepEqual(fs.readdirSync(target), []);
+});
+
 test("keeps the directory identity recheck and atomic helper in the upload branch", () => {
   assert.match(routeSource, /isCreateDirectoryStillBound\(directory, directoryIdentityAtStart\)/);
   assert.match(routeSource, /await writeUploadFileAtomic\(destination, bytes/);

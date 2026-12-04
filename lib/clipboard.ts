@@ -13,9 +13,10 @@ function fallbackCopy(text: string): Promise<boolean> {
     ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
-    return Promise.resolve(document.execCommand("copy"));
-  } catch {
-    return Promise.reject();
+    if (!document.execCommand("copy")) throw new Error("Clipboard copy failed");
+    return Promise.resolve(true);
+  } catch (error) {
+    return Promise.reject(error);
   } finally {
     ta?.remove();
   }

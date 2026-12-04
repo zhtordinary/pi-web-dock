@@ -92,8 +92,8 @@ test("deferred context and lazy endpoint bind session/path/entry and reread real
   const makeSource = (id, blocks) => [
     { type: "session", version: 3, id, timestamp, cwd: root },
     { type: "message", id: "disk-user", parentId: null, timestamp, message: { role: "user", content: "disk question" } },
-    { type: "message", id: "disk-call", parentId: "disk-user", timestamp, message: { role: "assistant", content: [{ type: "toolCall", toolCallId: "disk-call-1", toolName: "bash", input: { command: "synthetic" } }] } },
-    { type: "message", id: resultId, parentId: "disk-call", timestamp, message: { role: "toolResult", toolCallId: "disk-call-1", toolName: "bash", content: blocks.map((text) => ({ type: "text", text })) } },
+    { type: "message", id: "disk-call", parentId: "disk-user", timestamp, message: { role: "assistant", content: [{ type: "thinking", thinking: "disk thought" }, { type: "toolCall", toolCallId: "disk-call-1", toolName: "bash", input: { command: "synthetic" } }] } },
+    { type: "message", id: resultId, parentId: "disk-call", timestamp, message: { role: "toolResult", toolCallId: "disk-call-1", toolName: "bash", content: [...blocks.map((text) => ({ type: "text", text })), { type: "image", mimeType: "image/png", data: "YWJj" }] } },
     { type: "message", id: "disk-answer", parentId: resultId, timestamp, message: { role: "assistant", content: [{ type: "text", text: "disk answer" }] } },
   ].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
   const originalBytes = makeSource(sessionId, diskBlocks);
@@ -124,10 +124,10 @@ test("deferred context and lazy endpoint bind session/path/entry and reread real
     "next/server": wire,
     "@/lib/session-reader": {
       resolveSessionPath,
-      getSessionEntries: (file) => {
+      getSessionEntry: (file, entryId) => {
         readPaths.push(file);
         assert.ok([...expectedPaths.values()].includes(file));
-        return reader.getSessionEntries(file); // Real snapshot -> SDK open -> disk, never fixed entries.
+        return reader.getSessionEntry(file, entryId); // Real snapshot -> SDK normalization -> disk, never fixed entries.
       },
     },
   });
@@ -147,7 +147,16 @@ test("deferred context and lazy endpoint bind session/path/entry and reread real
   assert.equal((await warm.json()).text, diskBlocks[0] + "\n" + diskBlocks[1]);
   assert.strictEqual(readCache.getSessionReadSnapshot(path), loaded);
   readCache.invalidateSessionReadCache(path);
-  const cold = await fetchResult(sessionId, resultId);
+  const previousAsyncBytes = globalThis.__piSessionReadAsyncBytes;
+  globalThis.__piSessionReadAsyncBytes = 0;
+  let cold;
+  try {
+    cold = await fetchResult(sessionId, resultId);
+    assert.ok(globalThis.__piSessionReadAsyncBytes > 0, "cold deferred reads must use the asynchronous snapshot parser");
+  } finally {
+    if (previousAsyncBytes === undefined) delete globalThis.__piSessionReadAsyncBytes;
+    else globalThis.__piSessionReadAsyncBytes = previousAsyncBytes;
+  }
   assert.equal(cold.status, 200);
   assert.equal((await cold.json()).text, diskBlocks[0] + "\n" + diskBlocks[1]);
   assert.notStrictEqual(readCache.getSessionReadSnapshot(path), loaded, "cold lazy path must parse the file again");
@@ -158,5 +167,23 @@ test("deferred context and lazy endpoint bind session/path/entry and reread real
   assert.equal((await fetchResult(sessionId, "missing-entry")).status, 404);
   assert.deepEqual(resolvedIds, [sessionId, sessionId, sessionId, otherId, sessionId, sessionId]);
   assert.deepEqual(readPaths, [path, path, otherPath, path, path]);
+
+  const { GET: lazyThinking } = await routeExports(new URL("../entries/[entryId]/thinking/route.ts", import.meta.url), {
+    "next/server": wire,
+    "@/lib/session-reader": { resolveSessionPath, getSessionEntry: reader.getSessionEntry },
+  });
+  const imageTypes = await jiti.import("../../../../../lib/tool-result-images.ts");
+  const { GET: lazyImage } = await routeExports(new URL("../entries/[entryId]/tool-result-image/route.ts", import.meta.url), {
+    "next/server": wire,
+    "@/lib/session-reader": { resolveSessionPath, getSessionEntry: reader.getSessionEntry },
+    "@/lib/tool-result-images": imageTypes,
+  });
+  const thinking = await lazyThinking(new Request("http://synthetic/thinking?blockIndex=0"), { params: Promise.resolve({ id: sessionId, entryId: "disk-call" }) });
+  assert.equal(thinking.status, 200);
+  assert.equal((await thinking.json()).thinking, "disk thought");
+  const image = await lazyImage(new Request("http://synthetic/image?blockIndex=2"), { params: Promise.resolve({ id: sessionId, entryId: resultId }) });
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get("content-type"), "image/png");
+  assert.equal(Buffer.from(await image.arrayBuffer()).toString(), "abc");
   assert.equal(await readFile(path, "utf8"), originalBytes);
 });

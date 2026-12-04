@@ -1,6 +1,7 @@
+import { stat } from "node:fs/promises";
 import { resolveSessionPathReadOnly } from "./session-reader";
 import { getSessionReadSnapshotAsync, type SessionReadSnapshot } from "./session-read-cache";
-import { getSessionHistoryTailRead, type SessionTailRead } from "./session-tail-reader";
+import { getSessionHistoryTailRead, getSessionTailReadAsync, type SessionTailRead } from "./session-tail-reader";
 import { createHistoryProjection, HistoryReadError, type HistoryProjection } from "./session-history";
 import type { HistoryRequest } from "./session-history-types";
 
@@ -116,17 +117,24 @@ export async function loadSessionHistoryProjection(
 
   if (canUseTail(request, leafId)) {
     try {
-      const tail = await getSessionHistoryTailRead(path);
-      // SDK v1/v2 rows need full-file normalization before their ids and
-      // parent links are trustworthy. Keep the compatibility path unchanged.
-      if (tail.fileSize >= TAIL_HISTORY_FILE_BYTES && tail.header.version === 3 && (request?.mode === "window"
-        || (request?.mode === "content" && request.entryId && tailContainsEntry(tail, request.entryId)))) {
-        return tailProjection(tail, sessionId);
+      if ((await stat(path)).size >= TAIL_HISTORY_FILE_BYTES) {
+        // A cold content miss must not read the entire prefix just to fall back to it.
+        const probe = request?.mode === "content" ? await getSessionTailReadAsync(path) : undefined;
+        if (!probe || (probe.header.id === sessionId && probe.header.version === 3 && request?.mode === "content"
+          && request.entryId && tailContainsEntry(probe, request.entryId))) {
+          const tail = probe?.historyMetadata ? probe : await getSessionHistoryTailRead(path);
+          if (tail.historyMetadata && tail.fileSize >= TAIL_HISTORY_FILE_BYTES && tail.header.id === sessionId
+            && (request?.mode !== "content" || tailContainsEntry(tail, request.entryId))) {
+            return tailProjection(tail, sessionId);
+          }
+        }
       }
     } catch {
       // A bounded tail is an optimization only; the canonical full snapshot
       // remains the read-only recovery path for races and malformed tails.
     }
   }
-  return diskProjection(await getSessionReadSnapshotAsync(path), sessionId, leafId);
+  const snapshot = await getSessionReadSnapshotAsync(path);
+  if (snapshot.header?.id !== sessionId) throw new HistoryReadError(409, "history_session_identity_changed", "Session identity changed while loading history");
+  return diskProjection(snapshot, sessionId, leafId);
 }

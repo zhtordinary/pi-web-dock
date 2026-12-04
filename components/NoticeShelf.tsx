@@ -43,6 +43,16 @@ export function NoticeShelf({
         // selected/copied and hover can pause the expiry timer.
         width: floating ? "fit-content" : undefined,
         pointerEvents: floating ? "auto" : undefined,
+        ...(floating ? {
+          maxHeight: "100%",
+          overflowY: "auto",
+          overscrollBehavior: "contain",
+          scrollbarWidth: "thin",
+          padding: "4px 12px 24px",
+          marginTop: -4,
+          marginLeft: -12,
+          marginRight: -12,
+        } as const : {}),
         userSelect: "text",
       }}
       onMouseEnter={onHoverChange ? () => onHoverChange(true) : undefined}
@@ -66,6 +76,7 @@ export function NoticeShelf({
               alignItems: multiline ? "flex-start" : "center",
               gap: 10,
               minHeight: 0,
+              flexShrink: 0,
               marginBottom: index === notices.length - 1 ? 0 : 6,
               overflow: "hidden",
               borderRadius: 14,

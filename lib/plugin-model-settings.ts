@@ -2,6 +2,7 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { DefaultPackageManager, getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { mutateResourceDocument, readResourceDocument, ResourceSettingsError } from "./resource-config-file";
+import { parseFastModeSelection, type FastModeSelection } from "./fast-mode";
 
 export type PluginModelSelection = { provider: string; modelId: string } | null;
 export interface PluginModelSettingsRow {
@@ -12,6 +13,8 @@ export interface PluginModelSettingsRow {
   thinking: string;
   thinkingOptions: string[];
   thinkingAutoBehavior?: "model" | "session";
+  /** Present only when the package consumes the setting at its request boundary. */
+  fastMode?: FastModeSelection | "mixed";
 }
 
 type ReferenceModel = { kind: "reference"; paths: string[]; follow: string };
@@ -22,7 +25,10 @@ type PluginDescriptor = {
   directory: string;
   model: ReferenceModel | SplitModel;
   thinking: { paths: string[]; fallback: string; options: string[]; autoBehavior?: "model" | "session" };
+  speed?: { paths: string[] };
 };
+
+type PluginModelPatch = { model?: PluginModelSelection; thinking?: string; fastMode?: FastModeSelection };
 
 const LEVELS = new Set(["session-default", "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const CONCRETE_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -61,9 +67,13 @@ export function parsePluginModelDescriptor(packageName: unknown, value: unknown)
     || (thinking.autoBehavior !== undefined && thinking.autoBehavior !== "model" && thinking.autoBehavior !== "session")
     || (thinking.autoBehavior !== undefined && !thinking.options.includes("auto"))) return null;
   const modelPaths = model.kind === "reference" ? model.paths : [model.provider, model.model, model.mode];
-  const paths = [...modelPaths, ...thinking.paths];
+  const speed = value.speed;
+  if (speed !== undefined && (!isRecord(speed) || !validPaths(speed.paths))) return null;
+  const speedPaths = speed === undefined ? undefined : (speed as { paths: string[] }).paths;
+  const paths = [...modelPaths, ...thinking.paths, ...(speedPaths ?? [])];
   if (paths.some((path, index) => paths.some((other, otherIndex) => index !== otherIndex && (path === other || path.startsWith(`${other}.`))))) return null;
   return { id: packageName.trim(), label: value.label.trim(), directory: value.directory, model,
+    ...(speedPaths ? { speed: { paths: speedPaths } } : {}),
     thinking: { paths: thinking.paths, fallback: thinking.fallback, options: thinking.options as string[],
       ...(thinking.autoBehavior ? { autoBehavior: thinking.autoBehavior as "model" | "session" } : {}) } };
 }
@@ -116,13 +126,24 @@ export function projectPluginModelSettings(descriptor: PluginDescriptor, documen
   if (levels.some((level) => typeof level !== "string" || !allowsThinkingValue(descriptor, level))) {
     throw new ResourceSettingsError("invalid_configuration", "Invalid plugin thinking setting", 409);
   }
+  const speeds = descriptor.speed?.paths.map((path) => {
+    const raw = getPath(document, path) ?? "default";
+    const mode = parseFastModeSelection(raw);
+    if (!mode) throw new ResourceSettingsError("invalid_configuration", "Invalid plugin response speed", 409);
+    return mode;
+  });
   return { id: descriptor.id, label: descriptor.label, revision, model,
+    ...(speeds ? { fastMode: speeds.every((speed) => speed === speeds[0]) ? speeds[0] : "mixed" } : {}),
     thinking: levels.every((level) => level === levels[0]) ? levels[0] as string : "mixed",
     thinkingOptions: descriptor.thinking.options,
     ...(descriptor.thinking.autoBehavior ? { thinkingAutoBehavior: descriptor.thinking.autoBehavior } : {}) };
 }
 
-export function applyPluginModelSettings(descriptor: PluginDescriptor, document: Record<string, unknown>, patch: { model?: PluginModelSelection; thinking?: string }): void {
+export function applyPluginModelSettings(descriptor: PluginDescriptor, document: Record<string, unknown>, patch: PluginModelPatch): void {
+  if (patch.fastMode !== undefined) {
+    if (!descriptor.speed || !parseFastModeSelection(patch.fastMode)) throw new ResourceSettingsError("invalid_speed", "Unsupported plugin response speed");
+    for (const path of descriptor.speed.paths) setPath(document, path, patch.fastMode);
+  }
   if (patch.model !== undefined) {
     const model = patch.model;
     if (model !== null && (!isRecord(model) || !validValue(model.provider) || !validValue(model.modelId))) {
@@ -169,8 +190,8 @@ export function readPluginModelSettings(descriptor: PluginDescriptor, agentDir: 
   return projectPluginModelSettings(descriptor, document.document, document.revision);
 }
 
-export function writePluginModelSettings(descriptor: PluginDescriptor, agentDir: string, revision: string, patch: { model?: PluginModelSelection; thinking?: string }): PluginModelSettingsRow {
-  if (!validValue(revision) || (patch.model === undefined && patch.thinking === undefined)) {
+export function writePluginModelSettings(descriptor: PluginDescriptor, agentDir: string, revision: string, patch: PluginModelPatch): PluginModelSettingsRow {
+  if (!validValue(revision) || (patch.model === undefined && patch.thinking === undefined && patch.fastMode === undefined)) {
     throw new ResourceSettingsError("invalid_request", "A revision and at least one setting are required");
   }
   const path = configPath(agentDir, descriptor.directory, true);

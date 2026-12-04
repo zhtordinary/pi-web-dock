@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { mutateResourceDocument, readResourceDocument } from "./resource-config-file.ts";
+import { mutateResourceDocument, readResourceDocument, ResourceSettingsError } from "./resource-config-file.ts";
+import { parseFastModeSelection, type FastModeSelection } from "../packages/reader-usage-pricing/response-speed.ts";
 
 import {
   DEFAULT_ROUTE_MAX_ATTEMPTS,
@@ -29,6 +30,7 @@ export interface ModelRouteItem {
   provider: string;
   model: string;
   thinkingLevel: string;
+  fastMode?: FastModeSelection;
   /** Number of consecutive failed retries before moving to the next route. */
   maxAttempts?: number;
 }
@@ -42,6 +44,7 @@ export interface RouteResolution {
   provider: string;
   modelId: string;
   thinkingLevel: string;
+  fastMode?: FastModeSelection;
   inherited: boolean;
 }
 
@@ -54,7 +57,9 @@ function projectRoutingConfig(data: Record<string, unknown>): ModelRoutingConfig
     enabled: data.enabled === true,
     routes: Array.isArray(data.routes) ? data.routes.map((raw: unknown, i: number) => {
       const route = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+      const fastMode = parseFastModeSelection(route.fastMode);
       return {
+        ...(fastMode ? { fastMode } : {}),
         id: typeof route.id === "string" && route.id ? route.id : `route-${i + 1}`,
         provider: typeof route.provider === "string" ? route.provider : "",
         model: typeof route.model === "string" ? route.model : "",
@@ -79,6 +84,9 @@ export async function readModelRoutingConfig(): Promise<ModelRoutingConfig> {
 }
 
 export function mutateModelRoutingConfig(config: ModelRoutingConfig, expectedRevision?: string) {
+  if (Array.isArray(config.routes) && config.routes.some((route) => route.fastMode !== undefined && !parseFastModeSelection(route.fastMode))) {
+    throw new ResourceSettingsError("invalid_speed", "Invalid response speed");
+  }
   const result = mutateResourceDocument(getModelRoutingConfigPath(), expectedRevision, (document) => {
     const normalized: ModelRoutingConfig = {
       enabled: Boolean(config.enabled),
@@ -88,6 +96,7 @@ export function mutateModelRoutingConfig(config: ModelRoutingConfig, expectedRev
         model: typeof route.model === "string" ? route.model.trim() : "",
         thinkingLevel: typeof route.thinkingLevel === "string" ? route.thinkingLevel.trim() : "max",
         maxAttempts: normalizeRouteMaxAttempts(route.maxAttempts),
+        ...(route.fastMode !== undefined ? { fastMode: route.fastMode } : {}),
       })).filter((route) => route.provider && route.model) : [],
     };
     document.enabled = normalized.enabled;
@@ -117,7 +126,7 @@ export function resolveNextRoute(
   currentModelId: string,
   currentThinkingLevel: string,
   triedProviders: Set<string>,
-  availableModelsByProvider: (provider: string) => string[] | undefined,
+  availableModelsByProvider: (provider: string, speed?: FastModeSelection) => string[] | undefined,
 ): RouteResolution | null {
   if (!config.enabled || !Array.isArray(config.routes) || config.routes.length === 0) {
     return null;
@@ -135,7 +144,7 @@ export function resolveNextRoute(
     const configuredModel = typeof candidate.model === "string" ? candidate.model.trim() : "";
     if (!configuredModel) continue;
 
-    const availableModels = availableModelsByProvider(candidate.provider);
+    const availableModels = availableModelsByProvider(candidate.provider, candidate.fastMode);
     if (!availableModels?.includes(configuredModel)) {
       continue;
     }
@@ -145,6 +154,7 @@ export function resolveNextRoute(
       provider: candidate.provider,
       modelId: configuredModel,
       thinkingLevel,
+      ...(candidate.fastMode !== undefined ? { fastMode: candidate.fastMode } : {}),
       inherited: configuredModel === currentModelId && thinkingLevel === currentThinkingLevel,
     };
   }

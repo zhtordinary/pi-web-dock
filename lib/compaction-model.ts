@@ -7,6 +7,7 @@ export interface CompactionModelSelection {
 
 export const COMPACTION_MODEL_SETTING = "piWebCompactionModel";
 export const COMPACTION_THINKING_SETTING = "piWebCompactionThinkingLevel";
+export const COMPACTION_SPEED_SETTING = "piWebCompactionResponseSpeed";
 
 export function parseCompactionThinking(value: unknown): ThinkingSelection | null {
   if (value === undefined || value === null) return null;

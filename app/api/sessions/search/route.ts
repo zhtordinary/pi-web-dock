@@ -5,7 +5,9 @@ import { readFavoriteState } from "@/lib/favorite-state";
 import { readSessionCategoryState, sessionCategoryFromState } from "@/lib/session-category-state";
 import { matchesSessionStorageScope, type SessionStorageScope } from "@/lib/session-storage-scope";
 import { countQueryInSessionFile, sessionIdMatchesQuery } from "@/lib/session-search";
-import { configuredPeerList, localDeviceIdentity, readActivityConfig } from "@/lib/activity-peers";
+import { configuredPeerList, localDeviceId, localDeviceIdentity, readActivityConfig } from "@/lib/activity-peers";
+import { listArchiveIntents } from "@/lib/session-archive-intent";
+import { pendingArchiveSessionIds } from "@/lib/session-archive-visibility";
 import type { SessionInfo, SessionSearchResult } from "@/lib/types";
 import { applySubprojectAssignments } from "@/lib/subproject-state";
 
@@ -73,8 +75,9 @@ async function searchLocalSessions(q: string, archived: boolean, scope: Collecti
   const categoryState = readSessionCategoryState();
   const favoriteIds = new Set(readFavoriteState().sessions);
   const hiddenIds = new Set(selectHiddenSessions(listed).map((session) => session.id));
+  const pendingIds = pendingArchiveSessionIds(listArchiveIntents(localDeviceId()), listed);
   const storageScope: SessionStorageScope = scope === "local" ? "normal" : scope;
-  const sessions: SessionInfo[] = listed.filter((session) => matchesSessionStorageScope(storageScope, {
+  const sessions: SessionInfo[] = listed.filter((session) => !pendingIds.has(session.id) && matchesSessionStorageScope(storageScope, {
     category: sessionCategoryFromState(categoryState, session.id),
     favorite: favoriteIds.has(session.id),
     hidden: hiddenIds.has(session.id),
@@ -145,9 +148,10 @@ async function searchLocalSessions(q: string, archived: boolean, scope: Collecti
   }
 
   const device = localDeviceIdentity(readActivityConfig(), new Date().toISOString());
+  const finalPendingIds = pendingArchiveSessionIds(listArchiveIntents(device.id), listed);
   return {
     sessions: sortSearchResults(hits
-      .filter((hit) => hit.matchCount > 0 || hit.idMatch)
+      .filter((hit) => !finalPendingIds.has(hit.id) && (hit.matchCount > 0 || hit.idMatch))
       .map((hit) => ({ ...hit, device, favorite: storageScope === "favorites" }))).slice(0, MAX_RESULTS),
     incomplete,
     unavailableDevices: [],
@@ -182,8 +186,8 @@ async function searchPeerSessions(
       headers: { Accept: "application/json" },
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const payload = await response.json() as { sessions?: unknown; incomplete?: unknown };
-    if (!Array.isArray(payload.sessions)) throw new Error("invalid response");
+    const payload = await response.json() as { sessions?: unknown; incomplete?: unknown; archiveIntentProtocol?: unknown };
+    if (!Array.isArray(payload.sessions) || payload.archiveIntentProtocol !== 1) throw new Error("archive status unavailable");
     const nowMs = Date.now();
     const device = {
       id: peer.id,
@@ -264,6 +268,7 @@ export async function GET(req: Request) {
             ? await searchAllDevices(q, archived, scope, days, req.signal)
             : await searchLocalSessions(q, archived, scope, days, req.signal);
     return NextResponse.json({
+      archiveIntentProtocol: 1,
       sessions: result.sessions,
       ...(result.incomplete || result.unavailableDevices.length > 0
         ? { incomplete: true, unavailableDevices: result.unavailableDevices }

@@ -7,7 +7,7 @@ import { parsePdfPageFragment, resolveLocalFileHref, shouldOpenLocalFileInApp } 
 import { fileApiPath } from "@/lib/file-api";
 import { startEmbeddedImagePreview, type EmbeddedImagePreviewLifecycle } from "@/lib/embedded-modal";
 import { useI18n } from "@/hooks/useI18n";
-import { isExternalMarkdownHref, markdownCustomTextRemarkPlugins, markdownDocumentRehypePlugins, markdownRemarkPlugins, markdownUrlTransform, markdownUserRemarkPlugins, markdownLiteralUserRemarkPlugins, normalizeDisplayMath, remarkDedupeImages } from "@/lib/markdown";
+import { isExternalMarkdownHref, markdownCustomTextRemarkPlugins, markdownDocumentRehypePlugins, markdownRemarkPlugins, markdownSafeUrlTransform, markdownUrlTransform, markdownUserRemarkPlugins, markdownLiteralUserRemarkPlugins, normalizeDisplayMath, remarkDedupeImages } from "@/lib/markdown";
 import { scrollToMarkdownAnchor } from "@/lib/scroll-to-heading";
 import { copyText } from "@/lib/clipboard";
 import { imageGenerationCostsForFile, type ImageGenerationCost as ImageCost } from "@/lib/image-generation-cost";
@@ -204,7 +204,7 @@ function MathDisplay({ source, children }: { source: string; children: ReactNode
     <div className="markdown-math-display">
       {children}
       <button type="button" className="markdown-code-action markdown-math-copy" onClick={() => {
-        void copyText(source).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); });
+        void copyText(source).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }).catch(() => {});
       }}>{copied ? t("i18n.copied") : t("i18n.copy")}</button>
     </div>
   );
@@ -379,7 +379,7 @@ export function MarkdownBody({ children, className, isStreaming, cwd, sessionId,
         remarkPlugins={remarkPlugins}
         rehypePlugins={markdownDocumentRehypePlugins}
         components={components}
-        urlTransform={markdownUrlTransform}
+        urlTransform={onOpenFile || onNavigateLink ? markdownUrlTransform : markdownSafeUrlTransform}
       >
         {normalizedMarkdown}
       </ReactMarkdown>

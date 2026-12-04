@@ -20,8 +20,14 @@ export function historyReadFailure(error: unknown): Response {
       status: error.status, headers: HEADERS,
     });
   }
-  if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-    return Response.json({ error: "Session not found", code: "history_session_not_found" }, { status: 404, headers: HEADERS });
+  if (error instanceof Error && "code" in error) {
+    if (error.code === "ENOENT") return Response.json({ error: "Session not found", code: "history_session_not_found" }, { status: 404, headers: HEADERS });
+    if (error.code === "session_inventory_changed" || error.code === "session_path_conflict") {
+      return Response.json({ error: "Session identity changed while loading history", code: "history_session_identity_changed" }, { status: 409, headers: HEADERS });
+    }
+    if (error.code === "session_inventory_unavailable") {
+      return Response.json({ error: "Session identity is unavailable", code: "history_session_identity_unavailable" }, { status: 503, headers: HEADERS });
+    }
   }
   return Response.json({ error: "Unable to read session history", code: "history_read_failed" }, { status: 500, headers: HEADERS });
 }

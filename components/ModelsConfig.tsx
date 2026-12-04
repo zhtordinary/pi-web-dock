@@ -52,18 +52,11 @@ import { ProviderUsageSummary } from "./ProviderUsageSummary";
 import { notifyEmbeddedModalState } from "@/lib/embedded-modal";
 import { listenForStackedDialogEscape } from "@/lib/stacked-dialog";
 import type { ModelCatalogPreset, ModelCatalogRecommendation } from "@/lib/model-catalog";
-import {
-  COLLAPSED_PROVIDERS_CHANGED_EVENT,
-  COLLAPSED_PROVIDERS_REQUEST_EVENT,
-  COLLAPSED_PROVIDERS_SYNC_EVENT,
-  isCollapsedProvidersLoaded,
-  normalizeCollapsedProviderNames,
-  readCollapsedProviderNames,
-  setCollapsedProvidersRevision,
-  writeCollapsedProviderNames,
-} from "@/lib/model-visibility-preference";
+import { loadCollapsedProviderNames, setCollapsedProviderHidden } from "@/lib/model-visibility-preference";
+import { useHiddenModelProviders } from "@/hooks/useHiddenModelProviders";
 
-import { isFastModeDefault, isFastModeSupported, setFastModeDefault } from "@/lib/fast-mode";
+import { getModelResponseSpeedSelection, modelResponseSpeedCapabilities, setModelResponseSpeed, type ResponseSpeedCapabilities } from "@/lib/fast-mode";
+import { ResponseSpeedSelect } from "./ChatResponseSpeed";
 import { discoveredModelToConfig, modelDiscoveryKey, type DiscoveredModel, type ModelCost } from "@/lib/model-discovery";
 import {
   copyModelEntry,
@@ -85,6 +78,8 @@ import {
 } from "./models-config-helpers";
 import { normalizeHiddenModelReferences, toggleHiddenModelReference } from "@/lib/model-visibility";
 import { isLegacyOpenAIProvider } from "@/lib/openai-provider-aliases";
+import { subscriptionModelPreferences, type SubscriptionModelPreferences } from "@/lib/subscription-model-preferences";
+import type { SubscriptionSettings } from "./SubscriptionModelsSection";
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 interface OAuthProvider {
@@ -101,6 +96,7 @@ interface ApiKeyProvider {
   displayName: string;
   configured: boolean;
   source?: string;
+  unresolved?: true;
   modelCount: number;
   /** Provider also supports OAuth, so it appears in both picker sections. */
   supportsOAuth?: boolean;
@@ -151,6 +147,7 @@ interface ModelsJson {
   providers?: Record<string, ProviderEntry>;
   collapsedProviders?: string[];
   hiddenModels?: string[];
+  subscriptionModels?: SubscriptionModelPreferences;
 }
 
 type ModelsDiscoveryResponse = {
@@ -162,7 +159,7 @@ type ModelsDiscoveryResponse = {
     reasoning?: boolean;
     contextWindow?: number;
     maxTokens?: number;
-  }>;
+  } & ResponseSpeedCapabilities>;
 };
 
 type ModelTestState =
@@ -1108,9 +1105,8 @@ function ModelDetail({
   const advancedSummary = advancedSummaryParts.length
     ? advancedSummaryParts.join(" · ")
     : t("models.providerDefaults");
-  const fastModeModel = { ...model, api: model.api ?? provider.api };
-  const fastModeSupported = isFastModeSupported(fastModeModel);
-  const fastModeDefault = isFastModeDefault(fastModeModel);
+  const speedModel = { ...model, api: model.api ?? provider.api, provider: providerName };
+  const speedCapabilities = modelResponseSpeedCapabilities(speedModel);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -1233,17 +1229,11 @@ function ModelDetail({
 
       </section>
 
-      {fastModeSupported && (
-        <section style={{ paddingTop: 4 }}>
-          <Check
-            label={t("models.fastMode")}
-            checked={fastModeDefault}
-            onChange={(enabled) => onChange(setFastModeDefault(model, enabled))}
-          />
-          <div style={{ marginTop: 5, color: "var(--text-dim)", fontSize: 10, lineHeight: 1.4 }}>
-            {t("models.fastModeHelp")}
-          </div>
-        </section>
+      {speedCapabilities.fastModeSupported && (
+        <Field label={t("chat.responseSpeed")}>
+          <ResponseSpeedSelect value={getModelResponseSpeedSelection(speedModel)} capabilities={speedCapabilities}
+            defaultLabel={t("models.providerDefaults")} onChange={(mode) => onChange(setModelResponseSpeed(model, mode))} />
+        </Field>
       )}
 
       {showThinkingLevel && (
@@ -1424,12 +1414,13 @@ function ModelDetail({
 
 // ── OAuth detail ──────────────────────────────────────────────────────────────
 
-function OAuthDetail({ provider, peer, onRefresh, enabledModels, contextSettings }: {
+function OAuthDetail({ provider, peer, onRefresh, enabledModels, contextSettings, subscription }: {
   provider: OAuthProvider;
   peer?: string;
   onRefresh: () => void;
   enabledModels: EnabledModelsController;
   contextSettings?: ModelContextSettings;
+  subscription: SubscriptionSettings;
 }) {
   const [loginState, setLoginState] = useState<OAuthLoginState>({ phase: "idle" });
   const { t } = useI18n();
@@ -1513,9 +1504,15 @@ function OAuthDetail({ provider, peer, onRefresh, enabledModels, contextSettings
   }, [peer, provider.id, onRefresh, t]);
 
   const handleLogout = useCallback(async () => {
-    await fetch(apiFor(peer, `auth/logout/${encodeURIComponent(provider.id)}`), { method: "POST" });
-    setLoginState({ phase: "idle" });
-    onRefresh();
+    try {
+      const res = await fetch(apiFor(peer, `auth/logout/${encodeURIComponent(provider.id)}`), { method: "POST" });
+      const data = await readApiJson<{ ok?: boolean; error?: string; warning?: string }>(res);
+      if (!res.ok || data.ok !== true) throw new Error(data.error ?? `HTTP ${res.status}`);
+      setLoginState(data.warning ? { phase: "error", message: data.warning } : { phase: "idle" });
+      onRefresh();
+    } catch (error) {
+      setLoginState({ phase: "error", message: error instanceof Error ? error.message : String(error) });
+    }
   }, [peer, provider.id, onRefresh]);
 
   const submitCode = useCallback(async (token: string, code: string) => {
@@ -1685,7 +1682,7 @@ function OAuthDetail({ provider, peer, onRefresh, enabledModels, contextSettings
       <ProviderUsageSummary providerId={provider.id} enabled={provider.loggedIn} peer={peer} />
 
       {provider.loggedIn && (
-        <EnabledModelsSection providerId={provider.id} controller={enabledModels} peer={peer} contextSettings={contextSettings} />
+        <EnabledModelsSection providerId={provider.id} controller={enabledModels} peer={peer} contextSettings={contextSettings} subscription={subscription} />
       )}
     </div>
   );
@@ -1693,12 +1690,13 @@ function OAuthDetail({ provider, peer, onRefresh, enabledModels, contextSettings
 
 // ── API Key detail ────────────────────────────────────────────────────────────
 
-function ApiKeyDetail({ provider, peer, onRefresh, enabledModels, contextSettings }: {
+function ApiKeyDetail({ provider, peer, onRefresh, enabledModels, contextSettings, subscription }: {
   provider: ApiKeyProvider;
   peer?: string;
   onRefresh: () => void;
   enabledModels: EnabledModelsController;
   contextSettings?: ModelContextSettings;
+  subscription: SubscriptionSettings;
 }) {
   const [apiKey, setApiKey] = useState("");
   const [saving, setSaving] = useState(false);
@@ -1710,6 +1708,8 @@ function ApiKeyDetail({ provider, peer, onRefresh, enabledModels, contextSetting
   const [managedError, setManagedError] = useState<string | null>(null);
   const [managedImportedCount, setManagedImportedCount] = useState<number | null>(null);
   const { refresh: refreshEnabledModels } = enabledModels;
+  const hasStoredKey = provider.configured || provider.unresolved === true;
+  const statusColor = provider.configured ? "#4ade80" : provider.unresolved ? "#f87171" : undefined;
 
   const refreshManagedModels = useCallback(async () => {
     if (!provider.configured || managedState === "loading") return;
@@ -1776,9 +1776,9 @@ function ApiKeyDetail({ provider, peer, onRefresh, enabledModels, contextSetting
     setError(null);
     try {
       const res = await fetch(apiFor(peer, `auth/api-key/${encodeURIComponent(provider.id)}`), { method: "DELETE" });
-      const d = await readApiJson<{ success?: boolean; error?: string }>(res);
+      const d = await readApiJson<{ success?: boolean; error?: string; warning?: string }>(res);
       if (!res.ok || d.error || d.success !== true) setError(d.error ?? `HTTP ${res.status}`);
-      else onRefresh();
+      else { setError(d.warning ?? null); onRefresh(); }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -1792,15 +1792,15 @@ function ApiKeyDetail({ provider, peer, onRefresh, enabledModels, contextSetting
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
          <SectionTitle>API Key</SectionTitle>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span style={{ width: 7, height: 7, borderRadius: "50%", background: provider.configured ? "#4ade80" : "var(--border)", display: "inline-block" }} />
-          <span style={{ fontSize: 11, color: provider.configured ? "#4ade80" : "var(--text-dim)" }}>
-             {provider.configured ? t("i18n.configured") : t("i18n.notConfigured")}
+          <span style={{ width: 7, height: 7, borderRadius: "50%", background: statusColor ?? "var(--border)", display: "inline-block" }} />
+          <span style={{ fontSize: 11, color: statusColor ?? "var(--text-dim)" }}>
+             {provider.configured ? t("i18n.configured") : provider.unresolved ? t("models.storedKeyUnresolved") : t("i18n.notConfigured")}
           </span>
         </div>
       </div>
 
       <p style={{ margin: 0, fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
-        {provider.configured
+        {hasStoredKey
           ? `API key is stored. Enter a new key below to replace it, or disconnect to remove it.`
           : `Enter your ${provider.displayName} API key to enable ${provider.modelCount} model${provider.modelCount !== 1 ? "s" : ""}.`}
       </p>
@@ -1811,7 +1811,7 @@ function ApiKeyDetail({ provider, peer, onRefresh, enabledModels, contextSetting
             value={apiKey}
             onChange={setApiKey}
             onKeyDown={(e) => { if (e.key === "Enter" && apiKey.trim()) handleSave(); }}
-            placeholder={provider.configured ? t("models.replaceApiKey") : "sk-…"}
+            placeholder={hasStoredKey ? t("models.replaceApiKey") : "sk-…"}
             style={{ flex: 1 }}
             autoComplete="off"
             spellCheck={false}
@@ -1839,6 +1839,7 @@ function ApiKeyDetail({ provider, peer, onRefresh, enabledModels, contextSetting
           controller={enabledModels}
           peer={peer}
           contextSettings={contextSettings}
+          subscription={subscription}
           onImportModels={refreshManagedModels}
           importingModels={managedState === "loading"}
           importError={managedError}
@@ -1848,7 +1849,7 @@ function ApiKeyDetail({ provider, peer, onRefresh, enabledModels, contextSetting
 
       {error && <p style={{ margin: 0, fontSize: 12, color: "#f87171" }}>{error}</p>}
 
-      {provider.configured && (
+      {hasStoredKey && (
         <ConfigButton variant="danger" size="small"
           onClick={handleRemove}
           disabled={removing}
@@ -1885,7 +1886,7 @@ function AddProviderPicker({
   const q = search.trim().toLowerCase();
 
   const availableOAuth = oauthProviders.filter((p) => !p.loggedIn && (!q || p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)));
-  const availableApiKey = apiKeyProviders.filter((p) => !p.configured && (!q || p.displayName.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)));
+  const availableApiKey = apiKeyProviders.filter((p) => !p.configured && !p.unresolved && (!q || p.displayName.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)));
   const showCustom = !q || "custom".includes(q) || "openai-compatible".includes(q) || "anthropic-compatible".includes(q);
 
   const totalCount = availableOAuth.length + availableApiKey.length + (showCustom ? 1 : 0);
@@ -2033,6 +2034,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
   const enabledModels = useEnabledModels(cwd ?? null, remotePeer);
   const { refresh: refreshEnabledModels } = enabledModels;
   const savedProvidersRef = useRef<Record<string, ProviderEntry> | null>(null);
+  const savedSubscriptionModelsRef = useRef<string>("null");
   const draggedProviderRef = useRef<string | null>(null);
   const draggedModelRef = useRef<{ providerName: string; index: number } | null>(null);
   const [providerDrop, setProviderDrop] = useState<{ name: string; after: boolean } | null>(null);
@@ -2043,14 +2045,9 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
   const [config, setConfig] = useState<ModelsJson>({ providers: {} });
   const modelsConfigRevisionRef = useRef<string | null>(null);
   const hiddenModelsPersistRef = useRef<Promise<string | null> | null>(null);
-  const collapsedProvidersPersistRef = useRef<Promise<string | null> | null>(null);
-  const collapsedProvidersDirtyRef = useRef(false);
-  const collapsedProvidersConflictRef = useRef(false);
-  const persistCollapsedProviders = useCallback((names: readonly string[]) => {
-    const promise = writeCollapsedProviderNames(names);
-    if (!remotePeer) collapsedProvidersPersistRef.current = promise;
-    return promise;
-  }, [remotePeer]);
+  const collapsedProviders = useHiddenModelProviders();
+  const [savingVisibility, setSavingVisibility] = useState(false);
+  useEffect(() => { void loadCollapsedProviderNames(); }, []);
   const [thinkingLevels, setThinkingLevels] = useState<Record<string, string[]>>({});
   const [availableModels, setAvailableModels] = useState<NonNullable<ModelsDiscoveryResponse["modelList"]>>([]);
   const [loading, setLoading] = useState(true);
@@ -2059,8 +2056,6 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
   const [saveWarning, setSaveWarning] = useState<string | null>(null);
   const [savedOk, setSavedOk] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null);
-  const [collapsedProviders, setCollapsedProviders] = useState<Set<string>>(new Set());
-  const [collapsedProvidersReady, setCollapsedProvidersReady] = useState(false);
   const [showHiddenModels, setShowHiddenModels] = useState(false);
   const [showHiddenProviders, setShowHiddenProviders] = useState(false);
 
@@ -2098,7 +2093,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     const next = toggleHiddenModelReference(previous, { provider: providerName, id: modelId });
     hiddenModelsRef.current = next;
     setConfig((prev) => ({ ...prev, hiddenModels: next }));
-    const persistence = fetch(api("models-config/hidden-models"), {
+    const persistence = fetch(api("models-config/hidden-models?view=editor"), {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",
@@ -2110,7 +2105,6 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       const revision = responseRevision(res);
       if (!revision) throw new Error("Models configuration revision is unavailable");
       modelsConfigRevisionRef.current = revision;
-      if (!remotePeer) setCollapsedProvidersRevision(revision);
       return revision;
     }).catch(() => {
       if (hiddenModelsRef.current === next) {
@@ -2121,66 +2115,9 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     });
     hiddenModelsPersistRef.current = persistence;
   }, []);
-  const parentSyncPendingRef = useRef(false);
-  const suppressNextCollapsedBroadcastRef = useRef(false);
   const [oauthProviders, setOauthProviders] = useState<OAuthProvider[]>([]);
   const [apiKeyProviders, setApiKeyProviders] = useState<ApiKeyProvider[]>([]);
   const [pickerOpen, setPickerOpen] = useState(false);
-
-  useEffect(() => {
-    const embedded = window.parent !== window;
-    parentSyncPendingRef.current = embedded;
-    setCollapsedProviders(new Set(readCollapsedProviderNames()));
-    setCollapsedProvidersReady(true);
-    if (embedded) {
-      window.parent.postMessage({ type: COLLAPSED_PROVIDERS_REQUEST_EVENT }, "*");
-    }
-  }, []);
-
-  useEffect(() => {
-    const onMessage = (event: MessageEvent) => {
-      if (event.source !== window.parent) return;
-      const data = event.data as { type?: unknown; providers?: unknown } | null;
-      if (data?.type !== COLLAPSED_PROVIDERS_SYNC_EVENT || !Array.isArray(data.providers)) return;
-      const names = data.providers.filter((name): name is string => typeof name === "string" && name.trim().length > 0);
-      parentSyncPendingRef.current = false;
-      suppressNextCollapsedBroadcastRef.current = true;
-      persistCollapsedProviders(names);
-      setCollapsedProviders(new Set(names));
-      window.dispatchEvent(new Event(COLLAPSED_PROVIDERS_CHANGED_EVENT));
-    };
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [persistCollapsedProviders]);
-
-  // 折叠状态三机同步：监听模块缓存（models.json 镜像）变化事件，预取完成或
-  // 其他窗口/设备更新后刷新面板折叠态。比较引用避免与下方写回 effect 成环。
-  useEffect(() => {
-    const refresh = () => {
-      setCollapsedProviders((prev) => {
-        const next = new Set(readCollapsedProviderNames());
-        if (prev.size === next.size && [...prev].every((name) => next.has(name))) return prev;
-        return next;
-      });
-    };
-    window.addEventListener(COLLAPSED_PROVIDERS_CHANGED_EVENT, refresh);
-    return () => window.removeEventListener(COLLAPSED_PROVIDERS_CHANGED_EVENT, refresh);
-  }, []);
-
-  useEffect(() => {
-    if (!collapsedProvidersReady || parentSyncPendingRef.current) return;
-    // 服务端折叠尚未预取完成时不写回，避免用空缓存覆盖 models.json 已有折叠。
-    if (!isCollapsedProvidersLoaded()) return;
-    if (suppressNextCollapsedBroadcastRef.current) {
-      suppressNextCollapsedBroadcastRef.current = false;
-      return;
-    }
-    persistCollapsedProviders([...collapsedProviders]);
-    if (window.parent !== window) {
-      window.parent.postMessage({ type: COLLAPSED_PROVIDERS_SYNC_EVENT, providers: [...collapsedProviders] }, "*");
-    }
-    window.dispatchEvent(new Event(COLLAPSED_PROVIDERS_CHANGED_EVENT));
-  }, [collapsedProviders, collapsedProvidersReady, persistCollapsedProviders]);
 
   const loadAuthProviders = useCallback(async () => {
     let hasCombinedApiKeyList = false;
@@ -2255,13 +2192,10 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     setConfig({ providers: {}, hiddenModels: [] });
     modelsConfigRevisionRef.current = null;
     hiddenModelsPersistRef.current = null;
-    collapsedProvidersPersistRef.current = null;
-    collapsedProvidersDirtyRef.current = false;
-    collapsedProvidersConflictRef.current = false;
     setSelection(null);
     setOauthProviders([]);
     setApiKeyProviders([]);
-    fetch(apiFor(remotePeer, "models-config"))
+    fetch(apiFor(remotePeer, "models-config?view=editor"))
       .then(async (response) => {
         const data = await readApiJson<ModelsJson & { error?: string }>(response);
         if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
@@ -2272,12 +2206,11 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       .then(({ data: d, revision }: { data: ModelsJson; revision: string }) => {
         if (cancelled) return;
         modelsConfigRevisionRef.current = revision;
-        if (!remotePeer) setCollapsedProvidersRevision(revision);
         const normalized = d.providers ? d : { ...d, providers: {} };
         savedProvidersRef.current = JSON.parse(JSON.stringify(normalized.providers ?? {}));
+        savedSubscriptionModelsRef.current = JSON.stringify(normalized.subscriptionModels ?? null);
         setConfig({
           ...normalized,
-          collapsedProviders: normalizeCollapsedProviderNames(d.collapsedProviders),
           hiddenModels: normalizeHiddenModelReferences(d.hiddenModels),
         });
         const keys = Object.keys(normalized.providers ?? {}).filter((name) => !isLegacyOpenAIProvider(name));
@@ -2331,32 +2264,28 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     setConfig((prev) => ({ ...prev, providers: { ...(prev.providers ?? {}), [name]: p } }));
   }, []);
 
-  const toggleProviderModels = useCallback((providerName: string) => {
-    collapsedProvidersDirtyRef.current = true;
-    setCollapsedProviders((prev) => {
-      const next = new Set(prev);
-      if (next.has(providerName)) next.delete(providerName);
-      else next.add(providerName);
-      return next;
-    });
-    setSelection((prev) => prev?.type === "model" && prev.providerName === providerName
-      ? { type: "provider", name: providerName }
-      : prev);
-  }, []);
+  const toggleProviderModels = async (providerName: string) => {
+    if (saving || savingVisibility) return;
+    const hidden = !collapsedProviders.has(providerName);
+    setSavingVisibility(true);
+    setSaveError(null);
+    try {
+      await setCollapsedProviderHidden(providerName, hidden);
+      setSelection((prev) => hidden && prev?.type === "model" && prev.providerName === providerName
+        ? { type: "provider", name: providerName }
+        : prev);
+    } catch {
+      setSaveError(t("models.providerVisibilitySaveFailed"));
+    } finally {
+      setSavingVisibility(false);
+    }
+  };
 
   const applyProviderRename = useCallback((draft: ModelsJson, oldName: string, newName: string): ModelsJson | null => {
     const next = renameProviderEntry(draft, oldName, newName);
     if (!next) return null;
     setConfig(next);
     setProviderNameDraft(null);
-    if (collapsedProviders.has(oldName)) collapsedProvidersDirtyRef.current = true;
-    setCollapsedProviders((prev) => {
-      if (!prev.has(oldName)) return prev;
-      const next = new Set(prev);
-      next.delete(oldName);
-      next.add(newName);
-      return next;
-    });
     setSelection((prev) => {
       if (!prev) return prev;
       if (prev.type === "provider" && prev.name === oldName) return { type: "provider", name: newName };
@@ -2377,13 +2306,6 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       const providers = { ...(prev.providers ?? {}) };
       delete providers[name];
       return { ...prev, providers };
-    });
-    if (collapsedProviders.has(name)) collapsedProvidersDirtyRef.current = true;
-    setCollapsedProviders((prev) => {
-      if (!prev.has(name)) return prev;
-      const next = new Set(prev);
-      next.delete(name);
-      return next;
     });
     setConfig((prev) => {
       const remaining = Object.keys(prev.providers ?? {});
@@ -2607,7 +2529,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     setSaveError(null);
     setSaveWarning(null);
     setSavedOk(false);
-    let draft: ModelsJson = { ...config, collapsedProviders: [...collapsedProviders] };
+    let draft: ModelsJson = { ...config };
     const pendingName = providerNameDraft?.name.trim();
     if (providerNameDraft && pendingName && config.providers?.[providerNameDraft.provider]) {
       const renamed = applyProviderRename(config, providerNameDraft.provider, pendingName);
@@ -2616,10 +2538,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
         setSaving(false);
         return false;
       }
-      draft = {
-        ...renamed,
-        collapsedProviders: [...collapsedProviders].map((name) => name === providerNameDraft.provider ? pendingName : name),
-      };
+      draft = renamed;
     }
     const endpointConflicts = findModelEndpointConflicts(draft);
     if (endpointConflicts.length > 0) {
@@ -2628,7 +2547,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       return false;
     }
     try {
-      // Hidden-model and provider-visibility writes share models.json's revision with this full save.
+      // Per-model visibility is part of the editor revision; provider visibility is not.
       if (hiddenModelsPersistRef.current) {
         const pending = hiddenModelsPersistRef.current;
         const revision = await pending;
@@ -2639,25 +2558,10 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
         if (hiddenModelsPersistRef.current === pending) hiddenModelsPersistRef.current = null;
         modelsConfigRevisionRef.current = revision;
       }
-      if (!remotePeer && collapsedProvidersDirtyRef.current) {
-        if (collapsedProvidersConflictRef.current) {
-          setSaveError("Models configuration changed; reload before saving");
-          return false;
-        }
-        const pending = collapsedProvidersPersistRef.current ?? persistCollapsedProviders([...collapsedProviders]);
-        const revision = await pending;
-        collapsedProvidersPersistRef.current = null;
-        if (!revision) {
-          collapsedProvidersConflictRef.current = true;
-          setSaveError("Models configuration changed; reload before saving");
-          return false;
-        }
-        modelsConfigRevisionRef.current = revision;
-      }
       draft = normalizeContextWindowOverrides(draft);
       checkProviderEntries(draft);
       checkModelImageLimits(draft);
-      const res = await fetch(apiFor(remotePeer, "models-config"), {
+      const res = await fetch(apiFor(remotePeer, "models-config?view=editor"), {
         method: "PUT",
         headers: {
           "Content-Type": "application/json",
@@ -2668,6 +2572,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       const d = await readApiJson<{
         success?: boolean;
         error?: string;
+        providerRenames?: unknown[];
         runtimeRefresh?: {
           failedSessionIds?: string[];
           timedOutSessionIds?: string[];
@@ -2683,8 +2588,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
         return false;
       }
       modelsConfigRevisionRef.current = revision;
-      if (!remotePeer) setCollapsedProvidersRevision(revision);
-      collapsedProvidersConflictRef.current = false;
+      if (d.providerRenames?.length) void loadCollapsedProviderNames();
       const refreshIssues = [
         ...(d.runtimeRefresh?.failedSessionIds ?? []),
         ...(d.runtimeRefresh?.timedOutSessionIds ?? []),
@@ -2693,7 +2597,8 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
         setSaveWarning(t("models.savedWithRefreshWarning", { count: refreshIssues.length }));
       }
       savedProvidersRef.current = JSON.parse(JSON.stringify(draft.providers ?? {}));
-      collapsedProvidersDirtyRef.current = false;
+      savedSubscriptionModelsRef.current = JSON.stringify(draft.subscriptionModels ?? null);
+      setConfig(draft);
       refreshEnabledModels();
       setSavedOk(true);
       setTimeout(() => setSavedOk(false), 2000);
@@ -2713,18 +2618,20 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     } finally {
       setSaving(false);
     }
-  }, [applyProviderRename, collapsedProviders, config, loadError, loading, persistCollapsedProviders, providerNameDraft, refreshEnabledModels, remotePeer, t]);
+  }, [applyProviderRename, config, loadError, loading, providerNameDraft, refreshEnabledModels, remotePeer, t]);
 
   const isMainDirty = useCallback(() => {
     if (!savedProvidersRef.current) return false;
     if (providerNameDraft?.name.trim() && providerNameDraft.name.trim() !== providerNameDraft.provider) return true;
-    return JSON.stringify(config.providers ?? {}) !== JSON.stringify(savedProvidersRef.current);
-  }, [config.providers, providerNameDraft]);
+    return JSON.stringify(config.providers ?? {}) !== JSON.stringify(savedProvidersRef.current)
+      || JSON.stringify(config.subscriptionModels ?? null) !== savedSubscriptionModelsRef.current;
+  }, [config.providers, config.subscriptionModels, providerNameDraft]);
 
   const discardMain = useCallback(() => {
     if (!savedProvidersRef.current) return;
     const restored = JSON.parse(JSON.stringify(savedProvidersRef.current));
-    setConfig((prev) => ({ ...prev, providers: restored }));
+    const subscriptionModels = JSON.parse(savedSubscriptionModelsRef.current) as SubscriptionModelPreferences | null;
+    setConfig((prev) => ({ ...prev, providers: restored, subscriptionModels: subscriptionModels ?? undefined }));
     setProviderNameDraft(null);
     setSaveError(null);
     setSaveWarning(null);
@@ -2785,7 +2692,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     return !managed;
   });
   const activeOAuth = oauthProviders.filter((p) => p.loggedIn);
-  const activeApiKey = apiKeyProviders.filter((p) => p.configured);
+  const activeApiKey = apiKeyProviders.filter((p) => p.configured || p.unresolved);
 
   const managedProviderIds = new Set([...activeOAuth, ...activeApiKey].map((provider) => provider.id));
   const customProviders = providers.filter(([name]) => !managedProviderIds.has(name));
@@ -2805,18 +2712,27 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
   const visibleCustomProviders = showHiddenProviders
     ? customProviders
     : customProviders.filter(([name]) => !collapsedProviders.has(name));
+  const subscriptionSettings: SubscriptionSettings = {
+    preferences: subscriptionModelPreferences(config.subscriptionModels),
+    disabled: loading || saving || loadError !== null,
+    onChange: (provider, preference) => {
+      setConfig((previous) => ({ ...previous, subscriptionModels: { ...subscriptionModelPreferences(previous.subscriptionModels), [provider]: preference } }));
+      setSavedOk(false);
+      setSaveError(null);
+    },
+  };
   // Resolve current detail
   const detailContent = (() => {
     if (!selection) return null;
     if (selection.type === "oauth") {
       const p = oauthProviders.find((p) => p.id === selection.providerId);
       if (!p) return null;
-      return <OAuthDetail key={p.id} provider={p} peer={remotePeer} onRefresh={refreshAuthProviders} enabledModels={enabledModels} contextSettings={contextSettings(p.id)} />;
+      return <OAuthDetail key={p.id} provider={p} peer={remotePeer} onRefresh={refreshAuthProviders} enabledModels={enabledModels} contextSettings={contextSettings(p.id)} subscription={subscriptionSettings} />;
     }
     if (selection.type === "apikey") {
       const p = apiKeyProviders.find((p) => p.id === selection.providerId);
       if (!p) return null;
-      return <ApiKeyDetail key={p.id} provider={p} peer={remotePeer} onRefresh={refreshAuthProviders} enabledModels={enabledModels} contextSettings={contextSettings(p.id)} />;
+      return <ApiKeyDetail key={p.id} provider={p} peer={remotePeer} onRefresh={refreshAuthProviders} enabledModels={enabledModels} contextSettings={contextSettings(p.id)} subscription={subscriptionSettings} />;
     }
     if (selection.type === "provider") {
       const provider = config.providers?.[selection.name];
@@ -3022,6 +2938,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
                     <span style={{ fontSize: 12, color: "var(--text)", flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</span>
                     <button
                       type="button"
+                      disabled={saving || savingVisibility}
                       aria-label={t(isProviderCollapsed ? "models.showProviderModels" : "models.hideProviderModels")}
                       aria-pressed={isProviderCollapsed}
                       title={t(isProviderCollapsed ? "models.showProviderModels" : "models.hideProviderModels")}
@@ -3051,8 +2968,10 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
                   >
                     <ProviderIcon id={p.id} size={11} />
                     <span style={{ fontSize: 12, color: "var(--text)", flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.displayName}</span>
+                    {p.unresolved && <span role="img" aria-label={t("models.storedKeyUnresolved")} title={t("models.storedKeyUnresolved")} style={{ width: 7, height: 7, borderRadius: "50%", background: "#f87171", flexShrink: 0 }} />}
                     <button
                       type="button"
+                      disabled={saving || savingVisibility}
                       aria-label={t(isProviderCollapsed ? "models.showProviderModels" : "models.hideProviderModels")}
                       aria-pressed={isProviderCollapsed}
                       title={t(isProviderCollapsed ? "models.showProviderModels" : "models.hideProviderModels")}
@@ -3109,7 +3028,8 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
                         aria-label={t(isProviderCollapsed ? "models.showProviderModels" : "models.hideProviderModels")}
                         aria-pressed={isProviderCollapsed}
                         title={t(isProviderCollapsed ? "models.showProviderModels" : "models.hideProviderModels")}
-                        onClick={(e) => { e.stopPropagation(); toggleProviderModels(pName); }}
+                        disabled={saving || savingVisibility}
+                        onClick={(e) => { e.stopPropagation(); void toggleProviderModels(pName); }}
                         style={{ width: 22, height: 22, padding: 0, border: "none", borderRadius: 4, background: "none", color: isProviderCollapsed ? "var(--text-dim)" : "var(--accent)", cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
                       >
                         {isProviderCollapsed ? <EyeOff size={14} strokeWidth={1.8} /> : <Eye size={14} strokeWidth={1.8} />}

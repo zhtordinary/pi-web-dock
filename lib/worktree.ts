@@ -1,5 +1,5 @@
 import { execFile } from "child_process";
-import { existsSync, lstatSync, mkdirSync, realpathSync } from "fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "fs";
 import { stat as statAsync } from "fs/promises";
 import path, { basename, dirname, join, resolve } from "path";
 import { promisify } from "util";
@@ -156,6 +156,7 @@ function unavailableDirtySummary(): WorktreeDirtySummary {
     unstagedCount: 0,
     untrackedCount: 0,
     ignoredCount: 0,
+    latestUncommittedMtimeMs: null,
   };
 }
 
@@ -188,7 +189,31 @@ export function summarizePorcelainStatus(output: string): WorktreeDirtySummary {
     unstagedCount,
     untrackedCount,
     ignoredCount,
+    latestUncommittedMtimeMs: null,
   };
+}
+
+async function latestUncommittedMtimeMs(
+  worktreePath: string,
+  entries: readonly PorcelainStatusEntry[],
+): Promise<number | null> {
+  const mtimes = await Promise.all(entries
+    .filter((entry) => entry.status !== "!!")
+    .map(async (entry) => {
+      const targetRelPath = entry.paths[0];
+      if (!targetRelPath) return undefined;
+      try {
+        const stat = await statAsync(join(worktreePath, targetRelPath));
+        return Number.isFinite(stat.mtimeMs) ? Math.round(stat.mtimeMs) : undefined;
+      } catch {
+        // Deleted, renamed-away, or inaccessible files have no current mtime.
+        return undefined;
+      }
+    }));
+  return mtimes.reduce<number | null>(
+    (current, mtime) => mtime === undefined ? current : Math.max(current ?? 0, mtime),
+    null,
+  );
 }
 
 /** Collect status summaries for all registered worktrees in one graph request. */
@@ -210,7 +235,12 @@ export async function collectWorktreeDirtySummaries(
           ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"],
           8_000,
         );
-        rows[index] = [path, summarizePorcelainStatus(output)];
+        const entries = parsePorcelainStatusZ(output);
+        const summary = summarizePorcelainStatus(output);
+        rows[index] = [path, {
+          ...summary,
+          latestUncommittedMtimeMs: await latestUncommittedMtimeMs(path, entries),
+        }];
       } catch {
         rows[index] = [path, unavailableDirtySummary()];
       }
@@ -379,6 +409,31 @@ function hasGitAncestor(cwd: string): boolean {
   }
 }
 
+/** Resolve a shared Git directory to its verified checkout, or keep a bare repository itself. */
+async function repoRootFromCommonDir(commonDir: string): Promise<string> {
+  const parent = dirname(commonDir);
+  if (basename(commonDir) === ".git") return parent;
+  const candidates = [parent];
+  try {
+    const configured = await git(commonDir, ["config", "--file", join(commonDir, "config"), "--get", "core.worktree"]);
+    if (configured) candidates.unshift(resolve(commonDir, configured));
+  } catch {
+    // A bare repository may have no checkout configured.
+  }
+  for (const candidate of candidates) {
+    try {
+      const marker = join(candidate, ".git");
+      const stat = lstatSync(marker);
+      if (!stat.isFile() || stat.size > 8192) continue;
+      const match = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(marker, "utf8"));
+      if (match && samePath(realPathOrSelf(resolve(candidate, match[1])), realPathOrSelf(commonDir))) return candidate;
+    } catch {
+      // Only a checkout whose .git file points back can claim this directory.
+    }
+  }
+  return commonDir;
+}
+
 async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
   let info: ProjectInfo;
   try {
@@ -411,7 +466,7 @@ async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
     // are created for existing users.
     const isTopLevel = insideWorkTree === "true" && cwdPrefix === "";
     const isWorktreeTopLevel = !samePath(gitDir, commonDir) && isTopLevel;
-    const topLevelProjectRoot = isWorktreeTopLevel ? dirname(commonDir) : toplevel;
+    const topLevelProjectRoot = isWorktreeTopLevel ? await repoRootFromCommonDir(commonDir) : toplevel;
     info = {
       projectRoot: isTopLevel ? realPathOrSelf(topLevelProjectRoot) : canonicalizeCaseOnlyPath(cwd),
       isGit: true,
@@ -436,16 +491,17 @@ async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
 // common dir, so callers can pass session cwds directly.
 // ============================================================================
 
-/** Main repo root (parent of the shared .git dir), or throws for non-git dirs */
+/** Main checkout or bare repository, or throws for non-git dirs. */
 async function getRepoRoot(cwd: string): Promise<string> {
   const commonDir = await git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  return realPathOrSelf(dirname(toNativePath(commonDir)));
+  return realPathOrSelf(await repoRootFromCommonDir(toNativePath(commonDir)));
 }
 
 async function listRawWorktrees(cwd: string): Promise<RawWorktreeRecord[]> {
   const out = await git(cwd, ["worktree", "list", "--porcelain"]);
   const worktrees: RawWorktreeRecord[] = [];
   let current: { path?: string; branch?: string | null; head?: string; prunable?: boolean } | null = null;
+  let mainIsBare = false;
 
   const flush = () => {
     if (current?.path) {
@@ -465,6 +521,8 @@ async function listRawWorktrees(cwd: string): Promise<RawWorktreeRecord[]> {
     if (line.startsWith("worktree ")) {
       flush();
       current = { path: toNativePath(line.slice("worktree ".length).trim()) };
+    } else if (line.trim() === "bare" && current && worktrees.length === 0) {
+      mainIsBare = true;
     } else if (line.startsWith("HEAD ") && current) {
       current.head = line.slice("HEAD ".length).trim();
     } else if (line.startsWith("branch ") && current) {
@@ -476,6 +534,14 @@ async function listRawWorktrees(cwd: string): Promise<RawWorktreeRecord[]> {
     }
   }
   flush();
+  const main = worktrees[0];
+  if (main && !mainIsBare && !existsSync(join(main.path, ".git"))) {
+    const commonDir = toNativePath(await git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
+    if (samePath(main.path, commonDir)) {
+      const checkout = await repoRootFromCommonDir(commonDir);
+      if (!samePath(checkout, commonDir)) main.path = checkout;
+    }
+  }
   return worktrees;
 }
 
@@ -491,7 +557,7 @@ export async function buildWorktreeGraph(
   const effectiveCwd = existsSync(cwd) ? cwd : (await resolveProject(cwd)).projectRoot;
   const commonDirRaw = await git(effectiveCwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   const commonDir = toNativePath(commonDirRaw);
-  const projectRoot = realPathOrSelf(dirname(commonDir));
+  const projectRoot = realPathOrSelf(await repoRootFromCommonDir(commonDir));
 
   const cache = getGraphCache();
   const cached = cache.get(projectRoot);
@@ -666,8 +732,8 @@ export async function inspectWorktreeNode(
   ]);
 
   const dirtyEntries = parsePorcelainStatusZ(statusOut).filter((entry) => entry.status !== "!!");
-  const dirtyFiles = await Promise.all(
-    dirtyEntries.slice(0, 40).map(async (entry) => {
+  const dirtyFiles = (await Promise.all(
+    dirtyEntries.map(async (entry) => {
       let mtimeMs: number | undefined;
       const targetRelPath = entry.paths[0];
       if (targetRelPath) {
@@ -683,8 +749,14 @@ export async function inspectWorktreeNode(
         path: redactStatusPath(entry.paths.join(" -> ")),
         ...(mtimeMs !== undefined ? { mtimeMs } : {}),
       };
+    }),
+  ))
+    .sort((left, right) => {
+      const leftMtime = left.mtimeMs ?? Number.NEGATIVE_INFINITY;
+      const rightMtime = right.mtimeMs ?? Number.NEGATIVE_INFINITY;
+      return rightMtime - leftMtime || left.path.localeCompare(right.path);
     })
-  );
+    .slice(0, 40);
 
   const commits = logOut
     ? logOut

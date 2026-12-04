@@ -198,11 +198,7 @@ export async function POST(req: Request) {
         }
         return {
           group,
-          models: parseDiscoveredModels(payload).map((model) => ({
-            ...model,
-            api: group.api,
-            baseUrl: group.baseUrl,
-          })),
+          models: parseDiscoveredModels(payload, { api: group.api, baseUrl: group.baseUrl, override: true }),
         };
       } catch (error) {
         return { group, models: [], error: error instanceof Error ? error.message : String(error) };

@@ -46,6 +46,43 @@ function sameDirectoryEntry(left: fs.Stats, right: fs.Stats): boolean {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
+/** Files can be renamed inside a checkout, but only Git can move its checkout or metadata. */
+export async function assertFileRenameGitSafe(
+  sourcePath: string, targetPath: string, sourceStat: fs.Stats, signal: AbortSignal,
+): Promise<void> {
+  const parentPath = path.dirname(sourcePath);
+  const parent = fs.realpathSync(parentPath);
+  const parentStat = fs.statSync(parent);
+  const foldCase = process.platform === "win32" || process.platform === "darwin";
+  const isGitEntry = (name: string) => (foldCase ? name.toLowerCase() : name) === ".git";
+  const refuse = () => { throw new Error("Rename refused: Git checkout or metadata must be managed by Git"); };
+  if ([sourcePath, targetPath, parent].some(file => file.split(path.sep).some(isGitEntry))) refuse();
+
+  signal.throwIfAborted();
+  if (sourceStat.isDirectory()) {
+    const pending = [path.join(parent, path.basename(sourcePath))];
+    while (pending.length) {
+      signal.throwIfAborted();
+      const directory = pending.pop();
+      if (directory === undefined) break;
+      if (!(await fs.promises.lstat(directory)).isDirectory()) {
+        throw new Error("Rename refused: the directory changed during inspection");
+      }
+      for await (const entry of await fs.promises.opendir(directory)) {
+        signal.throwIfAborted();
+        if (isGitEntry(entry.name)) refuse();
+        if (entry.isDirectory()) pending.push(path.join(directory, entry.name));
+      }
+    }
+  }
+  signal.throwIfAborted();
+  const current = fs.lstatSync(sourcePath);
+  if (!sameDirectoryEntry(sourceStat, current) || (sourceStat.isDirectory() && sourceStat.ctimeMs !== current.ctimeMs)
+    || !sameDirectoryEntry(parentStat, fs.statSync(parentPath))) {
+    throw new Error("Rename refused: the source or its parent changed during inspection");
+  }
+}
+
 function sameOwnedEntry(current: fs.Stats, expected: CopiedChild): boolean {
   // Directory ctime changes when children are created or removed, so only
   // its inode can be used for rollback. Files and symlinks retain their ctime

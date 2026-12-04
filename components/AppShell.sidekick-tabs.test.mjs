@@ -820,7 +820,8 @@ test("Sidekick enters pending before reserve and preserves a switched draft thro
     locks.gate();
     await React.act(async () => { mounted.container.querySelector('button[aria-label="Send"]').click(); await tick(); });
     await waitForDom(() => locks.waiting > 0 && mounted.container.querySelector('button[aria-label="Send"]').disabled, "reserve did not enter UI pending before waiting for the Web Lock");
-    assert.equal(mounted.container.querySelector("textarea").value, "pending question with attachment");
+    assert.equal(mounted.container.querySelector("textarea").value, "");
+    assert.match(mounted.container.querySelector(".sidekick-question")?.textContent ?? "", /pending question with attachment/);
     await React.act(async () => { mounted.container.querySelector('button[aria-label="New topic"]').click(); await tick(); });
     await waitForDom(() => mounted.container.querySelectorAll('[role="tab"]').length === 2 && mounted.container.querySelector("textarea").value === "", "switching to a new topic did not remain available while the old topic was pending");
     await React.act(async () => { quoteIntoSidekick("new topic must not be lost"); await tick(); });
@@ -828,7 +829,8 @@ test("Sidekick enters pending before reserve and preserves a switched draft thro
     const pendingTab = mounted.container.querySelector(`[role="tab"][data-sidekick-thread-id="${originalThreadId}"]`);
     assert.ok(pendingTab, "the pending thread tab disappeared");
     await React.act(async () => { pendingTab.click(); await tick(); });
-    await waitForDom(() => mounted.container.querySelector("textarea").value === "pending question with attachment", "the original pending topic could not be revisited");
+    await waitForDom(() => mounted.container.querySelector("textarea").value === ""
+      && mounted.container.querySelector(".sidekick-question")?.textContent?.includes("pending question with attachment"), "the original pending topic could not be revisited");
     const pendingClose = pendingTab.parentElement?.querySelector('button[aria-label^="Close topic"]');
     assert.ok(pendingClose, "the pending thread close action was not rendered");
     assert.equal(pendingClose.disabled, true, "a pending thread must not be cleared by close");
@@ -954,6 +956,38 @@ test("Sidekick binds deferred quotes to the current session and remote peer", { 
     assert.equal(mounted.container.querySelector("textarea").value.includes("session B"), false, "a different session draft leaked across a peer switch");
     assert.equal(mounted.calls.filter((call) => call.method === "POST").length, 0);
   } finally {
+    await mounted.unmount();
+  }
+});
+
+test("Sidekick shows the first question immediately while atomic creation is pending", { timeout: 15_000 }, async () => {
+  const sharedStorage = createSharedStorage();
+  const posts = [];
+  let resolvePost;
+  const mounted = await mountDrawer({
+    storage: sharedStorage,
+    fetchImpl: async (_input, init = {}) => {
+      if ((init.method ?? "GET") === "GET") return jsonResponse({ sessions: [] });
+      posts.push(JSON.parse(init.body));
+      return new Promise((resolve) => { resolvePost = resolve; });
+    },
+  });
+  try {
+    await waitForDom(() => mounted.container.querySelector("textarea"), "the first-question composer did not mount");
+    quoteIntoSidekick("slow first question");
+    await waitForDom(() => mounted.container.querySelector("textarea")?.value === "slow first question", "the first question did not enter the composer");
+    await React.act(async () => { mounted.container.querySelector('button[aria-label="Send"]').click(); await tick(); });
+    await waitForDom(() => posts.length === 1
+      && mounted.container.querySelector("textarea")?.value === ""
+      && mounted.container.querySelector(".sidekick-question")?.textContent?.includes("slow first question")
+      && mounted.container.querySelector('[role="status"]')?.textContent?.includes("Starting Side Ask"), "the pending first question did not render immediately");
+    assert.doesNotMatch(mounted.container.textContent, /How Side Ask context and runs work/);
+    assert.equal(mounted.container.querySelector('button[aria-label="Send"]').disabled, true);
+
+    resolvePost(jsonResponse({ sessionId: sideInfo.id, info: sideInfo }));
+    await waitForDom(() => mounted.container.querySelector(`[role="tab"][data-sidekick-thread-id="${sideInfo.id}"]`), "the pending first question did not bind to the created Side");
+  } finally {
+    resolvePost?.(jsonResponse({ error: "test cleanup" }, false, 500));
     await mounted.unmount();
   }
 });
@@ -1157,12 +1191,13 @@ test("Sidekick rejects parent quotes while a first-question reserve is pending",
 
     quoteIntoSidekick("blocked before reserve completes");
     await waitForDom(() => mounted.container.querySelector('[role="alert"]')?.textContent?.includes("still being sent"), "a quote during reserve pending was not shown as an alert");
-    assert.equal(mounted.container.querySelector("textarea").value, "original pending question", "a blocked quote must not change the captured question");
+    assert.equal(mounted.container.querySelector("textarea").value, "", "a blocked quote must not change the captured question");
+    assert.match(mounted.container.querySelector(".sidekick-question")?.textContent ?? "", /original pending question/);
 
     locks.release();
-    await waitForDom(() => posts.length === 1 && mounted.container.querySelector("textarea").value === "original pending question" && mounted.container.querySelector('[role="alert"]')?.textContent?.includes("still being sent"), "the reserve did not transition to one pending POST while A stayed active");
+    await waitForDom(() => posts.length === 1 && mounted.container.querySelector("textarea").value === "" && mounted.container.querySelector(".sidekick-question")?.textContent?.includes("original pending question") && mounted.container.querySelector('[role="alert"]')?.textContent?.includes("still being sent"), "the reserve did not transition to one pending POST while A stayed active");
     assert.equal(posts[0].message, "original pending question", "the reserve transition changed the captured request body");
-    assert.equal(mounted.container.querySelector("textarea").value, "original pending question", "the active A draft changed when reserve completed");
+    assert.equal(mounted.container.querySelector("textarea").value, "", "the active A composer must stay clear while reserve completes");
 
     await React.act(async () => { mounted.container.querySelector('button[aria-label="New topic"]').click(); await tick(); });
     await waitForDom(() => mounted.container.querySelectorAll('[role="tab"]').length === 2 && mounted.container.querySelector("textarea").value === "", "the non-pending topic was not available");
@@ -1172,10 +1207,11 @@ test("Sidekick rejects parent quotes while a first-question reserve is pending",
     const pendingTab = mounted.container.querySelector(`[role="tab"][data-sidekick-thread-id="${originalThreadId}"]`);
     assert.ok(pendingTab);
     await React.act(async () => { pendingTab.click(); await tick(); });
-    await waitForDom(() => mounted.container.querySelector("textarea").value === "original pending question", "switching back to the pending topic changed its captured question");
+    await waitForDom(() => mounted.container.querySelector("textarea").value === ""
+      && mounted.container.querySelector(".sidekick-question")?.textContent?.includes("original pending question"), "switching back to the pending topic changed its captured question");
     quoteIntoSidekick("blocked after active-topic switch");
     await waitForDom(() => mounted.container.querySelector('[role="alert"]')?.textContent?.includes("still being sent"), "the quote handler lost the pending guard after an active-topic switch");
-    assert.equal(mounted.container.querySelector("textarea").value, "original pending question", "a stale quote handler must not append after switching back to pending");
+    assert.equal(mounted.container.querySelector("textarea").value, "", "a stale quote handler must not append after switching back to pending");
 
     const otherTab = [...mounted.container.querySelectorAll('[role="tab"]')].find((tab) => tab !== pendingTab);
     assert.ok(otherTab);
@@ -1235,12 +1271,14 @@ test("Sidekick rejects parent quotes while an attachment reserve waits on Indexe
     await waitForDom(() => reservePutStarted && mounted.container.querySelector('button[aria-label="Send"]').disabled && posts.length === 0, "the IDB reserve did not enter pending before POST");
     quoteIntoSidekick("blocked while IDB reserve is pending");
     await waitForDom(() => mounted.container.querySelector('[role="alert"]')?.textContent?.includes("still being sent"), "the IDB-pending quote was not shown as an alert");
-    assert.equal(mounted.container.querySelector("textarea").value, "original IDB question", "the IDB-pending quote changed the captured body");
+    assert.equal(mounted.container.querySelector("textarea").value, "", "the IDB-pending quote changed the captured body");
+    assert.match(mounted.container.querySelector(".sidekick-question")?.textContent ?? "", /original IDB question/);
     assert.equal(mounted.container.querySelectorAll('img[alt^="Image attachment "]').length, 1, "the IDB-pending quote path must keep the attachment");
     indexedDb.setPutDelay(0);
     await waitForDom(() => posts.length === 1, "the IDB reserve did not release into one POST");
     await waitForDom(() => mounted.container.querySelector('[role="alert"]')?.textContent?.includes("still being sent"), "the IDB reserve transition cleared the active A rejection alert while POST was pending");
-    assert.equal(mounted.container.querySelector("textarea").value, "original IDB question", "the IDB reserve transition changed the active A body");
+    assert.equal(mounted.container.querySelector("textarea").value, "", "the IDB reserve transition changed the active A body");
+    assert.match(mounted.container.querySelector(".sidekick-question")?.textContent ?? "", /original IDB question/);
     assert.equal(mounted.container.querySelectorAll('img[alt^="Image attachment "]').length, 1, "the IDB reserve transition changed the active A attachment");
     assert.equal(posts[0].message, "original IDB question");
     assert.equal(posts[0].images?.length, 1);
@@ -1278,7 +1316,8 @@ test("Sidekick rejects parent quotes during POST and preserves the original draf
     const submitted = posts[0];
     quoteIntoSidekick("blocked during HTTP pending");
     await waitForDom(() => mounted.container.querySelector('[role="alert"]')?.textContent?.includes("still being sent"), "the HTTP-pending quote was not shown as an alert");
-    assert.equal(mounted.container.querySelector("textarea").value, "original POST question", "the HTTP-pending quote changed the captured body");
+    assert.equal(mounted.container.querySelector("textarea").value, "", "the HTTP-pending quote changed the captured body");
+    assert.match(mounted.container.querySelector(".sidekick-question")?.textContent ?? "", /original POST question/);
     await mounted.rerender({ open: false });
     await mounted.rerender({ open: true });
     resolvePost(jsonResponse({ error: "atomic POST failed" }, false, 500));
@@ -1449,7 +1488,8 @@ test("real Sidekick first-question UI keeps attachments through pending, failure
     const storedDraft = Object.values(storedOperation.drafts)[0];
     assert.equal(storedDraft.operationFingerprint.includes("Zml4dHVyZQ=="), false, "the operation fingerprint must not duplicate image base64");
     assert.equal(send().disabled, true, "pending atomic creation must disable duplicate submission");
-    assert.equal(mounted.container.querySelector("textarea").value, "question with an image");
+    assert.equal(mounted.container.querySelector("textarea").value, "");
+    assert.match(mounted.container.querySelector(".sidekick-question")?.textContent ?? "", /question with an image/);
     assert.ok(mounted.container.querySelector('img[alt="Image attachment 1"]'), "pending creation must retain the image");
     assert.equal(mounted.countRef.value, 0, "pending creation must not increment the Side count");
     assert.equal(mounted.container.querySelectorAll('[role="tab"]').length, 1, "pending creation must not add a persisted Side tab");
@@ -1472,7 +1512,7 @@ test("real Sidekick first-question UI keeps attachments through pending, failure
     assert.equal(retry.body.provider, "fixture");
     assert.equal(retry.body.modelId, "fixture-model");
     assert.equal(retry.body.thinkingLevel, "low");
-    assert.equal(mounted.container.querySelector("textarea").value, "", "success must clear the draft only after the response");
+    assert.equal(mounted.container.querySelector("textarea").value, "", "success must keep the composer clear");
     assert.equal(mounted.container.querySelectorAll('img[alt="Image attachment 1"]').length, 0);
   } finally {
     await mounted.unmount();
@@ -2775,17 +2815,20 @@ test("two real windows submit one Side operation identity through receipt dedup"
   const receipts = new Map();
   let sideCreates = 0;
   let providerRequests = 0;
+  const pendingResponses = [];
   const serverFetch = async (input, init = {}) => {
     if ((init.method ?? "GET") === "GET") return jsonResponse({ sessions: [] });
     if (!/\/side(?:[/?]|$)/u.test(String(input))) return jsonResponse({ data: {} });
     const body = JSON.parse(init.body);
     posts.push(body);
-    await new Promise((resolve) => setTimeout(resolve, 20));
     if (!receipts.has(body.idempotencyKey)) {
       receipts.set(body.idempotencyKey, true);
       sideCreates += 1;
       providerRequests += 1;
     }
+    return new Promise((resolve) => pendingResponses.push({ body, resolve }));
+  };
+  const responseFor = ({ body }) => {
     const info = { ...sideInfo, id: `side-${body.idempotencyKey}`, sideFirstEntryId: `first-${body.idempotencyKey}`, relation: { kind: "side", parentSessionId: "parent-session" } };
     return jsonResponse({ sessionId: info.id, info });
   };
@@ -2800,17 +2843,25 @@ test("two real windows submit one Side operation identity through receipt dedup"
     await withWindowGlobals(second.window, () => waitForDom(() => secondMounted.container.querySelector("textarea")?.value === initialDraft.draft, "the second persisted draft did not hydrate in its window"));
     await withWindowGlobals(first.window, async () => {
       await React.act(async () => { firstMounted.container.querySelector('button[aria-label="Send"]').click(); await Promise.resolve(); });
-      await withWindowGlobals(second.window, async () => {
-        await React.act(async () => { secondMounted.container.querySelector('button[aria-label="Send"]').click(); await Promise.resolve(); });
-      });
-      for (let attempt = 0; attempt < 100 && posts.length < 2; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let attempt = 0; attempt < 100 && sideCreates < 1; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
-      assert.equal(posts.length, 2, "both window UIs should reach the HTTP handler fixture");
-      assert.equal(posts[0].idempotencyKey, posts[1].idempotencyKey, "two window UIs must POST one reserved operation key");
-      assert.equal(sideCreates, 1, "the server receipt must create at most one Side");
-      assert.equal(providerRequests, 1, "the server receipt must start at most one Provider request");
+      await waitForDom(() => posts.length === 1, "the first window did not reach the HTTP handler fixture");
+    });
+    await withWindowGlobals(second.window, async () => {
+      await React.act(async () => { secondMounted.container.querySelector('button[aria-label="Send"]').click(); await Promise.resolve(); });
+      await waitForDom(() => posts.length === 2, "the second window did not reach the HTTP handler fixture");
+    });
+    assert.equal(posts[0].idempotencyKey, posts[1].idempotencyKey, "two window UIs must POST one reserved operation key");
+    assert.equal(sideCreates, 1, "the server receipt must create at most one Side");
+    assert.equal(providerRequests, 1, "the server receipt must start at most one Provider request");
+    await withWindowGlobals(first.window, async () => {
+      pendingResponses[0].resolve(responseFor(pendingResponses[0]));
+      await waitForDom(() => firstMounted.container.querySelector(`[role="tab"][data-sidekick-thread-id="side-${posts[0].idempotencyKey}"]`), "the first window did not finalize the Side");
+    });
+    await withWindowGlobals(second.window, async () => {
+      pendingResponses[1].resolve(responseFor(pendingResponses[1]));
+      await waitForDom(() => secondMounted.container.querySelector(`[role="tab"][data-sidekick-thread-id="side-${posts[1].idempotencyKey}"]`), "the second window did not finalize the Side");
     });
   } finally {
+    for (const pending of pendingResponses) pending.resolve(responseFor(pending));
     if (secondMounted) await secondMounted.unmount();
     if (firstMounted) await firstMounted.unmount();
     first.close();

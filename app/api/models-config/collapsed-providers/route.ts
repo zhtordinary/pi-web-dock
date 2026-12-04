@@ -4,6 +4,7 @@ import {
   expectedModelsConfigRevision,
   modelsConfigEtag,
   readModelsConfig,
+  updateModelsConfig,
   updateModelsConfigAtRevision,
 } from "@/lib/models-config-store";
 import { normalizeCollapsedProviderNames } from "@/lib/model-visibility-preference";
@@ -26,6 +27,7 @@ export async function PUT(req: Request) {
   try {
     const expectedRevision = expectedModelsConfigRevision(req.headers.get("if-match"));
     const body = await req.json() as { collapsedProviders?: unknown };
+    if (!Array.isArray(body?.collapsedProviders)) return NextResponse.json({ error: "Expected collapsedProviders array" }, { status: 400 });
     const saved = updateModelsConfigAtRevision(expectedRevision, (cfg) => {
       cfg.collapsedProviders = normalizeCollapsedProviderNames(body.collapsedProviders);
       return cfg.collapsedProviders;
@@ -36,6 +38,27 @@ export async function PUT(req: Request) {
     );
   } catch (error) {
     if (error instanceof ModelsConfigRevisionConflictError) return NextResponse.json({ error: error.message }, { status: 409 });
+    return NextResponse.json({ error: String(error) }, { status: 500 });
+  }
+}
+
+export async function PATCH(req: Request) {
+  const body = await req.json().catch(() => null) as { provider?: unknown; hidden?: unknown } | null;
+  const provider = body?.provider;
+  const hidden = body?.hidden;
+  if (typeof provider !== "string" || !provider.trim() || typeof hidden !== "boolean") {
+    return NextResponse.json({ error: "Expected provider and hidden" }, { status: 400 });
+  }
+  try {
+    const collapsedProviders = updateModelsConfig((cfg) => {
+      const names = new Set(normalizeCollapsedProviderNames(cfg.collapsedProviders));
+      if (hidden) names.add(provider);
+      else names.delete(provider);
+      cfg.collapsedProviders = [...names];
+      return cfg.collapsedProviders;
+    });
+    return NextResponse.json({ success: true, collapsedProviders });
+  } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
 }

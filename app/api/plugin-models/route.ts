@@ -5,8 +5,10 @@ import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security"
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { SKILL_TRIGGER_ANALYSIS_PLUGIN_ID } from "@/lib/api-types";
+import { allowsResponseSpeed, modelResponseSpeedCapabilities, parseFastModeSelection } from "@/lib/fast-mode";
 import {
   parseSkillTriggerAnalysisModel,
+  parseSkillTriggerAnalysisThinking,
   readSkillTriggerAnalysisModelSetting,
   writeSkillTriggerAnalysisModelSetting,
 } from "@/lib/skill-trigger-analysis";
@@ -24,8 +26,9 @@ function skillAnalysisRow(setting: Awaited<ReturnType<typeof readSkillTriggerAna
     label: "Skill trigger analysis",
     revision: setting.revision,
     model: setting.model,
-    thinking: "auto",
-    thinkingOptions: [],
+    thinking: setting.thinking,
+    fastMode: setting.fastMode ?? "default",
+    thinkingOptions: ["auto"],
     thinkingAutoBehavior: "model" as const,
   };
 }
@@ -49,34 +52,43 @@ export async function PUT(req: Request) {
     const body: unknown = await req.json();
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new ResourceSettingsError("invalid_request", "Invalid settings request");
     const input = body as Record<string, unknown>;
+    const requestedSpeed = parseFastModeSelection(input.fastMode);
+    if (input.fastMode !== undefined && !requestedSpeed) throw new ResourceSettingsError("invalid_speed", "Invalid response speed");
     if (typeof input.id !== "string" || typeof input.revision !== "string"
-      || Object.keys(input).some((key) => !["id", "revision", "model", "thinking"].includes(key))
-      || (input.model === undefined && input.thinking === undefined)
+      || Object.keys(input).some((key) => !["id", "revision", "model", "thinking", "fastMode"].includes(key))
+      || (input.model === undefined && input.thinking === undefined && input.fastMode === undefined)
       || (input.thinking !== undefined && typeof input.thinking !== "string")) {
       throw new ResourceSettingsError("invalid_request", "Invalid settings request");
     }
     const agentDir = getAgentDir();
     if (input.id === SKILL_TRIGGER_ANALYSIS_PLUGIN_ID) {
-      if (input.thinking !== undefined) {
-        throw new ResourceSettingsError("invalid_request", "Skill analysis supports model selection only");
-      }
       const previous = await readSkillTriggerAnalysisModelSetting(agentDir);
       const selected = input.model === undefined ? previous.model : parseSkillTriggerAnalysisModel(input.model);
+      const thinking = input.thinking === undefined ? previous.thinking : parseSkillTriggerAnalysisThinking(input.thinking);
+      const fastMode = requestedSpeed ?? previous.fastMode ?? "default";
+      if (!selected && !allowsResponseSpeed(fastMode, undefined)) throw new ResourceSettingsError("invalid_speed", "Choose a compatible model before setting response speed");
       if (selected) {
         const runtime = await createModelRuntimeWithExtensions();
         try {
           const model = (await runtime.getAvailable()).find((item) => item.api !== "pi-virtual"
             && item.provider === selected.provider && item.id === selected.modelId);
           if (!model) throw new ResourceSettingsError("model_unavailable", `Model not available: ${selected.provider}/${selected.modelId}`);
+          if (!allowsResponseSpeed(fastMode, modelResponseSpeedCapabilities(model))) throw new ResourceSettingsError("invalid_speed", "Response speed is not supported by the selected model");
+          if (thinking !== "auto" && !getSupportedThinkingLevels(model).some((level) => level === thinking)) {
+            throw new ResourceSettingsError("invalid_thinking", "Thinking level is not supported by the selected model");
+          }
         } finally { disposeModelRuntime(runtime); }
       }
-      const setting = await writeSkillTriggerAnalysisModelSetting(agentDir, input.revision, selected);
+      const setting = await writeSkillTriggerAnalysisModelSetting(agentDir, input.revision, selected, thinking, fastMode);
       return Response.json({ row: skillAnalysisRow(setting) }, { headers: { "Cache-Control": "no-store" } });
     }
     const descriptor = discoverPluginModelSettings(agentDir).find((item) => item.id === input.id);
     if (!descriptor) throw new ResourceSettingsError("plugin_not_found", "Plugin model settings are unavailable", 404);
     const previous = readPluginModelSettings(descriptor, agentDir);
     const selected = input.model === undefined ? previous.model : input.model;
+    if (requestedSpeed && !descriptor.speed) throw new ResourceSettingsError("invalid_speed", "This plugin does not declare response speed support");
+    const fastMode = requestedSpeed ?? (previous.fastMode === "mixed" ? undefined : previous.fastMode);
+    if (!selected && !allowsResponseSpeed(fastMode, undefined)) throw new ResourceSettingsError("invalid_speed", "Choose a compatible model before setting response speed");
     if (selected !== null && selected !== "mixed") {
       if (!selected || typeof selected !== "object" || Array.isArray(selected)
         || typeof (selected as { provider?: unknown }).provider !== "string"
@@ -88,6 +100,7 @@ export async function PUT(req: Request) {
       try {
         const model = (await runtime.getAvailable()).find((item) => item.api !== "pi-virtual" && item.provider === provider && item.id === modelId);
         if (!model) throw new ResourceSettingsError("model_unavailable", `Model not available: ${provider}/${modelId}`);
+        if (!allowsResponseSpeed(fastMode, modelResponseSpeedCapabilities(model))) throw new ResourceSettingsError("invalid_speed", "Response speed is not supported by the selected model");
         const thinking = input.thinking === undefined ? previous.thinking : input.thinking;
         if (typeof thinking === "string" && !["mixed", "auto", "session-default"].includes(thinking)
           && !getSupportedThinkingLevels(model).some((level) => level === thinking)) {
@@ -100,6 +113,7 @@ export async function PUT(req: Request) {
     const row = writePluginModelSettings(descriptor, agentDir, input.revision, {
       ...(input.model !== undefined ? { model: input.model as PluginModelSelection } : {}),
       ...(input.thinking !== undefined ? { thinking: input.thinking as string } : {}),
+      ...(requestedSpeed ? { fastMode: requestedSpeed } : {}),
     });
     return Response.json({ row }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {

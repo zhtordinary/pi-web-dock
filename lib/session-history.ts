@@ -97,6 +97,7 @@ interface ProjectionOptions {
 }
 
 const MAX_QUERY_CHARACTERS = 256;
+const MAX_FULL_MESSAGE_CHARACTERS = 2 * HISTORY_CONTENT_CHARACTERS;
 const MAX_STRUCTURE_ITEMS = 64;
 const MAX_POINTER_CHARACTERS = 2048;
 const MAX_STRUCTURE_DEPTH = 12;
@@ -141,6 +142,10 @@ function textBoundary(text: string, end: number): number {
     if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) return end - 1;
   }
   return end;
+}
+
+function textStartBoundary(text: string, start: number): number {
+  return textBoundary(text, start) === start ? start : start + 1;
 }
 
 function clip(text: string, count: number): string {
@@ -795,7 +800,9 @@ export function readHistoryContent(projection: HistoryProjection, options: Histo
     value = valueAtPointer(message, path);
   }
   const { format, text } = value;
-  const limit = integer(options.limit, HISTORY_CONTENT_CHARACTERS, 2, HISTORY_CONTENT_CHARACTERS);
+  if (options.bulk && surface !== "message" && surface !== "answer") badRequest("Bulk content requires a whole message");
+  const maxChars = options.bulk ? MAX_FULL_MESSAGE_CHARACTERS : HISTORY_CONTENT_CHARACTERS;
+  const limit = integer(options.limit, maxChars, 2, maxChars);
   const requestedOffset = integer(options.offset, 0, 0, Number.MAX_SAFE_INTEGER);
   if (requestedOffset > text.length) badRequest("Invalid content offset");
   const offset = textBoundary(text, requestedOffset);
@@ -803,7 +810,7 @@ export function readHistoryContent(projection: HistoryProjection, options: Histo
   return assertBudget({
     ...scope(projection), kind: "content", entryId: entry.id, surface, path, format,
     text: text.slice(offset, end), offset, totalChars: text.length,
-    previousOffset: offset > 0 ? textBoundary(text, Math.max(0, offset - limit)) : null,
+    previousOffset: offset > 0 ? (options.bulk ? textStartBoundary : textBoundary)(text, Math.max(0, offset - limit)) : null,
     nextOffset: end < text.length ? end : null,
   });
 }
@@ -842,6 +849,8 @@ export function parseHistoryRequest(params: URLSearchParams): HistoryRequest {
   const turns = count("turns", 1);
   const pageCursor = target("cursor");
   const offset = count("offset", 0);
+  const bulk = read("bulk");
+  if (bulk !== undefined && (mode !== "content" || bulk !== "1")) badRequest("Invalid bulk content request");
   if ([around, before, after].filter((value) => value !== undefined).length > 1) badRequest("History targets are mutually exclusive");
   if (pageCursor !== undefined && offset !== undefined) badRequest("Use cursor or offset, not both");
   if (mode !== "window" && [around, before, after].some((value) => value !== undefined)) badRequest("Window target is not valid for this mode");
@@ -869,8 +878,9 @@ export function parseHistoryRequest(params: URLSearchParams): HistoryRequest {
       if (surface !== undefined && surface !== "source" && surface !== "visible" && surface !== "input" && surface !== "message" && surface !== "answer") badRequest("Invalid content surface");
       if (surface === "visible" && path !== undefined) badRequest("Visible content uses a blockIndex, not a source pointer");
       if ((surface === "input" || surface === "message" || surface === "answer") && (blockIndex !== undefined || (path !== undefined && path !== ""))) badRequest("Input content uses the message root");
+      if (bulk && surface !== "message" && surface !== "answer") badRequest("Bulk content requires a whole message");
       if (common.limit === 1) badRequest("Content limit must allow a complete Unicode character");
-      return { ...common, mode, entryId, path, blockIndex, offset, surface };
+      return { ...common, mode, entryId, path, blockIndex, offset, surface, ...(bulk ? { bulk: true } : {}) };
     }
     default: return badRequest("Unknown history mode");
   }

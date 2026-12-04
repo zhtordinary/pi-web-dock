@@ -4,6 +4,7 @@ import test from "node:test";
 import { createHash } from "node:crypto";
 import ts from "typescript";
 import { createJiti } from "jiti";
+import * as responseSpeed from "../../../../packages/reader-usage-pricing/response-speed.ts";
 
 const { validateAgentImages } = await createJiti(import.meta.url, { interopDefault: true }).import("../../../../lib/image-attachments.ts");
 const source = await readFile(new URL("./route.ts", import.meta.url), "utf8");
@@ -197,6 +198,7 @@ function routeFixture({ uiError, retryError, raceQueue = false, failPersistence 
     },
     "@/lib/session-tool-selection": {},
     "@/lib/image-attachments": { validateAgentImages },
+    "@/lib/fast-mode": responseSpeed,
     "@/lib/branch-navigation": {
       matchesExpectedLeaf: (_manager, leaf) => { checkedLeaves.push(leaf); return true; },
       isBranchPositionError: error => error instanceof Error && error.message === "Conversation position changed",

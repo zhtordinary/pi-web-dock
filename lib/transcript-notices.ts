@@ -11,7 +11,8 @@ export type TranscriptNotice =
   /** What a compaction or branch summary billed. */
   | { kind: "summary_cost"; source: "compaction" | "branch_summary"; tokens: number; cost: number }
   /** Anthropic dropped thinking blocks from the request (pi's `thinking_dropped` input transformation). */
-  | { kind: "thinking_dropped"; count: number };
+  | { kind: "thinking_dropped"; count: number; reasons?: string[] }
+  | { kind: "reasoning_dropped"; provider: "openai"; count: number; reasons?: string[] };
 
 /** The property a chat message carries its notices in; never part of pi's message. */
 export const TRANSCRIPT_NOTICES_KEY = "transcriptNotices";

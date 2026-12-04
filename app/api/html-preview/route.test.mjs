@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { createJiti } from "jiti";
 
 const source = await readFile(new URL("./[...path]/route.ts", import.meta.url), "utf8");
 
@@ -27,6 +30,18 @@ test("HTML preview supports scripts, styles, images, fonts, and common data file
     assert.match(source, new RegExp(`${extension}:`));
   }
   assert.match(source, /getImageMime/);
+});
+
+test("prototype-named extensions are rejected by the live resource route", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "reader-preview-mime-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { GET } = await createJiti(import.meta.url, { tsconfigPaths: true }).import("./[...path]/route.ts");
+  for (const extension of ["constructor", "__proto__"]) {
+    const file = path.join(root, `file.${extension}`);
+    await writeFile(file, "fixture");
+    const response = await GET(new Request("http://localhost"), { params: Promise.resolve({ path: ["peer", ...file.split(path.sep).filter(Boolean)] }) });
+    assert.equal(response.status, 415, extension);
+  }
 });
 
 test("invalid or unsupported preview resources fail closed", () => {

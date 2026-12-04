@@ -27,10 +27,11 @@ export async function PUT(req: Request) {
   try {
     const expectedRevision = expectedModelsConfigRevision(req.headers.get("if-match"));
     const body = await req.json() as { hiddenModels?: unknown };
+    const scope = new URL(req.url).searchParams.get("view") === "editor" ? "editor" : "full";
     const saved = updateModelsConfigAtRevision(expectedRevision, (cfg) => {
       cfg.hiddenModels = normalizeHiddenModelReferences(body.hiddenModels);
       return cfg.hiddenModels;
-    });
+    }, undefined, scope);
     invalidateModelsCache();
     return NextResponse.json(
       { success: true, hiddenModels: saved.value },

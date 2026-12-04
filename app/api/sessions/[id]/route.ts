@@ -2,7 +2,7 @@ import type { SessionEntry } from "@/lib/types";
 import { computeSessionStats } from "@/lib/session-stats";
 import { NextResponse } from "next/server";
 import { existsSync, readdirSync, readFileSync, statSync } from "fs";
-import { basename, dirname, join, resolve } from "path";
+import { basename, dirname, join, resolve, sep } from "path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { SessionHeader as ReaderSessionHeader } from "@/lib/types";
 import {
@@ -32,6 +32,7 @@ import {
   getSessionReadSnapshotAsync,
   getSessionReadTree,
   invalidateSessionReadCache,
+  type SessionReadSnapshot,
 } from "@/lib/session-read-cache";
 import { sessionPathKey } from "@/lib/session-path";
 import { getRpcSession } from "@/lib/rpc-manager";
@@ -55,6 +56,26 @@ import { assignmentForSession, applySubprojectAssignments, assignSession, unassi
 import { readSessionFastMode } from "@/lib/fast-mode";
 import { safeHistoryResponse } from "@/lib/safe-history-http";
 import { firstSessionControlDisplayText } from "@/lib/session-control-display";
+import { assertArchiveRuntimeAllowed } from "@/lib/session-archive-admission";
+
+type DetailProjection = {
+  tree: ReturnType<typeof getSessionReadTree>;
+  stats: ReturnType<typeof computeSessionStats>;
+  page?: { key: string; context: ReturnType<typeof buildSessionContext>; history: ReturnType<typeof buildSessionHistoryInfo> };
+};
+const detailProjections = new WeakMap<SessionReadSnapshot, DetailProjection>();
+
+function detailProjection(snapshot: SessionReadSnapshot): DetailProjection {
+  let projection = detailProjections.get(snapshot);
+  if (!projection) {
+    projection = {
+      tree: projectTreeForResponse(getSessionReadTree(snapshot)),
+      stats: computeSessionStats(snapshot.entries),
+    };
+    detailProjections.set(snapshot, projection);
+  }
+  return projection;
+}
 
 async function mutateSessionAssignment(
   req: Request,
@@ -90,14 +111,14 @@ export async function GET(
     const metadataOnly = searchParams.get("metadataOnly") === "1";
     const entries = readSnapshot.entries;
     const leafId = hasLeafIdParam ? leafIdParam : readSnapshot.leafId;
-    const tree = projectTreeForResponse(getSessionReadTree(readSnapshot));
+    // Snapshot-derived projections are stable; timing and project state remain live below.
+    const projection = detailProjection(readSnapshot);
+    const { tree, stats } = projection;
     // SAFETY: SDK and Reader share the persisted SessionEntry wire shape; read-only branch projection only inspects standard entry fields.
     const branchEntries = leafId === readSnapshot.leafId
       ? (getSessionReadBranch(readSnapshot) as unknown as SessionEntry[])
       : getSessionBranchEntries(entries as never, leafId);
     if (metadataOnly) {
-      // SAFETY: SDK and Reader use the same persisted SessionEntry wire shape; this endpoint only computes read-only stats.
-      const stats = computeSessionStats(entries as unknown as SessionEntry[]);
       const settings = getSessionBranchSettings(entries as never, leafId, branchEntries);
       return NextResponse.json({
         sessionId: id,
@@ -146,16 +167,20 @@ export async function GET(
     const before = searchParams.get("before")?.trim() || null;
     const rawTail = Number(searchParams.get("tail"));
     const tail = Number.isFinite(rawTail) && rawTail > 0 ? Math.min(rawTail, 1000) : 50;
-    const context = buildSessionContext(entries as never, leafId, {
-      deferThinking,
-      deferToolResultImages,
-      deferToolResultText,
-      tail,
-      sessionId: id,
-    });
-    // SAFETY: session entries match SessionEntry schema
-    const stats = computeSessionStats(entries as unknown as SessionEntry[]);
-    const history = buildSessionHistoryInfo(entries as never, leafId, context);
+    const pageKey = JSON.stringify([id, leafId, tail, deferThinking, deferToolResultImages, deferToolResultText]);
+    let page = projection.page;
+    if (!page || page.key !== pageKey) {
+      const context = buildSessionContext(entries as never, leafId, {
+        deferThinking,
+        deferToolResultImages,
+        deferToolResultText,
+        tail,
+        sessionId: id,
+      });
+      page = { key: pageKey, context, history: buildSessionHistoryInfo(entries as never, leafId, context) };
+      projection.page = page;
+    }
+    const { context, history } = page;
     const questionAnalysisJobs = getQuestionAnalysisJobsForBranch(entries as never, leafId, branchEntries);
     const questionDraftViews = getQuestionDraftViewsForBranch(entries as never, leafId, branchEntries);
     const header = readSnapshot.header;
@@ -256,6 +281,7 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
+  let releaseRename: (() => void) | undefined;
   try {
     const { name } = await req.json() as { name?: string };
     if (typeof name !== "string") {
@@ -267,7 +293,10 @@ export async function PATCH(
     if (!trimmedName) {
       return NextResponse.json({ error: "Session name cannot be empty" }, { status: 400 });
     }
+    releaseRename = acquireSessionLifecycleLease(getPiSessionRoots().agentDir, id, "exclusive");
     const live = getRpcSession(id);
+    const knownPath = live?.sessionFile || live?.inner?.sessionManager?.getSessionFile?.() || await resolveSessionPath(id) || "";
+    await assertArchiveRuntimeAllowed(id, knownPath);
     if (live?.isAlive()) {
       // Resolve the RPC-owned runtime first: transient sessions intentionally
       // have no disk path until their first durable lifecycle event. A runtime
@@ -276,12 +305,12 @@ export async function PATCH(
       if (live.isShuttingDown?.()) await live.waitUntilDisposed?.();
       else {
         await live.send({ type: "set_session_name", name: trimmedName });
-        invalidateSessionListCache();
+        invalidateSessionListCache({ contentOnly: true });
         emitActivityEvent({ kind: "session", sessionId: id });
         return NextResponse.json({ ok: true });
       }
     }
-    const filePath = await resolveSessionPath(id);
+    const filePath = knownPath || await resolveSessionPath(id);
     if (!filePath) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
@@ -306,12 +335,13 @@ export async function PATCH(
     } finally {
       ownership.release();
     }
-    invalidateSessionListCache();
+    invalidateSessionListCache({ contentOnly: true, archived: sessionPathKey(filePath).startsWith(sessionPathKey(getPiSessionRoots().archivedSessionsDir) + sep) });
     emitActivityEvent({ kind: "session", sessionId: id });
     return NextResponse.json({ ok: true });
   } catch (error) {
-    return NextResponse.json({ error: String(error) }, { status: 500 });
-  }
+    const code = (error as { code?: string }).code;
+    return NextResponse.json({ error: String(error), ...(code ? { code } : {}) }, { status: code === "ELOCKED" || code === "session_archive_pending" ? 409 : 500 });
+  } finally { releaseRename?.(); }
 }
 
 // DELETE /api/sessions/[id]
@@ -320,9 +350,17 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
+  let releaseDeletion: (() => void) | undefined;
   try {
+    releaseDeletion = acquireSessionLifecycleLease(getPiSessionRoots().agentDir, id, "exclusive");
     const rpc = getRpcSession(id);
     const live = rpc?.isAlive() ? rpc : undefined;
+    const resolvedPath = live ? null : await resolveSessionPath(id);
+    const filePath = live?.sessionFile
+      || live?.inner?.sessionManager?.getSessionFile?.()
+      || resolvedPath
+      || "";
+    await assertArchiveRuntimeAllowed(id, filePath);
     try {
       await controlSiblingSession(id, "shutdown");
     } catch (error) {
@@ -331,11 +369,6 @@ export async function DELETE(
         code: "session_cross_process_control_unconfirmed",
       }, { status: 409 });
     }
-    const resolvedPath = live ? null : await resolveSessionPath(id);
-    const filePath = live?.sessionFile
-      || live?.inner.sessionManager?.getSessionFile?.()
-      || resolvedPath
-      || "";
     if (filePath) {
       const bundleRoot = resolvePiSubagentBundleRoot(filePath, getPiSessionRoots());
       if (resolve(bundleRoot) !== resolve(filePath)) {
@@ -466,21 +499,26 @@ export async function DELETE(
         const releases: Array<() => void> = [];
         try {
           const roots = getPiSessionRoots();
-          releases.push(acquireSessionLifecycleLease(roots.agentDir, id, "exclusive"));
           if (JSON.stringify(listSideSessionFiles(persistedPath).sort()) !== JSON.stringify([...sideSessionPaths].sort())) {
             throw new SessionArchiveConflictError("Side session family changed; retry the operation");
           }
           const lockFiles = [...new Set([...sessionArchiveFiles(persistedPath), ...reparentedChildren.map((child) => child.path)])];
-          const sessionIds = [...new Set(lockFiles.map((file) => {
+          const identities = new Map(lockFiles.map((file) => {
             const sessionId = readSessionId(file);
             if (!sessionId) throw new SessionArchiveConflictError(`Session identity is unavailable: ${file}`);
-            return sessionId;
-          }))].filter((sessionId) => sessionId !== id).sort();
+            return [file, sessionId] as const;
+          }));
+          const sessionIds = [...new Set(identities.values())].filter((sessionId) => sessionId !== id).sort();
           for (const sessionId of sessionIds) {
             releases.push(acquireSessionLifecycleLease(roots.agentDir, sessionId, "exclusive"));
             deletedFamilyIds.add(sessionId);
           }
           for (const file of lockFiles.sort()) releases.push(acquireStateWriteLock(file));
+          await assertArchiveRuntimeAllowed(id, persistedPath);
+          for (const [file, sessionId] of identities) {
+            if (readSessionId(file) !== sessionId) throw new SessionArchiveConflictError(`Session identity changed: ${file}`);
+            await assertArchiveRuntimeAllowed(sessionId, file);
+          }
           if (reparentedChildren.some((child) => readFileSync(child.path, "utf8") !== child.originalContent)) {
             throw new SessionArchiveConflictError("A child session changed; retry the operation");
           }
@@ -531,7 +569,7 @@ export async function DELETE(
   } catch (error) {
     const code = (error as { code?: string }).code;
     if (error instanceof SessionArchiveConflictError) return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
-    if (code === "ELOCKED" || code === "session_busy") return NextResponse.json({ error: String(error), code }, { status: 409 });
+    if (code === "ELOCKED" || code === "session_busy" || code === "session_archive_pending") return NextResponse.json({ error: String(error), code }, { status: 409 });
     return NextResponse.json({ error: String(error) }, { status: 500 });
-  }
+  } finally { releaseDeletion?.(); }
 }

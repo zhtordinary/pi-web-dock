@@ -129,30 +129,33 @@ export function setHidden(kind: HiddenKind, id: string, hidden: boolean): Hidden
   });
 }
 
-/** Restore a session for another storage scope, including a project-hide exception. */
+export function replaceHiddenState(next: HiddenState): void {
+  persist(next);
+}
+
+/** Build the project-hide exception without writing; storage commits this with its other fields. */
+export function visibleSessionStorageState(state: HiddenState, key: string, projectKey?: string): HiddenState {
+  const sessions = state.sessions.filter((value) => value !== key);
+  const projectKeys = projectKey && state.projects.length ? new Set(projectIdentityKeys(projectKey)) : undefined;
+  const inheritsProjectHidden = Boolean(projectKeys && state.projects.some((value) => matchesProjectKeys(projectKeys, value)));
+  const visibleSessions = inheritsProjectHidden
+    ? state.visibleSessions.includes(key) ? state.visibleSessions : [...state.visibleSessions, key]
+    : state.visibleSessions.filter((value) => value !== key);
+  if (sessions.length === state.sessions.length && visibleSessions.length === state.visibleSessions.length) return state;
+  return { ...state, sessions, visibleSessions };
+}
+
 export function restoreSessionForStorage(sessionId: string, projectKey?: string): HiddenState {
   return withStateFileTransaction(HIDDEN_FILE, () => {
     const key = sessionId.trim();
-    if (!key) return load();
     const state = load();
-    const sessions = state.sessions.filter((value) => value !== key);
-    const projectKeys = projectKey ? new Set(projectIdentityKeys(projectKey)) : undefined;
-    const inheritsProjectHidden = Boolean(
-      projectKeys && state.projects.some((value) => matchesProjectKeys(projectKeys, value)),
-    );
-    const visibleSessions = inheritsProjectHidden
-      ? state.visibleSessions.includes(key)
-        ? state.visibleSessions
-        : [...state.visibleSessions, key]
-      : state.visibleSessions.filter((value) => value !== key);
-    if (
-      sessions.length === state.sessions.length
-      && visibleSessions.length === state.visibleSessions.length
-      && visibleSessions.every((value, index) => value === state.visibleSessions[index])
-    ) return state;
-    persist({ ...state, sessions, visibleSessions });
-    emitActivityEvent({ kind: "session", sessionId: key });
-    return load();
+    if (!key) return state;
+    const next = visibleSessionStorageState(state, key, projectKey);
+    if (next !== state) {
+      persist(next);
+      emitActivityEvent({ kind: "session", sessionId: key });
+    }
+    return next;
   });
 }
 

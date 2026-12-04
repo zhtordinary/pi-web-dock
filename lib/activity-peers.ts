@@ -1,4 +1,5 @@
 import deviceIdentity from "../bin/device-identity.cjs";
+import { applyPreviewPeerPort } from "./activity-peer-ports.ts";
 import type { SessionActivityDevice } from "./session-activity-types";
 
 export interface ActivityConfig {
@@ -50,7 +51,7 @@ export function peerUrlForLocalChannel(baseUrl: string, channel?: string): strin
     const target = new URL(baseUrl);
     const selectedChannel = (channel ?? process.env.PI_WEB_SESSION_WAIT_CHANNEL ?? "").trim();
     const previewChannel = process.env.PI_WEB_BOUND_PORT === "30142" || selectedChannel === "preview-30142";
-    if (previewChannel && target.port === "30143") target.port = "30144";
+    if (previewChannel) applyPreviewPeerPort(target);
     return target.toString().replace(/\/$/u, "");
   } catch {
     return baseUrl;

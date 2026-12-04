@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 import { NextRequest, NextResponse } from "next/server";
 import { isWindowsAbsolutePath, toSlashPath as normalizeSlashes } from "@/lib/paths";
-import { getImageMime, getFileExt } from "@/lib/file-types";
+import { getExtensionMime, getImageMime } from "@/lib/file-types";
 
 const MAX_RESOURCE_BYTES = 10 * 1024 * 1024;
 
@@ -40,9 +40,8 @@ function filePathFromSegments(segments: string[]): string {
 
 function resourceMime(filePath: string): string | null {
   return getImageMime(filePath)
-    || TEXT_RESOURCE_MIME[getFileExt(filePath)]
-    || FONT_RESOURCE_MIME[getFileExt(filePath)]
-    || null;
+    || getExtensionMime(TEXT_RESOURCE_MIME, filePath)
+    || getExtensionMime(FONT_RESOURCE_MIME, filePath);
 }
 
 function createFileBodyStream(filePath: string): ReadableStream<Uint8Array> {

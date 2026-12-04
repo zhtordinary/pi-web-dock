@@ -1,4 +1,4 @@
-import { SettingsManager, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { getGlobalSettingsPath, updateGlobalSettings } from "@/lib/global-settings-file";
 import { NextResponse } from "next/server";
 import { refreshRpcSessionModels, MODEL_RUNTIME_REFRESH_TIMEOUT_MS } from "@/lib/rpc-manager";
 import { ContextWindowError, normalizeContextWindowOverrides } from "@/lib/model-context";
@@ -9,6 +9,7 @@ import {
   ModelsConfigRevisionConflictError,
   detectProviderRenames,
   expectedModelsConfigRevision,
+  modelsConfigEditorDocument,
   modelsConfigEtag,
   readModelsConfig,
   replaceModelsConfig,
@@ -22,21 +23,22 @@ async function migrateDefaultProvider(
 ): Promise<boolean> {
   if (renames.length === 0) return false;
 
-  const settings = SettingsManager.create(process.cwd(), getAgentDir(), { projectTrusted: true });
-  const defaultProvider = settings.getDefaultProvider();
-  const defaultRename = renames.find((rename) => rename.oldName === defaultProvider);
-  if (!defaultRename) return false;
-
-  settings.setDefaultProvider(defaultRename.newName);
-  await settings.flush();
-  const errors = settings.drainErrors();
-  if (errors.length) throw errors[0].error;
-  return true;
+  return updateGlobalSettings(getGlobalSettingsPath(), (settings) => {
+    const rename = renames.find((item) => item.oldName === settings.defaultProvider);
+    if (!rename) return false;
+    settings.defaultProvider = rename.newName;
+    return true;
+  });
 }
 
-export async function GET() {
+function isEditorRequest(req?: Request): boolean {
+  return Boolean(req && new URL(req.url).searchParams.get("view") === "editor");
+}
+
+export async function GET(req: Request) {
   try {
-    const data = readModelsConfig();
+    const current = readModelsConfig();
+    const data = isEditorRequest(req) ? modelsConfigEditorDocument(current) : current;
     return NextResponse.json(data, { headers: { ETag: modelsConfigEtag(data), "Cache-Control": "no-store" } });
   } catch (error) {
     if (error instanceof ModelsConfigReadError) {
@@ -55,11 +57,23 @@ export async function PUT(req: Request) {
     // provider that never appears, with no hint which entry caused it.
     checkProviderEntries(body);
     checkModelImageLimits(body);
+    const editor = isEditorRequest(req);
     const saved = updateModelsConfigAtRevision(expectedRevision, (current) => {
       const providerRenames = detectProviderRenames(current, body);
-      replaceModelsConfig(current, body);
+      if (!editor) {
+        replaceModelsConfig(current, body);
+      } else {
+        const next = modelsConfigEditorDocument(body);
+        if (Object.hasOwn(current, "collapsedProviders")) {
+          const hidden = current.collapsedProviders;
+          next.collapsedProviders = Array.isArray(hidden) ? hidden.map((name) =>
+            providerRenames.find((rename) => rename.oldName === name)?.newName ?? name,
+          ) : hidden;
+        }
+        replaceModelsConfig(current, next);
+      }
       return providerRenames;
-    });
+    }, undefined, editor ? "editor" : "full");
     const defaultProviderMigrated = await migrateDefaultProvider(saved.value);
     const runtimeRefresh = await refreshRpcSessionModels({ timeoutMs: MODEL_RUNTIME_REFRESH_TIMEOUT_MS });
     return NextResponse.json(

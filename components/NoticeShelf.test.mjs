@@ -50,4 +50,7 @@ test("floating shelf enables text selection and hover pause wiring", () => {
   assert.match(html, /pointer-events:auto/);
   assert.match(html, /user-select:text/);
   assert.match(html, /width:fit-content/);
+  assert.match(html, /max-height:100%/);
+  assert.match(html, /overflow-y:auto/);
+  assert.match(html, /flex-shrink:0/);
 });

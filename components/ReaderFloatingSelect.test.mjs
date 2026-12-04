@@ -34,6 +34,12 @@ test("floating options retain disabled guards and return focus before saving", (
   assert.match(source, /disabled=\{option.disabled\}/);
 });
 
+test("floating menu consumes touch and click events before it closes", () => {
+  const menu = source.slice(source.indexOf("const menu = open ?"), source.indexOf("const handleTriggerKeyDown"));
+  assert.match(menu, /onPointerDown=\{\(event\) => event\.stopPropagation\(\)\}/);
+  assert.match(menu, /onClick=\{\(event\) => event\.stopPropagation\(\)\}/);
+});
+
 test("all Reader dropdown definitions reuse the shared menu instead of OS-native popups", async () => {
   for (const name of await readdir(new URL("./", import.meta.url))) {
     if (!name.endsWith(".tsx")) continue;

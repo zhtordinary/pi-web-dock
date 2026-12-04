@@ -1,5 +1,6 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import type { ProviderCredentialType, ProviderListingInput } from "@/lib/provider-listing";
+import { configuredManagedProviderIds, type ProviderCredentialType, type ProviderListingInput } from "./provider-listing";
+import { subscriptionModelPreferences } from "./subscription-model-preferences";
 
 /**
  * Adapter between `ModelRuntime` and the pure listing helpers in
@@ -34,4 +35,11 @@ export async function collectProviderListingInputs(
       : {}),
     modelCount: models.filter((model) => model.provider === provider.id).length,
   }));
+}
+
+export async function configuredManagedModelPreferences(modelRuntime: ModelRuntime, value: unknown) {
+  const preferences = subscriptionModelPreferences(value);
+  if (Object.keys(preferences).length === 0) return preferences;
+  const managed = configuredManagedProviderIds(await collectProviderListingInputs(modelRuntime));
+  return Object.fromEntries(Object.entries(preferences).filter(([provider]) => managed.has(provider)));
 }

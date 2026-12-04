@@ -5,6 +5,7 @@ import {
   searchModelCatalog,
   type ModelCatalogEntry,
 } from "@/lib/model-catalog";
+import { isModelNetworkDisabled } from "@/lib/model-catalog-refresh";
 
 export const dynamic = "force-dynamic";
 
@@ -68,7 +69,11 @@ export async function GET(req: Request) {
   const limit = Number.isFinite(parsedLimit) ? parsedLimit : 50;
 
   try {
-    const entries = await loadCatalog();
+    const offline = isModelNetworkDisabled();
+    const entries = offline ? getCache().entries : await loadCatalog();
+    if (offline && entries.length === 0) {
+      return NextResponse.json({ error: "Model catalog is unavailable while PI_OFFLINE is set." }, { status: 503 });
+    }
     const models = searchModelCatalog(entries, query, provider, limit);
     const recommendation = recommendModelCatalogPreset(entries, query, provider, baseUrl);
     return NextResponse.json({ models, recommendation, source: MODELS_DEV_URL });

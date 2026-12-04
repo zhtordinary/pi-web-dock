@@ -1,4 +1,5 @@
 import { isSessionMutationBridgeRequestAllowed, sessionMutationBridgeAuthenticationRequired, SESSION_MUTATION_BRIDGE_PATH } from "@/lib/session-mutation-bridge-security";
+import { pageFramingHeaders } from "@/lib/frame-ancestors";
 import { NextResponse, type NextRequest } from "next/server";
 import {
   getAuthRetryAfterMs,
@@ -27,6 +28,15 @@ function tooManyAttempts(retryAfterMs: number): NextResponse {
 }
 
 export async function proxy(request: NextRequest) {
+  const response = routeRequest(request);
+  const pathname = request.nextUrl.pathname;
+  if (pathname !== "/api" && !pathname.startsWith("/api/")) {
+    for (const [key, value] of pageFramingHeaders()) response.headers.set(key, value);
+  }
+  return response;
+}
+
+function routeRequest(request: NextRequest): Response {
   const isApiRequest = request.nextUrl.pathname === "/api"
     || request.nextUrl.pathname.startsWith("/api/");
   const isTrustedRequest = isApiRequest

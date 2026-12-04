@@ -4,11 +4,7 @@ import {
   setSessionCategory,
   type SessionStorageCategory,
 } from "@/lib/session-category-state";
-import { readHiddenState, restoreSessionForStorage } from "@/lib/hidden-state";
-import { setFavorite } from "@/lib/favorite-state";
-import { listAllSessions, listArchivedSessions } from "@/lib/session-reader";
-import { projectIdentityKey } from "@/lib/project-identity";
-import { localDeviceId, readActivityConfig } from "@/lib/activity-peers";
+import { selectSessionStorage, sessionStorageErrorStatus } from "@/lib/session-storage-selection";
 
 function validSessionId(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -16,18 +12,6 @@ function validSessionId(value: unknown): value is string {
 
 function validCategory(value: unknown): value is SessionStorageCategory | null {
   return value === null || value === "to_discuss" || value === "to_revise" || value === "completed";
-}
-
-async function restoreSessionStorage(sessionId: string): Promise<boolean> {
-  const deviceId = localDeviceId(readActivityConfig());
-  if (readHiddenState().devices.includes(deviceId)) return false;
-  const sessions = [
-    ...await listAllSessions({ force: true }),
-    ...await listArchivedSessions({ force: true }),
-  ];
-  const session = sessions.find((candidate) => candidate.id === sessionId);
-  restoreSessionForStorage(sessionId, session ? session.projectKey ?? projectIdentityKey(session.projectRoot ?? session.cwd) : undefined);
-  return true;
 }
 
 export async function POST(req: Request) {
@@ -39,16 +23,12 @@ export async function POST(req: Request) {
     if (!validCategory(body.category)) {
       return NextResponse.json({ error: "category must be 'to_discuss', 'to_revise', 'completed', or null" }, { status: 400 });
     }
-    if (body.category !== null) {
-      if (!await restoreSessionStorage(body.id)) {
-        return NextResponse.json({ error: "the session's device is hidden" }, { status: 409 });
-      }
-      setFavorite(body.id, false);
-    }
-    const categories = setSessionCategory(body.id, body.category);
-    return NextResponse.json({ ok: true, categories });
+    if (body.category === null) return NextResponse.json({ ok: true, categories: setSessionCategory(body.id, null) });
+    const result = await selectSessionStorage(body.id.trim(), body.category);
+    if (!result.storage) return NextResponse.json({ error: result.error }, { status: result.status });
+    return NextResponse.json({ ok: true, categories: result.storage.categories });
   } catch (error) {
-    return NextResponse.json({ error: String(error) }, { status: 500 });
+    return NextResponse.json({ error: String(error) }, { status: sessionStorageErrorStatus(error) });
   }
 }
 

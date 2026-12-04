@@ -23,6 +23,7 @@ import { invalidateSessionReadCache } from "@/lib/session-read-cache";
 import { clearSessionCaches } from "@/lib/session-caches";
 import { assertSessionFileExecutable } from "@/lib/session-archive";
 import { validateAgentImages } from "@/lib/image-attachments";
+import { parseFastModeSelection, type FastModeSelection } from "@/lib/fast-mode";
 import { localDeviceId } from "@/lib/activity-peers";
 import { LIVE_EVENT_BOOT_ID } from "@/lib/live-agent-events";
 import {
@@ -57,6 +58,7 @@ type SideCreateBody = {
   provider?: unknown;
   modelId?: unknown;
   thinkingLevel?: unknown;
+  fastMode?: unknown;
   name?: unknown;
   idempotencyKey?: unknown;
 };
@@ -87,7 +89,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function parseSideBody(value: unknown): { message: string; images?: SideImage[]; provider?: string; modelId?: string; thinkingLevel?: ConcreteThinkingLevel; name: string; idempotencyKey: string } {
+function parseSideBody(value: unknown): { message: string; images?: SideImage[]; provider?: string; modelId?: string; thinkingLevel?: ConcreteThinkingLevel; fastMode?: FastModeSelection; name: string; idempotencyKey: string } {
   if (!isRecord(value)) throw Object.assign(new Error("Request body must be a JSON object"), { code: "invalid-request" });
   const body = value as SideCreateBody;
   let idempotencyKey: string;
@@ -156,6 +158,10 @@ function parseSideBody(value: unknown): { message: string; images?: SideImage[];
     if (normalized !== "auto") thinkingLevel = normalized as ConcreteThinkingLevel;
   }
 
+  const fastMode = parseFastModeSelection(body.fastMode);
+  if (body.fastMode !== undefined && !fastMode) {
+    throw Object.assign(new Error("Invalid response speed"), { code: "invalid-speed" });
+  }
   const requestedName = typeof body.name === "string" ? body.name.trim() : "";
   const name = sideChatNameFromText(requestedName || message) ?? SIDE_SESSION_NAME;
   return {
@@ -164,6 +170,7 @@ function parseSideBody(value: unknown): { message: string; images?: SideImage[];
     ...(provider ? { provider } : {}),
     ...(modelId ? { modelId } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(fastMode ? { fastMode } : {}),
     name,
     idempotencyKey,
   };
@@ -262,6 +269,7 @@ function sideQuestionFingerprint(parentSessionId: string, parsed: ReturnType<typ
     provider: parsed.provider ?? null,
     modelId: parsed.modelId ?? null,
     thinkingLevel: parsed.thinkingLevel ?? null,
+    ...(parsed.fastMode ? { fastMode: parsed.fastMode } : {}),
     name: parsed.name,
   });
 }
@@ -518,6 +526,7 @@ export async function POST(
     const started = await startRpcSession(created.sessionId, created.path, undefined, {
       ...(parsed.provider && parsed.modelId ? { initialModel: { provider: parsed.provider, modelId: parsed.modelId } } : {}),
       ...(parsed.thinkingLevel ? { thinkingLevel: parsed.thinkingLevel } : {}),
+      ...(parsed.fastMode ? { fastMode: parsed.fastMode } : {}),
     });
     if (started.realSessionId !== created.sessionId) throw new Error("Reader session identity changed while starting the side session");
 

@@ -1,6 +1,6 @@
 import { isAbsolute, normalize, relative, resolve, sep } from "node:path";
-import { normalizeToolCalls } from "./normalize";
-import { shellAssignment, splitShellWords, type ShellWordPart } from "./shell-words";
+import { normalizeToolCalls } from "./normalize.ts";
+import { shellAssignment, splitShellWords, type ShellWordPart } from "./shell-words.ts";
 import type { SessionEntry, SessionInfo } from "./types";
 
 export interface WorktreeCreationRecord {

@@ -16,7 +16,7 @@ import { getProjectTrustStatus } from "./project-trust";
 import { loadSkillsWithInstallInfo } from "./skills-service";
 import { GLOBAL_SKILL_INVOCATION_MODES_SETTING, PROJECT_SKILL_INVOCATION_MODES_SETTING, updateModeMap } from "./skill-policy";
 import { clearGlobalPluginSkillFilter, setGlobalPluginSkillFilter } from "./plugin-overrides";
-import { clearGlobalTopLevelSkillOverride, clearProjectPackageOverride, clearProjectPackageResourceOverride, clearProjectTopLevelOverride, setGlobalTopLevelSkillOverride, setProjectPackageOverride, setProjectPackageResourceOverride, setProjectTopLevelOverride } from "./project-resource-policy";
+import { clearGlobalTopLevelSkillOverride, clearProjectPackageOverride, clearProjectPackageResourceOverride, clearProjectTopLevelOverride, migrateLegacyProjectOverrides, migrateProjectWebStateKeys, setGlobalTopLevelSkillOverride, setProjectPackageOverride, setProjectPackageResourceOverride, setProjectTopLevelOverride } from "./project-resource-policy";
 import { getPluginPackageIdentity } from "./plugin-project-status";
 import { isDisabledPackage, packageSource, setPackageEntryDisabled } from "./plugin-package-state";
 import { isDisabledPluginPackage } from "./skill-state-settings";
@@ -204,6 +204,10 @@ async function editWithManager(target: Required<ReaderSettingsTarget>, document:
   const manager = SettingsManager.fromStorage(storage, { projectTrusted: getProjectTrustStatus(target.cwd, getAgentDir()).trusted });
   const errors = manager.drainErrors();
   if (errors.length) throw errors[0].error;
+  if (target.scope === "project" && (target.area === "skills_policy" || target.area === "plugins")) {
+    migrateLegacyProjectOverrides(manager, target.cwd);
+    migrateProjectWebStateKeys(manager, target.cwd);
+  }
   await edit(manager);
   await manager.flush();
   const writeErrors = manager.drainErrors();

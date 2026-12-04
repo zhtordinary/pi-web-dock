@@ -3,6 +3,7 @@ import { compact, estimateTokens, type InlineExtension, type SettingsManager } f
 import { BUILTIN_RUNTIME_EXTENSION_NAMES } from "./builtin-runtime-extensions";
 import { readCompactionModel } from "./compaction-model";
 import { readCompactionSettings } from "./compaction-model-settings";
+import { applyFastModeToPayload, assertFastModeAvailable } from "./fast-mode";
 import { getModelThinkingDefaults, readModelsConfig } from "./models-config-store";
 import { MODEL_THINKING_DEFAULT_EVENT, resolveDefaultThinkingLevel, type ModelThinkingDefaultRequest } from "./thinking-level";
 
@@ -44,11 +45,12 @@ export function createCompactionModelExtension(settings: Pick<SettingsManager, "
               if (Array.isArray(values)) for (const path of values) if (typeof path === "string") target.add(path);
             }
           }
-          const { model: selected, thinkingLevel } = await readCompactionSettings();
+          const { model: selected, thinkingLevel, fastMode = "default" } = await readCompactionSettings();
           event.signal.throwIfAborted();
-          if (!selected && !thinkingLevel) return;
+          if (!selected && !thinkingLevel && fastMode === "default") return;
           const model = selected ? ctx.modelRegistry.find(selected.provider, selected.modelId) : ctx.model;
           if (!model || model.api === "pi-virtual") throw new Error(`Compression model not available: ${selected ? `${selected.provider}/${selected.modelId}` : "session model"}`);
+          assertFastModeAvailable(fastMode, model);
           const levels = getSupportedThinkingLevels(model);
           if (thinkingLevel && thinkingLevel !== "auto" && !levels.includes(thinkingLevel)) {
             throw new Error(`Compression model does not support thinking level ${thinkingLevel}`);
@@ -64,7 +66,9 @@ export function createCompactionModelExtension(settings: Pick<SettingsManager, "
               if (inputTokens + (options?.maxTokens ?? 0) + 1024 > requestModel.contextWindow) {
                 throw new Error(`Compression model context is too small: ${requestModel.provider}/${requestModel.id} (${requestModel.contextWindow} tokens)`);
               }
-              const streamOptions = { ...options, cacheRetention: "none" as const };
+              const streamOptions = { ...options, cacheRetention: "none" as const,
+                onPayload: (payload: unknown, actual: Model<Api>) => applyFastModeToPayload(payload, fastMode, actual),
+              };
               // A one-off summary cannot reuse a Codex WebSocket continuation; use its stable HTTP stream instead.
               if (requestModel.api === "openai-codex-responses") streamOptions.transport = "sse";
               const stream = ctx.modelRegistry.streamSimple(requestModel, context, streamOptions);

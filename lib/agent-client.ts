@@ -69,13 +69,14 @@ async function requestAgentCommand<T>(
   sessionId: string,
   command: Record<string, unknown>,
   remotePeer?: string,
+  signal?: AbortSignal,
 ): Promise<AgentCommandResponse<T>> {
   const url = apiPathForPeer(remotePeer, `agent/${encodeURIComponent(sessionId)}`);
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(command),
-    ...(command.type === "get_state" ? { signal: AbortSignal.timeout(15_000) } : {}),
+    ...(signal ? { signal } : command.type === "get_state" ? { signal: AbortSignal.timeout(15_000) } : {}),
   });
   const body = (await res.json().catch(() => ({}))) as AgentCommandResponse<T>;
   if (!res.ok || body.error) {
@@ -90,8 +91,8 @@ async function requestAgentCommand<T>(
   return body;
 }
 
-export async function sendAgentCommand<T = unknown>(sessionId: string, command: Record<string, unknown>, remotePeer?: string): Promise<T> {
-  return (await requestAgentCommand<T>(sessionId, command, remotePeer)).data as T;
+export async function sendAgentCommand<T = unknown>(sessionId: string, command: Record<string, unknown>, remotePeer?: string, signal?: AbortSignal): Promise<T> {
+  return (await requestAgentCommand<T>(sessionId, command, remotePeer, signal)).data as T;
 }
 
 /** A reservation alone is not an acknowledgement that the runtime admitted the prompt. */

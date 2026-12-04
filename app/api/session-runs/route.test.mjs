@@ -8,20 +8,21 @@ import { readCatalogMetadata } from "../../../lib/catalog-metadata.ts";
 import { filterSessionsByCategory, sessionCategoryFromState } from "../../../lib/session-category-state.ts";
 import { isSessionStorageCategory, sessionStorageScopeFor } from "../../../lib/session-storage-scope.ts";
 import { isHiddenRelation } from "../../../lib/session-family.ts";
+import { pendingArchiveSessionIds } from "../../../lib/session-archive-visibility.ts";
 
 const source = await readFile(new URL("./route.ts", import.meta.url), "utf8");
 const chatWindowSource = await readFile(new URL("../../../components/ChatWindow.tsx", import.meta.url), "utf8");
 const stopRouteSource = await readFile(new URL("../sessions/[id]/stop/route.ts", import.meta.url), "utf8");
 const activityStart = source.indexOf("function sessionActivity(");
-const activityEnd = source.indexOf("const archivedAncestorParentCache", activityStart);
 const start = source.indexOf("async function buildLocalResponse(");
+const activityEnd = source.indexOf("type LocalActivityScope", activityStart);
 const end = source.indexOf("// Peers are fetched on demand", start);
 assert.ok(activityStart >= 0 && activityEnd > activityStart && start >= 0 && end > start, "activity response implementation must be present");
 const code = ts.transpileModule(`${source.slice(activityStart, activityEnd)}\n${source.slice(start, end)}\nglobalThis.build = buildLocalResponse;\nglobalThis.project = sessionActivity;`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, initialReadError = false, finalReadError = false, hidden = [], hiddenProjects = [], visibleSessions = [], hiddenReadError = false, categories = { to_discuss: [], to_revise: [], completed: [] }, parents = {}, relations = {}, sessionProjects = {}, running = [], waiting = [], retrying = [], knownProjects = [], runtimeSessions = [], unstableList = false } = {}) {
+function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, initialReadError = false, finalReadError = false, hidden = [], hiddenProjects = [], visibleSessions = [], hiddenReadError = false, categories = { to_discuss: [], to_revise: [], completed: [] }, parents = {}, relations = {}, sessionProjects = {}, running = [], waiting = [], retrying = [], knownProjects = [], runtimeSessions = [], unstableList = false, intents = [] } = {}) {
   const sessions = ["a", "b", "c"].map((id) => ({
     id,
     path: `/fixture/${id}`,
@@ -39,7 +40,13 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
   };
   const ctx = {
     readConfig: () => ({}), localDevice: () => ({ id: "local" }),
-    listAllSessions: (options) => list(false, options), listArchivedSessions: (options) => list(true, options), getSessionListVersion: () => listVersion,
+    listArchiveIntents: () => intents, pendingArchiveSessionIds, readSessionInfoReadOnly: async () => null,
+    readSessionCatalogRows: async (archived, options) => {
+      const version = listVersion;
+      return { sessions: await list(archived, options), activity: new Map(), verify: async () => {
+        if (listVersion !== version) throw new Error("Session inventory changed while loading");
+      } };
+    },
     getRpcSessionInfos: () => runtimeSessions,
     mergeSessionLists: (persisted, runtime) => {
       const byId = new Map([...runtime, ...persisted].map((session) => [session.id, session]));
@@ -52,7 +59,7 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
     applySubprojectAssignments: (items) => items.map((item) => ({ ...item, subprojectId: item.projectKey === "project" ? "subproject" : undefined })),
     lineageParentId: (session) => session.parentSessionId,
     isHiddenRelation,
-    resolveNearestLineageAncestorAsync: async () => undefined, getStoredParentSessionId: async () => undefined,
+    resolveNearestLineageAncestorAsync: async () => undefined,
     readFavoriteState: () => {
       favoriteReads += 1;
       if ((favoriteReads === 1 && initialReadError) || (favoriteReads > 1 && finalReadError)) throw new Error("unreadable favorites");
@@ -92,6 +99,22 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
   vm.runInNewContext(code, ctx);
   return { build: ctx.build, project: ctx.project, reads, subagentInputs, restoredInputs, listCalls, supplementaryProjects, knownProjectReads, running, waiting, retrying, get observations() { return observations; }, get unattendedReads() { return unattendedReads; } };
 }
+
+test("pending archive and its owned child stay separate from active and completed lists", async () => {
+  const intent = { operationId: "archive-1", sessionId: "b", deviceId: "local", phase: "waiting", revision: 1, createdAt: "t1", updatedAt: "t1" };
+  const f = fixture({ initialFavorites: [], intents: [intent], relations: { c: { kind: "subagent", parentSessionId: "b" } } });
+  for (const archived of [false, true]) {
+    const result = await f.build(archived, "local");
+    assert.deepEqual(Array.from(result.sessions, item => item.session.id), ["a"]);
+    assert.equal(result.archiveIntents.length, 1);
+    assert.equal(result.archiveIntents[0].phase, "waiting");
+    assert.equal(result.archiveIntents[0].session.id, "b");
+  }
+  const missing = fixture({ initialFavorites: [], intents: [{ ...intent, sessionId: "missing", phase: "blocked", reason: "archive_bundle_conflict" }] });
+  const result = await missing.build(true, "local");
+  assert.equal(result.archiveIntents[0].session, null);
+  assert.equal(result.archiveIntents[0].reason, "archive_bundle_conflict");
+});
 
 test("activity response reads the unattended snapshot once for all sessions", async () => {
   const f = fixture({ initialFavorites: [] });
@@ -423,10 +446,11 @@ test("known projects are filtered by visibility and scope before Git inspection"
   }
 });
 
-test("a continually changing session list stops retrying instead of returning stale rows", async () => {
+test("a real membership change fails once instead of retrying the entire projection", async () => {
   const f = fixture({ unstableList: true });
-  await assert.rejects(f.build(false, "favorites"), /Session activity changed while loading; retry/);
-  assert.equal(f.observations, 3);
+  await assert.rejects(f.build(false, "favorites"), /Session inventory changed while loading/);
+  assert.equal(f.observations, 1);
+  assert.equal(f.listCalls.length, 1);
 });
 
 test("other scopes and completion view keep full metadata enrichment", async () => {

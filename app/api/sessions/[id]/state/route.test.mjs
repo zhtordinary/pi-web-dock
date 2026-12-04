@@ -3,6 +3,7 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
 import * as imageAttachments from "../../../../../lib/image-attachments.ts";
+import * as responseSpeed from "../../../../../packages/reader-usage-pricing/response-speed.ts";
 
 const getSource = await readFile(new URL("./route.ts", import.meta.url), "utf8");
 const postSource = await readFile(new URL("../../../agent/[id]/route.ts", import.meta.url), "utf8");
@@ -25,6 +26,7 @@ function fixture({ preference, inherited = false, live = false, shuttingDown = f
     "@/lib/live-agent-events": { redactLiveValue: value => value },
     "@/lib/missing-cwd": { cwdMissingBody: () => ({}), missingCwdFromError: () => undefined },
     "@/lib/image-attachments": imageAttachments,
+    "@/lib/fast-mode": responseSpeed,
     "@/lib/queue-recall-store": {}, "@/lib/session-tool-selection": {}, "@/lib/branch-navigation": {}, "@/lib/activity-peers": {}, "@/lib/paths": {}, "@/lib/request-security": {}, "@/lib/reader-control-receipts": {},
   };
   const load = source => {

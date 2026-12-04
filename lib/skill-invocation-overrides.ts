@@ -1,9 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import lockfile from "proper-lockfile";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { SkillOverrideState } from "./api-types";
-import { writePrivateFileAtomicSync } from "./atomic-file";
+import { updateGlobalSettings } from "./global-settings-file";
 
 export const GLOBAL_SKILL_INVOCATION_OVERRIDES_SETTING = "piWebGlobalSkillInvocationOverrides";
 
@@ -47,29 +46,6 @@ export function getGlobalSkillInvocationOverride(
   return state === "enabled" || state === "disabled" ? state : undefined;
 }
 
-function readGlobalSettings(settingsPath: string): SettingsRecord {
-  let content: string;
-  try {
-    content = readFileSync(settingsPath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-    throw error;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch {
-    throw new Error("Global settings.json is not valid JSON");
-  }
-  if (!isRecord(parsed)) throw new Error("Global settings.json must contain an object");
-  const overrides = parsed[GLOBAL_SKILL_INVOCATION_OVERRIDES_SETTING];
-  if (overrides !== undefined && (!isRecord(overrides)
-    || Object.values(overrides).some((state) => state !== "enabled" && state !== "disabled"))) {
-    throw new Error("Global Skill invocation settings are invalid");
-  }
-  return parsed;
-}
-
 export async function setGlobalSkillInvocationOverride(
   agentDir: string,
   filePath: string,
@@ -80,25 +56,14 @@ export async function setGlobalSkillInvocationOverride(
   }
   if (state !== "enabled" && state !== "disabled") throw new Error("Invalid Skill invocation state");
 
-  const settingsPath = join(agentDir, "settings.json");
-  mkdirSync(dirname(settingsPath), { recursive: true, mode: 0o700 });
-  if (!existsSync(settingsPath)) {
-    try {
-      writeFileSync(settingsPath, "{}\n", { encoding: "utf8", flag: "wx", mode: 0o600 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  await updateGlobalSettings(join(agentDir, "settings.json"), (settings) => {
+    const existing = settings[GLOBAL_SKILL_INVOCATION_OVERRIDES_SETTING];
+    if (existing !== undefined && (!isRecord(existing)
+      || Object.values(existing).some((value) => value !== "enabled" && value !== "disabled"))) {
+      throw new Error("Global Skill invocation settings are invalid");
     }
-  }
-  const release = await lockfile.lock(settingsPath, {
-    retries: { retries: 10, factor: 1, minTimeout: 20, maxTimeout: 20 },
-  });
-  try {
-    const settings = readGlobalSettings(settingsPath);
-    const overrides = settings[GLOBAL_SKILL_INVOCATION_OVERRIDES_SETTING] as SettingsRecord | undefined ?? {};
+    const overrides = (existing ?? {}) as SettingsRecord;
     overrides[skillInvocationOverrideKey(filePath)] = state;
     settings[GLOBAL_SKILL_INVOCATION_OVERRIDES_SETTING] = overrides;
-    writePrivateFileAtomicSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
-  } finally {
-    await release();
-  }
+  });
 }

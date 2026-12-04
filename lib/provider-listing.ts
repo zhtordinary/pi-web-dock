@@ -47,6 +47,7 @@ export interface ApiKeyProviderListing {
   displayName: string;
   configured: boolean;
   source?: string;
+  unresolved?: true;
   modelCount: number;
   /** True when the same provider can also be authenticated with OAuth. */
   supportsOAuth: boolean;
@@ -89,16 +90,26 @@ export function buildApiKeyProviderList(
     if (provider.status.source && CUSTOM_PROVIDER_SOURCES.has(provider.status.source)) continue;
 
     const configured = provider.status.configured && provider.credentialType !== "oauth";
+    const unresolved = !provider.status.configured && provider.status.source === "stored" && provider.credentialType === "api_key";
     result.push({
       id: provider.id,
       displayName: provider.name,
       configured,
       ...(configured && provider.status.source ? { source: provider.status.source } : {}),
+      ...(unresolved ? { unresolved: true as const } : {}),
       modelCount: provider.modelCount,
       supportsOAuth: provider.hasOAuth,
     });
   }
   return result;
+}
+
+/** Active managed providers use the same identities in settings and model scope. */
+export function configuredManagedProviderIds(providers: readonly ProviderListingInput[]): Set<string> {
+  return new Set([
+    ...buildOAuthProviderList(providers).filter((provider) => provider.loggedIn).map((provider) => provider.id),
+    ...buildApiKeyProviderList(providers).filter((provider) => provider.configured).map((provider) => provider.id),
+  ]);
 }
 
 /** Providers that can be authenticated with OAuth. */

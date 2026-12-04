@@ -17,7 +17,7 @@ export async function GET(request: Request) {
 "use strict";
 const settings = ${settings};
 const send = value => window.parent.postMessage({ ...value, channel: settings.channel }, settings.parentOrigin);
-const ready = () => send({ type: "session-mutation-ready", deviceId: settings.deviceId, protocol: 2 });
+const ready = () => send({ type: "session-mutation-ready", deviceId: settings.deviceId, protocol: 2, archiveIntent: 1, archiveBarrier: 2 });
 window.addEventListener("message", async event => {
   if (event.source !== window.parent || event.origin !== settings.parentOrigin || event.data?.channel !== settings.channel) return;
   const data = event.data;

@@ -38,6 +38,37 @@ export interface SessionActivityDevice {
   error?: string;
 }
 
+export interface SessionArchiveIntentView {
+  operationId: string;
+  sessionId: string;
+  deviceId: string;
+  phase: import("./session-archive-intent").ArchiveIntentPhase;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  reason?: string;
+  session: SessionInfo | null;
+  device: SessionActivityDevice;
+  displayTitle?: string;
+  stale?: boolean;
+}
+
+export function isSessionArchiveIntentView(value: unknown, deviceId: string): value is SessionArchiveIntentView {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as SessionArchiveIntentView;
+  return item.deviceId === deviceId && item.device?.id === deviceId
+    && typeof item.device.name === "string" && item.device.name.length <= 200
+    && (item.displayTitle === undefined || (typeof item.displayTitle === "string" && item.displayTitle.length <= 100))
+    && (item.stale === undefined || item.stale === true)
+    && typeof item.operationId === "string" && item.operationId.length > 0 && item.operationId.length <= 200
+    && typeof item.sessionId === "string" && item.sessionId.length > 0 && item.sessionId.length <= 200
+    && ["waiting", "moving", "verifying", "blocked"].includes(item.phase)
+    && Number.isSafeInteger(item.revision) && item.revision > 0
+    && typeof item.createdAt === "string" && typeof item.updatedAt === "string"
+    && (item.reason === undefined || (typeof item.reason === "string" && item.reason.length <= 2_000))
+    && (item.session === null || (typeof item.session === "object" && item.session.id === item.sessionId));
+}
+
 export interface SessionActivityItem {
   device: SessionActivityDevice;
   session: SessionInfo;
@@ -103,6 +134,10 @@ export interface SessionActivityResponse {
   device: SessionActivityDevice;
   devices: SessionActivityDevice[];
   sessions: SessionActivityItem[];
+  /** Pending/blocked archives are distinct from completed archived sessions. */
+  archiveIntents?: SessionArchiveIntentView[];
+  /** Peers whose archive status could not be verified, including older protocols. */
+  archiveStatusUnavailable?: string[];
   knownProjects?: KnownProjectEntry[];
   /** Definitions owned by response.device; assignments ride on SessionInfo.subprojectId. */
   subprojects?: SessionActivitySubproject[];

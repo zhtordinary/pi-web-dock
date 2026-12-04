@@ -1,3 +1,5 @@
+import type { FastModeSelection } from "./fast-mode";
+
 export type AgentScope = "builtin" | "runtime" | "global" | "project" | "workspace";
 export type SubagentBuiltinKind = "reader";
 export type SubagentModelSource = "profile" | "override" | "default" | "parent";
@@ -50,6 +52,7 @@ export interface SubagentProfile {
   /** Reader-native execution options, kept separate from pi-subagents fields. */
   reader?: ReaderNativeProfileOptions;
   thinking?: string;
+  fastMode?: FastModeSelection;
   /** false explicitly clears a native runtime profile pin and follows the parent session. */
   thinkingOverride?: string | false;
   systemPromptMode?: "append" | "replace";

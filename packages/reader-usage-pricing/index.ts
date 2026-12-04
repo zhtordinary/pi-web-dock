@@ -4,6 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { observeResponseServiceTier, observedResponseServiceTier } from "./discovery";
+import { registerChildResponseSpeed } from "./child-response-speed";
+import { registerResponseSpeedBridge } from "./response-speed";
 
 export const READER_USAGE_PRICING_EXTENSION_ID = "pi-web-usage-pricing";
 
@@ -268,6 +270,8 @@ export async function repriceAssistantMessage(
 
 /** Required by Reader-owned native pi-subagents children for their usage aggregation. */
 export default function readerUsagePricing(pi: ExtensionAPI): void {
+  registerChildResponseSpeed(pi);
+  registerResponseSpeedBridge(pi);
   observeResponseServiceTier(pi);
   pi.on("message_end", async (event) => {
     const repriced = await repriceAssistantMessage(event.message as AssistantMessageLike);
