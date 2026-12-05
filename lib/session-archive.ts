@@ -917,6 +917,7 @@ function moveChildRootWithWindowsFallback(sourceRoot: string, targetRoot: string
   mkdirSync(targetRoot, { recursive: false });
   const moveEntries = (source: string, target: string): void => {
     for (const entry of readdirSync(source, { withFileTypes: true })) {
+      if (!entry.isDirectory() && [SESSION_WRITER_SIDECAR, `${SESSION_WRITER_SIDECAR}-journal`, `${SESSION_WRITER_SIDECAR}-wal`, `${SESSION_WRITER_SIDECAR}-shm`].includes(entry.name)) continue;
       const sourcePath = join(source, entry.name);
       const targetPath = join(target, entry.name);
       if (entry.isDirectory()) {
@@ -934,7 +935,7 @@ function moveChildRootWithWindowsFallback(sourceRoot: string, targetRoot: string
     }
   };
   moveEntries(sourceRoot, targetRoot);
-  rmSync(sourceRoot, { recursive: false, force: false });
+  if (readdirSync(sourceRoot).length === 0) rmSync(sourceRoot, { recursive: false, force: false });
 }
 
 /**
