@@ -18,7 +18,12 @@ import type {
   PluginsResponse,
   ProjectTrustStatus,
 } from "@/lib/api-types";
-import { projectTrustReloadKey } from "./settings-ui-helpers";
+import {
+  projectTrustReloadKey,
+  staleSkillPolicyReasonLabel,
+  staleSkillPolicyScopeLabel,
+  staleSkillPolicyStatusLabel,
+} from "./settings-ui-helpers";
 import { activateConfigRowOnKeyDown, ConfigButton, ConfigFooter, ConfigScopeTag, ConfigSwitch, useSettingsDetailNavigation } from "./SettingsUi";
 import { ConfigPanelRefreshButton, useConfigSidebarResize } from "./ConfigPanelShared";
 import type { BuiltinRuntimeExtensionInfo } from "@/lib/builtin-runtime-extensions";
@@ -2198,9 +2203,23 @@ export function PluginsConfig({
             <div>{t("i18n.pluginStalePoliciesHint")}</div>
             <div style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 4 }}>
               {data?.stalePolicies?.map((policy) => (
-                <div key={`${policy.scope}:${policy.policyKey}`} style={{ fontFamily: "var(--font-mono)", overflowWrap: "anywhere" }}>
-                  [{policy.scope}/{policy.availability}] {policy.policyKey}
-                  {policy.staleReason ? ` · ${policy.staleReason}` : ""}
+                <div key={`${policy.scope}:${policy.policyKey}`}>
+                  <div>
+                    {t("i18n.stalePolicyItem", {
+                      scope: staleSkillPolicyScopeLabel(policy.scope, t),
+                      status: staleSkillPolicyStatusLabel(policy.availability, t),
+                    })}
+                  </div>
+                  <div style={{ fontFamily: "var(--font-mono)", overflowWrap: "anywhere" }}>
+                    {t("i18n.stalePolicyKey", { key: policy.policyKey })}
+                  </div>
+                  {policy.staleReason && (
+                    <div>
+                      {t("i18n.stalePolicyReason", {
+                        reason: staleSkillPolicyReasonLabel(policy.staleReason, t),
+                      })}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
