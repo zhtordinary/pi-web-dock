@@ -33,6 +33,7 @@ import {
 import type { ChatInputHandle } from "./ChatInput";
 import { useStreamingSelector, selectIsStreaming, selectStreamingMessage } from "@/hooks/useStreamingSelector";
 import { turnCacheHitRate } from "@/lib/turn-resources";
+import { formatMessageTime } from "@/lib/i18n/format";
 import { clearDraft as clearStoredSessionDraft, getDraft as getStoredSessionDraft, sessionDraftKey, setDraft as setStoredSessionDraft } from "@/lib/draft-store";
 import type { AgentMessage, AssistantMessage, SessionInfo, UserMessage } from "@/lib/types";
 
@@ -74,6 +75,7 @@ type SideThread = {
   imageStoreKey?: string;
   composerError?: string;
   pendingQuestion?: string;
+  pendingQuestionTimestamp?: number;
   pendingImages?: SidekickImage[];
 };
 
@@ -857,8 +859,9 @@ export function SidekickActionButton({ kind, title, onAction }: {
   );
 }
 
-export function SidekickQuestion({ question, images, onQuote }: { question: string; images?: SidekickDisplayImage[]; onQuote?: () => boolean }) {
-  const { t } = useI18n();
+export function SidekickQuestion({ question, timestamp, images, onQuote }: { question: string; timestamp?: number; images?: SidekickDisplayImage[]; onQuote?: () => boolean }) {
+  const { locale, t } = useI18n();
+  const time = formatMessageTime(timestamp, locale);
   return (
     <div style={{ alignSelf: "flex-end", display: "flex", flexDirection: "column", alignItems: "flex-end", maxWidth: "100%", minWidth: 0 }}>
       <div className="sidekick-question" style={{ maxWidth: "100%", minWidth: 0, background: "rgba(59,130,246,0.08)", border: "1px solid rgba(59,130,246,0.25)", borderRadius: "8px 8px 2px 8px", padding: "8px 10px", fontSize: "var(--chat-content-font-size, 14px)", lineHeight: 1.7, color: "var(--text)" }}>
@@ -868,16 +871,17 @@ export function SidekickQuestion({ question, images, onQuote }: { question: stri
       <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 4, marginTop: 4 }}>
         <SidekickActionButton kind="copy" title={t("sidekick.copyQuestion")} onAction={() => copyText(question)} />
         {onQuote && <SidekickActionButton kind="quote" title={t("sidekick.quoteQuestion")} onAction={onQuote} />}
+        {time && <time dateTime={timestamp ? new Date(timestamp).toISOString() : undefined} style={{ fontSize: 10, color: "var(--text-dim)", whiteSpace: "nowrap" }}>{time}</time>}
       </div>
     </div>
   );
 }
 
-function PendingSideQuestion({ question, images }: { question: string; images: SidekickImage[] }) {
+function PendingSideQuestion({ question, timestamp, images }: { question: string; timestamp?: number; images: SidekickImage[] }) {
   const { t } = useI18n();
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <SidekickQuestion question={question} images={images} />
+      <SidekickQuestion question={question} timestamp={timestamp} images={images} />
       <div role="status" aria-live="polite" style={{ alignSelf: "flex-start", width: "100%", boxSizing: "border-box", background: "var(--bg)", border: "1px dashed rgba(59,130,246,0.4)", borderRadius: 8, padding: "10px 12px", color: "var(--text-muted)", fontSize: 12 }}>
         {t("sidekick.starting")}
       </div>
@@ -1218,7 +1222,7 @@ function SideSessionThread({
   onQuoteToComposer?: (text: string) => boolean | undefined;
   onBusyChange: (busy: boolean) => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const chatInputRef = useRef<ChatInputHandle | null>(null);
   if (!chatInputRef.current) {
     chatInputRef.current = {
@@ -1371,10 +1375,13 @@ function SideSessionThread({
           const answerText = assistantText(turn.answers);
           const answer = turn.answers.at(-1);
           const answerModel = answer?.model;
+          const questionTimestamp = turn.user.displayTimestamp ?? turn.user.timestamp;
+          const answerTimestamp = answer?.displayTimestamp ?? answer?.timestamp;
+          const answerTime = formatMessageTime(answerTimestamp, locale);
           const cacheHitRate = answer?.usage ? turnCacheHitRate(answer.usage) : null;
           return (
             <div key={`${turn.user.id ?? turn.user.timestamp ?? index}:${index}`} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <SidekickQuestion question={question} images={messageImages(turn.user, remotePeer, info.id)} onQuote={onQuoteToComposer ? () => onQuoteToComposer(question) === true : undefined} />
+              <SidekickQuestion question={question} timestamp={questionTimestamp} images={messageImages(turn.user, remotePeer, info.id)} onQuote={onQuoteToComposer ? () => onQuoteToComposer(question) === true : undefined} />
               {turn.answers.length > 0 && <div style={{ alignSelf: "flex-start", width: "100%", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, padding: "10px 12px" }}>
                 <div style={{ fontSize: "var(--chat-content-font-size, 14px)", lineHeight: 1.7 }} className="prose prose-sm dark:prose-invert max-w-none"><SidekickAnswer messages={turn.answers} /></div>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", borderTop: "1px solid var(--border)", marginTop: 8, paddingTop: 6, fontSize: 11, color: "var(--text-dim)" }}>
@@ -1385,6 +1392,7 @@ function SideSessionThread({
                   <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                     <SidekickActionButton kind="copy" title={t("sidekick.copyAnswer")} onAction={() => copyText(answerText || t("sidekick.noAnswerBodyParenthetical"))} />
                     {onQuoteToComposer && <SidekickActionButton kind="quote" title={t("sidekick.quoteAnswerTitle")} onAction={() => onQuoteToComposer(t("sidekick.quoteToComposerText", { question, answer: answerText || t("sidekick.noAnswerBodyParenthetical") })) === true} />}
+                    {answerTime && <time dateTime={answerTimestamp ? new Date(answerTimestamp).toISOString() : undefined} style={{ fontSize: 10, color: "var(--text-dim)", whiteSpace: "nowrap" }}>{answerTime}</time>}
                   </div>
                 </div>
               </div>}
@@ -2077,6 +2085,7 @@ export function SidekickDrawer({
         draft: submittedMessage,
         images: submittedImages,
         pendingQuestion: undefined,
+        pendingQuestionTimestamp: undefined,
         pendingImages: undefined,
       } : thread));
       if (activeIdRef.current === draftThreadId) {
@@ -2131,6 +2140,7 @@ export function SidekickDrawer({
         draft: "",
         images: [],
         pendingQuestion: submittedMessage,
+        pendingQuestionTimestamp: Date.now(),
         pendingImages,
         composerError: undefined,
       } : thread));
@@ -2269,7 +2279,7 @@ export function SidekickDrawer({
             : thread);
         }
         return previous.map((thread) => thread.id === draftThreadId
-          ? { ...thread, id: info.id, sessionId: info.id, info, draft: "", images: [], pendingQuestion: undefined, pendingImages: undefined, count: info.sideMessageCount ?? 1, operationKey: undefined, operationFingerprint: undefined, safeToRetry: undefined }
+          ? { ...thread, id: info.id, sessionId: info.id, info, draft: "", images: [], pendingQuestion: undefined, pendingQuestionTimestamp: undefined, pendingImages: undefined, count: info.sideMessageCount ?? 1, operationKey: undefined, operationFingerprint: undefined, safeToRetry: undefined }
           : thread);
       });
       const wasActive = activeIdRef.current === draftThreadId;
@@ -2358,7 +2368,7 @@ export function SidekickDrawer({
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, background: "var(--bg-panel)" }}>
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "14px 14px" }}>
         {activeThread?.pendingQuestion !== undefined && creating === activeThread.id
-          ? <PendingSideQuestion question={activeThread.pendingQuestion} images={activeThread.pendingImages ?? []} />
+          ? <PendingSideQuestion question={activeThread.pendingQuestion} timestamp={activeThread.pendingQuestionTimestamp} images={activeThread.pendingImages ?? []} />
           : <HowItWorks />}
       </div>
       <SidekickComposer

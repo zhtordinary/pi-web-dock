@@ -12,7 +12,7 @@ import { resolveLocalFileHref } from "@/lib/file-links";
 import type { QuestionAnalysisResult, QuestionRewriteResult } from "@/lib/question-analysis";
 import type { QuestionAnalysisJobView, QuestionDraftView } from "@/lib/question-analysis-jobs";
 import { useI18n } from "@/hooks/useI18n";
-import { formatClockTime } from "@/lib/i18n/format";
+import { formatMessageTime as formatTime } from "@/lib/i18n/format";
 import { parseCompactionSummary } from "@/lib/compaction-summary";
 import type { TurnUsage } from "@/lib/turn-usage";
 import { toolFieldsOfInput } from "@/lib/tool-fields";
@@ -234,19 +234,6 @@ interface Props {
   isSideBranch?: boolean;
   /** Optional QA probe for counting production component renders. */
   renderProbe?: (component: "ChatWindow" | "MessageView" | "StreamingReply", entryId?: string, streaming?: boolean) => void;
-}
-
-function formatTime(ts?: number): string | null {
-  if (!ts) return null;
-  const d = new Date(ts);
-  const now = new Date();
-  const isToday = d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  const time = formatClockTime(d);
-  if (isToday) return time;
-  const date = d.toLocaleDateString([], { month: "short", day: "numeric", year: d.getFullYear() !== now.getFullYear() ? "numeric" : undefined });
-  return `${date} ${time}`;
 }
 
 export function replaceUserMessageText(message: UserMessage, text: string): UserMessage {

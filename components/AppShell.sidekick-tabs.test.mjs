@@ -2404,6 +2404,33 @@ test("Sidekick unmount and reopen renders durable Side question/answer without r
   }
 });
 
+test("Sidekick shows question and answer timestamps in sidebar and expanded views", async () => {
+  const info = { ...sideInfo, id: "timestamp-side", sideFirstEntryId: "timestamp-first-user" };
+  const mounted = await mountDrawer({
+    messagesInfo: info,
+    fetchImpl: async (_input, init = {}) => {
+      assert.equal(init.method ?? "GET", "GET");
+      return jsonResponse({ sessions: [info] });
+    },
+  });
+  try {
+    await waitForDom(() => mounted.container.querySelectorAll("time").length === 2, "the Side question and answer timestamps did not render");
+    const times = [...mounted.container.querySelectorAll("time")];
+    assert.deepEqual(times.map((time) => time.getAttribute("dateTime")), [
+      new Date(2).toISOString(),
+      new Date(3).toISOString(),
+    ]);
+    assert.ok(times.every((time) => time.textContent?.trim()), "each timestamp must have visible text");
+
+    const expand = mounted.container.querySelector('button[aria-label="Open full screen"]');
+    assert.ok(expand, "the Side drawer expand action did not render");
+    await React.act(async () => { expand.click(); await tick(); });
+    await waitForDom(() => document.body.querySelector('[role="dialog"]') && document.body.querySelectorAll("time").length === 2, "expanding the Side drawer hid its timestamps");
+  } finally {
+    await mounted.unmount();
+  }
+});
+
 test("a busy Side thread mounts without repeatedly resetting its busy state", async () => {
   const mounted = await mountDrawer({
     busy: true,

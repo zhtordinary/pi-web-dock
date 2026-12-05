@@ -18,6 +18,27 @@ export function formatClockTime(date: Date, locale?: string): string {
 }
 
 /**
+ * Format a transcript message timestamp like the main chat view.
+ * Today shows only the clock; older messages include the date.
+ */
+export function formatMessageTime(timestamp?: number, locale?: string, now = new Date()): string | null {
+  if (!timestamp) return null;
+  const target = new Date(timestamp);
+  if (Number.isNaN(target.getTime())) return null;
+  const isToday = target.getFullYear() === now.getFullYear()
+    && target.getMonth() === now.getMonth()
+    && target.getDate() === now.getDate();
+  const time = formatClockTime(target, locale);
+  if (isToday) return time;
+  const date = target.toLocaleDateString(locale, {
+    month: "short",
+    day: "numeric",
+    year: target.getFullYear() !== now.getFullYear() ? "numeric" : undefined,
+  });
+  return `${date} ${time}`;
+}
+
+/**
  * 替换翻译消息中的简单插值占位符。
  * @param message 原始翻译消息
  * @param params 插值参数

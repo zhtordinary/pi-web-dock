@@ -24,6 +24,14 @@ export function subscribeSessionWaitChanges(root = getSessionWaitStateRoot(), ch
       try { const stat = statSync(`${root}/${channel}.json`); return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`; }
       catch { return "missing"; }
     };
+    const checkFingerprint = () => {
+      if (closed) return;
+      if ((directory !== root && existsSync(root)) || !existsSync(directory)) attach();
+      const currentFingerprint = fingerprint();
+      if (currentFingerprint === previousFingerprint) return;
+      previousFingerprint = currentFingerprint;
+      emitActivityEvent({ kind: "wait" });
+    };
     let previousFingerprint = fingerprint();
     function attach() {
       if (closed) return;
@@ -37,19 +45,16 @@ export function subscribeSessionWaitChanges(root = getSessionWaitStateRoot(), ch
           pending = true;
           queueMicrotask(() => {
             pending = false;
-            if (closed) return;
-            if ((directory !== root && existsSync(root)) || !existsSync(directory)) attach();
-            const currentFingerprint = fingerprint();
-            if (currentFingerprint === previousFingerprint) return;
-            previousFingerprint = currentFingerprint;
-            emitActivityEvent({ kind: "wait" });
+            checkFingerprint();
           });
         });
         watcher.on("error", recover);
       } catch { recover(); }
     }
     attach();
-    state = { refs: 0, close: () => { closed = true; watcher?.close(); if (retry) clearTimeout(retry); } };
+    const poll = setInterval(checkFingerprint, 100);
+    poll.unref();
+    state = { refs: 0, close: () => { closed = true; watcher?.close(); if (retry) clearTimeout(retry); clearInterval(poll); } };
     watchers.set(identity, state);
   }
   state.refs++;
