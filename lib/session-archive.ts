@@ -927,7 +927,7 @@ function moveChildRootWithWindowsFallback(sourceRoot: string, targetRoot: string
           if (!isWindowsDirectoryRenameError(error)) throw error;
           mkdirSync(targetPath, { recursive: false });
           moveEntries(sourcePath, targetPath);
-          rmdirSync(sourcePath);
+          if (readdirSync(sourcePath).length === 0) rmdirSync(sourcePath);
         }
       } else {
         renameSync(sourcePath, targetPath);
