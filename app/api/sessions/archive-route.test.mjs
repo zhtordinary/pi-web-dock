@@ -17,9 +17,11 @@ const cryptoModule = await import("node:crypto");
 const requestBody = compile(await readFile(new URL("../../../lib/request-body.ts", import.meta.url), "utf8"), {});
 const { sessionMutationRequest } = compile(await readFile(new URL("../../../lib/session-mutation-command.ts", import.meta.url), "utf8"), {});
 function fixture({ background = [], busy = false, queued = 0, siblingError, siblingHadRuntime = false, recent = false, conflict = false, lifecycleConflict = false, closingOwner = false, already = false, child = false, incomplete = false, family = false, pendingAtGuard = 0 } = {}) {
+  const activeRoot = pathModule.resolve("active");
+  const archiveRoot = pathModule.resolve("archive");
   let sourceRoot, targetRoot, moved = false, guardCalls = 0;
   const calls = [], rpc = {
-    sessionFile: "/active/session.jsonl", isAlive: () => true, isRunning: () => busy,
+    sessionFile: pathModule.join(activeRoot, "session.jsonl"), isAlive: () => true, isRunning: () => busy,
     getExecutionState: () => ({ active: busy, queuedCount: queued }),
     setUnattendedEnabled: value => calls.push(["unattended", value]),
     shutdown: async () => { calls.push("shutdown"); },
@@ -40,28 +42,28 @@ function fixture({ background = [], busy = false, queued = 0, siblingError, sibl
     "@/lib/request-security": { ...security, isApiRequestAllowed: req => security.isApiRequestAllowed(req, ["reader.test"]) },
     "@/lib/rpc-manager": { getRpcSession: () => recent ? undefined : rpc, getRpcSessionTree: () => [] },
     "@/lib/session-reader": {
-      resolveSessionPathReadOnly: async () => "/active/session.jsonl",
+      resolveSessionPathReadOnly: async () => pathModule.join(activeRoot, "session.jsonl"),
       resolveSessionPath: async (_id, options) => {
         calls.push(["resolve", options.archived]);
-        const root = options.archived ? "/archive" : "/active";
+        const root = options.archived ? archiveRoot : activeRoot;
         sourceRoot ??= root;
-        targetRoot ??= options.archived ? "/active" : "/archive";
-        return already && root === sourceRoot ? null : `${root}/session.jsonl`;
+        targetRoot ??= options.archived ? activeRoot : archiveRoot;
+        return already && root === sourceRoot ? null : pathModule.join(root, "session.jsonl");
       },
       SessionPathConflictError: class extends Error {}, publishSessionBundleMove: (members) => calls.push(["cache", members]),
     },
-    "@/lib/session-child-tree": { resolvePiSubagentBundleRoot: path => child ? "/active/parent.jsonl" : path },
-    "@/lib/session-archive": { getPiSessionRoots: () => ({ agentDir: "/agent", sessionsDir: "/active", archivedSessionsDir: "/archive" }), isSessionFileRecentlyChanged: () => recent, listSideSessionFiles: () => [],
+    "@/lib/session-child-tree": { resolvePiSubagentBundleRoot: path => child ? pathModule.join(activeRoot, "parent.jsonl") : path },
+    "@/lib/session-archive": { getPiSessionRoots: () => ({ agentDir: pathModule.resolve("agent"), sessionsDir: activeRoot, archivedSessionsDir: archiveRoot }), isSessionFileRecentlyChanged: () => recent, listSideSessionFiles: () => [],
       readSessionId: () => "fixture",
       readSessionArchiveMembers: (path) => {
         const root = moved || already ? targetRoot : sourceRoot;
-        if (path !== `${root}/session.jsonl`) return new Map();
+        if (path !== pathModule.join(root, "session.jsonl")) return new Map();
         return new Map([[path, "fixture"], ...(family ? [
-          ...(!moved || !incomplete ? [[`${root}/session/reviewer/run-0/session.jsonl`, "child"]] : []),
-          [`${root}/side.jsonl`, "side"],
+          ...(!moved || !incomplete ? [[pathModule.join(root, "session", "reviewer", "run-0", "session.jsonl"), "child"]] : []),
+          [pathModule.join(root, "side.jsonl"), "side"],
         ] : [])]);
       },
-      movePiSessionFile: () => { calls.push("move"); moved = true; return `${targetRoot}/session.jsonl`; }, verifySessionMove: () => calls.push("verify"),
+      movePiSessionFile: () => { calls.push("move"); moved = true; return pathModule.join(targetRoot, "session.jsonl"); }, verifySessionMove: () => calls.push("verify"),
       SessionArchiveConflictError: class extends Error {}, setTokenMonitorArchivedFlag: () => calls.push("monitor"),
     },
     "@/lib/session-channel-control": { controlSiblingSession: async () => { calls.push("sibling"); if (siblingError) throw new Error(siblingError); return { ok: true, hadRuntime: siblingHadRuntime }; } },
@@ -148,7 +150,9 @@ test("restore publishes the whole verified family once and refuses an incomplete
   const moves = valid.calls.filter(call => Array.isArray(call) && call[0] === "cache");
   assert.equal(moves.length, 1);
   assert.deepEqual(moves[0][1].map(member => member.id).sort(), ["child", "fixture", "side"]);
-  assert.ok(moves[0][1].every(member => member.oldPath.startsWith("/archive/") && member.path.startsWith("/active/")));
+  const archiveRoot = pathModule.resolve("archive") + pathModule.sep;
+  const activeRoot = pathModule.resolve("active") + pathModule.sep;
+  assert.ok(moves[0][1].every(member => member.oldPath.startsWith(archiveRoot) && member.path.startsWith(activeRoot)));
   const invalid = fixture({ family: true, incomplete: true });
   assert.equal((await invalid.restore()).status, 409);
   assert.ok(!invalid.calls.some(call => call === "event" || Array.isArray(call) && call[0] === "cache"));

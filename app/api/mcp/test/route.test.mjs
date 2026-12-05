@@ -45,7 +45,7 @@ const projectPath = join(cwd, ".pi", "mcp.json");
 const marker = join(root, "command-ran");
 const windowsProbePath = marker.replaceAll("\\", "/").replaceAll("'", "\\'");
 const probeCommand = process.platform === "win32"
-  ? `!node -e "require('node:fs').writeFileSync('${windowsProbePath}', 'probe')"`
+  ? `!node -e "require('node:fs').writeFileSync('${windowsProbePath}', 'probe')" && echo ok`
   : `!touch ${marker} && echo ok`;
 const envFile = join(root, "env-names.json");
 const store = new ProjectTrustStore(agentDir);

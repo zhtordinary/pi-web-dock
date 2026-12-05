@@ -11,6 +11,7 @@ import { createJiti } from "jiti";
 const execFileAsync = promisify(execFile);
 
 test("creation history reads visible project sessions without executing or exposing commands", async (t) => {
+  if (process.platform === "win32") return t.skip("Windows process inspection is intentionally fail-closed");
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pi-web-worktree-history-")));
   const previous = { agent: process.env.PI_CODING_AGENT_DIR, hidden: process.env.PI_WEB_HIDDEN_FILE, cache: process.env.XDG_CACHE_HOME };
   t.after(async () => {
@@ -212,6 +213,7 @@ test("recent managed creator is visible before a large session finishes scanning
 });
 
 test("an unresolved managed creation reports unknown history without locking clean merged cleanup, while live active sessions block removal", async (t) => {
+  if (process.platform === "win32") return t.skip("Windows process inspection is intentionally fail-closed");
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pi-web-managed-unknown-")));
   const previous = {
     agent: process.env.PI_CODING_AGENT_DIR,
@@ -286,6 +288,7 @@ test("an unresolved managed creation reports unknown history without locking cle
 });
 
 test("worktree removal ignores pi-subagents artifact JSONL", async (t) => {
+  if (process.platform === "win32") return t.skip("Windows process inspection is intentionally fail-closed");
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pi-web-worktree-artifacts-")));
   const previous = { agent: process.env.PI_CODING_AGENT_DIR, hidden: process.env.PI_WEB_HIDDEN_FILE, cache: process.env.XDG_CACHE_HOME };
   t.after(async () => {
@@ -396,6 +399,7 @@ test("grouped scans yield and never publish a binding rewritten between slices",
 });
 
 test("an unindexed session leaves verified associations available but removal fails closed", async (t) => {
+  if (process.platform === "win32") return t.skip("Windows process inspection is intentionally fail-closed");
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pi-web-worktree-unknown-session-")));
   const previous = process.env.PI_CODING_AGENT_DIR, oldCache = process.env.XDG_CACHE_HOME;
   t.after(async () => {

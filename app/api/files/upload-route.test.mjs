@@ -32,6 +32,7 @@ globalThis.__piAllowedRootsCache = undefined;
 globalThis.__piKnownProjectsRuntime = undefined;
 
 const routeSource = fs.readFileSync(new URL("./[...path]/route.ts", import.meta.url), "utf8");
+const folderUploadUnsupported = process.platform === "win32" ? "Folder upload requires macOS or Linux" : false;
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true, moduleCache: false });
 const { POST } = await jiti.import("./[...path]/route.ts");
 
@@ -142,7 +143,7 @@ async function postTree(target, { paths, directories, files = [], strategy = "er
   return POST(request, { params: Promise.resolve({ path: ["~", "workspace", target] }) });
 }
 
-test("publishes a folder tree with equal leaf names and an empty directory", async () => {
+test("publishes a folder tree with equal leaf names and an empty directory", { skip: folderUploadUnsupported }, async () => {
   const target = fs.mkdtempSync(path.join(workspace, "tree-"));
   const response = await postTree(path.basename(target), {
     paths: ["bundle/left/item.txt", "bundle/right/item.txt"],
@@ -156,7 +157,7 @@ test("publishes a folder tree with equal leaf names and an empty directory", asy
   assert.deepEqual(fs.readdirSync(target), ["bundle"]);
 });
 
-test("publishes a completely empty folder without placeholder files", async () => {
+test("publishes a completely empty folder without placeholder files", { skip: folderUploadUnsupported }, async () => {
   const target = fs.mkdtempSync(path.join(workspace, "tree-empty-"));
   const response = await postTree(path.basename(target), { paths: [], directories: ["empty"] });
   assert.equal(response.status, 200);
@@ -165,7 +166,7 @@ test("publishes a completely empty folder without placeholder files", async () =
   assert.deepEqual(fs.readdirSync(target), ["empty"]);
 });
 
-test("reports conflicts, skips entire existing roots, and refuses overwrite", async () => {
+test("reports conflicts, skips entire existing roots, and refuses overwrite", { skip: folderUploadUnsupported }, async () => {
   const target = fs.mkdtempSync(path.join(workspace, "tree-conflict-"));
   fs.mkdirSync(path.join(target, "existing"));
   fs.writeFileSync(path.join(target, "existing", "item.txt"), "keep");
@@ -189,7 +190,7 @@ test("reports conflicts, skips entire existing roots, and refuses overwrite", as
   assert.deepEqual(fs.readdirSync(target).sort(), ["existing", "new"]);
 });
 
-test("simultaneous folder uploads never combine or overwrite one another", async () => {
+test("simultaneous folder uploads never combine or overwrite one another", { skip: folderUploadUnsupported }, async () => {
   const target = fs.mkdtempSync(path.join(workspace, "tree-race-"));
   const responses = await Promise.all(["left", "right"].map((label) => postTree(path.basename(target), {
     paths: [`folder/${label}.txt`], directories: ["folder"], files: [label],
@@ -203,7 +204,7 @@ test("simultaneous folder uploads never combine or overwrite one another", async
   assert.deepEqual(fs.readdirSync(target), ["folder"]);
 });
 
-test("rejects an ambiguous folder tree before writing anything", async () => {
+test("rejects an ambiguous folder tree before writing anything", { skip: folderUploadUnsupported }, async () => {
   const target = fs.mkdtempSync(path.join(workspace, "tree-invalid-"));
   const result = await postTree(path.basename(target), {
     paths: ["folder/item", "folder/item"], directories: ["folder"], files: ["first", "second"],
@@ -212,7 +213,7 @@ test("rejects an ambiguous folder tree before writing anything", async () => {
   assert.deepEqual(fs.readdirSync(target), []);
 });
 
-test("aborting a folder request releases its waiting body reader without publishing", { timeout: 10_000 }, async () => {
+test("aborting a folder request releases its waiting body reader without publishing", { timeout: 10_000, skip: folderUploadUnsupported }, async () => {
   const target = fs.mkdtempSync(path.join(workspace, "tree-abort-"));
   const { promise: bodyRead, resolve: startedReading } = Promise.withResolvers();
   const abort = new AbortController();

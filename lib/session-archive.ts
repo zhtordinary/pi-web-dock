@@ -633,6 +633,8 @@ export function verifyArchiveManifest(manifest: ArchiveIntentManifest, location:
 }
 
 function syncArchivePath(path: string, directory = false): void {
+  // shortcut: Windows has no portable directory fsync; file contents are still flushed, and the journal remains the recovery source.
+  if (directory && process.platform === "win32") return;
   const fd = openSync(path, directory ? directoryOpenMode() : "r");
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }

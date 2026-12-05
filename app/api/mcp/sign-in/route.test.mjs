@@ -51,7 +51,7 @@ const authPath = join(agentDir, "mcp-auth.json");
 const marker = join(root, "command-ran");
 const windowsProbePath = marker.replaceAll("\\", "/").replaceAll("'", "\\'");
 const probeCommand = process.platform === "win32"
-  ? `!node -e "require('node:fs').writeFileSync('${windowsProbePath}', 'probe')"`
+  ? `!node -e "require('node:fs').writeFileSync('${windowsProbePath}', 'probe')" && echo probe`
   : `!touch ${marker} && echo probe`;
 const store = new ProjectTrustStore(agentDir);
 

@@ -62,6 +62,7 @@ test("preview identity binds 30142 to the physical production selector", async (
   const selector = join(install, "preview-30142");
   mkdirSync(releases, { recursive: true });
   const identity = writeIdentity(target);
+  const physicalTarget = realpathSync.native(target);
   linkDirectory(target, selector);
   process.env.PI_WEB_INSTALL_DIR = install;
   process.env.PI_WEB_30142_SELECTOR = selector;
@@ -89,12 +90,12 @@ test("preview identity binds 30142 to the physical production selector", async (
     buildId: identity.buildId,
     artifactSha256: identity.artifactSha256,
     lockfileSha256: identity.lockfileSha256,
-    installationPath: target,
+    installationPath: physicalTarget,
   });
   const response = await GET(new Request("http://localhost:30142/api/preview-build"));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Cache-Control"), "no-store");
-  assert.equal((await response.json()).installationPath, target);
+  assert.equal((await response.json()).installationPath, physicalTarget);
   const pendingMetadata = JSON.parse(await (await import("node:fs/promises")).readFile(join(target, ".pi-web-reader-release.json"), "utf8"));
   pendingMetadata.health = "pending";
   delete pendingMetadata.sourceDirty;
@@ -189,6 +190,7 @@ test("production checks current and never mistakes a newer preview for a product
   const install = join(root, "install"), production = join(install, "releases", "production"), preview = join(install, "releases", "preview");
   writeIdentity(production, { readerCommit: "d".repeat(40) });
   writeIdentity(preview);
+  const physicalProduction = realpathSync.native(production);
   const currentSelector = join(install, "current"), previewSelector = join(install, "preview-30142");
   linkDirectory(production, currentSelector);
   linkDirectory(preview, previewSelector);
@@ -210,7 +212,7 @@ test("production checks current and never mistakes a newer preview for a product
   assert.equal(response.headers.get("Cache-Control"), "no-store");
   const identity = await response.json();
   assert.equal(identity.channel, "production");
-  assert.equal(identity.installationPath, production);
+  assert.equal(identity.installationPath, physicalProduction);
   assert.equal(identity.readerCommit, "d".repeat(40));
   assert.equal((await routeModule.GET()).status, 200, "old pages retain their polling URL");
   process.env.PI_WEB_30142_SELECTOR = join(root, "missing-preview-selector");

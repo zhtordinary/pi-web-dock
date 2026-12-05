@@ -598,8 +598,13 @@ export async function listProjectSessions(
 
   const project = await resolveProject(requestedRoot);
   const projectCwds: string[] = [];
+  const physicalPath = (cwd: string): string => {
+    try { return process.platform === "win32" || process.platform === "darwin" ? realpathSync.native(cwd) : realpathSync(cwd); }
+    catch { return cwd; }
+  };
   const addProjectCwd = (cwd: string) => {
-    if (!projectCwds.some((existing) => samePath(existing, cwd))) projectCwds.push(cwd);
+    const physical = physicalPath(cwd);
+    if (!projectCwds.some((existing) => samePath(physicalPath(existing), physical))) projectCwds.push(cwd);
   };
   addProjectCwd(requestedRoot);
   addProjectCwd(project.projectRoot);

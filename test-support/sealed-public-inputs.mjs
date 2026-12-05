@@ -90,7 +90,7 @@ export async function createSealedPublicInputEnvironment(label = "test") {
       for (const [key, value] of previous) {
         if (value === undefined) delete process.env[key]; else process.env[key] = value;
       }
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, ...(process.platform === "win32" ? { maxRetries: 30, retryDelay: 100 } : {}) });
       try {
         await lstat(root);
         throw new Error("Sealed public fixture still exists after cleanup");

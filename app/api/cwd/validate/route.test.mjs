@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -29,10 +30,11 @@ test("validated cwd responses include server-resolved project identity", async (
   }));
 
   assert.equal(response.status, 200);
+  const physicalCwd = realpathSync.native(cwd);
   assert.deepEqual(await response.json(), {
     success: true,
     cwd,
-    projectRoot: cwd,
-    projectKey: projectIdentityKey(cwd),
+    projectRoot: physicalCwd,
+    projectKey: projectIdentityKey(physicalCwd),
   });
 });
