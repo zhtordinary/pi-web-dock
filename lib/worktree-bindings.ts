@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
 import type { SessionEntry, SessionInfo } from "./types";
 
@@ -42,7 +42,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function normalizeAbsolutePath(value: unknown): string | undefined {
   if (typeof value !== "string" || !isAbsolute(value)) return undefined;
-  return normalize(value);
+  try { return normalize(realpathSync.native(value)); } catch { return normalize(value); }
 }
 
 function parseBinding(value: unknown): WorktreeBindingData | undefined {

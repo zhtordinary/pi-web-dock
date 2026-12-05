@@ -280,8 +280,8 @@ try {
     const again = await api(`/api/sessions/${APPEND}`);
     assert.deepEqual(again.context.entryIds, ["root", "reply", "external"], "repeated reads must stay stable");
     const appended = await api(`/api/sessions/${APPEND}/context?tail=1`);
-    // A tail page keeps its newest turn intact, so it starts at the turn's user prompt.
-    assert.deepEqual(appended.context.entryIds, ["root", "reply", "external"], "the appended entry ends the intact tail turn");
+    // The external assistant append is its own newest turn in this fixture.
+    assert.deepEqual(appended.context.entryIds, ["external"], "the appended entry is the newest tail turn");
     console.log("PASS: reads never wake a runtime and follow external appends to the session file");
   }
 

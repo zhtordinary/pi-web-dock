@@ -15,6 +15,7 @@ export function subscribeSessionWaitChanges(root = getSessionWaitStateRoot(), ch
   if (!state) {
     let watcher: FSWatcher | undefined, closed = false, pending = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let directory = root;
     const recover = () => {
       watcher?.close(); watcher = undefined;
       if (!closed && !retry) { retry = setTimeout(() => { retry = undefined; attach(); }, 1000); retry.unref(); }
@@ -28,7 +29,7 @@ export function subscribeSessionWaitChanges(root = getSessionWaitStateRoot(), ch
     function attach() {
       if (closed) return;
       watcher?.close();
-      let directory = root;
+      directory = root;
       while (!existsSync(directory) && dirname(directory) !== directory) directory = dirname(directory);
       try {
         watcher = watch(watchDirectory(directory), { persistent: false }, (_event, filename) => {

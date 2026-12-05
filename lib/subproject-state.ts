@@ -3,6 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { writePrivateFileAtomicSync } from "./atomic-file.ts";
 import { getPiSessionRoots } from "./session-archive";
+import { projectIdentityKey } from "./project-identity";
 
 export const SUBPROJECT_SCHEMA_VERSION = 1 as const;
 
@@ -191,10 +192,10 @@ function sessionIdsOnDisk(): Set<string> | undefined {
 export function canonicalProjectKey(input: string): string {
   const key = input.trim();
   const workspaceRoot = process.env.PI_WEB_WORKSPACE_ROOT || process.env.HOME || ".";
-  if (key.startsWith("path:")) return `path:${resolve(workspaceRoot, key.slice("path:".length))}`;
+  if (key.startsWith("path:")) return `path:${projectIdentityKey(resolve(workspaceRoot, key.slice("path:".length)))}`;
   // SessionInfo historically exposed a bare absolute path while subproject
   // state used the tagged `path:` form.
-  if (isAbsolute(key)) return `path:${resolve(key)}`;
+  if (isAbsolute(key)) return `path:${projectIdentityKey(resolve(key))}`;
   return key;
 }
 

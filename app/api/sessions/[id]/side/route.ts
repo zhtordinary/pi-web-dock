@@ -195,29 +195,26 @@ async function waitForDurableSidePrompt(wrapper: AgentSessionWrapper, path: stri
 
   return new Promise((resolve, reject) => {
     let finished = false;
-    let unsubscribe: (() => void) | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let poll: ReturnType<typeof setInterval> | undefined;
     const finish = (callback: () => void) => {
       if (finished) return;
       finished = true;
-      if (timer) clearTimeout(timer);
-      if (poll) clearInterval(poll);
-      unsubscribe?.();
+      clearTimeout(timer);
+      clearInterval(poll);
+      unsubscribe();
       callback();
     };
     const check = () => {
       const durable = durableSidePrompt(path);
       if (durable) finish(() => resolve(durable));
     };
-    unsubscribe = wrapper.onEvent((event) => {
+    const unsubscribe = wrapper.onEvent((event) => {
       if (event.type === "message_end" && event.message && typeof event.message === "object" && (event.message as { role?: unknown }).role === "user") {
         queueMicrotask(check);
       }
     });
-    timer = setTimeout(() => finish(() => reject(new Error("The side question was not persisted"))), SIDE_FIRST_MESSAGE_TIMEOUT_MS);
+    const timer = setTimeout(() => finish(() => reject(new Error("The side question was not persisted"))), SIDE_FIRST_MESSAGE_TIMEOUT_MS);
     timer.unref?.();
-    poll = setInterval(check, 25);
+    const poll = setInterval(check, 25);
     poll.unref?.();
     check();
   });

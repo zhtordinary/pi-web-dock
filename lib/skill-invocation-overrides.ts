@@ -19,10 +19,11 @@ function canonicalPathOrResolve(path: string): string {
 export function skillInvocationOverrideKey(filePath: string, homeDir = homedir()): string {
   // Canonicalize the home too, so macOS /var and /private/var aliases share one key.
   const home = canonicalPathOrResolve(homeDir);
+  const apparentHome = resolve(homeDir);
   const apparentPath = resolve(filePath);
   const canonicalPath = canonicalPathOrResolve(filePath);
-  const withinHome = (candidate: string): string | undefined => {
-    const relativeHomePath = relative(home, candidate);
+  const withinHome = (base: string, candidate: string): string | undefined => {
+    const relativeHomePath = relative(base, candidate);
     return relativeHomePath && relativeHomePath !== ".."
       && !relativeHomePath.startsWith(`..${sep}`) && !isAbsolute(relativeHomePath)
       ? `top-level:~/${relativeHomePath.split(sep).join("/")}`
@@ -30,7 +31,7 @@ export function skillInvocationOverrideKey(filePath: string, homeDir = homedir()
   };
   // Prefer the real home-relative identity, but keep discovered home paths
   // portable when a global Skill symlink resolves outside the home directory.
-  return withinHome(canonicalPath) ?? withinHome(apparentPath)
+  return withinHome(home, canonicalPath) ?? withinHome(apparentHome, apparentPath)
     ?? `top-level:${canonicalPath.replaceAll("\\", "/")}`;
 }
 

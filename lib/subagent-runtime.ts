@@ -1305,11 +1305,10 @@ export function createSubagentController(
     return new Promise((resolve) => {
       let settled = false;
       let sending = false;
-      let idleCheck: ReturnType<typeof setInterval> | undefined;
       const finish = (outcome: "delivered" | "consumed" | "idle") => {
         if (settled) return;
         settled = true;
-        if (idleCheck) clearInterval(idleCheck);
+        clearInterval(idleCheck);
         queueMicrotask(unsubscribe);
         resolve(outcome);
       };
@@ -1325,7 +1324,7 @@ export function createSubagentController(
             console.error("[pi-web] failed to steer subagent completion:", error instanceof Error ? error.message : error);
           });
       }) ?? (() => finish("idle"));
-      idleCheck = setInterval(() => {
+      const idleCheck = setInterval(() => {
         if (!parent.isAlive() || !parent.isRunning()) finish("idle");
       }, PARENT_IDLE_POLL_MS);
     });

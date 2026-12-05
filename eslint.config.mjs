@@ -15,7 +15,7 @@ const eslintConfig = [
     },
   },
   {
-    files: ["test-fixtures/shared-pricing/**/*.cjs"],
+    files: ["test-fixtures/shared-pricing/**/*.cjs", "bin/**/*.cjs", "bin/pi-web.js", "bin/pi-web-setup.js"],
     rules: {
       "@typescript-eslint/no-require-imports": "off",
     },
