@@ -34,7 +34,7 @@ test("validated cwd responses include server-resolved project identity", async (
   assert.deepEqual(await response.json(), {
     success: true,
     cwd,
-    projectRoot: physicalCwd,
+    projectRoot: process.platform === "win32" ? physicalCwd : cwd,
     projectKey: projectIdentityKey(physicalCwd),
   });
 });

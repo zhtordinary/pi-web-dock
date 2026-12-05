@@ -248,6 +248,12 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   const generatedAt = new Date().toISOString();
   const config = readConfig();
   const device = localDevice(config, generatedAt);
+  const projectPathIdentityKeys = (value: string): string[] => {
+    const path = value.trim();
+    if (!path) return [];
+    const key = projectIdentityKey(path);
+    return [...new Set([path, key, `path:${key}`])];
+  };
   let preliminaryFavorites: Set<string> | null = null;
   if (scope === "favorites" && !completionView) {
     preliminaryFavorites = new Set();
@@ -392,16 +398,19 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   const scopedProjectKeys = new Set(
     activities
       .filter((item) => !isHiddenRelation(item.session.relation))
-      .map((item) => item.projectKey),
+      .flatMap((item) => [
+        item.projectKey,
+        ...projectPathIdentityKeys(item.session.projectRoot ?? item.session.cwd ?? ""),
+      ]),
   );
   const visibleKnownProjects = listKnownProjects().filter((project) => {
     if (!visibilityAvailable) return false;
-    const key = projectIdentityKey(project.path);
-    if (scope === "hidden") return deviceHidden || hidden.projects.includes(key);
+    const keys = projectPathIdentityKeys(project.path);
+    if (scope === "hidden") return deviceHidden || keys.some((candidate) => hidden.projects.includes(candidate));
     if (scope === "favorites" || scope === "to_discuss" || scope === "to_revise" || scope === "completed") {
-      return scopedProjectKeys.has(key);
+      return keys.some((candidate) => scopedProjectKeys.has(candidate));
     }
-    return !(deviceHidden || hidden.projects.includes(key));
+    return !(deviceHidden || keys.some((candidate) => hidden.projects.includes(candidate)));
   });
   // Git state is display-only; an unprobed project remains unknown until its background lookup completes.
   const knownProjects = visibleKnownProjects.map((project) => {

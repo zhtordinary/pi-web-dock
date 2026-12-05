@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isAbsolute } from "node:path";
 
 export const REMOTE_HOST_CONTRACT_VERSION = 1;
 // Same-process only: the Reader producer installs this exact registry on
@@ -84,8 +85,8 @@ export function resolveReaderHostBinding(bridge, expected) {
   if (typeof manager.getSessionId !== "function" || manager.getSessionId() !== binding.sessionId) {
     throw error("scope-mismatch", "Reader SessionManager does not identify the bound session");
   }
-  if (typeof binding.cwd !== "string" || !binding.cwd.startsWith("/") ||
-      typeof binding.agentDir !== "string" || !binding.agentDir.startsWith("/")) {
+  if (typeof binding.cwd !== "string" || !isAbsolute(binding.cwd) ||
+      typeof binding.agentDir !== "string" || !isAbsolute(binding.agentDir)) {
     throw error("cwd-denied", "Reader host binding paths are invalid");
   }
   if (expected.cwd !== undefined && expected.cwd !== binding.cwd) {
@@ -236,7 +237,7 @@ function validateScopeInput(input) {
     throw error("invalid-request", "scope sessionId is invalid");
   }
   if (typeof input.cwd !== "string" || typeof input.agentDir !== "string" ||
-      !input.cwd.startsWith("/") || !input.agentDir.startsWith("/")) {
+      !isAbsolute(input.cwd) || !isAbsolute(input.agentDir)) {
     throw error("cwd-denied", "scope cwd and agentDir must be absolute trusted paths");
   }
   if (!Array.isArray(input.activeTools) || !input.activeTools.every(tool => typeof tool === "string")) {

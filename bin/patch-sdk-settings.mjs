@@ -9,8 +9,8 @@ const identities = {
   bundle: ["d4a719850db037494812e37ee19f73e61fd141a67d7e7e5149a4bf137a24a00e", "8631ecd7997db59e0771ab9199073109dee4ce1feede45db6a7de4aff1ee4260"],
 };
 const digest = (value) => createHash("sha256").update(value).digest("hex");
-const app = realpathSync(join(dirname(fileURLToPath(import.meta.url)), ".."));
-const sdk = realpathSync(dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")))));
+const app = realpathSync.native(join(dirname(fileURLToPath(import.meta.url)), ".."));
+const sdk = realpathSync.native(dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")))));
 const sdkRelative = relative(app, sdk);
 if (!sdkRelative || sdkRelative === ".." || sdkRelative.startsWith(`..${sep}`)) {
   throw new Error("Pi SDK is shared outside this installation; refusing to modify it");
@@ -20,7 +20,7 @@ if (JSON.parse(readFileSync(join(sdk, "package.json"), "utf8")).version !== "1.7
 }
 
 function plan(file, [before, after], transform) {
-  if (!lstatSync(file).isFile() || realpathSync(file) !== file) throw new Error("Pi SDK source must be an unlinked regular file");
+  if (!lstatSync(file).isFile() || realpathSync.native(file) !== file) throw new Error("Pi SDK source must be an unlinked regular file");
   const source = readFileSync(file, "utf8");
   const hash = digest(source);
   if (hash === after) return null;
@@ -63,7 +63,7 @@ const changes = [
 const helperSource = join(app, "bin/reader-settings-lease.cjs");
 const helper = join(sdk, "dist/core/reader-settings-lease.cjs");
 try {
-  if (!lstatSync(helper).isFile() || realpathSync(helper) !== helper) throw new Error("Unexpected Pi SDK helper path");
+  if (!lstatSync(helper).isFile() || realpathSync.native(helper) !== helper) throw new Error("Unexpected Pi SDK helper path");
   const existing = readFileSync(helper);
   if (digest(existing) !== digest(readFileSync(helperSource))) throw new Error("Unexpected Pi SDK settings lock helper");
 } catch (error) {

@@ -56,7 +56,7 @@ export async function assertFileRenameGitSafe(
   const foldCase = process.platform === "win32" || process.platform === "darwin";
   const isGitEntry = (name: string) => (foldCase ? name.toLowerCase() : name) === ".git";
   const refuse = () => { throw new Error("Rename refused: Git checkout or metadata must be managed by Git"); };
-  if ([sourcePath, targetPath, parent].some(file => file.split(path.sep).some(isGitEntry))) refuse();
+  if ([sourcePath, targetPath, parent].some(file => file.split(/[\\\\/]/).some(isGitEntry))) refuse();
 
   signal.throwIfAborted();
   if (sourceStat.isDirectory()) {

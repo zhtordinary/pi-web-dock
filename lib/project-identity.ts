@@ -85,6 +85,12 @@ function readGitRemote(root: string): string | null {
   }
 }
 
+function canonicalizeWindowsPath(projectRoot: string): string {
+  if (process.platform !== "win32") return projectRoot;
+  try { return realpathSync.native(projectRoot); }
+  catch { return projectRoot; }
+}
+
 function canonicalizeDarwinPath(projectRoot: string): string {
   try {
     return realpathSync.native(projectRoot);
@@ -121,9 +127,11 @@ export function projectIdentityKey(
 ): string {
   if (!projectRoot) return projectRoot;
   const pathApi = platform === "win32" ? path.win32 : path.posix;
-  const filesystemRoot = platform === "darwin"
-    ? canonicalizeDarwinPath(projectRoot)
-    : projectRoot;
+  const filesystemRoot = platform === "win32"
+    ? canonicalizeWindowsPath(projectRoot)
+    : platform === "darwin"
+      ? canonicalizeDarwinPath(projectRoot)
+      : projectRoot;
   const normalized = pathApi.normalize(filesystemRoot);
   const rootLength = pathApi.parse(normalized).root.length;
   let end = normalized.length;

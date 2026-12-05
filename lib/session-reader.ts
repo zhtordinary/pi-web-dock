@@ -604,7 +604,7 @@ export async function listProjectSessions(
   };
   const addProjectCwd = (cwd: string) => {
     const physical = physicalPath(cwd);
-    if (!projectCwds.some((existing) => samePath(physicalPath(existing), physical))) projectCwds.push(cwd);
+    if (!projectCwds.some((existing) => samePath(physicalPath(existing), physical))) projectCwds.push(physical);
   };
   addProjectCwd(requestedRoot);
   addProjectCwd(project.projectRoot);
