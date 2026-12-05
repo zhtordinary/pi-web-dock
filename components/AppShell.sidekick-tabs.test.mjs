@@ -863,6 +863,33 @@ test("Sidekick enters pending before reserve and preserves a switched draft thro
   }
 });
 
+test("Sidekick lists topics newest first and opens the newest topic", async () => {
+  const sessions = [1, 2, 3, 4].map((index) => ({
+    ...sideInfo,
+    id: `created-side-${index}`,
+    created: `2026-01-0${index}T00:00:00.000Z`,
+    modified: `2026-01-0${index}T00:00:01.000Z`,
+    firstMessage: `persisted question ${index}`,
+    sideFirstEntryId: `side-first-user-${index}`,
+  }));
+  const mounted = await mountDrawer({
+    messagesInfo: sessions.at(-1),
+    fetchImpl: async (_input, init = {}) => {
+      if ((init.method ?? "GET") === "GET") return jsonResponse({ sessions });
+      return jsonResponse({ error: "unexpected POST" }, false, 500);
+    },
+  });
+  try {
+    await waitForDom(() => mounted.container.querySelectorAll('[role="tab"]').length === sessions.length, "the Side topics did not load");
+    const tabs = [...mounted.container.querySelectorAll('[role="tab"]')];
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ["Topic 4", "Topic 3", "Topic 2", "Topic 1"]);
+    assert.deepEqual(tabs.map((tab) => tab.dataset.sidekickThreadId), sessions.toReversed().map((session) => session.id));
+    assert.equal(mounted.container.querySelector('[role="tab"][aria-selected="true"]')?.dataset.sidekickThreadId, sessions.at(-1).id);
+  } finally {
+    await mounted.unmount();
+  }
+});
+
 test("Sidekick keeps ChatWindow quotes through deferred empty-list hydration and reopen", { timeout: 15_000 }, async () => {
   const sharedStorage = createSharedStorage();
   const pendingLists = [];

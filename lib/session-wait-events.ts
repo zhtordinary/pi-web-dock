@@ -20,7 +20,6 @@ export function subscribeSessionWaitChanges(root = getSessionWaitStateRoot(), ch
       watcher?.close(); watcher = undefined;
       if (!closed && !retry) { retry = setTimeout(() => { retry = undefined; attach(); }, 1000); retry.unref(); }
     };
-    const names = new Set([`${channel}.json`]);
     const fingerprint = () => {
       try { const stat = statSync(`${root}/${channel}.json`); return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`; }
       catch { return "missing"; }
@@ -33,7 +32,6 @@ export function subscribeSessionWaitChanges(root = getSessionWaitStateRoot(), ch
       while (!existsSync(directory) && dirname(directory) !== directory) directory = dirname(directory);
       try {
         watcher = watch(watchDirectory(directory), { persistent: false }, (_event, filename) => {
-          if (filename && existsSync(root) && directory === root && !names.has(basename(filename.toString()))) return;
           if (filename && directory !== root && filename.toString() !== relative(directory, root).split(sep)[0]) return;
           if (pending) return;
           pending = true;

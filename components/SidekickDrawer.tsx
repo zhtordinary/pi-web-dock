@@ -1628,7 +1628,7 @@ export function SidekickDrawer({
           images: composer.images,
           count: info.sideMessageCount ?? 0,
         };
-      });
+      }).reverse();
       setSideSessionCount(persisted.length);
       const recoveredActiveId = recoveredDrafts.find(({ threadId, info }) => threadId === activeIdRef.current && info)?.info?.id;
       // An in-memory empty draft is only a fallback: unreadable stored drafts must still block sending.
