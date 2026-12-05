@@ -903,6 +903,40 @@ interface MovedChildEntry {
   targetPath: string;
 }
 
+function isWindowsDirectoryRenameError(error: unknown): boolean {
+  return process.platform === "win32" && (error as NodeJS.ErrnoException)?.code === "EPERM";
+}
+
+function moveChildRootWithWindowsFallback(sourceRoot: string, targetRoot: string): void {
+  try {
+    renameSync(sourceRoot, targetRoot);
+    return;
+  } catch (error) {
+    if (!isWindowsDirectoryRenameError(error)) throw error;
+  }
+  mkdirSync(targetRoot, { recursive: false });
+  const moveEntries = (source: string, target: string): void => {
+    for (const entry of readdirSync(source, { withFileTypes: true })) {
+      const sourcePath = join(source, entry.name);
+      const targetPath = join(target, entry.name);
+      if (entry.isDirectory()) {
+        try {
+          renameSync(sourcePath, targetPath);
+        } catch (error) {
+          if (!isWindowsDirectoryRenameError(error)) throw error;
+          mkdirSync(targetPath, { recursive: false });
+          moveEntries(sourcePath, targetPath);
+          rmSync(sourcePath, { recursive: false, force: false });
+        }
+      } else {
+        renameSync(sourcePath, targetPath);
+      }
+    }
+  };
+  moveEntries(sourceRoot, targetRoot);
+  rmSync(sourceRoot, { recursive: false, force: false });
+}
+
 /**
  * Merge disjoint persisted child runs left by a legacy child-only move. A
  * child run that exists on both sides is ambiguous and remains fail-closed;
@@ -1089,7 +1123,7 @@ export function movePiSessionFile(
       if (sourceChildHasPersistentFiles && targetChildRootExists) {
         mergeExistingChildRoot(sourceChildRoot, targetChildRoot, targetLabel, movedChildEntries);
       } else if (sourceChildHasPersistentFiles) {
-        renameSync(sourceChildRoot, targetChildRoot);
+        moveChildRootWithWindowsFallback(sourceChildRoot, targetChildRoot);
         childMoved = true;
       }
       renameSync(filePath, targetPath);
@@ -1139,7 +1173,7 @@ export function movePiSessionFile(
         try { renameSync(moved.targetPath, moved.sourcePath); } catch { /* preserve original error */ }
       }
       if (childMoved) {
-        try { renameSync(targetChildRoot, sourceChildRoot); } catch { /* preserve original error */ }
+        try { moveChildRootWithWindowsFallback(targetChildRoot, sourceChildRoot); } catch { /* preserve original error */ }
       }
       if (parentMoved) {
         try { renameSync(targetPath, filePath); } catch { /* preserve original error */ }
