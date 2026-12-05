@@ -66,6 +66,13 @@ test("delete confirms the paired Reader before moving the bundle", () => {
   assert.match(routeSource, /session_cross_process_control_unconfirmed/);
 });
 
+test("runtime-only draft deletion does not require a paired transcript", () => {
+  const deletion = routeSource.slice(routeSource.indexOf("export async function DELETE"));
+  assert.match(deletion, /const hasPersistedFile = Boolean\(filePath && existsSync\(filePath\)\)/);
+  assert.match(deletion, /if \(hasPersistedFile\) \{[\s\S]*?confirmSiblingShutdown/);
+  assert.match(deletion, /if \(!hasPersistedFile\) \{[\s\S]*?closeIdleSession\(id, filePath\)[\s\S]*?confirmSiblingShutdown/);
+});
+
 test("delete moves the complete session bundle into TokenMonitor deleted_sessions", () => {
   assert.match(routeSource, /movePiSessionToDeleted\(persistedPath, reparentedChildren\)/);
   assert.match(routeSource, /setTokenMonitorDeletedFlag\(deletedPath, true\)/);

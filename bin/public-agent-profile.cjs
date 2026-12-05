@@ -30,8 +30,8 @@ const PUBLIC_FULL_PROFILE = Object.freeze([
   }),
   Object.freeze({
     name: "undici",
-    version: "8.14.0",
-    source: "npm:undici@8.14.0",
+    version: "8.14.1",
+    source: "npm:undici@8.14.1",
     kind: "runtime",
   }),
 ]);

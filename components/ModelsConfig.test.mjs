@@ -76,6 +76,7 @@ import { createJiti } from "jiti";
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
 const {
   copyModelEntry,
+  isRevisionConflict,
   moveModelEntry,
   moveProviderEntry,
   modelDropIndex,
@@ -92,6 +93,7 @@ const {
 const { modelDiscoveryKey } = await jiti.import("../lib/model-discovery.ts");
 
 const source = await readFile(new URL("./ModelsConfig.tsx", import.meta.url), "utf8");
+const pluginSource = await readFile(new URL("./PluginModelConfig.tsx", import.meta.url), "utf8");
 const helperSource = await readFile(new URL("./models-config-helpers.ts", import.meta.url), "utf8");
 
 test("model config response parsing reports HTTP failures instead of raw JSON syntax errors", async () => {
@@ -107,6 +109,19 @@ test("model config response parsing reports HTTP failures instead of raw JSON sy
     await readApiJson(new Response(JSON.stringify({ success: true }), { headers: { "content-type": "application/json" } })),
     { success: true },
   );
+});
+
+test("revision conflicts are identified without treating other 409 responses as stale drafts", () => {
+  assert.equal(isRevisionConflict(409, "revision_conflict"), true);
+  assert.equal(isRevisionConflict(409, "configuration_busy"), false);
+  assert.equal(isRevisionConflict(200, "revision_conflict"), false);
+  assert.equal(isRevisionConflict(409, undefined, "Configuration revision changed"), true);
+});
+
+test("plugin model save reloads the latest revision after a CAS conflict", () => {
+  assert.match(pluginSource, /isRevisionConflict\(response\.status, data\.code, data\.error\)/);
+  assert.match(pluginSource, /reloadNotice\.current/);
+  assert.match(pluginSource, /setRevision\(\(value\) => value \+ 1\)/);
 });
 
 test("model save requires an explicit success response and reports refresh issues", () => {

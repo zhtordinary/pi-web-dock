@@ -79,7 +79,9 @@ test("lists and saves the configured plugin once, with explicit concurrency prot
   assert.deepEqual(saved.model, { provider: "fixture", modelId: "model" });
   const document = JSON.parse(await readFile(join(root, "fixture", "config.json"), "utf8"));
   assert.deepEqual(document.inference, { suggesterModel: "fixture/model", seederModel: "fixture/model", suggesterThinking: "low", seederThinking: "low" });
-  assert.equal((await PUT(request({ id: row.id, revision: row.revision, thinking: "high" }))).status, 409);
+  const stale = await PUT(request({ id: row.id, revision: row.revision, thinking: "high" }));
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).code, "revision_conflict");
   assert.equal(disposed, 2);
 });
 

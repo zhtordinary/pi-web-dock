@@ -11,6 +11,7 @@ const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.Modu
 const deps = {
   react: React,
   "react/jsx-runtime": jsxRuntime,
+  "lucide-react": { Archive: () => null, AlertTriangle: () => null },
   "@/hooks/useI18n": { useI18n: () => ({ t: key => key }) },
   "@/lib/session-display": { sessionDisplayTitle: session => session.name || session.id },
   "@/lib/session-activity-types": {},
@@ -29,12 +30,14 @@ test("pending and unknown archives render separately without claiming completion
     { ...base, operationId: "operation-e", phase: "blocked", reason: "archive_sibling_upgrade_required" },
   ] }));
   assert.match(html, /archivePending\.title/);
+  assert.match(html, /archivePending\.subtitle/);
   assert.match(html, /Session A/);
   assert.match(html, /session-b/);
   assert.match(html, /archivePending\.unknown/);
   assert.match(html, /archivePending\.review/);
   assert.match(html, /archivePending\.offline/);
   assert.match(html, /archivePending\.siblingUpgrade/);
+  assert.doesNotMatch(html, /archive_background_result_unknown/);
   assert.match(html, /disabled=""/);
   assert.doesNotMatch(html, /archivePending\.completed/);
 });

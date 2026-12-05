@@ -20,6 +20,11 @@ export interface SessionToolSelectionPolicy {
   strict: boolean;
 }
 
+export type SessionToolSelectionState =
+  | { kind: "none" }
+  | { kind: "cleared" }
+  | { kind: "policy"; policy: SessionToolSelectionPolicy };
+
 /**
  * Written when the user returns a session to pi's configured defaults. The session
  * log is append-only, so an earlier pin can only be retracted by a later entry that
@@ -58,16 +63,22 @@ export function readSessionToolSelection(entries: readonly SessionEntry[]): stri
   return policy?.tools;
 }
 
-/** Return the newest valid selection together with its per-session policy. */
-export function readSessionToolSelectionPolicy(entries: readonly SessionEntry[]): SessionToolSelectionPolicy | undefined {
+/** Return the newest valid selection together with whether a clear marker won. */
+export function readSessionToolSelectionState(entries: readonly SessionEntry[]): SessionToolSelectionState {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
     if (entry.type !== "custom" || entry.customType !== TOOL_SELECTION_TYPE) continue;
     const policy = parseToolSelectionData(entry.data);
     if (policy === undefined) continue;
-    return policy === CLEARED ? undefined : policy;
+    return policy === CLEARED ? { kind: "cleared" } : { kind: "policy", policy };
   }
-  return undefined;
+  return { kind: "none" };
+}
+
+/** Return the newest valid selection together with its per-session policy. */
+export function readSessionToolSelectionPolicy(entries: readonly SessionEntry[]): SessionToolSelectionPolicy | undefined {
+  const state = readSessionToolSelectionState(entries);
+  return state.kind === "policy" ? state.policy : undefined;
 }
 
 export function validateSessionToolSelection(tools: unknown): string[] {

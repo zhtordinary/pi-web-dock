@@ -66,7 +66,7 @@ for (const file of ["SessionActivityMeta.tsx", "SessionActivityPanel.tsx"]) {
     async function render() {
       cursor = 0;
       effects = [];
-      const projection = context.renderCost("session-1", version, undefined, rootRef);
+      const projection = context.renderCost("session-1", undefined, version, undefined, rootRef);
       for (const effect of effects) effect();
       await new Promise((resolve) => setImmediate(resolve));
       return projection;

@@ -40,7 +40,8 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
         sessionId: id, operationId: body.operationId ?? randomUUID(),
       }) }));
     }
-    const sourceArchived = !archived;
+    const restoring = !archived;
+    const sourceArchived = restoring;
     const requestedSource = await resolveSessionPath(id, { archived: sourceArchived });
     const requestedTarget = requestedSource ? null : await resolveSessionPath(id, { archived });
     const requestedPath = requestedSource ?? requestedTarget;
@@ -73,19 +74,25 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       ...listSideSessionFiles(targetParent, bundleId),
     ])].sort();
     const sidePaths = readSides();
-    const hadRuntime = getRpcSession(bundleId)?.isAlive() === true;
-    await closeIdleSession(bundleId, source);
-    const sibling = await controlSiblingSession(bundleId, "shutdown");
-    if (!alreadyAt && !hadRuntime && sibling?.hadRuntime !== true && isSessionFileRecentlyChanged(source)) {
+    const hadRuntime = !restoring && getRpcSession(bundleId)?.isAlive() === true;
+    let sibling: Awaited<ReturnType<typeof controlSiblingSession>> | undefined;
+    if (!restoring) {
+      await closeIdleSession(bundleId, source);
+      sibling = await controlSiblingSession(bundleId, "shutdown");
+    }
+    if (!alreadyAt && (restoring || (!hadRuntime && sibling?.hadRuntime !== true)) && isSessionFileRecentlyChanged(source)) {
       return NextResponse.json({ error: "Session was modified recently; close the other Pi instance before archiving", code: "session_recently_modified" }, { status: 409 });
     }
     for (const sidePath of sidePaths) {
       const sideId = readSessionId(sidePath);
       if (!sideId || sideId === bundleId) throw new SessionArchiveConflictError("Side session identity is unavailable");
-      const sideHadRuntime = getRpcSession(sideId)?.isAlive() === true;
-      await closeIdleSession(sideId, sidePath);
-      const sideSibling = await controlSiblingSession(sideId, "shutdown");
-      if (sideSibling?.hadRuntime !== true && !sideHadRuntime && isSessionFileRecentlyChanged(sidePath)) {
+      const sideHadRuntime = !restoring && getRpcSession(sideId)?.isAlive() === true;
+      let sideSibling: Awaited<ReturnType<typeof controlSiblingSession>> | undefined;
+      if (!restoring) {
+        await closeIdleSession(sideId, sidePath);
+        sideSibling = await controlSiblingSession(sideId, "shutdown");
+      }
+      if ((restoring || (!sideHadRuntime && sideSibling?.hadRuntime !== true)) && isSessionFileRecentlyChanged(sidePath)) {
         return NextResponse.json({ error: "Side session was modified recently; close the other Pi instance before archiving", code: "session_recently_modified" }, { status: 409 });
       }
     }
@@ -136,7 +143,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       for (const sidePath of listSideSessionFiles(targetParent, bundleId)) setTokenMonitorArchivedFlag(sidePath, archived);
       for (const sessionId of sessionIds) clearSessionCaches(sessionId);
       if (oldMembers.size) emitActivityEvent({ kind: "session", sessionId: bundleId });
-      return NextResponse.json({ ok: true, archived, path: targetParent, ...(alreadyAt ? { already: true } : {}), executionClosed: true });
+      return NextResponse.json({ ok: true, archived, path: targetParent, ...(alreadyAt ? { already: true } : {}), executionClosed: !restoring });
     } finally { for (const release of releases.reverse()) release(); }
   } catch (error) {
     const code = (error as { code?: string }).code;

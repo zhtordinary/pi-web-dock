@@ -3936,9 +3936,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     canStop || retryInfo || (continueUi && continueUi.kind !== "idle"),
   );
 
-  const draftPrewarmRequestedRef = useRef(false);
-  useEffect(() => { if (!sessionId && onEnsureSession && !draftPrewarmRequestedRef.current && (value.trim() || attachedImages.length || quotes.length)) { draftPrewarmRequestedRef.current = true; void onEnsureSession().catch(() => undefined); } }, [attachedImages.length, onEnsureSession, quotes.length, sessionId, value]);
-
   return (
     <fieldset
       disabled={builtinCommandPending}

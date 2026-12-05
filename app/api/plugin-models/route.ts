@@ -17,7 +17,10 @@ export const dynamic = "force-dynamic";
 
 function errorResponse(error: unknown): Response {
   const status = error instanceof ResourceSettingsError ? error.status : 500;
-  return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status });
+  return Response.json({
+    error: error instanceof Error ? error.message : String(error),
+    ...(error instanceof ResourceSettingsError ? { code: error.code } : {}),
+  }, { status });
 }
 
 function skillAnalysisRow(setting: Awaited<ReturnType<typeof readSkillTriggerAnalysisModelSetting>>) {

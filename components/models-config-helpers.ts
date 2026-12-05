@@ -14,6 +14,11 @@ export async function readApiJson<T>(response: Response): Promise<T> {
   }
 }
 
+export function isRevisionConflict(status: number, code: unknown, message?: unknown): boolean {
+  return status === 409 && (code === "revision_conflict"
+    || (typeof message === "string" && /(?:Configuration revision changed|settings changed; reload and retry)/i.test(message)));
+}
+
 export interface CompatEntry {
   compat?: Record<string, unknown>;
 }

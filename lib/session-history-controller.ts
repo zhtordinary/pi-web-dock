@@ -18,6 +18,7 @@ function buildHistoryPath(scope: HistoryControllerScope, request: HistoryRequest
   if (request.mode === "content" && request.bulk) params.set("bulk", "1");
   // SAFETY: HistoryRequest is a discriminated JSON transport object; this read-only lookup cannot mutate or reinterpret its fields.
   const options = request as unknown as Record<string, unknown>;
+  if (scope.sessionPath) params.set("sessionPath", scope.sessionPath);
   for (const name of ["turns", "from", "to", "limit", "revision", "cursor", "offset", "around", "before", "after", "q", "entryId", "surface", "path", "blockIndex"]) {
     const value = options[name];
     if (value !== undefined) params.set(name, String(value));

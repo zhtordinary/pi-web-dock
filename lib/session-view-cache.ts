@@ -3,7 +3,7 @@ import type { Transcript } from "./transcript-store";
 export const HISTORY_CACHE_MAX_SESSIONS = 8;
 export const HISTORY_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 export const HISTORY_CACHE_INACTIVE_TTL_MS = 10 * 60_000;
-export interface TranscriptScope { sessionId: string; peer: string | null; leafId?: string | null }
+export interface TranscriptScope { sessionId: string; peer: string | null; sessionPath?: string; leafId?: string | null }
 export interface SessionViewSnapshotMeta {
   /** Known session modification timestamp when this snapshot was stored or opened. */
   modified?: string;
@@ -12,7 +12,7 @@ export interface SessionViewSnapshotMeta {
 }
 const records = new Map<string, { transcript: Transcript; meta?: SessionViewSnapshotMeta; bytes: number; expires: number }>();
 let expiryTimer: ReturnType<typeof setTimeout> | undefined;
-const key = (scope: TranscriptScope) => JSON.stringify([scope.peer, scope.sessionId, scope.leafId === undefined ? { active: true } : scope.leafId]);
+const key = (scope: TranscriptScope) => JSON.stringify([scope.peer, scope.sessionId, scope.sessionPath ?? "", scope.leafId === undefined ? { active: true } : scope.leafId]);
 function isSnapshotStale(cached?: SessionViewSnapshotMeta, current?: SessionViewSnapshotMeta): boolean {
   if (!cached || !current) return false;
   if (current.modified && cached.modified && current.modified !== cached.modified) return true;

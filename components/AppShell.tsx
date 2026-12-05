@@ -5855,6 +5855,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   const topBarSessionVersion = remoteSession ? remoteSession.sessionInfo?.modified ?? "" : selectedSession?.modified ?? "";
   const topBarDetails = useSessionDetails({
     sessionId: topBarSessionId,
+    sessionPath: topBarSession?.path,
     version: topBarSessionVersion,
     modelConfigRevision: modelsRefreshKey,
     peer: topBarSessionPeer,

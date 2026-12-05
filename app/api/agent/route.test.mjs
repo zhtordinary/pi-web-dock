@@ -5,9 +5,10 @@ import test from "node:test";
 const source = await readFile(new URL("./[id]/route.ts", import.meta.url), "utf8");
 
 test("missing transient prompt responses are machine-distinguishable and never accepted", () => {
+  const filePathStart = source.indexOf("const filePath = selectedFilePath ?? await resolveRequestedPath();");
   const missingBlock = source.slice(
-    source.indexOf("const filePath = await resolveSessionPath(id);"),
-    source.indexOf("const { session }", source.indexOf("const filePath = await resolveSessionPath(id);")),
+    filePathStart,
+    source.indexOf("const { session }", filePathStart),
   );
   assert.match(missingBlock, /code: "session_missing"/);
   assert.match(missingBlock, /reason: "session_missing"/);

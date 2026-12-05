@@ -26,7 +26,7 @@ function createReloadHarness() {
     useCallback: fn => fn, URLSearchParams, encodeURIComponent, AbortSignal,
     CONFIGURED_TOOL_PRESET, getPresetFromToolNames,
     apiPath: path => path,
-    sessionHookMountedRef: { current: true }, sessionIdRef: { current: "one" },
+    sessionHookMountedRef: { current: true }, sessionIdRef: { current: "one" }, sessionPathRef: { current: undefined },
     remotePeerRef: { current: null }, branchScopeRef: { current: "local:one" },
     sessionLoadGenerationRef: { current: 0 }, pendingSessionLoadRef: { current: null },
     blockingLoadOwnerRef: { current: null }, stateRunRevisionRef: { current: 0 },

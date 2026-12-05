@@ -59,6 +59,7 @@ import { SessionSubprojectMenu } from "./SessionSubprojectMenu";
 import { SessionActivityMeta, sessionActivityStatusColor } from "./SessionActivityMeta";
 import { SessionListMeta } from "./SessionListMeta";
 import { notifyEmbeddedModalState } from "@/lib/embedded-modal";
+import { isSessionActivityArchiveBlocked } from "@/lib/session-activity-status";
 
 interface Props {
   open: boolean;
@@ -166,16 +167,18 @@ function clearCardTextSelection(): void {
 
 interface TalkMapCardQuestionsProps {
   sessionId: string;
+  sessionPath?: string;
   version?: string;
   peer?: string;
   deviceId?: string;
   expanded?: boolean;
 }
 
-function TalkMapCardQuestions({ sessionId, version = "", peer, deviceId, expanded = false }: TalkMapCardQuestionsProps) {
+function TalkMapCardQuestions({ sessionId, sessionPath, version = "", peer, deviceId, expanded = false }: TalkMapCardQuestionsProps) {
   const { t } = useI18n();
   const details = useSessionDetails({
     sessionId,
+    sessionPath,
     version,
     peer,
     deviceId,
@@ -1641,7 +1644,8 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
   }, [actionKey, onForkSession]);
 
   const archiveCardSession = useCallback(async (session: SessionInfo) => {
-    if (!onArchiveSession || actionKey || session.transient || session.relation?.kind === "subagent") return;
+    const activity = activityBySession.get(session.id);
+    if (!onArchiveSession || actionKey || session.transient || session.relation?.kind === "subagent" || (activity && isSessionActivityArchiveBlocked(activity))) return;
     setActionKey(`archive:${session.id}`);
     setError(null);
     try {
@@ -1651,7 +1655,7 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
     } finally {
       setActionKey(null);
     }
-  }, [actionKey, onArchiveSession]);
+  }, [actionKey, activityBySession, onArchiveSession]);
 
   const deleteCardSession = useCallback(async (session: SessionInfo) => {
     if (!onDeleteSession || actionKey || session.transient || session.relation?.kind === "subagent") return;
@@ -1742,6 +1746,7 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
     const activity = activityBySession.get(session.id);
     const recapText = sessionRecapDisplay(activity?.lastRecap).body;
     const status = activity?.status;
+    const archiveBlockedByActivity = activity ? isSessionActivityArchiveBlocked(activity) : false;
     const sessionSubproject = session.subprojectId ? subprojectById.get(session.subprojectId) : undefined;
     const isFocused = focusSessionId === session.id;
     const isEdgeSource = edgeSource === session.id;
@@ -1844,6 +1849,7 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
         {sessionSubproject && talkMapLayout.mode !== "subprojects" && <span data-talk-map-subproject={sessionSubproject.id} style={{ alignSelf: "flex-start", maxWidth: "100%", display: "inline-flex", alignItems: "center", height: 18, boxSizing: "border-box", padding: "0 7px", borderRadius: 999, background: "rgba(139,92,246,0.12)", color: "#7c3aed", fontSize: 10, lineHeight: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sessionSubproject.label}</span>}
         <TalkMapCardQuestions
           sessionId={session.id}
+          sessionPath={session.path}
           version={session.modified}
           peer={activity?.device?.id ?? remotePeer}
           deviceId={activity?.device?.id ?? remotePeer}
@@ -1910,13 +1916,13 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
             {onArchiveSession && <button
               type="button"
               data-talk-map-archive
-              disabled={edgeMode || Boolean(actionKey) || Boolean(session.transient) || status === "running" || session.relation?.kind === "subagent"}
+              disabled={edgeMode || Boolean(actionKey) || Boolean(session.transient) || archiveBlockedByActivity || session.relation?.kind === "subagent"}
               aria-busy={actionKey === `archive:${session.id}`}
               onPointerDown={(event) => event.stopPropagation()}
               onClick={(event) => { event.stopPropagation(); void archiveCardSession(session); }}
-              title={actionKey === `archive:${session.id}` ? t("talkMap.archiving") : session.relation?.kind === "subagent" ? t("sessionActivity.subagentLifecycleRequiresParent") : status === "running" ? t("talkMap.archiveRunning") : t("talkMap.archive")}
-              aria-label={actionKey === `archive:${session.id}` ? t("talkMap.archiving") : session.relation?.kind === "subagent" ? t("sessionActivity.subagentLifecycleRequiresParent") : status === "running" ? t("talkMap.archiveRunning") : t("talkMap.archive")}
-              style={{ ...controlStyle(edgeMode || Boolean(actionKey) || Boolean(session.transient) || status === "running" || session.relation?.kind === "subagent"), width: 24, height: 24, padding: 0, display: "inline-flex", alignItems: "center", justifyContent: "center" }}
+              title={actionKey === `archive:${session.id}` ? t("talkMap.archiving") : session.relation?.kind === "subagent" ? t("sessionActivity.subagentLifecycleRequiresParent") : archiveBlockedByActivity ? t("talkMap.archiveRunning") : t("talkMap.archive")}
+              aria-label={actionKey === `archive:${session.id}` ? t("talkMap.archiving") : session.relation?.kind === "subagent" ? t("sessionActivity.subagentLifecycleRequiresParent") : archiveBlockedByActivity ? t("talkMap.archiveRunning") : t("talkMap.archive")}
+              style={{ ...controlStyle(edgeMode || Boolean(actionKey) || Boolean(session.transient) || archiveBlockedByActivity || session.relation?.kind === "subagent"), width: 24, height: 24, padding: 0, display: "inline-flex", alignItems: "center", justifyContent: "center" }}
             >
               <Archive size={12} strokeWidth={1.8} aria-hidden="true" />
             </button>}

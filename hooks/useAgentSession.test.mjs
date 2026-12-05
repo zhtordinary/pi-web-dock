@@ -159,6 +159,7 @@ function installRuntimeState(ctx) {
   ctx.setLiveThinkingLevel ??= (value) => { ctx.liveThinkingLevel = value; };
   ctx.branchScopeRef ??= { current: `local:${ctx.sessionIdRef?.current ?? "s"}` };
   ctx.remotePeerRef ??= { current: null };
+  ctx.sessionPathRef ??= { current: undefined };
   Object.assign(ctx, { removeMessage, occurrenceId, upsertMessage, withOccurrence, isSessionPeerAgentMessage, agentEndErrorMessage, agentEndWasAborted, isNestedToolExecutionEvent });
   ctx.messagesRef ??= { current: [] };
   ctx.entryIdsRef ??= { current: [] };

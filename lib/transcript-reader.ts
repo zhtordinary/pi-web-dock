@@ -62,7 +62,7 @@ export class TranscriptReader {
     const scope = this.state.requestedScope;
     if (!scope || scope.leafId === undefined) return false;
     this.cancel();
-    this.patch({ requestedScope: { sessionId: scope.sessionId, peer: scope.peer }, physicalScope: null,
+    this.patch({ requestedScope: { sessionId: scope.sessionId, peer: scope.peer, ...(scope.sessionPath ? { sessionPath: scope.sessionPath } : {}) }, physicalScope: null,
       phase: this.state.transcript.loaded ? "ready" : "idle", index: { pages: [], current: null },
       search: { current: null }, content: { page: null }, error: null }, false);
     return true;

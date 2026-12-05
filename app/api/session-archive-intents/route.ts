@@ -8,6 +8,7 @@ import { resolvePiSubagentBundleRoot } from "@/lib/session-child-tree";
 import { readSessionInfoReadOnly, resolveSessionPath } from "@/lib/session-reader";
 import { listArchiveIntents, readArchiveIntent, type ArchiveIntent } from "@/lib/session-archive-intent";
 import { reserveObservedArchiveIntent } from "@/lib/session-archive-preflight";
+import { advanceArchiveIntent } from "@/lib/session-archive-coordinator";
 import { cancelArchiveIntent } from "@/lib/session-archive-cancel";
 import { retryArchiveIntent } from "@/lib/session-archive-retry";
 import { reviewUnknownArchiveIntent } from "@/lib/session-archive-review";
@@ -96,7 +97,14 @@ export async function POST(req: Request) {
     }
     if (readSessionId(source) !== sessionId) return NextResponse.json({ error: "Session identity changed" }, { status: 409, headers });
     const { intent, created } = await reserveObservedArchiveIntent({ operationId, deviceId, sessionId, source });
-    if (created) emitActivityEvent({ kind: "session", sessionId });
+    if (created) {
+      emitActivityEvent({ kind: "session", sessionId });
+      if (intent.phase === "waiting") {
+        void advanceArchiveIntent(deviceId, operationId).catch((error) => {
+          console.error("[archive] initial continuation failed:", error instanceof Error ? error.message : String(error));
+        });
+      }
+    }
     return NextResponse.json({ intent: project(intent) }, { status: 202, headers });
   } catch (error) {
     const conflict = error instanceof Error && error.message.includes("belongs to another session");

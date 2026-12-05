@@ -528,6 +528,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const isNew = session === null && newSessionCwd !== null;
   const isNewSession = session === null;
+  const isArchivedSession = Boolean(session?.archived);
   const [, renderBranch] = useReducer((value: number) => value + 1, 0);
   const onRetryContinueStartedRef = useRef(opts.onRetryContinueStarted);
   onRetryContinueStartedRef.current = opts.onRetryContinueStarted;
@@ -551,6 +552,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // existing useCallback dependency arrays stay correct.
   const remotePeerRef = useRef(remotePeer);
   remotePeerRef.current = remotePeer;
+  const sessionPathRef = useRef(session?.path);
+  sessionPathRef.current = session?.path;
   const apiPath = useCallback((path: string) => {
     const peer = remotePeerRef.current;
     if (!peer) return `/api/${path}`;
@@ -577,14 +580,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const guarded = ["prompt", "edit_history", "retry_continue", "retry_continue_only", "bash", "compact"].includes(String(cmd.type)) && !cmd.streamingBehavior;
       if (cmd.type === "initialize_runtime") eventConnectionRef.current?.maintain(sid);
       const expectedLeafId = promptPosition ? promptPosition.leafId : position.runtimeLeafId;
-      return sendAgentCommand<T>(sid, guarded ? { ...cmd, expectedLeafId } : cmd, remotePeerRef.current, signal).catch((error) => {
+      const selectedSessionCommand = session?.path && cmd.sessionPath === undefined ? { ...cmd, sessionPath: session.path } : cmd;
+      return sendAgentCommand<T>(sid, guarded ? { ...selectedSessionCommand, expectedLeafId } : selectedSessionCommand, remotePeerRef.current, signal).catch((error) => {
         if (branchScope === branchScopeRef.current && sessionHookMountedRef.current && isBranchPositionError(error)) {
           branchRef.current!.markUnconfirmed(error);
         }
         throw error;
       });
     },
-    [branchScope, isNewSession],
+    [branchScope, isNewSession, session?.path],
   );
 
   const sessionDetailsVersion = session?.modified ?? "";
@@ -593,6 +597,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [historyReady, setHistoryReady] = useState(false);
   const sessionDetails = useSessionDetails({
     sessionId: session?.id ?? null,
+    sessionPath: session?.path,
     version: sessionDetailsVersion,
     modelConfigRevision: modelsRefreshKey,
     peer: remotePeer,
@@ -633,7 +638,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [questionDraftViews, setQuestionDraftViews] = useState<Record<string, QuestionDraftView>>({});
   const readerRef = useRef<TranscriptReader | null>(null);
   if (!readerRef.current) readerRef.current = new TranscriptReader(
-    session ? { sessionId: session.id, peer: remotePeer ?? null } : null,
+    session ? { sessionId: session.id, peer: remotePeer ?? null, sessionPath: session.path } : null,
     undefined,
     session ? { modified: session.modified, running: Boolean(sessionRunning) } : undefined,
   );
@@ -973,8 +978,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     eventConnectionRef.current = new AgentEventConnection({
       createSource: (sid) => {
         const path = apiPath(`agent/${encodeURIComponent(sid)}/events`);
-        const holder = opts.background ? "background" : "foreground";
-        return new EventSource(`${path}${path.includes("?") ? "&" : "?"}holder=${holder}`);
+        const params = new URLSearchParams({ holder: opts.background ? "background" : "foreground" });
+        if (sessionPathRef.current) params.set("sessionPath", sessionPathRef.current);
+        return new EventSource(`${path}${path.includes("?") ? "&" : "?"}${params}`);
       },
       onEvent: (event) => handleAgentEventRef.current?.(event as AgentEvent),
       shouldMaintain: (sid) => (
@@ -1504,6 +1510,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     try {
       if (showLoading) setLoading(true);
       const params = new URLSearchParams({ metadataOnly: "1" });
+      if (sid === sessionIdRef.current && sessionPathRef.current) params.set("sessionPath", sessionPathRef.current);
       if (targetLeafId !== undefined && targetLeafId !== null) params.set("leafId", targetLeafId);
       const res = await fetch(apiPath(`sessions/${encodeURIComponent(sid)}?${params}`), { cache: "no-store", signal: AbortSignal.timeout(15_000) });
       // This endpoint sees only disk. Absence cannot invalidate a live draft
@@ -1553,6 +1560,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const loadGeneration = ++sessionLoadGenerationRef.current;
     const scope = branchScopeRef.current;
     const params = new URLSearchParams({ metadataOnly: "1", leafId: leafId ?? "" });
+    if (sid === sessionIdRef.current && sessionPathRef.current) params.set("sessionPath", sessionPathRef.current);
     const url = apiPath(`sessions/${encodeURIComponent(sid)}?${params}`);
     try {
       const res = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15_000) });
@@ -1560,7 +1568,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json() as SessionData;
       if (!isCurrent() || !sessionHookMountedRef.current || scope !== branchScopeRef.current || sessionIdRef.current !== sid || loadGeneration !== sessionLoadGenerationRef.current) return false;
-      reader.setScope({ sessionId: sid, peer: remotePeerRef.current ?? null, leafId });
+      reader.setScope({ sessionId: sid, peer: remotePeerRef.current ?? null, ...(sid === sessionIdRef.current && sessionPathRef.current ? { sessionPath: sessionPathRef.current } : {}), leafId });
       const history = await reader.reset();
       if (!history || history.leafId !== leafId || !isCurrent() || !sessionHookMountedRef.current
         || scope !== branchScopeRef.current || sessionIdRef.current !== sid || loadGeneration !== sessionLoadGenerationRef.current) return false;
@@ -1804,6 +1812,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // session. This is deliberately a non-prompt command: it creates no message
   // or model run, but lets users inspect the exact prompt before sending one.
   const loadSystemPrompt = useCallback(async () => {
+    if (isArchivedSession) return;
     const scope = branchScopeRef.current;
     const peer = remotePeerRef.current;
     const sid = sessionIdRef.current ?? await ensureNewSession();
@@ -1828,7 +1837,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       else setRuntimeSettingsRead({ status: "error", kind: "session", error: "Automatic compaction preference is unavailable" });
     }
     setRuntimeInspection(state.runtimeInspection ?? null);
-  }, [ensureNewSession, loadTools, sendAgentCommandR]);
+  }, [ensureNewSession, isArchivedSession, loadTools, sendAgentCommandR]);
 
   const replaceSlashCommands = useCallback((commands: SlashCommandInfo[]) => {
     slashCommandsRef.current = commands;
@@ -1863,6 +1872,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (current()) replaceSlashCommands([]);
         return [] as SlashCommandInfo[];
       }
+      if (isArchivedSession) {
+        if (current()) replaceSlashCommands([]);
+        return [] as SlashCommandInfo[];
+      }
       setSlashCommandsLoading(true);
       try {
         // The command palette is an explicit request to use session resources.
@@ -1892,7 +1905,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     };
     load.then(settle, settle);
     return load;
-  }, [ensureNewSession, replaceSlashCommands, sendAgentCommandR]);
+  }, [ensureNewSession, isArchivedSession, replaceSlashCommands, sendAgentCommandR]);
 
   const loadSlashCommands = useCallback(async () => (await requestSlashCommands()) ?? [], [requestSlashCommands]);
 
@@ -2069,7 +2082,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   // Selected sessions receive run snapshots and pending extension UI immediately.
   useEffect(() => {
-    if (!session?.id || opts.background) return;
+    if (!session?.id || opts.background || session.archived) return;
     // React Strict Mode must restore this before shouldMaintain reads the ref.
     sessionHookMountedRef.current = true;
     maintainEventsConnected(session.id);
@@ -4538,10 +4551,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   // Unknown run state stays fail-closed; a failed settings read waits for explicit retry.
   useEffect(() => {
-    if (!session?.id || !sessionStatePending || runtimeSettingsRead.status === "error") return;
+    if (!session?.id || session.archived || !sessionStatePending || runtimeSettingsRead.status === "error") return;
     const sid = session.id;
     const retry = () => {
-      maintainEventsConnected(sid);
+      if (!session?.archived) maintainEventsConnected(sid);
       void loadAgentState(sid).then((state) => restoreLoadedRunState(sid, state));
     };
     const timer = window.setInterval(retry, 15_000);
@@ -4550,7 +4563,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       window.clearInterval(timer);
       window.removeEventListener("online", retry);
     };
-  }, [session?.id, sessionStatePending, runtimeSettingsRead.status, loadAgentState, maintainEventsConnected, restoreLoadedRunState]);
+  }, [session?.archived, session?.id, sessionStatePending, runtimeSettingsRead.status, loadAgentState, maintainEventsConnected, restoreLoadedRunState]);
 
   const position = branchRef.current.state;
   const branchConfirmationNeeded = Boolean(session && !session.archived && position.phase === "unknown");
@@ -4590,7 +4603,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   useEffect(() => {
     const sid = session?.id;
     if (sid) {
-      reader.setScope({ sessionId: sid, peer: remotePeer ?? null }, true);
+      reader.setScope({ sessionId: sid, peer: remotePeer ?? null, ...(session.path ? { sessionPath: session.path } : {}) }, true);
       const owner = reader.getState().requestedScope;
       const previousTailId = reader.getState().transcript.entryIds.at(-1) ?? null;
       void reader.reconcileTail().then(result => {
@@ -4640,7 +4653,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const openingScope = reader.getState().requestedScope;
       const previousTailId = reader.getState().transcript.entryIds.at(-1) ?? null;
       const historyReadyPromise = reader.reconcileTail({ reuseInitial: true });
-      const runtimeReady = opts.background
+      const runtimeReady = opts.background || session.archived
         ? Promise.resolve()
         : ensureEventsConnected(session.id, false).catch((error: unknown) => {
             if (sessionHookMountedRef.current && sessionIdRef.current === session.id) {
@@ -4758,13 +4771,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const refreshReloadedSession = (event: Event) => {
       const detail = (event as CustomEvent<{ sessionId?: string; remotePeer?: string | null }>).detail;
       const sid = sessionIdRef.current;
-      if (!sid || detail?.sessionId !== sid || (detail.remotePeer ?? null) !== (remotePeerRef.current ?? null)) return;
+      if (!sid || session?.archived || detail?.sessionId !== sid || (detail.remotePeer ?? null) !== (remotePeerRef.current ?? null)) return;
       stateLoadGenerationRef.current += 1;
       void Promise.allSettled([loadAgentState(sid), loadTools(sid), loadSlashCommands()]);
     };
     window.addEventListener(SESSION_RESOURCES_RELOADED_EVENT, refreshReloadedSession);
     return () => window.removeEventListener(SESSION_RESOURCES_RELOADED_EVENT, refreshReloadedSession);
-  }, [loadAgentState, loadTools, loadSlashCommands]);
+  }, [loadAgentState, loadSlashCommands, loadTools, session?.archived]);
 
   // Load the model list with bounded retries; loadModels exposes each failure.
   useEffect(() => {

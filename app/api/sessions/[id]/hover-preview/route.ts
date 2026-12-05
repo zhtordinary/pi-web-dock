@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getRpcSession } from "@/lib/rpc-manager";
-import { resolveSessionPath } from "@/lib/session-reader";
+import { resolveSessionPath, resolveSessionPathAtPath } from "@/lib/session-reader";
 import { getSessionReadBranch, getSessionReadSnapshot } from "@/lib/session-read-cache";
 import { buildSessionHoverPreview, effectiveUserQuestions } from "@/lib/session-hover-preview";
 import { localDeviceIdentity, readActivityConfig, resolvePeerUrlForRequest } from "@/lib/activity-peers";
@@ -27,7 +27,11 @@ export async function GET(
         const timeout = setTimeout(() => controller.abort(), HOVER_PREVIEW_PEER_TIMEOUT_MS);
         try {
           const peerPath = `${peerUrl.replace(/\/$/, "")}/api/sessions/${encodeURIComponent(id)}/hover-preview`;
-          const peerQuery = questionOnly ? "?section=user-question" : "";
+          const peerParams = new URLSearchParams();
+          if (questionOnly) peerParams.set("section", "user-question");
+          const requestedSessionPath = searchParams.get("sessionPath");
+          if (requestedSessionPath !== null) peerParams.set("sessionPath", requestedSessionPath);
+          const peerQuery = peerParams.toString() ? `?${peerParams}` : "";
           const response = await fetch(`${peerPath}${peerQuery}`, {
             cache: "no-store",
             headers: { Accept: "application/json" },
@@ -43,7 +47,10 @@ export async function GET(
 
     const rpc = getRpcSession(id);
     const liveRpc = rpc?.isAlive() ? rpc : undefined;
-    const resolvedPath = liveRpc ? null : await resolveSessionPath(id);
+    const requestedSessionPath = searchParams.has("sessionPath") ? searchParams.get("sessionPath") ?? "" : undefined;
+    const resolvedPath = liveRpc ? null : requestedSessionPath === undefined
+      ? await resolveSessionPath(id)
+      : resolveSessionPathAtPath(id, requestedSessionPath);
     if (!liveRpc && !resolvedPath) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }

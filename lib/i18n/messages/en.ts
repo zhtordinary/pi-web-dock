@@ -352,7 +352,12 @@ export const enLocale: LocalePlugin = {
     "sessionActivity.searchMatchFilterId": "ID",
     "sessionActivity.clearSearch": "Clear search",
 
-    "archivePending.title": "Archiving",
+    "archivePending.title": "Pending archives",
+    "archivePending.subtitle": "Pending work stays here until its result is confirmed.",
+    "archivePending.pendingSubtitle": "It will continue automatically after background writes finish, then disappear from here.",
+    "archivePending.reviewRequired": "A result is unconfirmed and needs manual review; it will not retry automatically.",
+    "archivePending.openPending": "Open pending archives",
+    "archivePending.untitled": "Untitled session",
     "archivePending.waiting": "Waiting for background writes or verification",
     "archivePending.blocked": "Archive blocked",
     "archivePending.siblingUpgrade": "The paired Reader must be upgraded before archiving can continue.",

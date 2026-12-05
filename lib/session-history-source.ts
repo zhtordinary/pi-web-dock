@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import { resolveSessionPathReadOnly } from "./session-reader";
+import { resolveSessionPathAtPath, resolveSessionPathReadOnly } from "./session-reader";
 import { getSessionReadSnapshotAsync, type SessionReadSnapshot } from "./session-read-cache";
 import { getSessionHistoryTailRead, getSessionTailReadAsync, type SessionTailRead } from "./session-tail-reader";
 import { createHistoryProjection, HistoryReadError, type HistoryProjection } from "./session-history";
@@ -112,7 +112,9 @@ export async function loadSessionHistoryProjection(
   leafId?: string | null,
   request?: HistoryRequest,
 ): Promise<HistoryProjection> {
-  const path = await resolveSessionPathReadOnly(sessionId);
+  const path = request?.sessionPath
+    ? resolveSessionPathAtPath(sessionId, request.sessionPath)
+    : await resolveSessionPathReadOnly(sessionId);
   if (!path) throw new HistoryReadError(404, "history_session_not_found", "Session not found");
 
   if (canUseTail(request, leafId)) {

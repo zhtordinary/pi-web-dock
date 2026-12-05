@@ -47,10 +47,10 @@ function formatActivityTime(value: string, locale: string, nowMs: number): strin
   return new Intl.DateTimeFormat(language, { year: "numeric", month: "2-digit", day: "2-digit" }).format(timestamp);
 }
 
-function useLazySessionCost(sessionId: string, version: string, peer: string | undefined, rootRef: CostRootRef | undefined) {
+function useLazySessionCost(sessionId: string, sessionPath: string | undefined, version: string, peer: string | undefined, rootRef: CostRootRef | undefined) {
   const rowRef = useRef<HTMLSpanElement>(null);
   const [nearViewport, setNearViewport] = useState(false);
-  const { cost, costState } = useSessionDetails({ sessionId, version, peer, costView: "summary", loadCost: nearViewport });
+  const { cost, costState } = useSessionDetails({ sessionId, sessionPath, version, peer, costView: "summary", loadCost: nearViewport });
 
   useEffect(() => {
     const row = rowRef.current;
@@ -91,7 +91,7 @@ function MetaSeparator() {
 export function SessionActivityMeta({ item, sort = "recent", statusLabel, formatTime, contextLabel, costPeer, costRootRef, showStatus = true, showSubagent = true, modelPlacement, className, style }: Props) {
   const { locale, t } = useI18n();
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const { cost, costState, costStatus, cacheHitRate, missingPriceModels, pendingUsageCount, recordedOnly, rowRef } = useLazySessionCost(item.session.id, item.session.modified, costPeer, costRootRef);
+  const { cost, costState, costStatus, cacheHitRate, missingPriceModels, pendingUsageCount, recordedOnly, rowRef } = useLazySessionCost(item.session.id, item.session.path, item.session.modified, costPeer, costRootRef);
   const status = item.status;
   const subagentCompleted = isSubagentCompletionConfirmed({
     parentRunStatus: item.latestRun?.status,

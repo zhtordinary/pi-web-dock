@@ -84,6 +84,15 @@ test("generation and activity selectors use one floating checked-menu pattern", 
   assert.match(activityPanel, /export function SessionActivitySidebar[\s\S]*?ActivityNewSessionButton/);
 });
 
+test("pending archive entry explains automatic continuation and manual review", () => {
+  assert.match(activityPanel, /const visibleArchiveIntents = \(activity\.data\?\.archiveIntents \?\? \[\]\)\.filter/);
+  assert.match(activityPanel, /const archiveNeedsReview = visibleArchiveIntents\.some/);
+  assert.match(activityPanel, /archivePending\.pendingSubtitle/);
+  assert.match(activityPanel, /archivePending\.reviewRequired/);
+  assert.match(activityPanel, /archivePending\.openPending/);
+  assert.match(activityPanel, /filters\.archiveView === "active" && visibleArchiveIntents\.length > 0/);
+});
+
 test("project groups expose Git navigation while the top toolbar keeps its Git button", async () => {
   const talkMapOverlay = await readFile(new URL("./TalkMapOverlay.tsx", import.meta.url), "utf8");
   const talkMapTypes = await readFile(new URL("../lib/talk-map-types.ts", import.meta.url), "utf8");
@@ -934,7 +943,7 @@ test("subagent lifecycle actions stay with the parent bundle", () => {
   assert.match(sessionSidebar, /lifecycleManagedByParent/);
   assert.match(activityPanel, /lifecycleManagedByParent/);
   assert.match(activityPanel, /subagentLifecycleRequiresParent/);
-  assert.match(sessionContextMenu, /disabled=\{archiveDisabled \|\| !canMutateAny \|\| busy\}/);
+  assert.match(sessionContextMenu, /disabled=\{archiveBlockedByActivity \|\| archiveDisabled \|\| !canMutateAny \|\| busy\}/);
   assert.match(sessionContextMenu, /disabled=\{deleteDisabled \|\| !canMutateAny \|\| busy\}/);
 });
 

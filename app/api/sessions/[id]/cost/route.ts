@@ -3,7 +3,7 @@ import { promisify } from "util";
 import { NextResponse } from "next/server";
 import type { CompactionContextInfo, ContextUsage, SessionCostSummary } from "@/lib/pi-types";
 import { getRpcSession } from "@/lib/rpc-manager";
-import { resolveSessionPath } from "@/lib/session-reader";
+import { resolveSessionPath, resolveSessionPathAtPath } from "@/lib/session-reader";
 import {
   getSessionReadAgentContext,
   getSessionReadBranch,
@@ -167,9 +167,19 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const { id } = await params;
-  const filePath = await resolveSessionPath(id);
+  const searchParams = new URL(req.url).searchParams;
+  const requestedSessionPath = searchParams.has("sessionPath") ? searchParams.get("sessionPath") ?? "" : undefined;
+  let filePath: string | null;
+  try {
+    filePath = requestedSessionPath === undefined
+      ? await resolveSessionPath(id)
+      : resolveSessionPathAtPath(id, requestedSessionPath);
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error ? String(error.code) : undefined;
+    return NextResponse.json({ error: error instanceof Error ? error.message : String(error), ...(code ? { code } : {}) }, { status: code === "session_inventory_changed" || code === "session_path_selection_changed" ? 409 : 500 });
+  }
   if (!filePath) return NextResponse.json({ error: "Session not found" }, { status: 404 });
-  const summary = new URL(req.url).searchParams.get("view") === "summary";
+  const summary = searchParams.get("view") === "summary";
   let sharedSnapshot: Promise<SessionReadSnapshot> | undefined;
   const getSnapshot = () => (sharedSnapshot ??= getSessionReadSnapshotAsync(filePath));
   const contextUsage = summary ? undefined : await readSessionContextUsage(id, getSnapshot);

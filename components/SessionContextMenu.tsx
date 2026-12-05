@@ -18,6 +18,7 @@ import { clampFloatingMenuPosition } from "@/lib/floating-menu-position";
 import type { SessionActivityItem, SessionActivityResponse } from "@/lib/session-activity-types";
 import type { SessionStorageCategory } from "@/lib/session-category-state";
 import { projectKeysMatch } from "@/lib/subproject-groups";
+import { isSessionActivityArchiveBlocked } from "@/lib/session-activity-status";
 
 export interface SessionContextMenuProps {
   item: SessionActivityItem;
@@ -137,6 +138,8 @@ export function SessionContextMenu({
   const availableSubprojects = subprojects.filter(
     (sp) => sp.deviceId === item.device.id && projectKeysMatch(sp.projectKey, item.projectKey)
   );
+  const restoresToNormal = Boolean(onUnhide || (item.favorite && onUnfavorite) || (item.category && onSetCategory));
+  const archiveBlockedByActivity = !restoresToNormal && isSessionActivityArchiveBlocked(item);
 
   const reposition = useCallback(() => {
     if (!position || !menuRef.current) return;
@@ -496,18 +499,19 @@ export function SessionContextMenu({
             className="reader-context-menu-item"
             type="button"
             role="menuitem"
-            disabled={archiveDisabled || !canMutateAny || busy}
+            disabled={archiveBlockedByActivity || archiveDisabled || !canMutateAny || busy}
             onClick={() => {
+              if (archiveBlockedByActivity) return;
               onClose();
               onArchive();
             }}
             style={{
               ...contextMenuItemStyle,
-              opacity: archiveDisabled || !canMutateAny || busy ? 0.5 : 1,
+              opacity: archiveBlockedByActivity || archiveDisabled || !canMutateAny || busy ? 0.5 : 1,
             }}
           >
             <Archive size={14} strokeWidth={1.8} aria-hidden="true" />
-            <span>{archiveTitle ?? (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))}</span>
+            <span>{archiveBlockedByActivity ? t("talkMap.archiveRunning") : archiveTitle ?? (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))}</span>
           </button>
         )}
 

@@ -28,7 +28,7 @@ async function listAssignmentSessions() {
   const [active, archived, runtime] = await Promise.all([
     listAllSessions({ force: true }),
     listArchivedSessions(),
-    attachSessionProjectInfo(getRpcSessionInfos()),
+    attachSessionProjectInfo(getRpcSessionInfos({ includeEmptyDrafts: true })),
   ]);
   return mergeSessionLists([...active, ...archived], runtime, { includeArchived: true });
 }
@@ -44,7 +44,7 @@ async function persistLiveSessionBeforeAssignment(id: string): Promise<void> {
   const deadline = Date.now() + TRANSIENT_ASSIGNMENT_WAIT_MS;
   while (true) {
     liveSession.persistSessionFileNow();
-    const runtime = getRpcSessionInfos().find((candidate) => candidate.id === id);
+    const runtime = getRpcSessionInfos({ includeEmptyDrafts: true }).find((candidate) => candidate.id === id);
     if (!runtime?.transient || !liveSession.isRunning() || Date.now() >= deadline) return;
     await new Promise((resolve) => setTimeout(resolve, TRANSIENT_ASSIGNMENT_POLL_MS));
   }

@@ -1,6 +1,6 @@
 import { createAgentEventStream } from "@/lib/agent-event-stream";
 import { getRpcSession, assertRpcSessionRuntimeBinding, subscribeRpcSessionLifecycle, subscribeWaitingUserRequests } from "@/lib/rpc-manager";
-import { resolveSessionPathReadOnly } from "@/lib/session-reader";
+import { resolveSessionPathAtPath, resolveSessionPathReadOnly } from "@/lib/session-reader";
 
 export const dynamic = "force-dynamic";
 
@@ -15,8 +15,12 @@ export async function GET(
   const existing = getRpcSession(id);
   const session = existing?.isAlive() ? existing : null;
   if (session) await assertRpcSessionRuntimeBinding(session);
-  const sessionFile = session?.sessionFile || await resolveSessionPathReadOnly(id);
-  const holderValue = new URL(req.url).searchParams.get("holder");
+  const searchParams = new URL(req.url).searchParams;
+  const requestedSessionPath = searchParams.has("sessionPath") ? searchParams.get("sessionPath") ?? "" : undefined;
+  const sessionFile = session?.sessionFile || (requestedSessionPath === undefined
+    ? await resolveSessionPathReadOnly(id)
+    : resolveSessionPathAtPath(id, requestedSessionPath));
+  const holderValue = searchParams.get("holder");
   const holder = holderValue === "foreground" || holderValue === "background" ? holderValue : null;
   const stream = createAgentEventStream(req, id, Promise.resolve(session), sessionFile || undefined, (publish) => {
     const inspect = () => {

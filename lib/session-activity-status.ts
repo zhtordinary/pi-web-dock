@@ -44,3 +44,21 @@ export function isSubagentCompletionConfirmed(signals: SubagentCompletionSignals
   const parentStartedAt = Date.parse(signals.parentRunStartedAt ?? "");
   return Number.isFinite(parentStartedAt) && signals.subagentTerminalAt >= parentStartedAt;
 }
+
+export interface SessionActivityArchiveSignals {
+  status?: string | null;
+  currentActivity?: { active?: boolean } | null;
+  execution?: { active?: boolean; retrying?: boolean; queuedCount?: number } | null;
+}
+
+/** Archive is unavailable while execution, a retry, a user wait, or queued input remains. */
+export function isSessionActivityArchiveBlocked(signals: SessionActivityArchiveSignals): boolean {
+  const queuedCount = signals.execution?.queuedCount;
+  return signals.status === "running"
+    || signals.status === "retrying"
+    || signals.status === "waiting_user"
+    || signals.currentActivity?.active === true
+    || signals.execution?.active === true
+    || signals.execution?.retrying === true
+    || (typeof queuedCount === "number" && queuedCount > 0);
+}

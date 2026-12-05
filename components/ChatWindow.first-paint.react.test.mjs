@@ -84,7 +84,7 @@ async function runScenario({ rejectSecondary }) {
     const url = String(input);
     requests.push(url);
     if (url.includes(`/sessions/${SESSION_ID}/history?`)) return Promise.resolve(response(historyPage));
-    if (url.includes("metadataOnly=1") || url.includes(`/sessions/${SESSION_ID}/state`) || url.endsWith(`/sessions/${SESSION_ID}/cost`) || url.includes("/session-runs")) {
+    if (url.includes("metadataOnly=1") || url.includes(`/sessions/${SESSION_ID}/state`) || url.includes(`/sessions/${SESSION_ID}/cost`) || url.includes("/session-runs")) {
       return new Promise((resolve, reject) => pending.push({ url, resolve, reject }));
     }
     if (url.includes("hover-preview")) throw new Error("hover-preview must not be requested by ChatWindow mount");
@@ -105,19 +105,19 @@ async function runScenario({ rejectSecondary }) {
     await waitFor(() => pending.some((request) => request.url.includes("/session-runs")), "activity request must follow the first history window");
     assert.ok(pending.some((request) => request.url.includes("metadataOnly=1")));
     assert.ok(pending.some((request) => request.url.includes(`/sessions/${SESSION_ID}/state`)));
-    assert.ok(pending.some((request) => request.url.endsWith(`/sessions/${SESSION_ID}/cost`)));
+    assert.ok(pending.some((request) => request.url.includes(`/sessions/${SESSION_ID}/cost`)));
     assert.ok(pending.some((request) => request.url.includes("/session-runs")));
     const historyRequests = requests.filter((url) => url.includes(`/sessions/${SESSION_ID}/history?mode=window`));
     assert.equal(historyRequests.length, 1, `the initial mount must consume one shared history window read: ${JSON.stringify(historyRequests)}`);
     const historyIndex = requests.findIndex((url) => url.includes(`/sessions/${SESSION_ID}/history?mode=window`));
-    const secondaryIndex = requests.findIndex((url) => url.includes("metadataOnly=1") || url.endsWith(`/sessions/${SESSION_ID}/state`) || url.endsWith(`/sessions/${SESSION_ID}/cost`) || url.includes("/session-runs"));
+    const secondaryIndex = requests.findIndex((url) => url.includes("metadataOnly=1") || url.includes(`/sessions/${SESSION_ID}/state`) || url.includes(`/sessions/${SESSION_ID}/cost`) || url.includes("/session-runs"));
     assert.ok(historyIndex >= 0 && secondaryIndex >= 0 && historyIndex < secondaryIndex, "history must start before secondary reads");
     assert.equal(requests.some((url) => url.includes("hover-preview")), false, "ChatWindow mount must not issue an unconsumed hover preview");
     assert.doesNotMatch(container.textContent, /sessionLoading/i);
     const before = container.querySelector(".chat-transcript").textContent;
     for (const request of pending.splice(0)) {
       if (rejectSecondary) request.reject(new Error(`synthetic secondary failure: ${request.url}`));
-      else request.resolve(response(request.url.includes("/session-runs") ? { sessions: [] } : request.url.endsWith("/cost") ? {} : request.url.includes("/state") ? state : metadata));
+      else request.resolve(response(request.url.includes("/session-runs") ? { sessions: [] } : request.url.includes("/cost") ? {} : request.url.includes("/state") ? state : metadata));
     }
     await React.act(async () => { await tick(); await tick(); });
     assert.match(container.querySelector(".chat-transcript").textContent, /latest user/);

@@ -42,7 +42,7 @@ async function fixture({ rejectBranchHistory = false } = {}) {
   const context = {
     useCallback: fn => fn, URLSearchParams, AbortSignal, encodeURIComponent, reader,
     branchRef: { current: branch }, branchScopeRef: { current: "local:s" },
-    sessionIdRef: { current: "s" }, remotePeerRef: { current: null },
+    sessionIdRef: { current: "s" }, sessionPathRef: { current: undefined }, remotePeerRef: { current: null },
     sessionHookMountedRef: { current: true }, sessionLoadGenerationRef: { current: 0 },
     sessionViewValidationPendingRef: { current: true },
     apiPath: path => path,

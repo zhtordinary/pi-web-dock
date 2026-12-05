@@ -12,15 +12,15 @@ function isRecord(value: unknown): value is SettingsRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function canonicalPathOrResolve(path: string): string {
+  try { return realpathSync(path); } catch { return resolve(path); }
+}
+
 export function skillInvocationOverrideKey(filePath: string, homeDir = homedir()): string {
-  const home = resolve(homeDir);
+  // Canonicalize the home too, so macOS /var and /private/var aliases share one key.
+  const home = canonicalPathOrResolve(homeDir);
   const apparentPath = resolve(filePath);
-  let canonicalPath = apparentPath;
-  try {
-    canonicalPath = realpathSync(filePath);
-  } catch {
-    // A not-yet-mounted global skills path still gets a deterministic fallback key.
-  }
+  const canonicalPath = canonicalPathOrResolve(filePath);
   const withinHome = (candidate: string): string | undefined => {
     const relativeHomePath = relative(home, candidate);
     return relativeHomePath && relativeHomePath !== ".."

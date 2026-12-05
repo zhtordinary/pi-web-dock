@@ -1,24 +1,18 @@
 /**
  * Side chats (ADR 0007): a focused detour beside the main chat. A side chat is
  * a normal session forked from a parent's active tip (`createSideSession()` in
- * `lib/session-fork.ts`) with three differences, all decided here: a
- * `pi-web:side` entry hides it in its parent's family, it keeps only the
- * parent's read-mostly built-in tools, and a hidden message marks where the
- * inherited history ends. The prompt is not touched, so providers with native
- * mid-conversation updates keep the cached prefix.
+ * `lib/session-fork.ts`). It uses the same normal, Chat-only, or Strict runtime
+ * path as its parent; its separate identity and frozen-history boundary are the
+ * only Side-specific runtime facts. A `pi-web:side` entry hides it in the
+ * parent's family, and a hidden message marks where inherited history ends. The
+ * prompt is not touched, so providers with native mid-conversation updates keep
+ * the cached prefix.
  */
 
-import { getCurrentTools } from "@earendil-works/pi-ai";
 import { SIDE_BOUNDARY_MESSAGE_TYPE } from "./session-family.ts";
 import type { SessionEntry } from "./types";
 
 export const SIDE_META_TYPE = "pi-web:side";
-
-/** The tools a side chat may keep of its parent's. */
-export const SIDE_TOOLS: readonly string[] = ["read", "bash", "powershell", "grep", "find", "ls"];
-
-/** What pi's default tools leave when a parent recorded no tools (older transcripts). */
-const SIDE_FALLBACK_TOOLS: readonly string[] = ["read", "bash"];
 
 /**
  * What the model reads at the end of the inherited history. pi sends a custom
@@ -102,20 +96,4 @@ export function sideFirstMessageEntryId(entries: readonly SessionEntry[]): strin
 /** Number of user turns that belong to the side chat, excluding inherited history. */
 export function sideUserMessageCount(entries: readonly SessionEntry[]): number {
   return sideOwnEntries(entries).filter((entry) => entry.type === "message" && entry.message.role === "user").length;
-}
-
-/**
- * A side chat's tools, which `startRpcSession()` passes as pi's allow-list, so
- * nothing else registers, every extension, MCP, Code mode and subagent tool
- * included: the ones its transcript gives it, a pin first, then the loadout pi
- * recorded, cut down to `SIDE_TOOLS`. Never more than the parent had, so a
- * Read-only parent stays without a shell. Reopening reads the same answer back
- * from the side chat's own transcript.
- */
-export function sideToolNames(
-  pinned: readonly string[] | undefined,
-  systemMessages: Parameters<typeof getCurrentTools>[0],
-): string[] {
-  const recorded = systemMessages.length > 0 ? getCurrentTools(systemMessages).map((tool) => tool.name) : undefined;
-  return (pinned ?? recorded ?? SIDE_FALLBACK_TOOLS).filter((name) => SIDE_TOOLS.includes(name));
 }

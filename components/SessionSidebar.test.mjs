@@ -197,6 +197,10 @@ test("archive action releases its busy state after a successful response", () =>
     archiveSource,
     /finally \{\s*setArchiving\(false\);\s*\}/,
   );
+  assert.match(archiveSource, /if \(archiving \|\| isRunning \|\| lifecycleManagedByParent\) return;/);
+  const searchResultSource = source.slice(source.indexOf("function SearchResultItem("));
+  assert.match(searchResultSource, /if \(busy \|\| isRunning \|\| lifecycleManagedByParent\) return;/);
+  assert.match(searchResultSource, /disabled=\{isRunning \|\| lifecycleManagedByParent\}/);
 });
 
 test("deleting a search result invalidates the active chat and checks the response", () => {

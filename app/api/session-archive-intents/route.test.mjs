@@ -6,9 +6,10 @@ import ts from "typescript";
 import { readJsonWithinLimit } from "../../../lib/request-body.ts";
 
 const source = await readFile(new URL("./route.ts", import.meta.url), "utf8");
-function fixture({ missing = false, child = false, hidden = false } = {}) {
+function fixture({ missing = false, child = false, hidden = false, blocked = false } = {}) {
   let intent;
   const events = [];
+  const advances = [];
   const deps = {
     "next/server": { NextResponse: { json: (body, options) => Response.json(body, options) } },
     "node:path": path,
@@ -27,7 +28,8 @@ function fixture({ missing = false, child = false, hidden = false } = {}) {
       listArchiveIntents: () => intent ? [intent] : [],
       readArchiveIntent: (operation) => intent?.operationId === operation ? intent : null,
     },
-    "@/lib/session-archive-preflight": { reserveObservedArchiveIntent: async ({ source: _source, ...input }) => ({ intent: intent ??= { ...input, phase: "waiting", revision: 1, createdAt: "t1", updatedAt: "t1" }, created: true }) },
+    "@/lib/session-archive-preflight": { reserveObservedArchiveIntent: async ({ source: _source, ...input }) => ({ intent: intent ??= { ...input, phase: blocked ? "blocked" : "waiting", ...(blocked ? { reason: "archive_initial_runtime_unknown" } : {}), revision: 1, createdAt: "t1", updatedAt: "t1" }, created: true }) },
+    "@/lib/session-archive-coordinator": { advanceArchiveIntent: async (...args) => { advances.push(args); } },
     "@/lib/activity-events": { emitActivityEvent: (event) => events.push(event) },
     "@/lib/session-archive-cancel": { cancelArchiveIntent: async (_device, operation, revision) => intent?.operationId === operation && intent.revision === revision
       ? { intent: intent = { ...intent, phase: "cancelled", revision: revision + 1 } } : { reason: "archive_revision_changed" } },
@@ -39,6 +41,7 @@ function fixture({ missing = false, child = false, hidden = false } = {}) {
   new Function("require", "module", "exports", compiled)((name) => { assert.ok(name in deps, name); return deps[name]; }, mod, mod.exports);
   return {
     events,
+    advances,
     post: (body) => mod.exports.POST(new Request("http://localhost/api/session-archive-intents", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })),
     cancel: (body) => mod.exports.DELETE(new Request("http://localhost/api/session-archive-intents", { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })),
     retry: (body) => mod.exports.PATCH(new Request("http://localhost/api/session-archive-intents", { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })),
@@ -54,11 +57,20 @@ test("archive admission returns a durable pending identity, not completed", asyn
   const first = (await response.json()).intent;
   assert.equal(first.phase, "waiting");
   assert.equal(first.deviceId, "device-a");
+  assert.deepEqual(f.advances, [["device-a", "archive-1"]]);
   assert.deepEqual((await (await f.post({ operationId: "archive-1", sessionId: "parent" })).json()).intent, first);
   assert.deepEqual((await (await f.post({ operationId: "archive-2", sessionId: "parent" })).json()).intent, first);
   assert.equal((await f.post({ operationId: "archive-1", sessionId: "different" })).status, 409);
   assert.deepEqual((await (await f.get()).json()).intents, [{ ...first, session: null }]);
   assert.deepEqual(f.events, [{ kind: "session", sessionId: "parent" }]);
+});
+
+test("blocked admission does not auto-continue an uncertain result", async () => {
+  const f = fixture({ blocked: true });
+  const response = await f.post({ operationId: "archive-1", sessionId: "parent" });
+  assert.equal(response.status, 202);
+  assert.equal((await response.json()).intent.phase, "blocked");
+  assert.deepEqual(f.advances, []);
 });
 
 test("normal sidebar scope does not reveal hidden archive intents", async () => {

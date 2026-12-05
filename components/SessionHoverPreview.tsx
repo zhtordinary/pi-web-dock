@@ -125,7 +125,7 @@ export function SessionHoverPreview({ sessionId, version = "", deviceId, peer, i
       updatePositionRef.current?.();
     }
   }, []);
-  const details = useSessionDetails({ sessionId, version, peer, deviceId, loadPreview: visible, loadUserQuestions: visible });
+  const details = useSessionDetails({ sessionId, sessionPath: session?.path, version, peer, deviceId, loadPreview: visible, loadUserQuestions: visible });
   const preview = details.preview;
   const userQuestions = details.userQuestions;
   // Activity refreshes recreate this object; reseed only when the recap itself changes.

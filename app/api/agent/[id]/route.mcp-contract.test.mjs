@@ -18,6 +18,8 @@ test("managed control starts a persisted runtime only for message commands, afte
   assert.ok(wake > 0, "a persisted session is started from its resolved file");
   assert.ok(managed.lastIndexOf("managedWriteAuthorization(body)", wake) > 0 && managed.lastIndexOf("managedWriteAuthorization(body)", wake) < wake, "confirmation is checked before the runtime is started");
   assert.match(source, /MANAGED_RUNTIME_START_TYPES = new Set\(\["prompt", "continue", "steer", "follow_up", "initialize_runtime"\]\)/);
+  assert.match(source, /resolveSessionPathAtPath/);
+  assert.match(source, /sessionPath/);
   assert.match(managed, /device_mismatch/);
   assert.match(managed, /cwd_mismatch/);
   assert.match(managed, /boot_changed/);

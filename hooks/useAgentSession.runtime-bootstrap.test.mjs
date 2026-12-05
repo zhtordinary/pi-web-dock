@@ -5,6 +5,7 @@ import { BranchNavigation, canWriteBranch } from "../lib/branch-navigation.ts";
 
 const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
 const route = await readFile(new URL("../app/api/sessions/[id]/route.ts", import.meta.url), "utf8");
+const agentRoute = await readFile(new URL("../app/api/agent/[id]/route.ts", import.meta.url), "utf8");
 
 test("runtime bootstrap requests metadata without downloading a transcript page", () => {
   assert.match(source, /new URLSearchParams\(\{ metadataOnly: "1" \}\)/);
@@ -12,6 +13,13 @@ test("runtime bootstrap requests metadata without downloading a transcript page"
   assert.doesNotMatch(source, /sessions\/.*context\?/);
   assert.doesNotMatch(source, /fullHistory/);
   assert.doesNotMatch(source, /loadFullHistory|loadHistoryStep|loadEarlierHistory/);
+});
+
+test("selected session paths bind runtime bootstrap and event observation", () => {
+  assert.match(source, /sessionPath: session\.path/);
+  assert.match(source, /params\.set\("sessionPath", sessionPathRef\.current\)/);
+  assert.match(agentRoute, /resolveSessionPathAtPath/);
+  assert.match(agentRoute, /key !== "sessionPath"/);
 });
 
 test("metadata bootstrap route never builds legacy context or returns message bodies", () => {
@@ -23,6 +31,12 @@ test("metadata bootstrap route never builds legacy context or returns message bo
   assert.match(metadataBlock, /context: \{ messages: \[\], entryIds: \[\]/);
 });
 
+test("archived sessions open read-only without runtime initialization or event maintenance", () => {
+  assert.match(source, /const runtimeReady = opts\.background \|\| session\.archived\s*\?/);
+  assert.match(source, /if \(!session\?\.id \|\| opts\.background \|\| session\.archived\) return;/);
+  assert.match(source, /if \(!session\?\.id \|\| session\.archived \|\| !sessionStatePending/);
+  assert.match(source, /if \(!sid \|\| session\?\.archived \|\| detail\?\.sessionId !== sid/);
+});
 
 import vm from "node:vm";
 import ts from "typescript";

@@ -128,15 +128,19 @@ test("archive rejects missing Host, untrusted hosts, cross-origin requests and n
   }
 });
 for (const [label, values] of [["parent", { busy: true }], ["background child", { background: ["child"] }], ["queue", { queued: 1 }]]) {
-  test(`restore refuses active ${label} without moving history`, async () => {
-    const f = fixture(values); assert.equal((await f.restore()).status, 409); assert.ok(!f.calls.includes("move")); assert.ok(!f.calls.includes("shutdown"));
+  test(`restore does not inspect nonexistent ${label} runtime state`, async () => {
+    const f = fixture(values); const response = await f.restore();
+    assert.equal(response.status, 200);
+    assert.ok(f.calls.includes("move"));
+    assert.ok(!f.calls.includes("shutdown") && !f.calls.includes("sibling"));
   });
 }
-test("restore closes both channels then exclusively moves and verifies history", async () => {
+test("restore moves archived history without starting or shutting down a runtime", async () => {
   const f = fixture(); const response = await f.restore();
-  assert.equal(response.status, 200); assert.equal((await response.json()).executionClosed, true);
-  const indices = ["shutdown", "sibling", "lock", "move", "verify", "unlock"].map(value => f.calls.indexOf(value));
+  assert.equal(response.status, 200); assert.equal((await response.json()).executionClosed, false);
+  const indices = ["lock", "move", "verify", "unlock"].map(value => f.calls.indexOf(value));
   assert.ok(indices.every((value, index) => value >= 0 && (index === 0 || value > indices[index - 1])));
+  assert.ok(!f.calls.includes("shutdown") && !f.calls.includes("sibling"));
 });
 test("restore publishes the whole verified family once and refuses an incomplete move", async () => {
   const valid = fixture({ family: true });
@@ -150,22 +154,23 @@ test("restore publishes the whole verified family once and refuses an incomplete
   assert.ok(!invalid.calls.some(call => call === "event" || Array.isArray(call) && call[0] === "cache"));
 });
 
-test("unknown sibling closure and a competing runtime both prevent a successful restore", async () => {
-  for (const values of [{ siblingError: "timeout" }, { conflict: true }, { lifecycleConflict: true }]) {
-    const f = fixture(values); assert.ok((await f.restore()).status >= 400); assert.ok(!f.calls.includes("move"));
+test("restore ignores sibling shutdown failures but still honors move locks", async () => {
+  const sibling = fixture({ siblingError: "timeout" });
+  assert.equal((await sibling.restore()).status, 200);
+  assert.ok(sibling.calls.includes("move"));
+  assert.ok(!sibling.calls.includes("sibling"));
+  for (const values of [{ conflict: true }, { lifecycleConflict: true }]) {
+    const f = fixture(values); assert.equal((await f.restore()).status, 409); assert.ok(!f.calls.includes("move"));
   }
 });
-test("an already-moved file is not success until runtime closure is also confirmed", async () => {
-  const f = fixture({ already: true, background: ["child"] }); assert.equal((await f.restore()).status, 409);
-  const done = fixture({ already: true }); assert.equal((await done.restore()).status, 200); assert.ok(done.calls.includes("sibling")); assert.ok(!done.calls.includes("move"));
+test("an already-moved archive does not require runtime closure", async () => {
+  const f = fixture({ already: true, background: ["child"] }); const response = await f.restore();
+  assert.equal(response.status, 200); assert.equal((await response.json()).executionClosed, false);
+  assert.ok(!f.calls.includes("sibling") && !f.calls.includes("shutdown") && !f.calls.includes("move"));
 });
-test("external recent writes keep their refusal boundary", async () => {
-  const f = fixture({ recent: true }); assert.equal((await f.restore()).status, 409); assert.ok(!f.calls.includes("move"));
-});
-test("a proven idle sibling owner can close and immediately restore its recent transcript", async () => {
-  const f = fixture({ recent: true, siblingHadRuntime: true });
-  assert.equal((await f.restore()).status, 200);
-  assert.ok(f.calls.indexOf("sibling") < f.calls.indexOf("move"));
+test("external recent writes keep their refusal boundary without runtime shutdown", async () => {
+  const f = fixture({ recent: true }); assert.equal((await f.restore()).status, 409);
+  assert.ok(!f.calls.includes("move")); assert.ok(!f.calls.includes("shutdown") && !f.calls.includes("sibling"));
 });
 test("shutdown reports an actual prior runtime only after successful closure", async () => {
   const closed = fixture(); assert.equal((await (await closed.shutdown()).json()).hadRuntime, true);
@@ -173,10 +178,7 @@ test("shutdown reports an actual prior runtime only after successful closure", a
   const busy = fixture({ busy: true }); const response = await busy.shutdown();
   assert.equal(response.status, 409); assert.notEqual((await response.json()).hadRuntime, true);
 });
-test("UI shutdown cannot authorize restore while the final native writer still owns its file", async () => {
-  const f = fixture({ closingOwner: true });
-  assert.equal((await f.restore()).status, 409);
-  assert.ok(f.calls.includes("shutdown")); assert.ok(!f.calls.includes("move"));
+test("UI shutdown still reports an unconfirmed native writer", async () => {
   const closing = fixture({ closingOwner: true }); const response = await closing.shutdown();
   assert.equal(response.status, 503); assert.notEqual((await response.json()).hadRuntime, true);
 });

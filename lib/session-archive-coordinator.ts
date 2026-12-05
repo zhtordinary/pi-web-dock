@@ -12,8 +12,22 @@ import { emitActivityEvent } from "./activity-events";
 import { archiveIntentOwnerStatus, readArchiveIntent, transitionArchiveIntent, type ArchiveBackgroundWork, type ArchiveInitialRuntime, type ArchiveIntent } from "./session-archive-intent";
 import { recoverArchiveIntent } from "./session-archive-recovery";
 
+const inFlight = new Map<string, Promise<void>>();
+
+/** Coalesce recovery/event callers so a lease collision never looks like a stalled archive. */
+export function advanceArchiveIntent(deviceId: string, operationId: string): Promise<void> {
+  const key = `${deviceId}\0${operationId}`;
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+  const run = advanceArchiveIntentOnce(deviceId, operationId);
+  inFlight.set(key, run);
+  return run.finally(() => {
+    if (inFlight.get(key) === run) inFlight.delete(key);
+  });
+}
+
 /** Prepare every live runtime before closing any of them or recording a move. */
-export async function advanceArchiveIntent(deviceId: string, operationId: string): Promise<void> {
+async function advanceArchiveIntentOnce(deviceId: string, operationId: string): Promise<void> {
   let intent = readArchiveIntent(operationId, deviceId);
   if (!intent || intent.phase !== "waiting" || archiveIntentOwnerStatus(intent) !== "current") return;
   const roots = getPiSessionRoots();

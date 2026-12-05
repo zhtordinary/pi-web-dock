@@ -8,7 +8,8 @@ import { forkSessionName, sessionDisplayTitle } from "./session-fork-name";
 import { scanSessionFileInfo } from "./session-list-scanner";
 import { readSubagentRun } from "./subagents";
 import { SIDE_BOUNDARY_MESSAGE_TYPE, SIDE_SESSION_NAME } from "./session-family.ts";
-import { appendClearedSessionToolSelection, appendSessionToolSelection, createSessionToolSelectionEntry, readSessionToolSelectionPolicy, TOOL_SELECTION_TYPE, type SessionToolSelectionPolicy } from "./session-tool-selection";
+import { appendClearedSessionToolSelection, appendSessionToolSelection, readSessionToolSelectionState, TOOL_SELECTION_TYPE, type SessionToolSelectionState } from "./session-tool-selection";
+import { appendSessionFastMode, readSessionFastMode, type FastModeSelection } from "./fast-mode";
 import { createSideBoundaryEntry, createSideMetadataEntry, hasSideMetadata, readSideRelation, SIDE_META_TYPE } from "./side-session";
 import { promptCacheLineageForCopy, PROMPT_CACHE_LINEAGE_HEADER, readPromptCacheLineage } from "./prompt-cache-lineage";
 import type { SessionEntry } from "./types";
@@ -31,6 +32,67 @@ export class SessionForkError extends Error {
 
 /** The session list's first message for a session with no user text (scanSessionFileInfo()). */
 const NO_USER_TEXT = "(no messages)";
+
+export interface SessionBranchCopyMetadata {
+  promptCacheLineage: string | undefined;
+  toolSelection: SessionToolSelectionState;
+  fastMode: FastModeSelection;
+}
+
+/** Capture the source-wide metadata that every same-directory branch must inherit. */
+export function readSessionBranchCopyMetadata(
+  sourceSessionId: string,
+  sourceHeader: unknown,
+  sourceEntries: readonly SessionEntry[],
+): SessionBranchCopyMetadata {
+  return {
+    promptCacheLineage: promptCacheLineageForCopy(sourceSessionId, sourceHeader),
+    toolSelection: readSessionToolSelectionState(sourceEntries),
+    fastMode: readSessionFastMode(sourceEntries),
+  };
+}
+
+function sameToolSelectionState(a: SessionToolSelectionState, b: SessionToolSelectionState): boolean {
+  if (a.kind !== b.kind) return false;
+  return a.kind !== "policy" || (
+    b.kind === "policy"
+    && a.policy.strict === b.policy.strict
+    && a.policy.tools.length === b.policy.tools.length
+    && a.policy.tools.every((tool, index) => tool === b.policy.tools[index])
+  );
+}
+
+/** Apply source-wide branch metadata without changing the source or child identity. */
+export function syncSessionBranchCopyMetadata(
+  manager: SessionManager,
+  metadata: SessionBranchCopyMetadata,
+): void {
+  const childHeader = manager.getHeader() as (Record<string, unknown> & { type?: string }) | null;
+  if (childHeader && metadata.promptCacheLineage && readPromptCacheLineage(childHeader) !== metadata.promptCacheLineage) {
+    childHeader[PROMPT_CACHE_LINEAGE_HEADER] = metadata.promptCacheLineage;
+  }
+  // SAFETY: SessionManager entries use the same persisted SessionEntry wire shape as Reader.
+  const branchEntries = manager.getEntries() as unknown as SessionEntry[];
+  const branchToolSelection = readSessionToolSelectionState(branchEntries);
+  if (!sameToolSelectionState(metadata.toolSelection, branchToolSelection)) {
+    if (metadata.toolSelection.kind === "policy") {
+      appendSessionToolSelection(manager, metadata.toolSelection.policy.tools, {
+        strict: metadata.toolSelection.policy.strict,
+      });
+    } else if (metadata.toolSelection.kind === "cleared" || branchToolSelection.kind === "policy") {
+      appendClearedSessionToolSelection(manager);
+    }
+  }
+  if (readSessionFastMode(branchEntries) !== metadata.fastMode) appendSessionFastMode(manager, metadata.fastMode);
+
+  // SessionManager persists custom entries itself; a header mutation needs the
+  // same complete rewrite used by Pi's migration path.
+  const path = manager.getSessionFile();
+  if (childHeader && path && existsSync(path)) {
+    const content = [childHeader, ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+    writeFileSync(path, content, { encoding: "utf8" });
+  }
+}
 
 /**
  * The title the sidebar shows for the source, read as the session list reads
@@ -82,11 +144,10 @@ export function forkSessionBranch(
  * The same copy as a side chat (ADR 0007, `lib/side-session.ts`): the metadata
  * entry goes directly after the header, where the list's bounded head read
  * finds it, with the first copied entry chained under it, and the hidden
- * boundary message goes last, as the new leaf. A parent reads its tool pin from
- * the whole file, and the copy holds one branch, so the pin is written again
- * before the boundary: one set on another branch still binds the side chat. The
- * copy is brand new and has no wrapper yet, so this is the only rewrite it ever
- * gets.
+ * boundary message goes last, as the new leaf. The copied branch already
+ * carries the source-wide tool and response-speed policy; Side adds no runtime
+ * tool pin of its own. The copy is brand new and has no wrapper yet, so this is
+ * the only rewrite it ever gets.
  */
 export function createSideSession(
   sourcePath: string,
@@ -105,10 +166,8 @@ export function createSideSession(
       const metadata = createSideMetadataEntry(copy.sourceSessionId, `side-${randomUUID()}`, firstEntry.parentId ?? null);
       firstEntry.parentId = metadata.id;
       const leaf = JSON.parse(rest.at(-1) ?? first) as { id: string };
-      const pin = copy.toolSelection && createSessionToolSelectionEntry(copy.toolSelection, `side-tools-${randomUUID()}`, leaf.id);
-      const boundary = createSideBoundaryEntry(`side-boundary-${randomUUID()}`, pin?.id ?? leaf.id);
-      const added = [...(pin ? [pin] : []), boundary].map((entry) => JSON.stringify(entry));
-      writeFileSync(copy.path, [header, JSON.stringify(metadata), JSON.stringify(firstEntry), ...rest, ...added].join("\n") + "\n", { encoding: "utf8" });
+      const boundary = createSideBoundaryEntry(`side-boundary-${randomUUID()}`, leaf.id);
+      writeFileSync(copy.path, [header, JSON.stringify(metadata), JSON.stringify(firstEntry), ...rest, JSON.stringify(boundary)].join("\n") + "\n", { encoding: "utf8" });
       return { sessionId: copy.sessionId, path: copy.path };
     } catch (error) {
       removeCreatedSessionFile(copy.path, sourcePath);
@@ -201,7 +260,7 @@ function copySessionBranch(
   liveLeafId: string | null | undefined,
   nameFor: (source: SessionManager) => string | undefined,
   allowSide = false,
-): { sessionId: string; path: string; name: string | undefined; sourceSessionId: string; toolSelection: SessionToolSelectionPolicy | undefined } {
+): { sessionId: string; path: string; name: string | undefined; sourceSessionId: string } {
   const live = liveLeafId !== undefined;
   let createdPath: string | undefined;
   // SessionManager.open() of a missing path silently starts an empty session.
@@ -248,10 +307,8 @@ function copySessionBranch(
   const name = nameFor(manager);
   const sourceSessionId = manager.getSessionId();
   // SAFETY: SessionManager entries use the same persisted SessionEntry wire shape as Reader.
-  const sourceHeader = manager.getHeader();
-  const promptCacheLineage = promptCacheLineageForCopy(sourceSessionId, sourceHeader);
-  // SAFETY: SessionManager entries use the same persisted SessionEntry wire shape as Reader.
-  const toolSelection = readSessionToolSelectionPolicy(manager.getEntries() as unknown as SessionEntry[]);
+  const sourceEntries = manager.getEntries() as unknown as SessionEntry[];
+  const copyMetadata = readSessionBranchCopyMetadata(sourceSessionId, manager.getHeader(), sourceEntries);
   let path: string | undefined;
   try {
     path = manager.createBranchedSession(leafId);
@@ -262,20 +319,9 @@ function copySessionBranch(
   }
   try {
     // SessionManager intentionally creates a fresh header for a branch. Keep
-    // the cache lineage while leaving the new runtime/session identity intact.
-    const childHeader = manager.getHeader() as (Record<string, unknown> & { type?: string }) | null;
-    if (childHeader && promptCacheLineage) childHeader[PROMPT_CACHE_LINEAGE_HEADER] = promptCacheLineage;
-    if (path && existsSync(path) && childHeader && promptCacheLineage && readPromptCacheLineage(childHeader) === promptCacheLineage) {
-      const content = [childHeader, ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
-      writeFileSync(path, content, { encoding: "utf8" });
-    }
-    // Tool selections are session-wide even when the copied branch predates the latest selection.
-    // SAFETY: SessionManager entries use the same persisted SessionEntry wire shape as Reader.
-    const branchToolSelection = readSessionToolSelectionPolicy(manager.getEntries() as unknown as SessionEntry[]);
-    if (JSON.stringify(branchToolSelection) !== JSON.stringify(toolSelection)) {
-      if (toolSelection) appendSessionToolSelection(manager, toolSelection.tools, { strict: toolSelection.strict });
-      else appendClearedSessionToolSelection(manager);
-    }
+    // the cache lineage and source-wide runtime policies while leaving the new
+    // runtime/session identity intact.
+    syncSessionBranchCopyMetadata(manager, copyMetadata);
     // Appended to the copy's file; a shell-only copy keeps it in memory until
     // it is written below.
     if (name) manager.appendSessionInfo(name);
@@ -289,7 +335,7 @@ function copySessionBranch(
       }
     }
     if (!path || !existsSync(path)) throw new Error("Failed to fork the session");
-    return { sessionId: manager.getSessionId(), path, name, sourceSessionId, toolSelection };
+    return { sessionId: manager.getSessionId(), path, name, sourceSessionId };
   } catch (error) {
     removeCreatedSessionFile(createdPath, sourcePath);
     throw error;

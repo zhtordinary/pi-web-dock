@@ -71,3 +71,14 @@ test("AppShell preserves remote device, project scope, focus session, and source
   assert.equal((shellSource.match(/onInjectContext=\{handleActivityInjectContext\}/g) ?? []).length, 2, "panel and sidebar both receive injection action");
   assert.equal((shellSource.match(/onCopySessionInfo=\{handleActivityCopySessionInfo\}/g) ?? []).length, 3, "panel, sidebar, and Talk Map receive copy action");
 });
+
+test("activity archive controls stay disabled while execution is live", () => {
+  for (const row of [
+    section(panelSource, "function SessionActivityRow(", "function SessionActivitySidebarRow("),
+    section(panelSource, "function SessionActivitySidebarRow(", "function SessionRowExtraActions"),
+  ]) {
+    assert.match(row, /isSessionActivityArchiveBlocked\(item\)/);
+    assert.match(row, /archiveBlockedByActivity/);
+    assert.match(row, /lifecycleManagedByParent \|\| archiveBlockedByActivity/);
+  }
+});

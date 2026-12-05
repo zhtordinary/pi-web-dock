@@ -22,7 +22,7 @@ export function historyReadFailure(error: unknown): Response {
   }
   if (error instanceof Error && "code" in error) {
     if (error.code === "ENOENT") return Response.json({ error: "Session not found", code: "history_session_not_found" }, { status: 404, headers: HEADERS });
-    if (error.code === "session_inventory_changed" || error.code === "session_path_conflict") {
+    if (error.code === "session_inventory_changed" || error.code === "session_path_conflict" || error.code === "session_path_selection_changed") {
       return Response.json({ error: "Session identity changed while loading history", code: "history_session_identity_changed" }, { status: 409, headers: HEADERS });
     }
     if (error.code === "session_inventory_unavailable") {

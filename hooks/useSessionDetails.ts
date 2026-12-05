@@ -16,6 +16,7 @@ import {
 
 interface Options {
   sessionId: string | null;
+  sessionPath?: string;
   version?: string;
   costView?: SessionDetailsRequest["costView"];
   modelConfigRevision?: number;
@@ -26,14 +27,14 @@ interface Options {
   loadUserQuestions?: boolean;
 }
 
-export function useSessionDetails({ sessionId, version = "", costView, peer, deviceId, modelConfigRevision, loadCost = false, loadPreview = false, loadUserQuestions = false }: Options) {
+export function useSessionDetails({ sessionId, sessionPath, version = "", costView, peer, deviceId, modelConfigRevision, loadCost = false, loadPreview = false, loadUserQuestions = false }: Options) {
   const request = useMemo<SessionDetailsRequest | null>(
-    () => sessionId ? { sessionId, version, costView, peer, deviceId, modelConfigRevision } : null,
-    [costView, deviceId, modelConfigRevision, peer, sessionId, version],
+    () => sessionId ? { sessionId, ...(sessionPath ? { sessionPath } : {}), version, costView, peer, deviceId, modelConfigRevision } : null,
+    [costView, deviceId, modelConfigRevision, peer, sessionId, sessionPath, version],
   );
   const key = request ? sessionDetailsKey(request) : "";
   const snapshot = useSyncExternalStore(
-    (listener) => request ? subscribeSessionDetails(key, listener) : () => {},
+    (listener) => request ? subscribeSessionDetails(key, listener, request) : () => {},
     () => request ? readSessionDetails(key) : emptySessionDetailsSnapshot,
     () => emptySessionDetailsSnapshot,
   );

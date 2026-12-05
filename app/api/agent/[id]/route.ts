@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { readQueueRecallResult, replayQueueRecall, acknowledgeQueueRecall, type QueueRecallIdentity } from "@/lib/queue-recall-store";
-import { resolveSessionPath } from "@/lib/session-reader";
+import { resolveSessionPath, resolveSessionPathAtPath, SessionPathSelectionError } from "@/lib/session-reader";
 import { forkPersistedSessionFromFile, startRpcSession, getRpcSession, setRpcSessionTools, assertRpcSessionRuntimeBinding } from "@/lib/rpc-manager";
 import { validateSessionToolSelection } from "@/lib/session-tool-selection";
 import { validateAgentImages } from "@/lib/image-attachments";
@@ -41,9 +41,14 @@ export async function POST(
   let expectedRetryRun = false;
 
   try {
-    const body = await req.json() as { type: string; [key: string]: unknown };
+    const body = await req.json() as { type: string; sessionPath?: unknown; [key: string]: unknown };
     commandType = typeof body.type === "string" ? body.type : undefined;
     expectedRetryRun = body.type === "retry_continue" && Object.hasOwn(body, "expectedRunId");
+    const requestedSessionPath = body.sessionPath;
+    if (requestedSessionPath !== undefined && typeof requestedSessionPath !== "string") throw new Error("sessionPath must be a string");
+    const resolveRequestedPath = () => requestedSessionPath === undefined
+      ? resolveSessionPath(id)
+      : Promise.resolve(resolveSessionPathAtPath(id, requestedSessionPath));
     const managedControl = typeof body.idempotencyKey === "string"
       || typeof body.requestFingerprint === "string"
       || body.readerMcpControl === true;
@@ -75,6 +80,9 @@ export async function POST(
       return await handleManagedControl(id, body, existing);
     }
 
+    const selectedFilePath = requestedSessionPath === undefined ? undefined : await resolveRequestedPath();
+    if (selectedFilePath && existing?.sessionFile && selectedFilePath !== existing.sessionFile) throw new SessionPathSelectionError(id);
+
     if ((commandType?.startsWith("get_") || body.type === "set_auto_compaction") && !existing?.isAlive()) {
       return NextResponse.json({
         error: "Reader runtime is not live", code: "runtime_not_live", accepted: false,
@@ -100,7 +108,7 @@ export async function POST(
     if (body.type === "clear_queue" && typeof body.queueRecallOperationId === "string") {
       const replay = readQueueRecallResult(id, body.queueRecallOperationId, body.expectedQueueIdentity as QueueRecallIdentity);
       if (replay) return NextResponse.json({ success: true, data: existing?.isAlive()
-        ? await existing.send(body)
+        ? await existing.send(Object.fromEntries(Object.entries(body).filter(([key]) => key !== "sessionPath")))
         : await replayQueueRecall(id, body.queueRecallOperationId, body.expectedQueueIdentity as QueueRecallIdentity) });
       if (!existing?.isAlive()) return NextResponse.json({ error: "The original queue runtime is no longer live", code: "queue_runtime_not_live", accepted: false }, { status: 409 });
     }
@@ -116,11 +124,12 @@ export async function POST(
     if (body.type === "set_model" && body.fastMode !== undefined && !fastMode) {
       return NextResponse.json({ error: "Invalid response speed" }, { status: 400 });
     }
-    const command = body.type === "initialize_runtime" ? { ...body, type: "get_state" } : body;
+    const commandBody = Object.fromEntries(Object.entries(body).filter(([key]) => key !== "sessionPath"));
+    const command = body.type === "initialize_runtime" ? { ...commandBody, type: "get_state" } : commandBody;
 
     // Fast path: already-running session
     if (body.type === "set_tools") {
-      const filePath = existing?.sessionFile || await resolveSessionPath(id) || undefined;
+      const filePath = existing?.sessionFile || selectedFilePath || await resolveRequestedPath() || undefined;
       if (!existing?.isAlive() && !filePath) {
         return NextResponse.json({ error: "Session not found" }, { status: 404 });
       }
@@ -135,7 +144,7 @@ export async function POST(
     // the in-memory session manager so an active session forks from its latest
     // state.
     if (body.type === "fork" && !existing?.isAlive() && !existing?.isShuttingDown()) {
-      const filePath = await resolveSessionPath(id);
+      const filePath = selectedFilePath ?? await resolveRequestedPath();
       if (!filePath) {
         return NextResponse.json({
           error: "Session not found",
@@ -168,7 +177,7 @@ export async function POST(
       });
     }
 
-    const filePath = await resolveSessionPath(id);
+    const filePath = selectedFilePath ?? await resolveRequestedPath();
     if (!filePath) {
       return NextResponse.json({
         error: "Session not found",
@@ -200,7 +209,7 @@ export async function POST(
           : result,
     });
   } catch (error) {
-    if (error && typeof error === "object" && "code" in error && ["session_runtime_owned", "session_archived"].includes(String(error.code))) {
+    if (error && typeof error === "object" && "code" in error && ["session_runtime_owned", "session_archived", "session_path_selection_changed"].includes(String(error.code))) {
       return NextResponse.json({
         error: redactLiveValue(error instanceof Error ? error.message : String(error)),
         code: String(error.code), accepted: false,

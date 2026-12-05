@@ -51,7 +51,7 @@ import type { SubprojectDefinition, SubprojectSortMode, SubprojectSortSetting } 
 import { sessionSearchResultMatchesFilter, sessionSearchResultSources, type SessionSearchMatchFilter, type SessionSearchResult } from "@/lib/types";
 import { applySessionActivityEvent, applySessionActivityPeerState, isTerminalSessionRunStatus, type SessionActivityEventPayload, type SessionActivityPeerStatePayload } from "@/lib/session-activity-client";
 import { ACTIVITY_TIME_RANGE_VALUES, isWithinActivityTimeRange, sessionActivityDisplayTime, type ActivityTimeRange as TimeRangeValue } from "@/lib/session-activity-filters";
-import { isSubagentCompletionConfirmed } from "@/lib/session-activity-status";
+import { isSessionActivityArchiveBlocked, isSubagentCompletionConfirmed } from "@/lib/session-activity-status";
 import { lineageParentId } from "@/lib/session-lineage";
 import { isHiddenRelation } from "@/lib/session-family";
 import { archiveIntentSnapshot, mergeArchiveIntentSnapshots } from "@/lib/session-archive-snapshots";
@@ -731,6 +731,7 @@ type CostRootRef = { current: Element | null };
 // Summary costs share the row cache without making full transcript details ready.
 function useLazySessionCost(
   sessionId: string,
+  sessionPath: string | undefined,
   version: string,
   peer: string | undefined,
   rootRef: CostRootRef | undefined,
@@ -739,6 +740,7 @@ function useLazySessionCost(
   const [nearViewport, setNearViewport] = useState(false);
   const { cost, costState } = useSessionDetails({
     sessionId,
+    sessionPath,
     version,
     peer,
     costView: "summary",
@@ -4060,7 +4062,7 @@ function SessionActivityRow({
   const latest = item.latestRun;
   const subagentCompleted = hasCompletedSubagent(item);
   const durationText = formatDuration(latest);
-  const { cost, costState, costStatus, cacheHitRate, missingPriceModels, pendingUsageCount, recordedOnly, costRef } = useLazySessionCost(item.session.id, item.session.modified, recapPeer, costRootRef);
+  const { cost, costState, costStatus, cacheHitRate, missingPriceModels, pendingUsageCount, recordedOnly, costRef } = useLazySessionCost(item.session.id, item.session.path, item.session.modified, recapPeer, costRootRef);
   const costValue = typeof cost === "number" ? cost : 0;
   const partialCost = costStatus === "partial";
   const formattedCost = partialCost
@@ -4101,9 +4103,13 @@ function SessionActivityRow({
   const lifecycleManagedByParent = item.session.relation?.kind === "subagent";
   const lifecycleTitle = lifecycleManagedByParent ? t("sessionActivity.subagentLifecycleRequiresParent") : undefined;
   const restoresToNormal = Boolean(onUnhide || (item.favorite && onUnfavorite) || (item.category && onSetCategory));
+  const archiveBlockedByActivity = !restoresToNormal && isSessionActivityArchiveBlocked(item);
+  const archiveTitle = archiveError ?? lifecycleTitle ?? (archiveBlockedByActivity
+    ? t("talkMap.archiveRunning")
+    : (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive")))));
 
   const archive = async () => {
-    if (!canMutateAny || busy || lifecycleManagedByParent) return;
+    if (!canMutateAny || busy || lifecycleManagedByParent || archiveBlockedByActivity) return;
     setArchiveError(null);
     setBusy(true);
     try {
@@ -4139,9 +4145,14 @@ function SessionActivityRow({
     setBusy(true);
     onRemoved?.(item.session.id);
     try {
-      const ok = canMutate
-        ? (await fetch(`/api/sessions/${encodeURIComponent(item.session.id)}`, { method: "DELETE" })).ok
-        : await onRemoteMutate!(item.device, "delete", item.session.id);
+      let ok: boolean;
+      if (canMutate) {
+        const response = await fetch(`/api/sessions/${encodeURIComponent(item.session.id)}`, { method: "DELETE" });
+        await assertSessionMutationOk(response);
+        ok = true;
+      } else {
+        ok = await onRemoteMutate!(item.device, "delete", item.session.id);
+      }
       if (ok) {
         clearSessionActivityCache();
         onSessionDeleted?.(item.session.id);
@@ -4149,7 +4160,8 @@ function SessionActivityRow({
       } else {
         onRestoreRemoved?.(item.session.id);
       }
-    } catch {
+    } catch (error) {
+      setArchiveError(error instanceof Error ? error.message : String(error));
       onRestoreRemoved?.(item.session.id);
     } finally {
       setBusy(false);
@@ -4333,7 +4345,7 @@ function SessionActivityRow({
                 <ActivityActionButton title={mutateTitle ?? t("sessionActivity.rename")} disabled={!canMutateAny || busy} onClick={() => { setName(item.session.name ?? ""); setEditing(true); }}>
                   <Pencil size={12} strokeWidth={2} />
                 </ActivityActionButton>
-                <ActivityActionButton title={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))))} disabled={!canMutateAny || busy || lifecycleManagedByParent} onClick={() => void archive()}>
+                <ActivityActionButton title={archiveTitle} disabled={!canMutateAny || busy || lifecycleManagedByParent || archiveBlockedByActivity} onClick={() => void archive()}>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="21 8 21 21 3 21 3 8" /><rect x="1" y="3" width="22" height="5" /><line x1="10" y1="12" x2="14" y2="12" /></svg>
                 </ActivityActionButton>
                 <ActivityActionButton title={lifecycleTitle ?? mutateTitle ?? t("sessionActivity.delete")} disabled={!canMutateAny || busy || lifecycleManagedByParent} onClick={requestDelete} danger>
@@ -4845,6 +4857,8 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
   if (activity.data?.sessions) registerSessionLineage(activity.data.sessions);
 
   const localDeviceId = activity.data?.device.id;
+  const visibleArchiveIntents = (activity.data?.archiveIntents ?? []).filter((intent) => matchesActivityDevice(intent.deviceId, filters.device, activityScope));
+  const archiveNeedsReview = visibleArchiveIntents.some((intent) => intent.phase === "blocked" && /unknown|unconfirmed|interrupted|requires_confirmation/.test(intent.reason ?? ""));
   const mutateSubprojects = activity.mutateSubprojects;
   const toggleSubprojectVisibility = useCallback(async (deviceId: string, subproject: SubprojectDefinition): Promise<boolean> => {
     const result = await mutateSubprojects(deviceId, "PATCH", { id: subproject.id, hidden: !Boolean(subproject.hidden) });
@@ -5032,11 +5046,26 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
       </div>
       {!headerOnly && (
       <div ref={scrollRef} style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
-        {activity.hasCurrentSnapshot && filters.archiveView === "active" && (activity.data?.archiveIntents ?? []).some((intent) => matchesActivityDevice(intent.deviceId, filters.device, activityScope)) && <button type="button" onClick={() => setFilters({ archiveView: "archived" })}>
-          {t("archivePending.title")} {(activity.data?.archiveIntents ?? []).filter((intent) => matchesActivityDevice(intent.deviceId, filters.device, activityScope)).length}
+        {activity.hasCurrentSnapshot && filters.archiveView === "active" && visibleArchiveIntents.length > 0 && <button
+          type="button"
+          aria-label={t("archivePending.openPending")}
+          onClick={() => setFilters({ archiveView: "archived" })}
+          style={{ display: "flex", alignItems: "center", gap: 10, width: "calc(100% - 20px)", margin: "8px 10px", padding: "10px 12px", border: "1px solid var(--border)", borderRadius: 10, background: "var(--bg-panel, var(--bg))", color: "var(--text)", textAlign: "left", cursor: "pointer", boxShadow: "0 1px 2px rgba(0,0,0,0.05)" }}
+        >
+          <span aria-hidden="true" style={{ display: "grid", placeItems: "center", width: 28, height: 28, flexShrink: 0, borderRadius: 8, background: "var(--bg-hover)", color: archiveNeedsReview ? "var(--warning, #d97706)" : "var(--accent)" }}>
+            <Archive size={14} strokeWidth={1.9} />
+          </span>
+          <span style={{ minWidth: 0, flex: 1 }}>
+            <span style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, fontWeight: 650, lineHeight: 1.2 }}>
+              <span>{t("archivePending.title")}</span>
+              <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", minWidth: 20, height: 20, padding: "0 6px", borderRadius: 10, background: "var(--bg-hover)", color: "var(--text-muted)", fontSize: 11, fontVariantNumeric: "tabular-nums" }}>{visibleArchiveIntents.length}</span>
+            </span>
+            <span style={{ display: "block", marginTop: 3, color: archiveNeedsReview ? "var(--warning, #d97706)" : "var(--text-muted)", fontSize: 11, lineHeight: 1.45 }}>{t(archiveNeedsReview ? "archivePending.reviewRequired" : "archivePending.pendingSubtitle")}</span>
+          </span>
+          <span aria-hidden="true" style={{ color: "var(--text-dim)", fontSize: 22, lineHeight: 1, flexShrink: 0 }}>›</span>
         </button>}
         {activity.hasCurrentSnapshot && filters.archiveView === "archived" && <ArchivePendingGroup
-          intents={(activity.data?.archiveIntents ?? []).filter((intent) => matchesActivityDevice(intent.deviceId, filters.device, activityScope))}
+          intents={visibleArchiveIntents}
           localDeviceId={localDeviceId} onChanged={() => { clearSessionActivityCache(); void activity.refresh(undefined, true, true); }} />}
         {activity.hasCurrentSnapshot && (activity.data?.archiveStatusUnavailable ?? []).filter((id) => matchesActivityDevice(id, filters.device, activityScope)).length > 0
           && <div role="status" style={emptyStyle}>{t("archivePending.statusUnavailable")}: {(activity.data?.archiveStatusUnavailable ?? []).filter((id) => matchesActivityDevice(id, filters.device, activityScope)).join(", ")}</div>}
@@ -5455,7 +5484,7 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
   });
   const status = item.status;
   const subagentCompleted = hasCompletedSubagent(item);
-  const { cost, costState, costStatus, cacheHitRate, missingPriceModels, pendingUsageCount, recordedOnly, costRef } = useLazySessionCost(item.session.id, item.session.modified, costPeer, costRootRef);
+  const { cost, costState, costStatus, cacheHitRate, missingPriceModels, pendingUsageCount, recordedOnly, costRef } = useLazySessionCost(item.session.id, item.session.path, item.session.modified, costPeer, costRootRef);
   const costValue = typeof cost === "number" ? cost : 0;
   const partialCost = costStatus === "partial";
   const formattedCost = partialCost
@@ -5475,6 +5504,10 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
   const lifecycleManagedByParent = item.session.relation?.kind === "subagent";
   const lifecycleTitle = lifecycleManagedByParent ? t("sessionActivity.subagentLifecycleRequiresParent") : undefined;
   const restoresToNormal = Boolean(onUnhide || (item.favorite && onUnfavorite) || (item.category && onSetCategory));
+  const archiveBlockedByActivity = !restoresToNormal && isSessionActivityArchiveBlocked(item);
+  const archiveTitle = archiveError ?? lifecycleTitle ?? (archiveBlockedByActivity
+    ? t("talkMap.archiveRunning")
+    : (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive")))));
   const cardActionProjectRoot = item.session.projectRoot?.trim() || item.session.cwd?.trim() || "";
   const hasFooterActions = Boolean(
     (onOpenTalkMapForSession && cardActionProjectRoot)
@@ -5498,7 +5531,7 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
   };
 
   const archive = async () => {
-    if (!canMutateAny || busy || lifecycleManagedByParent) return;
+    if (!canMutateAny || busy || lifecycleManagedByParent || archiveBlockedByActivity) return;
     setArchiveError(null);
     setBusy(true);
     try {
@@ -5534,9 +5567,14 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
     setBusy(true);
     onRemoved?.(item.session.id);
     try {
-      const ok = canMutate
-        ? (await fetch(`/api/sessions/${encodeURIComponent(item.session.id)}`, { method: "DELETE" })).ok
-        : await onRemoteMutate!(item.device, "delete", item.session.id);
+      let ok: boolean;
+      if (canMutate) {
+        const response = await fetch(`/api/sessions/${encodeURIComponent(item.session.id)}`, { method: "DELETE" });
+        await assertSessionMutationOk(response);
+        ok = true;
+      } else {
+        ok = await onRemoteMutate!(item.device, "delete", item.session.id);
+      }
       if (ok) {
         clearSessionActivityCache();
         onSessionDeleted?.(item.session.id);
@@ -5544,7 +5582,8 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
       } else {
         onRestoreRemoved?.(item.session.id);
       }
-    } catch {
+    } catch (error) {
+      setArchiveError(error instanceof Error ? error.message : String(error));
       onRestoreRemoved?.(item.session.id);
     } finally {
       setBusy(false);
@@ -5698,8 +5737,8 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
                 <Pencil size={12} strokeWidth={2} />
               </ActivityActionButton>
               <ActivityActionButton
-                title={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))))}
-                disabled={!canMutateAny || busy || lifecycleManagedByParent}
+                title={archiveTitle}
+                disabled={!canMutateAny || busy || lifecycleManagedByParent || archiveBlockedByActivity}
                 onClick={() => void archive()}
               >
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="21 8 21 21 3 21 3 8" /><rect x="1" y="3" width="22" height="5" /><line x1="10" y1="12" x2="14" y2="12" /></svg>

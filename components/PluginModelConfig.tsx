@@ -11,7 +11,7 @@ import { ReaderFloatingSelect } from "./ReaderFloatingSelect";
 import { ResponseSpeedSelect } from "./ChatResponseSpeed";
 import { allowsResponseSpeed, readResponseSpeedSetting, type FastModeSelection, type ResponseSpeedCapabilities } from "@/lib/fast-mode";
 import { ConfigButton, ConfigDetailStack, ConfigDetailTitle, ConfigNotice } from "./SettingsUi";
-import { readApiJson } from "./models-config-helpers";
+import { isRevisionConflict, readApiJson } from "./models-config-helpers";
 import type { SettingsPanelController } from "./UnifiedSettingsModal";
 import { useHiddenModelProviders } from "@/hooks/useHiddenModelProviders";
 import { filterHiddenProviderNames } from "@/lib/model-visibility-preference";
@@ -54,12 +54,15 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
   const [revision, setRevision] = useState(0);
   const snapshot = useRef<Rows | undefined>(undefined);
   const requestScope = useRef<AbortController | null>(null);
+  const reloadNotice = useRef<string | null>(null);
 
   useEffect(() => {
     const scope = new AbortController();
+    const notice = reloadNotice.current;
+    reloadNotice.current = null;
     requestScope.current = scope;
     snapshot.current = undefined;
-    setLoading(true); setError(null); setPluginLoadError(null); setSavedOk(false);
+    setLoading(true); setSaving(false); setError(notice); setPluginLoadError(null); setSavedOk(false);
     setRows({ compaction: null, compactionThinking: null, compactionSpeed: "default", plugins: [] }); setModels([]); setPluginErrors([]);
     void (async () => {
       try {
@@ -103,6 +106,7 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
     if (!scope || scope.signal.aborted || loading || saving || !before) return false;
     setSaving(true); setError(null); setSavedOk(false);
     let saved = { ...before, plugins: [...before.plugins] };
+    let conflictMessage: string | null = null;
     try {
       const speedChanged = rows.compactionSpeed !== before.compactionSpeed;
       if (!same(rows.compaction, saved.compaction) || rows.compactionThinking !== saved.compactionThinking || speedChanged) {
@@ -110,9 +114,12 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
           headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: rows.compaction, thinkingLevel: rows.compactionThinking,
             ...(speedChanged ? { fastMode: rows.compactionSpeed } : {}),
             expected: { model: before.compaction, thinkingLevel: before.compactionThinking, fastMode: before.compactionSpeed }, ...(cwd ? { cwd } : {}) }), signal: scope.signal });
-        const data = await readApiJson<{ model?: unknown; thinkingLevel?: unknown; fastMode?: unknown; error?: string }>(response);
+        const data = await readApiJson<{ model?: unknown; thinkingLevel?: unknown; fastMode?: unknown; error?: string; code?: string }>(response);
         if (!response.ok || data.error || !("model" in data) || !("thinkingLevel" in data)
-          || (speedChanged && !("fastMode" in data))) throw new Error(data.error ?? `HTTP ${response.status}`);
+          || (speedChanged && !("fastMode" in data))) {
+          if (isRevisionConflict(response.status, data.code, data.error)) conflictMessage = data.error ?? "Configuration revision changed";
+          throw new Error(data.error ?? `HTTP ${response.status}`);
+        }
         saved = { ...saved, compaction: parseCompactionModel(data.model), compactionThinking: parseCompactionThinking(data.thinkingLevel),
           compactionSpeed: "fastMode" in data ? readResponseSpeedSetting(data.fastMode) : before.compactionSpeed };
         snapshot.current = saved;
@@ -128,15 +135,25 @@ export function PluginModelConfig({ cwd, remotePeer, onClose, controllerRef }: {
           body: JSON.stringify({ id: row.id, revision: old.revision,
             ...(modelChanged ? { model: row.model } : {}), ...(thinkingChanged ? { thinking: row.thinking } : {}),
             ...(speedChanged ? { fastMode: row.fastMode } : {}) }) });
-        const data = await readApiJson<{ row?: PluginModelSettingsRow; error?: string }>(response);
-        if (!response.ok || data.error || !data.row) throw new Error(data.error ?? `HTTP ${response.status}`);
+        const data = await readApiJson<{ row?: PluginModelSettingsRow; error?: string; code?: string }>(response);
+        if (!response.ok || data.error || !data.row) {
+          if (isRevisionConflict(response.status, data.code, data.error)) conflictMessage = data.error ?? "Configuration revision changed";
+          throw new Error(data.error ?? `HTTP ${response.status}`);
+        }
         saved = { ...saved, plugins: saved.plugins.map((item) => item.id === row.id ? data.row! : item) };
         snapshot.current = saved;
       }
       if (scope.signal.aborted) return false;
       setRows(saved); setSavedOk(true); return true;
     } catch (cause) {
-      if (!scope.signal.aborted) setError(`${t("pluginModels.saveFailed")}: ${cause instanceof Error ? cause.message : String(cause)}`);
+      if (!scope.signal.aborted) {
+        if (conflictMessage) {
+          reloadNotice.current = `${t("pluginModels.saveFailed")}: ${conflictMessage}`;
+          setRevision((value) => value + 1);
+        } else {
+          setError(`${t("pluginModels.saveFailed")}: ${cause instanceof Error ? cause.message : String(cause)}`);
+        }
+      }
       return false;
     } finally { if (!scope.signal.aborted) setSaving(false); }
   }, [cwd, loading, saving, rows, remotePeer, t]);

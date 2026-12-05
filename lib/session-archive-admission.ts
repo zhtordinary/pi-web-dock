@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import { localDeviceId } from "./activity-peers";
 import { getPiSessionRoots, listSideSessionFiles, readSideParentSessionId } from "./session-archive";
 import { listArchiveIntents } from "./session-archive-intent";
@@ -9,13 +9,20 @@ import { resolveSessionPath } from "./session-reader";
 export async function assertArchiveRuntimeAllowed(sessionId: string, sessionFile: string): Promise<void> {
   const intents = listArchiveIntents(localDeviceId());
   if (!intents.length) return;
-  const root = sessionFile ? resolvePiSubagentBundleRoot(sessionFile, getPiSessionRoots()) : "";
+  const roots = getPiSessionRoots();
+  const root = sessionFile ? resolvePiSubagentBundleRoot(sessionFile, roots) : "";
   const sideParentId = root ? readSideParentSessionId(root) : undefined;
+  const archivedRoot = resolve(roots.archivedSessionsDir);
+  const archivedSession = Boolean(root) && (root === archivedRoot || root.startsWith(`${archivedRoot}${sep}`));
   for (const intent of intents) {
     if (intent.sessionId === sessionId || intent.sessionId === sideParentId || intent.manifest?.members.some((member) => member.id === sessionId)) {
       throw Object.assign(new Error("Session archive is pending; resolve or cancel it before starting the runtime"), { code: "session_archive_pending" });
     }
     if (!sessionFile) continue;
+    // An archived file cannot be a member of an active, manifest-less archive
+    // intent. Do not scan the active catalog for unrelated intents while merely
+    // reading or restoring archived history.
+    if (archivedSession && !intent.manifest) continue;
     const parents = intent.manifest
       ? [intent.manifest.sourcePath, intent.manifest.targetPath]
       : [await resolveSessionPath(intent.sessionId, { archived: false })].filter((path): path is string => Boolean(path));

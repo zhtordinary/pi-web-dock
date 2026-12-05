@@ -2401,6 +2401,7 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
                       hit={row.session}
                       selected={row.session.id === selectedSessionId}
                       highlighted={row.session.id === highlightedSessionId}
+                      isRunning={runningSessionIds.has(row.session.id)}
                       onSelect={() => handleSelectSessionFromList(row.session, row.session.contentMatchCount > 0 ? searchQuery.trim() : undefined)}
                       onSessionDeleted={handleSessionDeleted}
                       onChanged={() => setSearchNonce((n) => n + 1)}
@@ -2821,7 +2822,7 @@ function SessionItem({
 
   const handleArchiveClick = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (archiving || lifecycleManagedByParent) return;
+    if (archiving || isRunning || lifecycleManagedByParent) return;
     setArchiveError(null);
     setArchiving(true);
     try {
@@ -2838,7 +2839,7 @@ function SessionItem({
     } finally {
       setArchiving(false);
     }
-  }, [lifecycleManagedByParent, session.id, session.archived, onArchived, archiving]);
+  }, [isRunning, lifecycleManagedByParent, session.id, session.archived, onArchived, archiving]);
 
   const handleContextMenu = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     if (hasSubagentChildren && onSubagentContextMenu) {
@@ -3143,6 +3144,7 @@ function SearchResultItem({
   hit,
   selected,
   highlighted,
+  isRunning = false,
   onSelect,
   onSessionDeleted,
   onChanged,
@@ -3153,6 +3155,7 @@ function SearchResultItem({
   hit: SessionSearchResult;
   selected: boolean;
   highlighted?: boolean;
+  isRunning?: boolean;
   onSelect: () => void;
   onSessionDeleted?: (id: string) => void;
   onChanged: () => void;
@@ -3175,7 +3178,7 @@ function SearchResultItem({
   // Same title source as SessionTreeItem rows.
   const title = hit.name?.trim() || hit.firstMessage?.trim().split("\n")[0]?.slice(0, 50) || hit.id.slice(0, 12);
   const lifecycleManagedByParent = hit.relation?.kind === "subagent";
-  const archiveTitle = archiveError ?? (lifecycleManagedByParent ? t("sessionActivity.subagentLifecycleRequiresParent") : (hit.archived ? "Unarchive" : "Archive"));
+  const archiveTitle = archiveError ?? (lifecycleManagedByParent ? t("sessionActivity.subagentLifecycleRequiresParent") : isRunning ? "Stop the agent before archiving" : (hit.archived ? "Unarchive" : "Archive"));
   const searchLabels = sessionSearchResultSources(hit).map((source) => source === "content"
     ? t("sessionActivity.searchContentMatch", { count: hit.contentMatchCount })
     : source === "title"
@@ -3200,7 +3203,7 @@ function SearchResultItem({
   };
 
   const archive = async () => {
-    if (busy || lifecycleManagedByParent) return;
+    if (busy || isRunning || lifecycleManagedByParent) return;
     setArchiveError(null);
     setBusy(true);
     try {
@@ -3330,9 +3333,9 @@ function SearchResultItem({
               <button
                 title={archiveTitle}
                 aria-label={archiveTitle}
-                disabled={lifecycleManagedByParent}
+                disabled={isRunning || lifecycleManagedByParent}
                 onClick={(e) => { e.stopPropagation(); void archive(); }}
-                style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 22, height: 22, padding: 0, border: "1px solid var(--border)", borderRadius: 4, background: "var(--bg)", color: "var(--text-muted)", cursor: lifecycleManagedByParent ? "default" : "pointer", opacity: lifecycleManagedByParent ? 0.5 : 1 }}
+                style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 22, height: 22, padding: 0, border: "1px solid var(--border)", borderRadius: 4, background: "var(--bg)", color: "var(--text-muted)", cursor: isRunning || lifecycleManagedByParent ? "default" : "pointer", opacity: isRunning || lifecycleManagedByParent ? 0.5 : 1 }}
               >
                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="21 8 21 21 3 21 3 8" /><rect x="1" y="3" width="22" height="5" /><line x1="10" y1="12" x2="14" y2="12" /></svg>
               </button>

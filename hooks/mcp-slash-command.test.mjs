@@ -59,6 +59,7 @@ function hook({ commands = [], pending = null, getCommands = async () => ({ comm
   const calls = { notices: [], opened: [], requests: [], lists: [], errors: [], loading: [], reloadKeys: [] };
   const scope = {
     sessionIdRef: { current: "session-1" },
+    isArchivedSession: false,
     branchScopeRef: { current: "peer:session-1" },
     remotePeerRef: { current: "peer" },
     sessionHookMountedRef: { current: true },

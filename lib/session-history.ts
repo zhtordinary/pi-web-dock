@@ -838,6 +838,7 @@ export function parseHistoryRequest(params: URLSearchParams): HistoryRequest {
   const mode = read("mode") ?? "window";
   const rawLeaf = read("leafId");
   const common = {
+    sessionPath: target("sessionPath"),
     leafId: rawLeaf === undefined ? undefined : rawLeaf.trim() || null,
     revision: target("revision"), limit: count("limit", 1),
   };

@@ -5,7 +5,7 @@ import {
   buildSessionContext as piBuildSessionContext,
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from "fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "fs";
 import { basename, isAbsolute, join, normalize as normalizePath, relative, resolve as resolvePath, sep } from "path";
 import { getPiSessionRoots } from "./session-archive";
 import { pruneOrphanedSubprojectAssignments } from "./subproject-state";
@@ -1086,6 +1086,15 @@ export class SessionPathConflictError extends Error {
   }
 }
 
+export class SessionPathSelectionError extends Error {
+  readonly code = "session_path_selection_changed";
+
+  constructor(sessionId: string) {
+    super(`Selected path no longer identifies session ${sessionId}`);
+    this.name = "SessionPathSelectionError";
+  }
+}
+
 function defaultSessionsDir(): string {
   return join(getAgentDir(), "sessions");
 }
@@ -1236,6 +1245,35 @@ function findSessionIdByPath(filePath: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Validate a path captured from a session catalog before using it for a
+ * session-scoped operation. This avoids re-enumerating both roots when the
+ * caller already selected one exact persisted file.
+ */
+export function resolveSessionPathAtPath(sessionId: string, candidatePath: string): string {
+  if (!SESSION_ID_PATTERN.test(sessionId) || typeof candidatePath !== "string" || candidatePath.length === 0) {
+    throw new SessionPathSelectionError(sessionId);
+  }
+  const candidate = resolvePath(candidatePath);
+  const scope = sessionPathScope(candidate);
+  if (!scope) throw new SessionPathSelectionError(sessionId);
+  const roots = getPiSessionRoots();
+  const root = resolvePath(scope === "archived" ? roots.archivedSessionsDir : roots.sessionsDir);
+  if (!resolvePathWithinDefaultSessions(candidate, root)) throw new SessionPathSelectionError(sessionId);
+  let canonicalPath: string;
+  try {
+    canonicalPath = realpathSync(candidate);
+    const canonicalRoot = realpathSync(root);
+    const rel = relative(canonicalRoot, canonicalPath);
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error("Session path escaped its storage root");
+    if (!statSync(canonicalPath).isFile() || readSessionHeader(canonicalPath)?.id !== sessionId) throw new Error("Session path identity changed");
+  } catch {
+    throw new SessionPathSelectionError(sessionId);
+  }
+  cacheSessionPath(sessionId, canonicalPath);
+  return canonicalPath;
 }
 
 export async function resolveSessionPath(

@@ -168,6 +168,8 @@ export interface HistoryContentOptions extends HistoryReadOptions {
 }
 
 interface HistoryRequestScope {
+  /** The catalog-selected file identity for a session-scoped read. */
+  sessionPath?: string;
   /** undefined selects the snapshot's active branch; null explicitly selects root. */
   leafId?: string | null;
 }

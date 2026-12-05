@@ -7,6 +7,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { SessionHeader as ReaderSessionHeader } from "@/lib/types";
 import {
   resolveSessionPath,
+  resolveSessionPathAtPath,
   resolveSessionPathReadOnly,
   resolveSessionIdByPath,
   resolveParentSessionIdReadOnly,
@@ -98,7 +99,10 @@ export async function GET(
     if (requestedUrl.searchParams.get("safeRead") === "1") {
       return safeHistoryResponse(req, id);
     }
-    const resolvedPath = await resolveSessionPathReadOnly(id);
+    const requestedSessionPath = requestedUrl.searchParams.has("sessionPath") ? requestedUrl.searchParams.get("sessionPath") ?? "" : undefined;
+    const resolvedPath = requestedSessionPath === undefined
+      ? await resolveSessionPathReadOnly(id)
+      : resolveSessionPathAtPath(id, requestedSessionPath);
     if (!resolvedPath) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
@@ -271,7 +275,8 @@ export async function GET(
       before: before ?? null,
     });
   } catch (error) {
-    return NextResponse.json({ error: String(error) }, { status: 500 });
+    const code = error && typeof error === "object" && "code" in error ? String(error.code) : undefined;
+    return NextResponse.json({ error: String(error), ...(code ? { code } : {}) }, { status: code === "session_inventory_changed" || code === "session_path_selection_changed" ? 409 : 500 });
   }
 }
 
@@ -361,13 +366,23 @@ export async function DELETE(
       || resolvedPath
       || "";
     await assertArchiveRuntimeAllowed(id, filePath);
-    try {
-      await controlSiblingSession(id, "shutdown");
-    } catch (error) {
-      return NextResponse.json({
-        error: `The paired Reader could not confirm shutdown before deletion: ${String(error)}`,
-        code: "session_cross_process_control_unconfirmed",
-      }, { status: 409 });
+    const hasPersistedFile = Boolean(filePath && existsSync(filePath));
+    const confirmSiblingShutdown = async (): Promise<Response | null> => {
+      try {
+        await controlSiblingSession(id, "shutdown");
+        return null;
+      } catch (error) {
+        return NextResponse.json({
+          error: `The paired Reader could not confirm shutdown before deletion: ${String(error)}`,
+          code: "session_cross_process_control_unconfirmed",
+        }, { status: 409 });
+      }
+    };
+    // A runtime-only draft has no shared transcript for the paired Reader to
+    // protect. Close it locally even when the other channel is unavailable.
+    if (hasPersistedFile) {
+      const siblingError = await confirmSiblingShutdown();
+      if (siblingError) return siblingError;
     }
     if (filePath) {
       const bundleRoot = resolvePiSubagentBundleRoot(filePath, getPiSessionRoots());
@@ -379,7 +394,6 @@ export async function DELETE(
         }, { status: 409 });
       }
     }
-    const hasPersistedFile = Boolean(filePath && existsSync(filePath));
     if (!live && !hasPersistedFile) {
       // A failed/partial delete can leave only the sidecar assignment. Clean
       // that orphan idempotently so a later retry does not retain stale UI state.
@@ -409,7 +423,9 @@ export async function DELETE(
         emitActivityEvent({ kind: "session", sessionId: id });
         return NextResponse.json({ ok: true, deleted: true });
       }
-      // Shutdown may persist the session. Fall through to move its bundle.
+      // Shutdown may persist the session. Confirm the paired channel before moving it.
+      const siblingError = await confirmSiblingShutdown();
+      if (siblingError) return siblingError;
     }
 
     // Read only the bounded header before moving. Runtime sessions can have

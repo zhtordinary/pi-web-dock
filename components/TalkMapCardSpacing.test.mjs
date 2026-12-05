@@ -34,3 +34,9 @@ test("Talk Map session-card title starts with the session-list status dot", () =
   assert.match(header, /aria-hidden="true"[\s\S]*data-talk-map-card-status[\s\S]*width: 7,[\s\S]*height: 7,[\s\S]*borderRadius: "50%"[\s\S]*background: statusColor\(status\)/);
   assert.ok(header.indexOf("data-talk-map-card-status") < header.indexOf("<strong style="), "status dot must precede the card title");
 });
+
+test("Talk Map archive stays disabled for every live activity state", () => {
+  assert.match(source, /const archiveBlockedByActivity = activity \? isSessionActivityArchiveBlocked\(activity\) : false/);
+  assert.match(source, /disabled=\{edgeMode \|\| Boolean\(actionKey\) \|\| Boolean\(session\.transient\) \|\| archiveBlockedByActivity/);
+  assert.match(source, /activity && isSessionActivityArchiveBlocked\(activity\)/);
+});

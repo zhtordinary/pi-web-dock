@@ -101,7 +101,8 @@ import {
 } from "./rpc-session-tool-policy";
 export { readSessionThinkingLevel, resolveActiveToolNames } from "./rpc-session-tool-policy";
 import { createSessionControlExtension } from "./session-control";
-import { hasSideMetadata, readSideRelation, sideToolNames } from "./side-session";
+import { hasSideMetadata, readSideRelation } from "./side-session";
+import { readSessionBranchCopyMetadata, syncSessionBranchCopyMetadata } from "./session-fork";
 import { createPromptCacheLineageExtension, readPromptCacheLineage } from "./prompt-cache-lineage";
 import { drainLocalOwnerOutboxes, persistSessionWaitEvent, persistSessionUiRequestEvent, invalidateSessionUiRequestWaits } from "./session-waits";
 import { drainPendingSessionWakes } from "./session-control-wake-queue";
@@ -606,6 +607,48 @@ interface ForkPersistedSessionOptions {
   cwd: string;
 }
 
+function assertRpcForkableBranch(branch: readonly PiSessionEntry[], sourcePath: string): void {
+  // SAFETY: SessionManager branch entries use the persisted Reader SessionEntry wire shape.
+  const entries = branch as unknown as SessionEntry[];
+  if (readSubagentRun(entries, "", sourcePath)) {
+    throw new Error("A subagent session cannot be forked");
+  }
+  if (hasSideMetadata(entries)) {
+    if (!readSideRelation(entries)) throw new Error("Invalid side session metadata; refusing to fork");
+    throw new Error("A side chat can only be promoted to a visible session");
+  }
+}
+
+function createRpcSessionBranch({
+  sourceSessionId,
+  sourceManager,
+  currentSessionFile,
+  sessionDir,
+  leafId,
+}: {
+  sourceSessionId: string;
+  sourceManager: SessionManager;
+  currentSessionFile: string;
+  sessionDir: string;
+  leafId: string;
+}): { path: string } {
+  assertRpcForkableBranch(sourceManager.getBranch(leafId), currentSessionFile);
+  // SAFETY: SessionManager entries use the same persisted SessionEntry wire shape as Reader.
+  const sourceEntries = sourceManager.getEntries() as unknown as SessionEntry[];
+  const metadata = readSessionBranchCopyMetadata(sourceSessionId, sourceManager.getHeader(), sourceEntries);
+  const copyManager = SessionManager.open(currentSessionFile, sessionDir);
+  let path: string | undefined;
+  try {
+    path = copyManager.createBranchedSession(leafId);
+    if (!path) throw new Error("Failed to create forked session");
+    syncSessionBranchCopyMetadata(copyManager, metadata);
+    return { path };
+  } catch (error) {
+    if (path && existsSync(path)) unlinkSync(path);
+    throw error;
+  }
+}
+
 /**
  * Fork a persisted session without creating an AgentSession runtime.
  *
@@ -630,13 +673,21 @@ async function forkPersistedSessionWithManager({
     throw new Error("Only messages can be forked");
   }
 
+  // Validate the selected branch before creating a child, then copy source-wide
+  // lineage and runtime policies even when the selected leaf predates them.
+  const branchLeafId = entry.message.role === "assistant" ? entry.id : entry.parentId;
+  if (branchLeafId) assertRpcForkableBranch(sessionManager.getBranch(branchLeafId), currentSessionFile);
+
   let newSessionFile: string;
   if (entry.message.role === "assistant") {
     // Fork from assistant message: include the assistant response.
-    const sourceManager = SessionManager.open(currentSessionFile, sessionDir);
-    const forkedPath = sourceManager.createBranchedSession(entry.id);
-    if (!forkedPath) throw new Error("Failed to create forked session");
-    newSessionFile = forkedPath;
+    newSessionFile = createRpcSessionBranch({
+      sourceSessionId,
+      sourceManager: sessionManager,
+      currentSessionFile,
+      sessionDir,
+      leafId: entry.id,
+    }).path;
   } else {
     // Fork from user message. The first user message is handled as an edit
     // draft by the shell rather than creating an empty persisted session.
@@ -652,11 +703,15 @@ async function forkPersistedSessionWithManager({
       invalidateSessionListCache({ contentOnly: true });
       return { cancelled: false, restoreMessage: entry.message };
     }
+    if (!entry.parentId) throw new Error("User message has no fork parent");
 
-    const sourceManager = SessionManager.open(currentSessionFile, sessionDir);
-    const forkedPath = sourceManager.createBranchedSession(entry.parentId!);
-    if (!forkedPath) throw new Error("Failed to create forked session");
-    newSessionFile = forkedPath;
+    newSessionFile = createRpcSessionBranch({
+      sourceSessionId,
+      sourceManager: sessionManager,
+      currentSessionFile,
+      sessionDir,
+      leafId: entry.parentId,
+    }).path;
   }
 
   const newSessionId = SessionManager.open(newSessionFile, sessionDir).getSessionId();
@@ -5142,19 +5197,19 @@ export class AgentSessionWrapper {
         const branchHasAssistant = branch.some(
           (entry) => entry.type === "message" && entry.message.role === "assistant",
         );
-        // SAFETY: SessionManager branch entries use the persisted Reader SessionEntry shape.
-        const branchEntries = branch as unknown as SessionEntry[];
-        if (hasSideMetadata(branchEntries)) {
-          throw new Error("A side chat can only be promoted to a visible session");
-        }
+        if (currentSessionFile && leafId) assertRpcForkableBranch(branch, currentSessionFile);
         if (!sessionManager.isPersisted() || !currentSessionFile || !leafId || !branchHasAssistant) {
           return { cancelled: true };
         }
 
         const sessionDir = sessionManager.getSessionDir();
-        const sourceManager = SessionManager.open(currentSessionFile, sessionDir);
-        const clonedPath = sourceManager.createBranchedSession(leafId);
-        if (!clonedPath) throw new Error("Failed to clone current session branch");
+        const clonedPath = createRpcSessionBranch({
+          sourceSessionId: this.sessionId,
+          sourceManager: sessionManager,
+          currentSessionFile,
+          sessionDir,
+          leafId,
+        }).path;
         const newSessionId = SessionManager.open(clonedPath, sessionDir).getSessionId();
         cacheSessionPath(newSessionId, clonedPath);
         const subprojectAssignmentFailed = !(await inheritSubprojectAssignment(this.sessionId, newSessionId, this.cwd));
@@ -7022,7 +7077,7 @@ function runtimeMessageActivityMs(entry: SessionMessageEntry): number | undefine
  * the first JSONL flush until an assistant message exists, so an accepted new
  * prompt must temporarily be described from its in-memory SessionManager.
  */
-export function getRpcSessionInfos(): SessionInfo[] {
+export function getRpcSessionInfos(options: { includeEmptyDrafts?: boolean } = {}): SessionInfo[] {
   const sessions: SessionInfo[] = [];
   for (const session of globalThis.__piSessions?.values() ?? []) {
     if (!session.isAlive()) continue;
@@ -7040,11 +7095,10 @@ export function getRpcSessionInfos(): SessionInfo[] {
     const firstUserMessage = messages.find((entry) => entry.message.role === "user");
     const displayInputs = sessionDisplayInputs(entries);
     const persisted = Boolean(sessionFile && existsSync(sessionFile));
+    const sessionName = manager.getSessionName();
 
-    // A live runtime without a file is a visible transient draft. It must be
-    // listed while alive so the composer/sidebar can retain its configuration,
-    // but it is never treated as a durable historical session.
-    if (persisted && !session.isRunning() && messages.length === 0 && !manager.getSessionName()?.trim()
+    // Empty anonymous runtimes are draft state, not session-list entries.
+    if (!options.includeEmptyDrafts && messages.length === 0 && !sessionName?.trim() && !subagent && !side
       && !hasDurableSessionCreation(entries, manager.getSessionId())) continue;
 
     const created = header?.timestamp
@@ -7064,7 +7118,7 @@ export function getRpcSessionInfos(): SessionInfo[] {
       // current execution cwd; never project a stale header over it.
       cwd: session.cwd,
       contextSourceSessionId: (header as unknown as ReaderSessionHeader | null)?.contextSourceSessionId,
-      name: manager.getSessionName(),
+      name: sessionName,
       created,
       modified: new Date(lastActivityMs).toISOString(),
       messageCount: messages.length,
@@ -7656,8 +7710,8 @@ export async function setRpcSessionTools(
       if (readValidSubagentResources(entries)) {
         throw new Error("Subagent tool selection is fixed by its profile");
       }
-      if (hasSideMetadata(entries)) {
-        throw new Error("Side tool selection is inherited from the parent session");
+      if (hasSideMetadata(entries) && !readSideRelation(entries)) {
+        throw new Error("Invalid side session metadata; refusing to change tools");
       }
       const persistedToolPolicy = readSessionToolSelectionPolicy(entries);
       const effectiveStrictToolAllowlist = strictToolAllowlist ?? persistedToolPolicy?.strict ?? false;
@@ -7678,8 +7732,8 @@ export async function setRpcSessionTools(
   if (readValidSubagentResources(existingEntries)) {
     throw new Error("Subagent tool selection is fixed by its profile");
   }
-  if (hasSideMetadata(existingEntries)) {
-    throw new Error("Side tool selection is inherited from the parent session");
+  if (hasSideMetadata(existingEntries) && !readSideRelation(existingEntries)) {
+    throw new Error("Invalid side session metadata; refusing to change tools");
   }
 
   const hasCurrentResourcePolicy = typeof existing.isChatOnly === "function"
@@ -7938,12 +7992,7 @@ export async function startRpcSession(
       ? undefined
       : readSessionToolSelectionPolicy(sessionManager.getEntries() as unknown as SessionEntry[]);
     const persistedToolNames = persistedToolPolicy?.tools;
-    const sideToolNamesForSession = sideRelation
-      ? sideToolNames(persistedToolNames, sessionManager.buildSessionContext().messages as never)
-      : undefined;
-    const effectiveToolNames = subagentResources?.tools ?? (sideRelation
-      ? sideToolNamesForSession
-      : toolNames ?? persistedToolNames);
+    const effectiveToolNames = subagentResources?.tools ?? (toolNames ?? persistedToolNames);
     if (!subagentResources && strictToolAllowlist === true) {
       if (toolNames === undefined) {
         throw new Error("strictToolAllowlist requires an explicit toolNames allow-list");
@@ -7960,10 +8009,18 @@ export async function startRpcSession(
           ? persistedToolPolicy.strict !== (strictToolAllowlist === true)
           : strictToolAllowlist === true
       );
-    if (explicitStrictPolicyNeedsPersist) {
+    // A fresh chat-only or selected-tool session must carry its policy once its
+    // first message makes the JSONL durable, so a later Side/Fork can reopen
+    // the same runtime boundary instead of guessing from a transcript.
+    const freshToolPolicyNeedsPersist = !subagentResources
+      && !sessionFile
+      && toolNames !== undefined
+      && persistedToolPolicy === undefined;
+    if (explicitStrictPolicyNeedsPersist || freshToolPolicyNeedsPersist) {
       // An explicit strict=false must retract an older strict=true policy so a
       // later reopen does not silently flip the runtime back to strict mode.
       // A new transient strict=true policy remains in memory until durable use.
+      if (effectiveToolNames === undefined) throw new Error("Tool policy is missing its allow-list");
       appendSessionToolSelection(sessionManager, effectiveToolNames, {
         strict: strictToolAllowlist === true,
       });
@@ -7984,7 +8041,7 @@ export async function startRpcSession(
       // tool registry — so they were unavailable in Pi Web sessions even though the
       // `pi` CLI keeps them. Leaving the allow-list unset lets the SDK register all
       // tools (and activate extension tools); we narrow the ACTIVE set below.
-      toolsOption = effectiveToolNames.length === 0 || strictToolAllowlistEnabled || sideRelation
+      toolsOption = effectiveToolNames.length === 0 || strictToolAllowlistEnabled
         ? effectiveToolNames
         : undefined;
     }
@@ -7995,7 +8052,7 @@ export async function startRpcSession(
     const builtinResources = subagentResources && (subagentResources.codemode || subagentResources.mcp)
       ? await createPiWebBuiltinExtensions({ agentDir })
       : undefined;
-    const builtins = subagentResources || chatOnly || strictToolAllowlistEnabled || sideRelation
+    const builtins = subagentResources || chatOnly || strictToolAllowlistEnabled
       ? undefined
       : await createPiWebBuiltinExtensions({ agentDir });
 
@@ -8149,23 +8206,6 @@ export async function startRpcSession(
               extensionFactories: [createExactSystemPromptExtension(() => exactSystemPromptRef.current?.()),
                 createCompactionModelExtension(settingsManager),
                 promptCacheLineageExtension, createFastModeExtension()],
-            }
-        : sideRelation
-          ? {
-              ...(strictToolAllowlistEnabled ? { noExtensions: true, noSkills: true, noContextFiles: true } : {}),
-              eventBus: archiveEventBus,
-              noPromptTemplates: true,
-              noThemes: true,
-              extensionFactories: [
-                createCompactionModelExtension(settingsManager),
-                promptCacheLineageExtension,
-                createFastModeExtension(),
-                ...(effectiveToolNames?.includes("bash") ? [createProjectCommandBashExtension({ cwd: sessionCwd, settings: settingsManager })] : []),
-                ...(effectiveToolNames?.includes("powershell") ? [createProjectCommandPowerShellExtension({ cwd: sessionCwd })] : []),
-                createImageGenerationOutputExtension(),
-                createRemoteClaudeHostGuardExtension(),
-              ],
-              extensionsOverride: (base) => preferUserPowerShellExtension(preferUserBashExtension(preferPiWebSubagentExtension(base))),
             }
         : strictToolAllowlistEnabled
           ? {
@@ -8339,9 +8379,7 @@ export async function startRpcSession(
         effectiveToolNames ?? initialToolNames,
         strictToolAllowlistEnabled ? [] : initialToolNames,
       );
-      inner.setActiveToolsByName(sideRelation
-        ? selectedTools.filter((name) => effectiveToolNames?.includes(name))
-        : selectedTools);
+      inner.setActiveToolsByName(selectedTools);
     }
 
     let remoteClaudeHost: RemoteClaudeHostBinding | undefined;

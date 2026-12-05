@@ -352,7 +352,12 @@ export const zhCNLocale: LocalePlugin = {
     "sessionActivity.searchMatchFilterId": "ID",
     "sessionActivity.clearSearch": "清除搜索",
 
-    "archivePending.title": "归档中",
+    "archivePending.title": "待处理归档",
+    "archivePending.subtitle": "结果确认前，待处理的归档会保留在这里。",
+    "archivePending.pendingSubtitle": "后台写入完成后会自动继续，完成后会从这里消失。",
+    "archivePending.reviewRequired": "有结果尚未确认，需要人工核对，不会自动重试。",
+    "archivePending.openPending": "打开待处理归档",
+    "archivePending.untitled": "未命名会话",
     "archivePending.waiting": "正在等待后台写入或核验",
     "archivePending.blocked": "归档受阻",
     "archivePending.siblingUpgrade": "配对的 Reader 需要升级后才能继续归档。",

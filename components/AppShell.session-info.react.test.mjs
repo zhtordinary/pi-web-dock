@@ -360,7 +360,7 @@ function ProductionSessionInfoView({ sessionId = SESSION_ID, onTiming, liveConte
     newSessionCwd: null,
     newSessionDraftKey: null,
   });
-  const topBarDetails = useSessionDetails({ sessionId, version: session.modified, loadCost: true });
+  const topBarDetails = useSessionDetails({ sessionId, sessionPath: session.path, version: session.modified, loadCost: true });
   const sessionStats = agent.sessionStats;
   const contextUsage = liveContextUsage ?? topBarDetails.cost?.contextUsage ?? sessionStats?.contextUsage ?? null;
   const reported = React.useRef({ metadata: false, cost: false });
@@ -404,7 +404,7 @@ function installControlledFetch() {
   const requests = [];
   globalThis.fetch = (input, options) => {
     const url = String(input);
-    if (url.includes("metadataOnly=1") || url.endsWith("/cost")) {
+    if (url.includes("metadataOnly=1") || url.includes("/cost")) {
       return new Promise((resolve, reject) => {
         requests.push({ url, options, resolve, reject, settled: false });
       });
@@ -467,7 +467,7 @@ test("production session-info UI follows metadata and cost requests from loading
       await tick();
     });
     const metadataRequest = controlled.requests.find((request) => request.url.includes("metadataOnly=1"));
-    const costRequest = controlled.requests.find((request) => request.url.endsWith("/cost"));
+    const costRequest = controlled.requests.find((request) => request.url.includes("/cost"));
     assert.ok(metadataRequest, "production metadata fetch must be issued");
     assert.ok(costRequest, "useSessionDetails must issue the production cost fetch");
     assert.ok(ControlledEventSource.created > eventSourcesBefore, "production mount must create a controlled EventSource");
@@ -568,7 +568,7 @@ test("production session-info UI keeps partial, cached, and unknown cost states 
       await tick();
     });
     const metadataRequest = controlled.requests.find((request) => request.url.includes("metadataOnly=1"));
-    const costRequest = controlled.requests.find((request) => request.url.endsWith("/cost"));
+    const costRequest = controlled.requests.find((request) => request.url.includes("/cost"));
     assert.ok(metadataRequest);
     assert.ok(costRequest);
     await React.act(async () => {
@@ -612,7 +612,7 @@ test("production session-info UI ignores a stale response after the session iden
       await tick();
     });
     const metadataA = controlled.requests.find((request) => request.url.includes("identity-a") && request.url.includes("metadataOnly=1"));
-    const costA = controlled.requests.find((request) => request.url.includes("identity-a") && request.url.endsWith("/cost"));
+    const costA = controlled.requests.find((request) => request.url.includes("identity-a") && request.url.includes("/cost"));
     assert.ok(metadataA);
     assert.ok(costA);
     await React.act(async () => {
@@ -626,7 +626,7 @@ test("production session-info UI ignores a stale response after the session iden
       await tick();
     });
     const metadataB = controlled.requests.find((request) => !request.settled && request.url.includes("identity-b") && request.url.includes("metadataOnly=1"));
-    const costB = controlled.requests.find((request) => !request.settled && request.url.includes("identity-b") && request.url.endsWith("/cost"));
+    const costB = controlled.requests.find((request) => !request.settled && request.url.includes("identity-b") && request.url.includes("/cost"));
     assert.ok(metadataB);
     assert.ok(costB);
     await React.act(async () => {
@@ -685,7 +685,7 @@ test("production session-info UI marks an actual cost request failure as unavail
       await tick();
     });
     const metadataRequest = controlled.requests.find((request) => request.url.includes("metadataOnly=1"));
-    const costRequest = controlled.requests.find((request) => request.url.endsWith("/cost"));
+    const costRequest = controlled.requests.find((request) => request.url.includes("/cost"));
     assert.ok(metadataRequest);
     assert.ok(costRequest);
     await React.act(async () => {

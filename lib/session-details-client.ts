@@ -43,6 +43,8 @@ export interface SessionDetailsSnapshot {
 
 export interface SessionDetailsRequest {
   sessionId: string;
+  /** Catalog-selected persisted path; the server validates its identity before reading. */
+  sessionPath?: string;
   version?: string;
   /** Summary skips transcript context; it must never satisfy a full detail read. */
   costView?: "full" | "summary";
@@ -54,6 +56,7 @@ export interface SessionDetailsRequest {
 }
 
 type SessionDetailsEntry = {
+  request?: SessionDetailsRequest;
   snapshot: SessionDetailsSnapshot;
   costPromise?: Promise<SessionCostDetails | null>;
   cancelCost?: () => void;
@@ -114,18 +117,24 @@ function enqueueSummary(run: () => Promise<SessionCostDetails>, onCancel: () => 
   };
 }
 
-export function sessionDetailsKey({ sessionId, version = "", peer, deviceId, modelConfigRevision, costView }: SessionDetailsRequest): string {
-  const parts = [peer ?? deviceId ?? "local", sessionId, version];
+export function sessionDetailsKey({ sessionId, sessionPath = "", version = "", peer, deviceId, modelConfigRevision, costView }: SessionDetailsRequest): string {
+  const parts = [peer ?? deviceId ?? "local", sessionId];
+  if (sessionPath) parts.push(sessionPath);
+  parts.push(version);
   if (modelConfigRevision !== undefined && modelConfigRevision > 0) parts.push(String(modelConfigRevision));
   if (costView === "summary") parts.push("summary");
   return parts.map((value) => encodeURIComponent(value)).join(":");
 }
 
-function entryForKey(key: string): SessionDetailsEntry {
+function entryForKey(key: string, request?: SessionDetailsRequest): SessionDetailsEntry {
   const existing = entries.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (request && !existing.request) existing.request = request;
+    return existing;
+  }
   if (entries.size >= MAX_ENTRIES) entries.delete(entries.keys().next().value as string);
   const created: SessionDetailsEntry = {
+    ...(request ? { request } : {}),
     snapshot: {},
     previewFetchedAt: 0,
     generation: 0,
@@ -144,14 +153,14 @@ export function readSessionDetails(key: string): SessionDetailsSnapshot {
   return entries.get(key)?.snapshot ?? EMPTY_SNAPSHOT;
 }
 
-export function subscribeSessionDetails(key: string, listener: () => void): () => void {
-  const entry = entryForKey(key);
+export function subscribeSessionDetails(key: string, listener: () => void, request?: SessionDetailsRequest): () => void {
+  const entry = entryForKey(key, request);
   entry.listeners.add(listener);
   return () => entry.listeners.delete(listener);
 }
 
 export function seedSessionDetails(request: SessionDetailsRequest, seed: SessionDetailsSnapshot): void {
-  const entry = entryForKey(sessionDetailsKey(request));
+  const entry = entryForKey(sessionDetailsKey(request), request);
   const currentPreview = entry.snapshot.preview;
   const nextPreview = seed.preview
     ? {
@@ -171,6 +180,7 @@ export function seedSessionDetails(request: SessionDetailsRequest, seed: Session
 function costUrl(request: SessionDetailsRequest): string {
   const params = new URLSearchParams();
   if (request.costView === "summary") params.set("view", "summary");
+  if (request.sessionPath) params.set("sessionPath", request.sessionPath);
   if (!request.peer && request.deviceId) params.set("deviceId", request.deviceId);
   const query = params.toString() ? `?${params.toString()}` : "";
   return apiPathForPeer(request.peer, `sessions/${encodeURIComponent(request.sessionId)}/cost${query}`);
@@ -178,13 +188,16 @@ function costUrl(request: SessionDetailsRequest): string {
 
 function previewUrl(request: SessionDetailsRequest): string {
   const path = `sessions/${encodeURIComponent(request.sessionId)}/hover-preview`;
-  if (request.peer) return apiPathForPeer(request.peer, path);
-  const base = apiPathForPeer(undefined, path);
-  return request.deviceId ? `${base}?deviceId=${encodeURIComponent(request.deviceId)}` : base;
+  const params = new URLSearchParams();
+  if (request.sessionPath) params.set("sessionPath", request.sessionPath);
+  if (!request.peer && request.deviceId) params.set("deviceId", request.deviceId);
+  const query = params.toString() ? `?${params}` : "";
+  return apiPathForPeer(request.peer, `${path}${query}`);
 }
 
 function userQuestionUrl(request: SessionDetailsRequest): string {
   const params = new URLSearchParams({ section: "user-question" });
+  if (request.sessionPath) params.set("sessionPath", request.sessionPath);
   if (!request.peer && request.deviceId) params.set("deviceId", request.deviceId);
   const path = `sessions/${encodeURIComponent(request.sessionId)}/hover-preview?${params.toString()}`;
   return apiPathForPeer(request.peer, path);
@@ -425,7 +438,7 @@ function readCostResponse(body: {
 
 export function ensureSessionCost(request: SessionDetailsRequest): Promise<SessionCostDetails | null> {
   const key = sessionDetailsKey(request);
-  const entry = entryForKey(key);
+  const entry = entryForKey(key, request);
   if (entry.snapshot.cost !== undefined && entry.snapshot.costState !== "error") return Promise.resolve(entry.snapshot.cost);
   if (entry.costPromise) return entry.costPromise;
 
@@ -467,7 +480,7 @@ export function ensureSessionCost(request: SessionDetailsRequest): Promise<Sessi
 }
 
 export function retainSessionCost(request: SessionDetailsRequest): void {
-  const entry = entryForKey(sessionDetailsKey(request));
+  const entry = entryForKey(sessionDetailsKey(request), request);
   entry.costConsumers += 1;
 }
 
@@ -486,7 +499,7 @@ export function cancelSessionCost(request: SessionDetailsRequest): void {
 
 export function ensureSessionPreview(request: SessionDetailsRequest): Promise<SessionHoverPreview | null> {
   const key = sessionDetailsKey(request);
-  const entry = entryForKey(key);
+  const entry = entryForKey(key, request);
   if (entry.previewPromise) return entry.previewPromise;
   if (entry.snapshot.preview !== undefined && entry.previewFetchedAt > 0 && Date.now() - entry.previewFetchedAt < PREVIEW_CACHE_TTL_MS) {
     return Promise.resolve(entry.snapshot.preview);
@@ -517,7 +530,7 @@ export function ensureSessionPreview(request: SessionDetailsRequest): Promise<Se
 
 export function ensureSessionUserQuestions(request: SessionDetailsRequest): Promise<string[]> {
   const key = sessionDetailsKey(request);
-  const entry = entryForKey(key);
+  const entry = entryForKey(key, request);
   if (entry.snapshot.userQuestions !== undefined) return Promise.resolve(entry.snapshot.userQuestions);
   if (entry.userQuestionsPromise) return entry.userQuestionsPromise;
 
@@ -543,24 +556,37 @@ export function ensureSessionUserQuestions(request: SessionDetailsRequest): Prom
   return pending;
 }
 
+function invalidationKeys(request: SessionDetailsRequest, costView: "full" | "summary"): string[] {
+  const exact = sessionDetailsKey({ ...request, costView });
+  if (request.sessionPath) return [exact];
+  const prefix = [request.peer ?? request.deviceId ?? "local", request.sessionId]
+    .map(encodeURIComponent).join(":");
+  const suffix = [request.version ?? ""];
+  if (request.modelConfigRevision !== undefined && request.modelConfigRevision > 0) suffix.push(String(request.modelConfigRevision));
+  if (costView === "summary") suffix.push("summary");
+  const tail = suffix.map(encodeURIComponent).join(":");
+  return [...entries.keys()].filter((key) => key === exact || (key.startsWith(`${prefix}:`) && key.endsWith(`:${tail}`)));
+}
+
 export function invalidateSessionDetails(request: SessionDetailsRequest): void {
   for (const costView of ["full", "summary"] as const) {
-    const key = sessionDetailsKey({ ...request, costView });
-    const entry = entries.get(key);
-    if (!entry) continue;
-    const consumers = entry.costConsumers;
-    entry.cancelCost?.();
-    entry.generation += 1;
-    entry.snapshot = {};
-    entry.previewFetchedAt = 0;
-    entry.costPromise = undefined;
-    entry.cancelCost = undefined;
-    entry.previewPromise = undefined;
-    entry.userQuestionsPromise = undefined;
-    if (consumers > 0) {
-      void ensureSessionCost({ ...request, costView });
-    } else {
-      notify(entry);
+    for (const key of invalidationKeys(request, costView)) {
+      const entry = entries.get(key);
+      if (!entry) continue;
+      const consumers = entry.costConsumers;
+      entry.cancelCost?.();
+      entry.generation += 1;
+      entry.snapshot = {};
+      entry.previewFetchedAt = 0;
+      entry.costPromise = undefined;
+      entry.cancelCost = undefined;
+      entry.previewPromise = undefined;
+      entry.userQuestionsPromise = undefined;
+      if (consumers > 0) {
+        void ensureSessionCost({ ...(entry.request ?? request), costView });
+      } else {
+        notify(entry);
+      }
     }
   }
 }
