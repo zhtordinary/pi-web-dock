@@ -8,6 +8,7 @@ import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-codin
 
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
 const { persistProjectPluginOverride } = await jiti.import("../../../lib/project-resource-policy.ts");
+const { loadSkillsWithInstallInfo } = await jiti.import("../../../lib/skills-service.ts");
 const { collectTopLevelExtensions, updateTopLevelExtensionPaths } = await jiti.import("../../../lib/top-level-extension-resources.ts");
 
 const root = await mkdtemp(join(tmpdir(), "reader-plugin-route-"));
@@ -198,6 +199,58 @@ function postPlugins(body, projectCwd = cwd) {
     body: JSON.stringify({ cwd: projectCwd, ...body }),
   }));
 }
+
+test("package updates clear removed Skill modes without transferring them by name", async () => {
+  const source = await makePackage("update-removes-skill");
+  const oldDir = join(source, "skills", "removed");
+  const keepDir = join(source, "skills", "keep");
+  await mkdir(oldDir, { recursive: true });
+  await mkdir(keepDir, { recursive: true });
+  const skill = (name) => `---\nname: ${name}\ndescription: fixture\n---\n${name}\n`;
+  await writeFile(join(oldDir, "SKILL.md"), skill("removed"));
+  await writeFile(join(keepDir, "SKILL.md"), skill("keep"));
+  await writeFile(settingsPath, JSON.stringify({ packages: [source] }));
+
+  const before = await loadSkillsWithInstallInfo(cwd, "global");
+  const oldSkill = before.skills.find((item) => item.name === "removed");
+  const keepSkill = before.skills.find((item) => item.name === "keep");
+  assert.ok(oldSkill?.policyKey);
+  assert.ok(keepSkill?.policyKey);
+  const unrelated = "package:git:github.com/example/other:skills/keep/SKILL.md";
+  await writeFile(settingsPath, JSON.stringify({
+    packages: [source],
+    piWebGlobalSkillInvocationModes: {
+      [oldSkill.policyKey]: "explicit-only",
+      [keepSkill.policyKey]: "automatic",
+      [unrelated]: "explicit-only",
+    },
+  }));
+
+  const originalUpdate = DefaultPackageManager.prototype.update;
+  let updates = 0;
+  DefaultPackageManager.prototype.update = async function () {
+    updates += 1;
+    if (updates === 1) await rm(oldDir, { recursive: true, force: true });
+  };
+  try {
+    const first = await postPlugins({ action: "update", source });
+    assert.equal(first.status, 200);
+    const firstSettings = JSON.parse(await readFile(settingsPath, "utf8"));
+    assert.equal(firstSettings.piWebGlobalSkillInvocationModes[oldSkill.policyKey], undefined);
+    assert.equal(firstSettings.piWebGlobalSkillInvocationModes[keepSkill.policyKey], "automatic");
+    assert.equal(firstSettings.piWebGlobalSkillInvocationModes[unrelated], "explicit-only");
+
+    firstSettings.piWebGlobalSkillInvocationModes[oldSkill.policyKey] = "explicit-only";
+    await writeFile(settingsPath, JSON.stringify(firstSettings));
+    const second = await postPlugins({ action: "update", source });
+    assert.equal(second.status, 200);
+    const secondSettings = JSON.parse(await readFile(settingsPath, "utf8"));
+    assert.equal(secondSettings.piWebGlobalSkillInvocationModes[oldSkill.policyKey], undefined);
+    assert.equal(updates, 2);
+  } finally {
+    DefaultPackageManager.prototype.update = originalUpdate;
+  }
+});
 
 test("bulk disable writes every listed package and reports each one", async () => {
   const [alpha, beta, gamma] = await Promise.all(["bulk-alpha", "bulk-beta", "bulk-gamma"].map(makePackage));

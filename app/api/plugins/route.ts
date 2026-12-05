@@ -16,6 +16,7 @@ import { isExistingDirectory } from "@/lib/file-access";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { getProjectTrustStatus } from "@/lib/project-trust";
 import { loadSkillsWithInstallInfo } from "@/lib/skills-service";
+import { clearGlobalSkillInvocationModes } from "@/lib/skill-policy";
 import { refreshUpdatedSkillTriggerMetadata } from "@/lib/skill-trigger-analysis";
 import {
   clearProjectTopLevelOverride,
@@ -81,6 +82,35 @@ function samePackage(
 ): boolean {
   return left === right || getPluginPackageIdentity(left, { cwd, scope: packageScope(leftScope) })
     === getPluginPackageIdentity(right, { cwd, scope: packageScope(rightScope) });
+}
+
+function packagePolicyPrefix(source: string, cwd: string): string {
+  return `package:${getPluginPackageIdentity(source, { cwd, scope: "user" })}:`;
+}
+
+function packageSkillPolicyKeys(skills: readonly SkillInfo[], source: string, cwd: string): Set<string> {
+  return new Set(
+    skills
+      .filter((skill) => skill.policyKey
+        && skill.sourceInfo.origin === "package"
+        && skill.sourceInfo.scope === "user"
+        && samePackage(skill.sourceInfo.source ?? "", source, cwd, "global"))
+      .map((skill) => skill.policyKey)
+      .filter((key): key is string => Boolean(key)),
+  );
+}
+
+function packageStalePolicyKeys(
+  policies: readonly StaleSkillPolicy[] | undefined,
+  source: string,
+  cwd: string,
+): Set<string> {
+  const prefix = packagePolicyPrefix(source, cwd);
+  return new Set(
+    (policies ?? [])
+      .filter((policy) => policy.scope === "global" && policy.policyKey.startsWith(prefix))
+      .map((policy) => policy.policyKey),
+  );
 }
 
 function setPackageDisabled(
@@ -663,6 +693,13 @@ export async function POST(req: Request) {
       settingsManager,
     });
     const local = false;
+    let previousPackagePolicyKeys = new Set<string>();
+    if (body.action === "update") {
+      if (!source) return NextResponse.json({ error: "source required" }, { status: 400 });
+      const before = await loadSkillsWithInstallInfo(body.cwd, "global");
+      previousPackagePolicyKeys = packageSkillPolicyKeys(before.skills, source, body.cwd);
+      for (const key of packageStalePolicyKeys(before.stalePolicies, source, body.cwd)) previousPackagePolicyKeys.add(key);
+    }
 
     if (body.action === "install") {
       if (!source) return NextResponse.json({ error: "source required" }, { status: 400 });
@@ -678,8 +715,13 @@ export async function POST(req: Request) {
 
     let triggerModes;
     if (body.action === "install" || body.action === "update") {
+      const refreshedSkills = await loadSkillsWithInstallInfo(body.cwd, "global");
+      if (body.action === "update" && source) {
+        const currentPackagePolicyKeys = packageSkillPolicyKeys(refreshedSkills.skills, source, body.cwd);
+        const removedPolicyKeys = [...previousPackagePolicyKeys].filter((key) => !currentPackagePolicyKeys.has(key));
+        await clearGlobalSkillInvocationModes(agentDir, removedPolicyKeys);
+      }
       try {
-        const refreshedSkills = await loadSkillsWithInstallInfo(body.cwd, "global");
         const pluginSkills = refreshedSkills.skills.filter((skill) =>
           skill.sourceInfo.origin === "package"
           && skill.sourceInfo.scope === "user"

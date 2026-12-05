@@ -38,6 +38,23 @@ export type SessionIdentity = {
 };
 export type WaitCondition = "turn_settled" | "task_completed" | "acceptance_passed" | "ui_request";
 export type WaitStatus = "waiting" | "running" | "retrying" | "blocked" | "paused" | "completed" | "failed" | "cancelled";
+export type SessionWaitLifecycleEvent = {
+  type: "turn_settled" | "task_failed";
+  sessionId: string;
+  runId?: string | null;
+  sessionFile?: string | null;
+  errorMessage?: string;
+};
+const sessionWaitLifecycleListeners = new Set<(event: SessionWaitLifecycleEvent) => void>();
+export function subscribeSessionWaitLifecycleEvents(listener: (event: SessionWaitLifecycleEvent) => void): () => void {
+  sessionWaitLifecycleListeners.add(listener);
+  return () => { sessionWaitLifecycleListeners.delete(listener); };
+}
+function emitSessionWaitLifecycleEvent(event: SessionWaitLifecycleEvent): void {
+  for (const listener of [...sessionWaitLifecycleListeners]) {
+    try { listener(event); } catch { /* one lifecycle consumer cannot block wait persistence */ }
+  }
+}
 
 export function getSessionWaitStateRoot(): string {
   return process.env.PI_WEB_SESSION_WAIT_STATE_ROOT?.trim()
@@ -605,7 +622,20 @@ export function persistSessionWaitEvent(event: {
       : null;
   const drainBoundary = ["agent_end", "prompt_done", "compaction_end", "auto_compaction_end"].includes(event.type);
   if (!mapped && !drainBoundary) return;
-  if (!existsSync(core.stateFile(getSessionWaitStateRoot(), getSessionWaitChannel()))) return;
+  const notifyLifecycle = () => {
+    if (!mapped) return;
+    emitSessionWaitLifecycleEvent({
+      type: mapped,
+      sessionId: event.sessionId,
+      ...(event.runId !== undefined ? { runId: event.runId } : {}),
+      ...(event.sessionFile !== undefined ? { sessionFile: event.sessionFile } : {}),
+      ...(event.errorMessage !== undefined ? { errorMessage: event.errorMessage } : {}),
+    });
+  };
+  if (!existsSync(core.stateFile(getSessionWaitStateRoot(), getSessionWaitChannel()))) {
+    notifyLifecycle();
+    return;
+  }
   if (!mapped) { scheduleLocalOwnerOutboxDrain(); return; }
   try {
     core.runtimeEvent(getSessionWaitStateRoot(), getSessionWaitChannel(), {
@@ -620,6 +650,10 @@ export function persistSessionWaitEvent(event: {
     scheduleLocalOwnerOutboxDrain();
   } catch (error) {
     console.error("[session-wait] lifecycle event persistence failed:", error instanceof Error ? error.message : String(error));
+  } finally {
+    // This is the in-process turn_settled boundary used by archive recovery;
+    // persistence remains best-effort and cannot strand a safe busy retry.
+    notifyLifecycle();
   }
 }
 

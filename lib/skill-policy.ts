@@ -323,6 +323,23 @@ export async function setGlobalSkillInvocationMode(
   });
 }
 
+/** Remove only exact global invocation modes for package resources that disappeared during an update. */
+export async function clearGlobalSkillInvocationModes(
+  agentDir: string,
+  policyKeys: Iterable<string>,
+): Promise<string[]> {
+  const keys = [...new Set([...policyKeys].filter((key) => key.trim()))];
+  if (keys.length === 0) return [];
+  return updateGlobalSettings(getGlobalSettingsPath(agentDir), (settings) => {
+    if (!isRecord(settings[GLOBAL_SKILL_INVOCATION_MODES_SETTING])) return [];
+    const removed: string[] = [];
+    for (const policyKey of keys) {
+      if (updateModeMap(settings, GLOBAL_SKILL_INVOCATION_MODES_SETTING, policyKey, null)) removed.push(policyKey);
+    }
+    return removed;
+  });
+}
+
 export async function setProjectSkillInvocationMode(
   cwd: string,
   agentDir: string,

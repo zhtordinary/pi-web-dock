@@ -3,10 +3,13 @@ import { archiveIntentOwnerStatus, listArchiveIntents } from "./session-archive-
 import { recoverArchiveIntent } from "./session-archive-recovery";
 import { advanceArchiveIntent } from "./session-archive-coordinator";
 import { recoverUnownedWaitingArchive } from "./session-archive-review";
+import { subscribeSessionWaitLifecycleEvents } from "./session-waits";
 
 interface ArchiveRecoveryRuntime {
-  timer?: ReturnType<typeof setTimeout>;
   closed: boolean;
+  rerun: boolean;
+  pending?: Promise<void>;
+  unsubscribe: () => void;
 }
 
 declare global { var __piArchiveRecoveryRuntime: ArchiveRecoveryRuntime | undefined }
@@ -26,27 +29,37 @@ export async function recoverPendingArchives(deviceId: string): Promise<void> {
   }
 }
 
+function scheduleArchiveRecovery(runtime: ArchiveRecoveryRuntime): void {
+  if (runtime.closed) return;
+  if (runtime.pending) { runtime.rerun = true; return; }
+  runtime.pending = (async () => {
+    do {
+      runtime.rerun = false;
+      try { await recoverPendingArchives(localDeviceId()); }
+      catch (error) { console.error("[archive] recovery failed:", error instanceof Error ? error.message : String(error)); }
+    } while (runtime.rerun && !runtime.closed);
+  })().finally(() => {
+    runtime.pending = undefined;
+    if (runtime.rerun && !runtime.closed) scheduleArchiveRecovery(runtime);
+  });
+}
+
 export function initializeArchiveRecoveryRuntime(): void {
   if (globalThis.__piArchiveRecoveryRuntime) return;
-  const runtime: ArchiveRecoveryRuntime = { closed: false };
+  const runtime = { closed: false, rerun: false, unsubscribe: () => {} } as ArchiveRecoveryRuntime;
+  runtime.unsubscribe = subscribeSessionWaitLifecycleEvents(event => {
+    if (event.type === "turn_settled" || event.type === "task_failed") scheduleArchiveRecovery(runtime);
+  });
   globalThis.__piArchiveRecoveryRuntime = runtime;
-  const run = async () => {
-    try { await recoverPendingArchives(localDeviceId()); }
-    catch (error) { console.error("[archive] recovery failed:", error instanceof Error ? error.message : String(error)); }
-    finally {
-      if (!runtime.closed) {
-        runtime.timer = setTimeout(() => { void run(); }, 5_000);
-        runtime.timer.unref?.();
-      }
-    }
-  };
-  void run();
+  // Startup recovery handles intents created before this process was ready;
+  // subsequent busy retries use the native agent_settled → turn_settled event.
+  scheduleArchiveRecovery(runtime);
 }
 
 export function closeArchiveRecoveryRuntime(): void {
   const runtime = globalThis.__piArchiveRecoveryRuntime;
   if (!runtime) return;
   runtime.closed = true;
-  if (runtime.timer) clearTimeout(runtime.timer);
+  runtime.unsubscribe();
   globalThis.__piArchiveRecoveryRuntime = undefined;
 }
