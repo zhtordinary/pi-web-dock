@@ -15,7 +15,9 @@ export async function checkFilePanel(page, filePath, assertEnglishUi) {
   if (await showExplorer.isVisible()) await showExplorer.click();
   // The DOM title normalizes Windows paths to forward slashes
   // (lib/file-paths.ts normalizeFilePathSlashes), so match in that form.
-  await page.getByTitle(filePath.replace(/\\/g, "/"), { exact: true }).click();
+  const fileTitle = page.getByTitle(filePath.replace(/\\/g, "/"), { exact: true });
+  const fileRow = page.locator("[data-file-tree-path]").filter({ has: fileTitle });
+  await fileRow.click({ position: { x: 12, y: 12 } });
   // Opening a file from the explorer switches to reading mode with the file in the file panel.
   // The panel header mirrors the layout toggles; on phones the panel covers the top bar.
   const panel = page.locator("#file-panel");

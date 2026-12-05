@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, copyFileSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Bind the SDK transaction change to the reviewed 1.7.0 module and CLI bundle.
@@ -12,7 +12,7 @@ const digest = (value) => createHash("sha256").update(value).digest("hex");
 const app = realpathSync.native(join(dirname(fileURLToPath(import.meta.url)), ".."));
 const sdk = realpathSync.native(dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")))));
 const sdkRelative = relative(app, sdk);
-if (!sdkRelative || sdkRelative === ".." || sdkRelative.startsWith(`..${sep}`)) {
+if (!sdkRelative || isAbsolute(sdkRelative) || sdkRelative === ".." || sdkRelative.startsWith(`..${sep}`)) {
   throw new Error("Pi SDK is shared outside this installation; refusing to modify it");
 }
 if (JSON.parse(readFileSync(join(sdk, "package.json"), "utf8")).version !== "1.7.0") {

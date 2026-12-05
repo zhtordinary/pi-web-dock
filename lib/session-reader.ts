@@ -652,7 +652,7 @@ export async function listProjectSessions(
     .filter((session) => samePath(session.projectRoot ?? "", project.projectRoot));
   const candidateRuntimeSessions = supplementalSessions.filter((session) =>
     isHiddenRelation(session.relation)
-    || Boolean(session.cwd && projectCwds.some((cwd) => samePath(cwd, session.cwd))));
+    || Boolean(session.cwd && projectCwds.some((cwd) => samePath(cwd, physicalPath(session.cwd)))));
   const runtimeSessions = (await attachSessionProjectInfo(candidateRuntimeSessions))
     .filter((session) => samePath(session.projectRoot ?? "", project.projectRoot));
   return mergeSessionLists(persistedSessions, runtimeSessions);
