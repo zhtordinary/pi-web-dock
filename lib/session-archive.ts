@@ -1,4 +1,4 @@
-import { cpSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
+import { cpSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "fs";
 import { createHash } from "crypto";
 import { spawnSync } from "child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from "path";
@@ -927,7 +927,7 @@ function moveChildRootWithWindowsFallback(sourceRoot: string, targetRoot: string
           if (!isWindowsDirectoryRenameError(error)) throw error;
           mkdirSync(targetPath, { recursive: false });
           moveEntries(sourcePath, targetPath);
-          rmSync(sourcePath, { recursive: false, force: false });
+          rmdirSync(sourcePath);
         }
       } else {
         renameSync(sourcePath, targetPath);
@@ -935,7 +935,7 @@ function moveChildRootWithWindowsFallback(sourceRoot: string, targetRoot: string
     }
   };
   moveEntries(sourceRoot, targetRoot);
-  if (readdirSync(sourceRoot).length === 0) rmSync(sourceRoot, { recursive: false, force: false });
+  if (readdirSync(sourceRoot).length === 0) rmdirSync(sourceRoot);
 }
 
 /**
