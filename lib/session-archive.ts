@@ -861,6 +861,12 @@ export function deletePiSessionTree(
 
 /** The writer sidecar is runtime coordination, not a persisted child transcript. */
 const SESSION_WRITER_SIDECAR = "session.jsonl.writer.sqlite";
+const SESSION_WRITER_SIDECAR_NAMES = new Set([
+  SESSION_WRITER_SIDECAR,
+  `${SESSION_WRITER_SIDECAR}-journal`,
+  `${SESSION_WRITER_SIDECAR}-wal`,
+  `${SESSION_WRITER_SIDECAR}-shm`,
+]);
 
 function hasPersistentSessionFiles(root: string): boolean {
   return existsSync(root) && isRealDirectory(root) && listSessionFiles(root).length > 0;
@@ -870,7 +876,7 @@ function isIgnorableWriterResidue(path: string): boolean {
   let stat;
   try { stat = lstatSync(path); } catch { return false; }
   if (stat.isSymbolicLink()) return false;
-  if (stat.isFile()) return basename(path) === SESSION_WRITER_SIDECAR;
+  if (stat.isFile()) return SESSION_WRITER_SIDECAR_NAMES.has(basename(path));
   if (!stat.isDirectory()) return false;
   let entries;
   try { entries = readdirSync(path, { withFileTypes: true }); } catch { return false; }
