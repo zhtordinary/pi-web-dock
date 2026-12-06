@@ -1,6 +1,7 @@
 import type { SessionExecutionState } from "./session-execution";
 
 export const ARCHIVE_BARRIER_EVENT = "pi-web:archive-barrier:v1";
+export const ARCHIVE_BARRIER_UPDATE_EVENT = "pi-web:archive-barrier-update:v1";
 
 export interface ArchiveBarrierReply {
   participant: "session-recap-title" | "pi-prompt-suggester";

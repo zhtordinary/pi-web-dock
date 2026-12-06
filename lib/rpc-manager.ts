@@ -144,7 +144,7 @@ import { getSubagentSettingsPath, isBuiltInSubagentsEnabled } from "./subagent-s
 import { getSessionBackgroundRunIds } from "./subagent-activity";
 import { assertSessionFileExecutable } from "./session-archive";
 import { assertArchiveRuntimeAllowed } from "./session-archive-admission";
-import { requestArchiveBarrier, type ArchiveRuntimeBarrier } from "./session-archive-barrier";
+import { ARCHIVE_BARRIER_UPDATE_EVENT, requestArchiveBarrier, type ArchiveRuntimeBarrier } from "./session-archive-barrier";
 import { createSubagentStopBridge } from "./subagent-stop-bridge";
 import { sessionExecutionState, stopSessionExecution } from "./session-execution";
 import { cacheSessionPath, invalidateSessionListCache, readLatestSessionEntryId, resolveSessionPath } from "./session-reader";
@@ -976,6 +976,7 @@ export class AgentSessionWrapper {
   private preserveUnattendedStateOnShutdown = false;
   private readonly runtimeOwnership?: SessionRuntimeOwnership;
   private readonly archiveEventBus?: EventBus;
+  private unsubscribeArchiveBarrierUpdate: (() => void) | null = null;
   private bashExecution?: Promise<unknown>;
   private catalogPersistedPath?: string;
   private subagentExecution?: { completion: Promise<unknown>; cancel: () => void };
@@ -2079,6 +2080,7 @@ export class AgentSessionWrapper {
     const observation = !this._alive || this.shuttingDown
       ? { status: "unavailable" as const, reason: "session_runtime_shutting_down" }
       : requestArchiveBarrier({ bus: this.archiveEventBus, ...this.inner.resourceLoader.getExtensions(), action, operationId, sessionId: this.sessionId });
+    if (action === "prepare" && observation.status === "busy") this.resetIdleTimer();
     return { runtimeGeneration: this.liveEventBootId, observation, execution: this.getExecutionState() };
   }
 
@@ -2184,6 +2186,8 @@ export class AgentSessionWrapper {
       if (this.subagentExecution !== execution) return;
       this.subagentExecution = undefined;
       this.resetIdleTimer();
+      notifyRunningChange();
+      notifyRpcSessionLifecycle({ type: "execution_settled", sessionId: this.sessionId });
     };
     void completion.then(settled, settled);
   }
@@ -2850,6 +2854,13 @@ export class AgentSessionWrapper {
     const durable = readDurableLiveEventRecords(this.sessionId, { deviceId });
     this.confirmedLiveEventCursor = durable.lastPersistedCursor ?? 0;
     this.liveEventCursor = durable.records.at(-1)?.cursor ?? this.confirmedLiveEventCursor;
+    this.unsubscribeArchiveBarrierUpdate = this.archiveEventBus?.on(ARCHIVE_BARRIER_UPDATE_EVENT, (payload) => {
+      if (!this._alive || this.shuttingDown) return;
+      const event = payload && typeof payload === "object" ? payload as { sessionId?: unknown } : null;
+      if (typeof event?.sessionId === "string" && event.sessionId !== this.sessionId) return;
+      this.resetIdleTimer();
+      notifyRpcSessionLifecycle({ type: "archive_barrier_updated", sessionId: this.sessionId });
+    }) ?? null;
     this.unsubscribe = this.inner.subscribe((event: AgentEvent) => {
       let clearRunIdAfterEmit = false;
       this.updateActiveToolEvents(event);
@@ -3812,6 +3823,9 @@ export class AgentSessionWrapper {
     const queued = this.queuedMessages();
     this.emit({ type: "queue_update", ...queued });
     notifyRunningChange();
+    if (queued.steering.length === 0 && queued.followUp.length === 0) {
+      notifyRpcSessionLifecycle({ type: "execution_settled", sessionId: this.sessionId });
+    }
   }
 
   private deferPromptDuringCompaction(prompt: DeferredCompactionPrompt): void {
@@ -5719,6 +5733,8 @@ export class AgentSessionWrapper {
     }
     this.deferredCompactionPrompts = [];
     if (this.inner.isBashRunning) this.inner.abortBash();
+    this.unsubscribeArchiveBarrierUpdate?.();
+    this.unsubscribeArchiveBarrierUpdate = null;
     this.unsubscribe?.();
     this.extensionWidgetAdapter.clear(false);
     this.extensionWidgets.clear();
@@ -6739,7 +6755,7 @@ function trackStartingSession(cwd: string): () => void {
 }
 
 export type RpcSessionLifecycleEvent = {
-  type: "registered" | "destroyed";
+  type: "registered" | "destroyed" | "archive_barrier_updated" | "execution_settled";
   sessionId: string;
 };
 
@@ -6836,6 +6852,7 @@ const SUBAGENT_CONTROLLER = createSubagentController({
         ...(options?.projectTrusted !== undefined ? { projectTrusted: options.projectTrusted } : {}),
         ...(options?.runtimeOwnership ? { runtimeOwnership: options.runtimeOwnership } : {}),
         ...(options?.agentDir ? { agentDir: options.agentDir } : {}),
+        ...(options?.archiveEventBus ? { archiveEventBus: options.archiveEventBus } : {}),
       });
       const subagentPolicy = { suppressCompletionNotifications: true };
       if (subagentPolicy.suppressCompletionNotifications) wrapper.setSuppressCompletionNotifications(true);
@@ -7814,6 +7831,17 @@ export function subscribeRunningSessions(listener: (ids: string[]) => void): () 
 }
 
 let lastRunningSnapshot = "";
+let lastLifecycleRunningIds = new Set<string>();
+
+function notifyExecutionSettledFromRunning(ids: readonly string[]): void {
+  const previous = lastLifecycleRunningIds;
+  const current = new Set(ids);
+  lastLifecycleRunningIds = current;
+  if (getRpcSessionLifecycleListeners().size === 0) return;
+  for (const sessionId of previous) {
+    if (!current.has(sessionId)) notifyRpcSessionLifecycle({ type: "execution_settled", sessionId });
+  }
+}
 
 /**
  * Recompute the running-session-id set and, if it changed since the last
@@ -7821,18 +7849,20 @@ let lastRunningSnapshot = "";
  */
 export function notifyRunningChange(): void {
   const listeners = getRunningListeners();
+  const hasLifecycleListeners = getRpcSessionLifecycleListeners().size > 0;
+  const ids = listeners.size > 0 || hasLifecycleListeners ? getRunningRpcSessionIds() : null;
+  if (ids) notifyExecutionSettledFromRunning(ids);
   if (listeners.size === 0) {
     // A future subscriber receives its own initial snapshot. Clear this one so
     // its first state transition cannot match stale state from an old listener.
     lastRunningSnapshot = "";
     return;
   }
-  const ids = getRunningRpcSessionIds();
-  const snapshot = JSON.stringify([...ids].sort());
+  const snapshot = JSON.stringify([...ids!].sort());
   if (snapshot === lastRunningSnapshot) return;
   lastRunningSnapshot = snapshot;
   for (const listener of listeners) {
-    try { listener(ids); } catch { /* ignore listener errors */ }
+    try { listener(ids!); } catch { /* ignore listener errors */ }
   }
 }
 

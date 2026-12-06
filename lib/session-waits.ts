@@ -45,7 +45,7 @@ export type SessionWaitLifecycleEvent = {
   sessionFile?: string | null;
   errorMessage?: string;
 };
-const sessionWaitLifecycleListeners = new Set<(event: SessionWaitLifecycleEvent) => void>();
+const sessionWaitLifecycleListeners = ((globalThis as Record<symbol, unknown>)[Symbol.for("pi-web.sessionWaitLifecycleListeners")] ??= new Set()) as Set<(event: SessionWaitLifecycleEvent) => void>;
 export function subscribeSessionWaitLifecycleEvents(listener: (event: SessionWaitLifecycleEvent) => void): () => void {
   sessionWaitLifecycleListeners.add(listener);
   return () => { sessionWaitLifecycleListeners.delete(listener); };

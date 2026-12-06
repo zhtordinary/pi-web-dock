@@ -28,16 +28,22 @@ test("pending and unknown archives render separately without claiming completion
     { ...base, operationId: "operation-c", phase: "moving" },
     { ...base, operationId: "operation-d", phase: "waiting", stale: true },
     { ...base, operationId: "operation-e", phase: "blocked", reason: "archive_sibling_upgrade_required" },
+    { ...base, operationId: "operation-f", sessionId: "session-f", phase: "waiting", displayTitle: "Saved title", session: { id: "session-f", firstMessage: "(no messages)" } },
   ] }));
   assert.match(html, /archivePending\.title/);
   assert.match(html, /archivePending\.subtitle/);
   assert.match(html, /Session A/);
+  assert.match(html, /Saved title/);
   assert.match(html, /session-b/);
   assert.match(html, /archivePending\.unknown/);
   assert.match(html, /archivePending\.review/);
+  assert.equal((html.match(/archivePending\.cancel/g) ?? []).length, 5);
   assert.match(html, /archivePending\.offline/);
   assert.match(html, /archivePending\.siblingUpgrade/);
   assert.doesNotMatch(html, /archive_background_result_unknown/);
   assert.match(html, /disabled=""/);
   assert.doesNotMatch(html, /archivePending\.completed/);
+  assert.doesNotMatch(source, /body\?\.error/);
+  assert.match(source, /dispatchEvent\(new Event\("pi-archive-intents-changed"\)\)/);
+  assert.match(source, /savedTitles\.current/);
 });

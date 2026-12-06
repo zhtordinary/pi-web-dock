@@ -18,7 +18,7 @@ const start = source.indexOf("async function buildLocalResponse(");
 const activityEnd = source.indexOf("type LocalActivityScope", activityStart);
 const end = source.indexOf("// Peers are fetched on demand", start);
 assert.ok(activityStart >= 0 && activityEnd > activityStart && start >= 0 && end > start, "activity response implementation must be present");
-const code = ts.transpileModule(`${source.slice(activityStart, activityEnd)}\n${source.slice(start, end)}\nglobalThis.build = buildLocalResponse;\nglobalThis.project = sessionActivity;`, {
+const code = ts.transpileModule(`${source.slice(activityStart, activityEnd)}\n${source.slice(start, end)}\nglobalThis.build = buildLocalResponse;\nglobalThis.buildWithRetry = buildLocalResponseWithRetry;\nglobalThis.project = sessionActivity;`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
@@ -33,6 +33,7 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
   }));
   const reads = [], subagentInputs = [], restoredInputs = [], listCalls = [], supplementaryProjects = [], knownProjectReads = [];
   let observations = 0, favoriteReads = 0, listVersion = 0, unattendedReads = 0;
+  let inventoryChangePending = unstableList;
   const list = async (archived, options) => {
     const projectIds = options.projectSessionIds && Array.from(options.projectSessionIds);
     listCalls.push({ archived, force: options.force, readOnly: options.readOnly, projectIds });
@@ -44,7 +45,7 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
     readSessionCatalogRows: async (archived, options) => {
       const version = listVersion;
       return { sessions: await list(archived, options), activity: new Map(), verify: async () => {
-        if (listVersion !== version) throw new Error("Session inventory changed while loading");
+        if (listVersion !== version) throw Object.assign(new Error("Session inventory changed while loading"), { code: "session_inventory_changed" });
       } };
     },
     getRpcSessionInfos: () => runtimeSessions,
@@ -66,7 +67,7 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
       return { sessions: favoriteReads === 1 ? initialFavorites : finalFavorites };
     },
     sessionMetadata: async (session) => { reads.push(session.id); return { modelName: `model-${session.id}` }; },
-    readSiblingExecution: async () => { observations += 1; if (unstableList) listVersion += 1; return { execution: {}, complete: true }; },
+    readSiblingExecution: async () => { observations += 1; if (inventoryChangePending) { inventoryChangePending = false; listVersion += 1; } return { execution: {}, complete: true }; },
     readCatalogMetadata,
     readHiddenState: () => {
       if (hiddenReadError) throw new Error("unreadable hidden state");
@@ -97,7 +98,7 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
     getProjectIdentity: (value) => ({ key: "project", label: value }), listSubprojects: () => [], listSubprojectSortSettings: () => [],
   };
   vm.runInNewContext(code, ctx);
-  return { build: ctx.build, project: ctx.project, reads, subagentInputs, restoredInputs, listCalls, supplementaryProjects, knownProjectReads, running, waiting, retrying, get observations() { return observations; }, get unattendedReads() { return unattendedReads; } };
+  return { build: ctx.build, buildWithRetry: ctx.buildWithRetry, project: ctx.project, reads, subagentInputs, restoredInputs, listCalls, supplementaryProjects, knownProjectReads, running, waiting, retrying, get observations() { return observations; }, get unattendedReads() { return unattendedReads; } };
 }
 
 test("pending archive and its owned child stay separate from active and completed lists", async () => {
@@ -451,6 +452,14 @@ test("a real membership change fails once instead of retrying the entire project
   await assert.rejects(f.build(false, "favorites"), /Session inventory changed while loading/);
   assert.equal(f.observations, 1);
   assert.equal(f.listCalls.length, 1);
+});
+
+test("activity response retries one transient membership change before returning the snapshot", async () => {
+  const f = fixture({ unstableList: true });
+  const result = await f.buildWithRetry(false, "favorites");
+  assert.equal(result.sessions.length, 1);
+  assert.equal(f.observations, 2);
+  assert.equal(f.listCalls.length, 2);
 });
 
 test("other scopes and completion view keep full metadata enrichment", async () => {

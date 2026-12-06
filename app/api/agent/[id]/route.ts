@@ -21,6 +21,33 @@ import {
   validateControlIdempotencyKey,
 } from "@/lib/reader-control-receipts";
 
+const SESSION_PATH_RESOLUTION_ATTEMPTS = 2;
+
+/** Retry one transient catalog race, but keep persistent inventory changes fail-closed. */
+async function resolveSessionPathForStart(sessionId: string): Promise<string | null> {
+  for (let attempt = 0; attempt < SESSION_PATH_RESOLUTION_ATTEMPTS; attempt += 1) {
+    try {
+      return await resolveSessionPath(sessionId);
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+      if (code !== "session_inventory_changed" || attempt + 1 >= SESSION_PATH_RESOLUTION_ATTEMPTS) throw error;
+    }
+  }
+  return null;
+}
+
+function sessionPathResolutionFailure(error: unknown): Response {
+  const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+  const inventoryCode = code === "session_inventory_changed" || code === "session_inventory_unavailable" ? code : "runtime_start_failed";
+  return NextResponse.json({
+    error: redactLiveValue(error instanceof Error ? error.message : String(error)),
+    code: inventoryCode,
+    accepted: false,
+    runtimeStartAttempted: false,
+    writeSideEffects: false,
+  }, { status: inventoryCode === "session_inventory_changed" ? 409 : inventoryCode === "session_inventory_unavailable" ? 503 : 500 });
+}
+
 // Only explicit writes (or deliberate System-panel initialization) may create a runtime.
 const RUNTIME_START_COMMANDS = new Set([
   "initialize_runtime", "prompt", "edit_history", "steer", "follow_up", "peer_message",
@@ -47,7 +74,7 @@ export async function POST(
     const requestedSessionPath = body.sessionPath;
     if (requestedSessionPath !== undefined && typeof requestedSessionPath !== "string") throw new Error("sessionPath must be a string");
     const resolveRequestedPath = () => requestedSessionPath === undefined
-      ? resolveSessionPath(id)
+      ? resolveSessionPathForStart(id)
       : Promise.resolve(resolveSessionPathAtPath(id, requestedSessionPath));
     const managedControl = typeof body.idempotencyKey === "string"
       || typeof body.requestFingerprint === "string"
@@ -218,6 +245,14 @@ export async function POST(
     }
     const missingCwd = missingCwdFromError(error);
     const errorCode = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+    if (errorCode === "session_inventory_changed" || errorCode === "session_inventory_unavailable") {
+      return NextResponse.json({
+        error: redactLiveValue(error instanceof Error ? error.message : String(error)),
+        code: errorCode,
+        accepted: false,
+        runtimeStartAttempted: false,
+      }, { status: errorCode === "session_inventory_changed" ? 409 : 503 });
+    }
     const definitePromptRejection = !promptDispatchStarted || isBranchPositionError(error)
       || (errorCode.startsWith("history_edit_") && errorCode !== "history_edit_unknown");
     return NextResponse.json({
@@ -324,7 +359,13 @@ async function handleManagedControl(
         return NextResponse.json({ code: "invalid_dry_run", accepted: false, writeSideEffects: false }, { status: 400 });
       }
       if (body.dryRun !== false) {
-        if (!(await resolveSessionPath(sessionId))) return sessionMissingResponse();
+        let dryRunPath: string | null;
+        try {
+          dryRunPath = await resolveSessionPathForStart(sessionId);
+        } catch (error) {
+          return sessionPathResolutionFailure(error);
+        }
+        if (!dryRunPath) return sessionMissingResponse();
         return NextResponse.json({
           success: true,
           accepted: false,
@@ -341,7 +382,12 @@ async function handleManagedControl(
       // confirmation, reason or idempotency key.
       const startAuthorization = managedWriteAuthorization(body);
       if ("response" in startAuthorization) return startAuthorization.response;
-      const filePath = await resolveSessionPath(sessionId);
+      let filePath: string | null;
+      try {
+        filePath = await resolveSessionPathForStart(sessionId);
+      } catch (error) {
+        return sessionPathResolutionFailure(error);
+      }
       if (!filePath) return sessionMissingResponse();
       try {
         runtime = (await startRpcSession(sessionId, filePath, undefined)).session;

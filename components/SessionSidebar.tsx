@@ -10,6 +10,7 @@ import { filterSubprojectItems, groupBySubproject, orderedSubprojectIds, project
 import { mergeProjectList, mergeSelectedSession, shouldApplySessionListResponse } from "@/lib/session-list-state";
 import { assertSessionMutationOk } from "@/lib/session-mutation";
 import { clearSessionActivityCache, fetchSessionActivity } from "@/lib/session-activity-fetch";
+import { openReaderEventSource } from "@/lib/reader-events-client";
 import { loadExplorerOpen } from "@/lib/file-explorer-state";
 import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
 import { sessionDisplayTitle } from "@/lib/session-display";
@@ -787,6 +788,29 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
     onSessionDeleted?.(id);
     void archivePending.refresh();
   }, [onSessionDeleted, archivePending.refresh]);
+
+  const prevArchivePendingCountRef = useRef(0);
+  useEffect(() => {
+    const prev = prevArchivePendingCountRef.current;
+    const next = archivePending.intents.length;
+    prevArchivePendingCountRef.current = next;
+    if (prev !== next) void loadSessions(false, true);
+  }, [archivePending.intents.length, loadSessions]);
+
+  useEffect(() => {
+    const source = openReaderEventSource(["activity", "activity_meta"]);
+    source.onmessage = (event: MessageEvent<string>) => {
+      let parsed: Record<string, unknown> | null = null;
+      try { parsed = JSON.parse(event.data) as Record<string, unknown> | null; }
+      catch { return; }
+      const isReset = parsed?.type === "activity_meta" && parsed.reset === true;
+      const isLiveSessionChange = parsed?.type === "activity" && parsed.kind === "session"
+        && parsed.snapshot !== true && parsed.replay !== true;
+      if (!isReset && !isLiveSessionChange) return;
+      void archivePending.refresh();
+    };
+    return () => { source.close(); };
+  }, [archivePending.refresh]);
 
   // Debounced on-demand session-content search. No index is maintained; the
   // server scans session jsonl files only while a query is active, so the
@@ -2834,6 +2858,7 @@ function SessionItem({
       await assertSessionMutationOk(res);
       clearSessionActivityCache();
       onArchived?.(session.id);
+      window.dispatchEvent(new Event("pi-archive-intents-changed"));
     } catch (error) {
       setArchiveError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -3214,6 +3239,7 @@ function SearchResultItem({
       });
       await assertSessionMutationOk(res);
       onChanged();
+      window.dispatchEvent(new Event("pi-archive-intents-changed"));
     } catch (error) {
       setArchiveError(error instanceof Error ? error.message : String(error));
     } finally {

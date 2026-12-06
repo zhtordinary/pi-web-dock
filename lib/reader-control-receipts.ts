@@ -57,6 +57,7 @@ type ReceiptStore = {
 
 const KEY_MAX = 200;
 const FINGERPRINT_MAX = 128;
+const SQLITE_BUSY_TIMEOUT_MS = 5_000;
 const TERMINAL_OUTCOMES = new Set<ReaderControlOutcome>(["completed", "failed", "aborted", "unknown", "conflict"]);
 const RECEIPT_OUTCOMES = new Set<ReaderControlOutcome>([
   "accepted",
@@ -207,7 +208,7 @@ function openWriter(): DatabaseSync {
   const db = new DatabaseSync(databasePath());
   try {
     chmodSync(databasePath(), 0o600);
-    db.exec(`PRAGMA busy_timeout=0; PRAGMA synchronous=FULL;
+    db.exec(`PRAGMA busy_timeout=${SQLITE_BUSY_TIMEOUT_MS}; PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS receipts (key TEXT PRIMARY KEY, receipt_id TEXT UNIQUE NOT NULL,
         device_id TEXT NOT NULL, session_id TEXT NOT NULL, operation TEXT NOT NULL,
@@ -279,15 +280,24 @@ export function withArchiveReceiptStore<T>(operation: (db: DatabaseSync) => T): 
 }
 
 /** Read archive records without creating or migrating the shared receipt store. */
-export function readArchiveReceiptStore<T>(operation: (db: DatabaseSync) => T, empty: T): T {
-  const raw = legacyBytes();
-  if (!raw || !isMigrationMarker(raw)) return empty;
+function openReadOnlyDatabase(): DatabaseSync {
   if (!existsSync(databasePath())) throw new Error("Receipt database is missing after migration");
   const db = new DatabaseSync(databasePath(), { readOnly: true });
   try {
+    db.exec(`PRAGMA busy_timeout=${SQLITE_BUSY_TIMEOUT_MS}`);
     if (!db.prepare("SELECT value FROM metadata WHERE key='legacy_hash'").get()) throw new Error("Receipt migration is incomplete");
-    return operation(db);
-  } finally { db.close(); }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+export function readArchiveReceiptStore<T>(operation: (db: DatabaseSync) => T, empty: T): T {
+  const raw = legacyBytes();
+  if (!raw || !isMigrationMarker(raw)) return empty;
+  const db = openReadOnlyDatabase();
+  try { return operation(db); } finally { db.close(); }
 }
 
 function receiptKey(input: { deviceId: string; sessionId: string; operation: string; idempotencyKey: string }): string {
@@ -301,10 +311,8 @@ function readRows(where: string, values: string[], limit?: number): ReaderContro
   if (!isMigrationMarker(raw)) {
     return Object.values(normalizeStore(JSON.parse(raw)).receipts);
   }
-  if (!existsSync(databasePath())) throw new Error("Receipt database is missing after migration");
-  const db = new DatabaseSync(databasePath(), { readOnly: true });
+  const db = openReadOnlyDatabase();
   try {
-    if (!db.prepare("SELECT value FROM metadata WHERE key='legacy_hash'").get()) throw new Error("Receipt migration is incomplete");
     return db.prepare(`SELECT key,json FROM receipts WHERE ${where} ORDER BY receipt_id${limit ? ` LIMIT ${limit}` : ""}`)
       .all(...values).map(row => decodeRow(row)!);
   } finally { db.close(); }

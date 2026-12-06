@@ -6,10 +6,11 @@ import ts from "typescript";
 import { readJsonWithinLimit } from "../../../lib/request-body.ts";
 
 const source = await readFile(new URL("./route.ts", import.meta.url), "utf8");
-function fixture({ missing = false, child = false, hidden = false, blocked = false } = {}) {
+function fixture({ missing = false, child = false, hidden = false, blocked = false, allowRetry = false, allowReview = false } = {}) {
   let intent;
   const events = [];
   const advances = [];
+  const recoveries = [];
   const deps = {
     "next/server": { NextResponse: { json: (body, options) => Response.json(body, options) } },
     "node:path": path,
@@ -30,11 +31,16 @@ function fixture({ missing = false, child = false, hidden = false, blocked = fal
     },
     "@/lib/session-archive-preflight": { reserveObservedArchiveIntent: async ({ source: _source, ...input }) => ({ intent: intent ??= { ...input, phase: blocked ? "blocked" : "waiting", ...(blocked ? { reason: "archive_initial_runtime_unknown" } : {}), revision: 1, createdAt: "t1", updatedAt: "t1" }, created: true }) },
     "@/lib/session-archive-coordinator": { advanceArchiveIntent: async (...args) => { advances.push(args); } },
+    "@/lib/session-archive-recovery": { recoverArchiveIntent: async (...args) => { recoveries.push(args); return null; } },
     "@/lib/activity-events": { emitActivityEvent: (event) => events.push(event) },
     "@/lib/session-archive-cancel": { cancelArchiveIntent: async (_device, operation, revision) => intent?.operationId === operation && intent.revision === revision
       ? { intent: intent = { ...intent, phase: "cancelled", revision: revision + 1 } } : { reason: "archive_revision_changed" } },
-    "@/lib/session-archive-retry": { retryArchiveIntent: async () => ({ reason: "archive_not_blocked" }) },
-    "@/lib/session-archive-review": { reviewUnknownArchiveIntent: async () => ({ reason: "archive_writer_still_active" }) },
+    "@/lib/session-archive-retry": { retryArchiveIntent: async (_device, operation, revision) => allowRetry && intent?.operationId === operation && intent.revision === revision
+      ? { intent: intent = { ...intent, phase: allowRetry === "verifying" ? "verifying" : "waiting", reason: undefined, revision: revision + 1 } }
+      : { reason: "archive_not_blocked" } },
+    "@/lib/session-archive-review": { reviewUnknownArchiveIntent: async (_device, operation, revision) => allowReview && intent?.operationId === operation && intent.revision === revision
+      ? { intent: intent = { ...intent, phase: "waiting", reason: "archive_manual_review_confirmed", revision: revision + 1 } }
+      : { reason: "archive_writer_still_active" } },
   };
   const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const mod = { exports: {} };
@@ -42,6 +48,7 @@ function fixture({ missing = false, child = false, hidden = false, blocked = fal
   return {
     events,
     advances,
+    recoveries,
     post: (body) => mod.exports.POST(new Request("http://localhost/api/session-archive-intents", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })),
     cancel: (body) => mod.exports.DELETE(new Request("http://localhost/api/session-archive-intents", { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })),
     retry: (body) => mod.exports.PATCH(new Request("http://localhost/api/session-archive-intents", { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })),
@@ -100,6 +107,23 @@ test("manual review requires explicit confirmation and still checks for writers"
   const response = await f.review({ operationId: "archive-1", revision: 1, confirmation: "unknown-paid-result-reviewed-v1" });
   assert.equal(response.status, 409);
   assert.equal((await response.json()).error, "archive_writer_still_active");
+});
+
+test("accepted retry and review trigger archive continuation immediately", async () => {
+  const reviewed = fixture({ blocked: true, allowReview: true });
+  await reviewed.post({ operationId: "archive-1", sessionId: "parent" });
+  assert.equal((await reviewed.review({ operationId: "archive-1", revision: 1, confirmation: "unknown-paid-result-reviewed-v1" })).status, 200);
+  assert.deepEqual(reviewed.advances, [["device-a", "archive-1"]]);
+
+  const retriedWaiting = fixture({ blocked: true, allowRetry: "waiting" });
+  await retriedWaiting.post({ operationId: "archive-1", sessionId: "parent" });
+  assert.equal((await retriedWaiting.retry({ operationId: "archive-1", revision: 1 })).status, 200);
+  assert.deepEqual(retriedWaiting.advances, [["device-a", "archive-1"]]);
+
+  const retriedVerifying = fixture({ blocked: true, allowRetry: "verifying" });
+  await retriedVerifying.post({ operationId: "archive-1", sessionId: "parent" });
+  assert.equal((await retriedVerifying.retry({ operationId: "archive-1", revision: 1 })).status, 200);
+  assert.deepEqual(retriedVerifying.recoveries, [["device-a", "archive-1"]]);
 });
 
 test("archive admission rejects invalid, missing and child sessions", async () => {

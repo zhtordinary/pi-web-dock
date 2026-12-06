@@ -2,7 +2,7 @@ import { lstatSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { acquireSessionLifecycleLease, acquireSessionStorageTransition } from "../bin/session-lifecycle-lease.cjs";
 import { acquireStateWriteLock } from "./state-file-transaction";
-import { getPiSessionRoots, isSessionFileRecentlyChanged, listSideSessionFiles, movePiSessionFile, setTokenMonitorArchivedFlag, syncArchiveManifest, verifyArchiveManifest } from "./session-archive";
+import { getPiSessionRoots, isSessionFileRecentlyChanged, listSideSessionFiles, movePiSessionFile, sessionFileWriteGuardRemainingMs, setTokenMonitorArchivedFlag, syncArchiveManifest, verifyArchiveManifest } from "./session-archive";
 import { publishSessionBundleMove } from "./session-reader";
 import { clearSessionCaches } from "./session-caches";
 import { emitActivityEvent } from "./activity-events";
@@ -11,6 +11,11 @@ import { archiveIntentOwnerStatus, readArchiveIntent, transitionArchiveIntent, t
 export interface ArchiveRecoveryResult {
   intent: ArchiveIntent;
   action: "completed" | "blocked" | "deferred";
+}
+
+function isTransientLockError(error: unknown): boolean {
+  const err = error as { code?: unknown; errcode?: unknown } | null;
+  return err?.code === "ELOCKED" || err?.errcode === 5 || err?.errcode === 6;
 }
 
 function confinedManifest(manifest: ArchiveIntentManifest, sessionsDir: string, archivedSessionsDir: string): boolean {
@@ -22,6 +27,16 @@ function confinedManifest(manifest: ArchiveIntentManifest, sessionsDir: string, 
   return valid(manifest.sourcePath, manifest.targetPath)
     && manifest.members.every((member) => valid(member.sourcePath, member.targetPath))
     && manifest.trees.every((tree) => valid(tree.sourcePath, tree.targetPath));
+}
+
+export function archiveRecoveryRetryDelayMs(intent: ArchiveIntent): number | null {
+  if (intent.phase !== "moving" && intent.phase !== "verifying") return null;
+  if (!intent.manifest) return 5_000;
+  let remaining = 0;
+  for (const member of intent.manifest.members) {
+    remaining = Math.max(remaining, sessionFileWriteGuardRemainingMs(member.sourcePath));
+  }
+  return remaining > 0 ? Math.max(100, Math.ceil(remaining) + 50) : 5_000;
 }
 
 /** Reconcile only a recorded manifest while holding the bundle's lifecycle locks. */
@@ -86,7 +101,7 @@ export async function recoverArchiveIntent(deviceId: string, operationId: string
     if (completed) emitActivityEvent({ kind: "session", sessionId: completed.sessionId });
     return intent ? { intent, action: completed ? "completed" : "deferred" } : null;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ELOCKED") {
+    if (isTransientLockError(error)) {
       return intent ? { intent, action: "deferred" } : null;
     }
     if (intent && (intent.phase === "moving" || intent.phase === "verifying")) {

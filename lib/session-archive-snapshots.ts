@@ -1,6 +1,15 @@
 import { isSessionArchiveIntentView, type SessionActivityResponse, type SessionArchiveIntentView } from "./session-activity-types.ts";
 import { sessionDisplayTitle } from "./session-display.ts";
 
+function resolvedArchiveDisplayTitle(item: Pick<SessionArchiveIntentView, "session" | "sessionId" | "displayTitle">): string | undefined {
+  if (item.session) {
+    const candidate = sessionDisplayTitle(item.session).trim();
+    if (candidate && candidate !== "(no messages)" && candidate !== item.sessionId) return candidate;
+  }
+  const existing = item.displayTitle?.trim();
+  return existing && existing !== "(no messages)" && existing !== item.sessionId ? existing : undefined;
+}
+
 /** Preserve last-known work only for devices whose current archive state is unavailable. */
 export function mergeArchiveIntentSnapshots(current: SessionActivityResponse, previous: unknown): SessionArchiveIntentView[] {
   const unavailable = new Set(current.archiveStatusUnavailable ?? []);
@@ -9,8 +18,10 @@ export function mergeArchiveIntentSnapshots(current: SessionActivityResponse, pr
   const key = (item: SessionArchiveIntentView) => `${item.deviceId}\0${item.operationId}`;
   const savedByKey = new Map(saved.map((item) => [key(item), item]));
   const live = (current.archiveIntents ?? []).map((item) => {
-    const label = savedByKey.get(key(item))?.displayTitle;
-    return item.session || item.displayTitle || !label ? item : { ...item, displayTitle: label };
+    const currentTitle = resolvedArchiveDisplayTitle(item);
+    if (currentTitle) return item.displayTitle === currentTitle ? item : { ...item, displayTitle: currentTitle };
+    const label = savedByKey.get(key(item))?.displayTitle?.trim();
+    return !label || label === "(no messages)" || label === item.sessionId ? item : { ...item, displayTitle: label };
   });
   const keys = new Set(live.map(key));
   const stale = saved.filter((item) => unavailable.has(item.deviceId) && !keys.has(key(item))).map((item) => ({ ...item, stale: true }));
@@ -22,6 +33,6 @@ export function archiveIntentSnapshot(intents: readonly SessionArchiveIntentView
   return intents.slice(0, 500).map((item) => ({ operationId: item.operationId, sessionId: item.sessionId, deviceId: item.deviceId,
     phase: item.phase, revision: item.revision, createdAt: item.createdAt, updatedAt: item.updatedAt,
     ...(item.reason ? { reason: item.reason } : {}), session: null,
-    displayTitle: (item.displayTitle ?? (item.session ? sessionDisplayTitle(item.session) : item.sessionId)).slice(0, 100),
+    displayTitle: (resolvedArchiveDisplayTitle(item) ?? item.displayTitle ?? (item.session ? sessionDisplayTitle(item.session) : item.sessionId)).slice(0, 100),
     device: { id: item.deviceId, name: item.device.name }, ...(item.stale ? { stale: true } : {}) }));
 }

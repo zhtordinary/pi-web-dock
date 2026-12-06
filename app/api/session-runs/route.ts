@@ -450,6 +450,29 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   };
 }
 
+const LOCAL_RESPONSE_RETRY_ATTEMPTS = 2;
+
+/** A catalog can change while metadata is being enriched; retry one complete snapshot before failing closed. */
+async function buildLocalResponseWithRetry(
+  includeArchived: boolean,
+  scope: LocalActivityScope,
+  force = false,
+  observeOnly = false,
+  completionView = false,
+  peersSettled?: Promise<unknown>,
+): Promise<SessionActivityResponse> {
+  for (let attempt = 0; attempt < LOCAL_RESPONSE_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      return await buildLocalResponse(includeArchived, scope, force, observeOnly, completionView, peersSettled);
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+      const retryable = code === "session_inventory_changed" || code === "session_inventory_unavailable";
+      if (!retryable || attempt + 1 >= LOCAL_RESPONSE_RETRY_ATTEMPTS) throw error;
+    }
+  }
+  throw new Error("Session activity snapshot retry exhausted");
+}
+
 // Peers are fetched on demand by activity events and the visible-page snapshot
 // fallback; each live fetch waits for the slowest peer. A short TTL keeps
 // concurrent panels bounded without hiding an event-targeted refresh, while a
@@ -608,7 +631,7 @@ export async function GET(req: Request) {
       )))
       : null;
     const local = {
-      ...await buildLocalResponse(includeArchived, localScope, force, observeOnly, completionView, peerPromise ?? undefined),
+      ...await buildLocalResponseWithRetry(includeArchived, localScope, force, observeOnly, completionView, peerPromise ?? undefined),
       ...(observation ? { observation } : {}),
     };
     perf?.span("local");

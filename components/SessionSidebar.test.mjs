@@ -254,3 +254,9 @@ test("keeps session and search empty states behind their loading states", () => 
     /!loading && !error && searchQuery\.trim\(\)\.length > 0 && !searchLoading && searchResults && visibleSearchResults\.length === 0/,
   );
 });
+
+test("sidebar refreshes pending archive intents via SSE and archive notifications", () => {
+  assert.match(source, /openReaderEventSource\(\["activity", "activity_meta"\]\)/);
+  assert.match(source, /parsed\.kind === "session"/);
+  assert.match(source, /dispatchEvent\(new Event\("pi-archive-intents-changed"\)\)/);
+});

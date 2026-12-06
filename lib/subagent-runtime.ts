@@ -1,10 +1,12 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
   createAgentSessionFromServices,
+  createEventBus,
   getAgentDir,
   initTheme,
   SessionManager,
   SettingsManager,
+  type EventBus,
   type ModelRuntime,
 } from "@earendil-works/pi-coding-agent";
 import { createPiWebBuiltinExtensions } from "./builtin-extensions";
@@ -105,6 +107,7 @@ export interface SubagentRuntimeDependencies {
       runtimeOwnership?: SessionRuntimeOwnership;
       agentDir?: string;
       fastModeState?: { mode: FastModeSelection };
+      archiveEventBus?: EventBus;
     },
   ): HostSession | void;
   reopenSession(sessionId: string, sessionFile: string, parentSessionId?: string): Promise<HostSession>;
@@ -714,6 +717,7 @@ export function createSubagentController(
         { ...profile, mcp: mcpEnabled, codemode: codemodeEnabled },
         configuredPackageRoots(childCwd, agentDir, settingsManager),
       );
+      const archiveEventBus = createEventBus();
       const services = await createReaderAgentSessionServices({
         cwd: childCwd,
         agentDir,
@@ -721,6 +725,7 @@ export function createSubagentController(
         settingsManager,
         resourceLoaderOptions: {
           ...childExtensionOptions,
+          eventBus: archiveEventBus,
           extensionsOverride: (base) => {
             const scoped = preferUserPowerShellExtension(childExtensionOptions.extensionsOverride?.(base) ?? base);
             return scoped;
@@ -863,6 +868,7 @@ export function createSubagentController(
         runtimeOwnership: childOwnership,
         agentDir,
         fastModeState,
+        archiveEventBus,
       });
       if (!childSession) runtimeOwnership = childOwnership;
       const initialRun: SubagentRunInfo = {

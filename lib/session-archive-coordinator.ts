@@ -12,18 +12,24 @@ import { emitActivityEvent } from "./activity-events";
 import { archiveIntentOwnerStatus, readArchiveIntent, transitionArchiveIntent, type ArchiveBackgroundWork, type ArchiveInitialRuntime, type ArchiveIntent } from "./session-archive-intent";
 import { recoverArchiveIntent } from "./session-archive-recovery";
 
-const inFlight = new Map<string, Promise<void>>();
+const inFlight = new Map<string, { promise: Promise<void>; rerun: boolean }>();
 
-/** Coalesce recovery/event callers so a lease collision never looks like a stalled archive. */
+/** Coalesce recovery/event callers while re-running if a wake-up arrived mid-flight. */
 export function advanceArchiveIntent(deviceId: string, operationId: string): Promise<void> {
   const key = `${deviceId}\0${operationId}`;
   const existing = inFlight.get(key);
-  if (existing) return existing;
-  const run = advanceArchiveIntentOnce(deviceId, operationId);
-  inFlight.set(key, run);
-  return run.finally(() => {
-    if (inFlight.get(key) === run) inFlight.delete(key);
+  if (existing) { existing.rerun = true; return existing.promise; }
+  const entry = { rerun: false, promise: Promise.resolve() };
+  entry.promise = (async () => {
+    do {
+      entry.rerun = false;
+      await advanceArchiveIntentOnce(deviceId, operationId);
+    } while (entry.rerun);
+  })().finally(() => {
+    if (inFlight.get(key) === entry) inFlight.delete(key);
   });
+  inFlight.set(key, entry);
+  return entry.promise;
 }
 
 /** Prepare every live runtime before closing any of them or recording a move. */
@@ -118,7 +124,8 @@ async function advanceArchiveIntentOnce(deviceId: string, operationId: string): 
         if (!local.sessionFile || resolve(local.sessionFile) !== resolve(path)) { await update("blocked", "archive_runtime_identity_changed"); return; }
         const known = intent.initialRuntimes.find((item) => item.sessionId === id && item.location === "local");
         if (!known) {
-          await update("waiting", "archive_runtime_observed", undefined, [...intent.initialRuntimes, { sessionId: id, location: "local", runtimeGeneration: local.getRuntimeGeneration() }]); return;
+          await update("waiting", "archive_runtime_observed", undefined, [...intent.initialRuntimes, { sessionId: id, location: "local", runtimeGeneration: local.getRuntimeGeneration() }]);
+          if (!current()) return;
         }
         await local.waitUntilReady();
         if (!current()) return;
@@ -139,7 +146,8 @@ async function advanceArchiveIntentOnce(deviceId: string, operationId: string): 
         if (localAlive) { await update("blocked", "archive_duplicate_runtime_owners"); return; }
         const known = intent.initialRuntimes.find((item) => item.sessionId === id && item.location === "sibling");
         if (!known) {
-          await update("waiting", "archive_runtime_observed", undefined, [...intent.initialRuntimes, { sessionId: id, location: "sibling", runtimeGeneration: sibling.runtimeGeneration }]); return;
+          await update("waiting", "archive_runtime_observed", undefined, [...intent.initialRuntimes, { sessionId: id, location: "sibling", runtimeGeneration: sibling.runtimeGeneration }]);
+          if (!current()) return;
         }
         const barrier = sibling.observation;
         if (barrier.status === "busy") {

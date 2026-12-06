@@ -290,8 +290,8 @@ async function checkMoveDuringFavoriteEnrichment(t, archivedBefore) {
   await rename(source, destination);
   await writeFile(gate, "release\n");
   const response = await request;
-  assert.equal(response.status, 409);
-  assert.equal((await response.json()).code, "session_inventory_changed");
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal((await response.json()).sessions.some(item => item.session.id === id), false, "the retried snapshot must not return the moved session");
   delete process.env.PI_TEST_GIT_GATE;
   const url = "http://localhost/api/session-runs?scope=favorites&local=1";
   for (const archived of [true, false]) {

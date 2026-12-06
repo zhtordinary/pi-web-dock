@@ -351,6 +351,7 @@ interface FirstMessageDisplayCacheEntry {
   mtimeMs: number;
   size: number;
   message: string;
+  explicit?: boolean;
   contextSourceSessionId?: string;
 }
 
@@ -366,7 +367,21 @@ function getFirstMessageCache(): Map<string, FirstMessageDisplayCacheEntry> {
   return globalThis.__piFirstMessageCache;
 }
 
-function extractFirstMessageDisplayFast(filePath: string, fallback: string): SessionListDisplayInfo {
+function extractUserMessageText(content: unknown): string | undefined {
+  const raw = typeof content === "string"
+    ? content
+    : Array.isArray(content)
+      ? content
+        .filter((block): block is { type?: unknown; text?: unknown } => Boolean(block) && typeof block === "object"
+          && (block as { type?: unknown }).type === "text" && typeof (block as { text?: unknown }).text === "string")
+        .map((block) => block.text as string)
+        .join(" ")
+      : "";
+  const trimmed = raw.trim();
+  return trimmed || undefined;
+}
+
+function extractFirstMessageDisplayFast(filePath: string, fallback: string): SessionListDisplayInfo & { explicit: boolean } {
   let fd: number | undefined;
   let contextSourceSessionId: string | undefined;
   try {
@@ -378,7 +393,9 @@ function extractFirstMessageDisplayFast(filePath: string, fallback: string): Ses
 
     const text = buf.toString("utf8", 0, bytesRead);
     const lines = text.split("\n");
+    let seenFirstUser = false;
     let firstUserMsgId: string | undefined;
+    let firstUserText: string | undefined;
     let firstSessionControlMessage: string | undefined;
     const displayInputs = new Map<string, string>();
 
@@ -404,15 +421,18 @@ function extractFirstMessageDisplayFast(filePath: string, fallback: string): Ses
       }
       if (entry.type === "message") {
         const msg = entry.message as Record<string, unknown> | undefined;
-        if (msg?.role === "user" && !firstUserMsgId) {
+        if (msg?.role === "user" && !seenFirstUser) {
+          seenFirstUser = true;
           firstUserMsgId = typeof entry.id === "string" ? entry.id : undefined;
+          firstUserText = extractUserMessageText(msg.content);
           if (firstUserMsgId && displayInputs.has(firstUserMsgId)) {
             return {
               message: displayInputs.get(firstUserMsgId)!,
+              explicit: true,
               ...(contextSourceSessionId ? { contextSourceSessionId } : {}),
             };
           }
-        } else if (firstUserMsgId && (msg?.role === "assistant" || msg?.role === "toolResult")) {
+        } else if (seenFirstUser && (msg?.role === "assistant" || msg?.role === "toolResult")) {
           break;
         }
       } else if (entry.type === "custom" && entry.customType === SESSION_DISPLAY_INPUT_CUSTOM_TYPE) {
@@ -424,6 +444,7 @@ function extractFirstMessageDisplayFast(filePath: string, fallback: string): Ses
           if (firstUserMsgId && targetEntryId === firstUserMsgId) {
             return {
               message: input,
+              explicit: true,
               ...(contextSourceSessionId ? { contextSourceSessionId } : {}),
             };
           }
@@ -436,12 +457,21 @@ function extractFirstMessageDisplayFast(filePath: string, fallback: string): Ses
     if (firstUserMsgId && displayInputs.has(firstUserMsgId)) {
       return {
         message: displayInputs.get(firstUserMsgId)!,
+        explicit: true,
         ...(contextSourceSessionId ? { contextSourceSessionId } : {}),
       };
     }
-    if (!firstUserMsgId && firstSessionControlMessage) {
+    if (firstUserText && (!fallback || fallback === "(no messages)")) {
+      return {
+        message: firstUserText,
+        explicit: true,
+        ...(contextSourceSessionId ? { contextSourceSessionId } : {}),
+      };
+    }
+    if (!seenFirstUser && firstSessionControlMessage) {
       return {
         message: firstSessionControlMessage,
+        explicit: true,
         ...(contextSourceSessionId ? { contextSourceSessionId } : {}),
       };
     }
@@ -450,7 +480,7 @@ function extractFirstMessageDisplayFast(filePath: string, fallback: string): Ses
       try { closeSync(fd); } catch { /* ignore */ }
     }
   }
-  return { message: fallback, ...(contextSourceSessionId ? { contextSourceSessionId } : {}) };
+  return { message: fallback, explicit: false, ...(contextSourceSessionId ? { contextSourceSessionId } : {}) };
 }
 
 function sessionListDisplayInfo(filePath: string, fallback: string): SessionListDisplayInfo {
@@ -459,7 +489,8 @@ function sessionListDisplayInfo(filePath: string, fallback: string): SessionList
     const fileStat = statSync(filePath);
     const cache = getFirstMessageCache();
     const cached = cache.get(filePath);
-    if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+    if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size
+      && (cached.explicit || !fallback || fallback === "(no messages)")) {
       return {
         message: cached.message,
         ...(cached.contextSourceSessionId ? { contextSourceSessionId: cached.contextSourceSessionId } : {}),
@@ -472,10 +503,14 @@ function sessionListDisplayInfo(filePath: string, fallback: string): SessionList
       mtimeMs: fileStat.mtimeMs,
       size: fileStat.size,
       message: info.message,
+      explicit: info.explicit,
       ...(info.contextSourceSessionId ? { contextSourceSessionId: info.contextSourceSessionId } : {}),
     });
     trimMap(cache, FIRST_MESSAGE_CACHE_MAX_ENTRIES);
-    return info;
+    return {
+      message: info.message,
+      ...(info.contextSourceSessionId ? { contextSourceSessionId: info.contextSourceSessionId } : {}),
+    };
   } catch {
     return { message: fallback };
   }

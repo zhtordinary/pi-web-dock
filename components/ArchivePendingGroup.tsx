@@ -6,10 +6,20 @@ import { useI18n } from "@/hooks/useI18n";
 import { sessionDisplayTitle } from "@/lib/session-display";
 import { isSessionArchiveIntentView, type SessionArchiveIntentView } from "@/lib/session-activity-types";
 
+function meaningfulArchiveTitle(intent: Pick<SessionArchiveIntentView, "session" | "sessionId" | "displayTitle">): string | undefined {
+  if (intent.session) {
+    const candidate = sessionDisplayTitle(intent.session).trim();
+    if (candidate && candidate !== "(no messages)" && candidate !== intent.sessionId) return candidate;
+  }
+  const saved = intent.displayTitle?.trim();
+  return saved && saved !== "(no messages)" && saved !== intent.sessionId ? saved : undefined;
+}
+
 export function useLocalArchiveIntents() {
   const [intents, setIntents] = useState<SessionArchiveIntentView[]>([]);
   const [unavailable, setUnavailable] = useState(false);
   const sequence = useRef(0);
+  const savedTitles = useRef(new Map<string, string>());
   const refresh = useCallback(async () => {
     const current = ++sequence.current;
     try {
@@ -23,8 +33,12 @@ export function useLocalArchiveIntents() {
         if (typeof item.deviceId !== "string") throw new Error("invalid device");
         const row = { ...item, device: { id: item.deviceId, name: "" } };
         if (!isSessionArchiveIntentView(row, item.deviceId)) throw new Error("invalid intent");
-        return row;
+        const label = meaningfulArchiveTitle(row) ?? savedTitles.current.get(row.operationId);
+        if (label) savedTitles.current.set(row.operationId, label);
+        return label && !row.displayTitle ? { ...row, displayTitle: label } : row;
       });
+      const activeIds = new Set(rows.map((row) => row.operationId));
+      for (const id of savedTitles.current.keys()) if (!activeIds.has(id)) savedTitles.current.delete(id);
       if (sequence.current === current) { setIntents(rows); setUnavailable(false); }
     } catch { if (sequence.current === current) setUnavailable(true); }
   }, []);
@@ -59,12 +73,13 @@ export function ArchivePendingGroup({ intents, localDeviceId, onChanged }: {
       const response = await fetch(url, { method: action === "cancel" ? "DELETE" : action === "retry" ? "PATCH" : "PUT", headers: { "content-type": "application/json" },
         body: JSON.stringify({ operationId: intent.operationId, revision: intent.revision,
           ...(action === "review" ? { confirmation: "unknown-paid-result-reviewed-v1" } : {}) }), signal: AbortSignal.timeout(15_000) });
-      const body = await response.json().catch(() => null) as { error?: string } | null;
+      await response.json().catch(() => null);
       if (!response.ok) {
-        setMessage(response.status >= 500 ? t("archivePending.changeUnknown") : `${t(action === "cancel" ? "archivePending.cancelBlocked" : action === "retry" ? "archivePending.retryBlocked" : "archivePending.reviewBlocked")}: ${body?.error ?? response.status}`);
+        setMessage(response.status >= 500 ? t("archivePending.changeUnknown") : t(action === "cancel" ? "archivePending.cancelBlocked" : action === "retry" ? "archivePending.retryBlocked" : "archivePending.reviewBlocked"));
       }
       onChanged();
-    } catch { setMessage(t("archivePending.changeUnknown")); onChanged(); }
+      window.dispatchEvent(new Event("pi-archive-intents-changed"));
+    } catch { setMessage(t("archivePending.changeUnknown")); onChanged(); window.dispatchEvent(new Event("pi-archive-intents-changed")); }
     finally { setBusy(null); }
   };
 
@@ -87,7 +102,7 @@ export function ArchivePendingGroup({ intents, localDeviceId, onChanged }: {
         const unknown = intent.phase === "blocked" && /unknown|unconfirmed|interrupted|requires_confirmation/.test(intent.reason ?? "");
         const status = intent.stale ? t("archivePending.offline") : intent.phase === "blocked" ? t(unknown ? "archivePending.unknown" : "archivePending.blocked") : t("archivePending.waiting");
         const detail = intent.reason === "archive_sibling_upgrade_required" ? t("archivePending.siblingUpgrade") : null;
-        const title = intent.session ? sessionDisplayTitle(intent.session) : intent.displayTitle ?? intent.sessionId;
+        const title = meaningfulArchiveTitle(intent) ?? (intent.session ? sessionDisplayTitle(intent.session) : intent.sessionId);
         const displayTitle = title === "(no messages)" ? t("archivePending.untitled") : title;
         const statusColor = intent.stale ? "var(--text-dim)" : intent.phase === "blocked" ? "var(--warning, #d97706)" : "var(--accent)";
         const disabledCancel = busy !== null || Boolean(intent.stale) || intent.phase === "moving" || intent.phase === "verifying";
@@ -117,7 +132,7 @@ export function ArchivePendingGroup({ intents, localDeviceId, onChanged }: {
           <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", gap: 6, flex: "0 0 auto", marginLeft: "auto" }}>
             {intent.phase === "blocked" && !unknown && <button type="button" disabled={disabledPrimary} onClick={() => void change(intent, "retry")} style={buttonStyle(false, disabledPrimary)}>{busy?.operationId === intent.operationId && busy.action === "retry" ? t("archivePending.retrying") : t("archivePending.retry")}</button>}
             {unknown && <button type="button" disabled={disabledPrimary} onClick={() => void change(intent, "review")} style={buttonStyle(true, disabledPrimary)}>{busy?.operationId === intent.operationId && busy.action === "review" ? t("archivePending.reviewing") : t("archivePending.review")}</button>}
-            <button type="button" disabled={disabledCancel} onClick={() => void change(intent, "cancel")} style={buttonStyle(false, disabledCancel)}>{busy?.operationId === intent.operationId && busy.action === "cancel" ? t("archivePending.cancelling") : t("archivePending.cancel")}</button>
+            {!unknown && <button type="button" disabled={disabledCancel} onClick={() => void change(intent, "cancel")} style={buttonStyle(false, disabledCancel)}>{busy?.operationId === intent.operationId && busy.action === "cancel" ? t("archivePending.cancelling") : t("archivePending.cancel")}</button>}
           </div>
         </article>;
       })}

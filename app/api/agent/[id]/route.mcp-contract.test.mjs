@@ -91,8 +91,9 @@ test("a stale expected leaf is rejected before binding or sending", () => {
 });
 
 
-function routeFixture({ uiError, retryError, raceQueue = false, failPersistence = false, failAfterMutation = false, failFirstPersistence = false, terminalAbort = false, denyRequest = false, inactive = false, activeRun = true, sendRejection = false, bindingRejection = false, lookupRejection = false, missingSession = false, startError } = {}) {
+function routeFixture({ uiError, retryError, raceQueue = false, failPersistence = false, failAfterMutation = false, failFirstPersistence = false, terminalAbort = false, denyRequest = false, inactive = false, activeRun = true, sendRejection = false, bindingRejection = false, lookupRejection = false, missingSession = false, inventoryChanges = 0, startError } = {}) {
   let sessionInactive = inactive;
+  let pathResolutionCalls = 0;
   const startCalls = [];
   const receipts = new Map();
   const bindings = new Set();
@@ -138,6 +139,7 @@ function routeFixture({ uiError, retryError, raceQueue = false, failPersistence 
         if (retryError) throw retryError;
         return null;
       }
+      if (command.type === "get_state") return { running: false };
       if (["prompt", "steer", "follow_up", "abort"].includes(command.type)) {
         if (terminalAbort && command.type === "abort") {
           const [key, receipt] = [...receipts].find(([, value]) => value.receiptId === command.readerControlReceiptId);
@@ -192,7 +194,12 @@ function routeFixture({ uiError, retryError, raceQueue = false, failPersistence 
     "@/lib/queue-recall-store": new Proxy({}, { get: () => () => { throw new Error("managed control must not enter UI attachment recall"); } }),
     "next/server": { NextResponse: { json: (value, init) => Response.json(value, init) } },
     "@/lib/request-security": { isApiRequestAllowed: () => !denyRequest, hasJsonContentType: () => true },
-    "@/lib/session-reader": { resolveSessionPath: async () => { if (!inactive) throw new Error("must not resolve a durable session for a live runtime"); return missingSession ? null : "/tmp/reader-managed-fixture.jsonl"; } },
+    "@/lib/session-reader": { resolveSessionPath: async () => {
+      pathResolutionCalls += 1;
+      if (!inactive) throw new Error("must not resolve a durable session for a live runtime");
+      if (pathResolutionCalls <= inventoryChanges) throw Object.assign(new Error("Session inventory changed while loading"), { code: "session_inventory_changed" });
+      return missingSession ? null : "/tmp/reader-managed-fixture.jsonl";
+    } },
     "@/lib/rpc-manager": {
       getRpcSession: () => { if (lookupRejection) throw new Error("/tmp/private-fixture-error"); return session; },
       assertRpcSessionRuntimeBinding: async () => { if (bindingRejection) throw new Error("/tmp/private-fixture-error"); },
@@ -234,6 +241,7 @@ function routeFixture({ uiError, retryError, raceQueue = false, failPersistence 
       return { status: response.status, body: await response.json() };
     },
     settingCalls: () => settingCalls,
+    pathResolutionCalls: () => pathResolutionCalls,
     startCalls: () => startCalls.length,
     post: async (changes = {}) => {
       const response = await testModule.exports.POST(new Request("http://reader.invalid/api/agent/fixture", {
@@ -358,8 +366,25 @@ test("starting a persisted runtime reports a missing, archived or owned session 
   }
 });
 
+test("cold UI runtime startup retries one transient session inventory change", async () => {
+  const fixture = routeFixture({ inactive: true, inventoryChanges: 1 });
+  const result = await fixture.post({ type: "initialize_runtime", readerMcpControl: undefined, idempotencyKey: undefined, dryRun: undefined, confirm: undefined });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(fixture.pathResolutionCalls(), 2);
+  assert.equal(fixture.startCalls(), 1);
+});
+
+test("cold UI runtime startup reports a persistent inventory change without starting", async () => {
+  const fixture = routeFixture({ inactive: true, inventoryChanges: 2 });
+  const result = await fixture.post({ type: "initialize_runtime", readerMcpControl: undefined, idempotencyKey: undefined, dryRun: undefined, confirm: undefined });
+  assert.equal(result.status, 409, JSON.stringify(result.body));
+  assert.equal(result.body.code, "session_inventory_changed");
+  assert.deepEqual(fixture.pathResolutionCalls(), 2);
+  assert.equal(fixture.startCalls(), 0);
+});
+
 test("initialize_runtime starts a persisted runtime and reports its identity without sending a command", async () => {
-  const fixture = routeFixture({ inactive: true });
+  const fixture = routeFixture({ inactive: true, inventoryChanges: 1 });
   const open = { type: "initialize_runtime", idempotencyKey: "open-session-1" };
   const first = await fixture.post(open);
   assert.equal(first.status, 200, JSON.stringify(first.body));
@@ -369,6 +394,7 @@ test("initialize_runtime starts a persisted runtime and reports its identity wit
   assert.equal(first.body.data.bootId, "boot-1");
   assert.equal(first.body.data.revision, "runtime-1");
   assert.equal(fixture.startCalls(), 1);
+  assert.equal(fixture.pathResolutionCalls(), 2);
   assert.equal(fixture.lifecycleCalls().sendCalls, 0);
   assert.equal(fixture.calls().bindCalls, 0, "opening a session is not a model run");
   const replay = await fixture.post(open);

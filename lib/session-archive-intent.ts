@@ -4,8 +4,23 @@ import type { DatabaseSync } from "node:sqlite";
 import { isAlive, startIdentity } from "../bin/session-wait-lock.cjs";
 import { readArchiveReceiptStore, withArchiveReceiptStore } from "./reader-control-receipts";
 
-declare global { var __piArchiveIntentInstance: string | undefined }
+declare global {
+  var __piArchiveIntentInstance: string | undefined;
+  var __piArchiveIntentListeners: Set<() => void> | undefined;
+}
 const instanceId = globalThis.__piArchiveIntentInstance ??= randomUUID();
+const archiveIntentListeners = globalThis.__piArchiveIntentListeners ??= new Set<() => void>();
+
+export function subscribeArchiveIntents(listener: () => void): () => void {
+  archiveIntentListeners.add(listener);
+  return () => { archiveIntentListeners.delete(listener); };
+}
+
+function notifyArchiveIntents(): void {
+  for (const listener of [...archiveIntentListeners]) {
+    try { listener(); } catch { /* observer failure must not affect persistence */ }
+  }
+}
 
 export type ArchiveIntentPhase = "waiting" | "moving" | "verifying" | "blocked" | "completed" | "cancelled";
 
@@ -184,7 +199,7 @@ export async function reserveArchiveIntent(input: Pick<ArchiveIntent, "operation
   validateIdentity(input.sessionId, "session ID");
   validateInitialRuntimes(input.initialRuntimes);
   if (input.blockedReason !== undefined && (!input.blockedReason || input.blockedReason.length > 2_000)) throw new Error("Invalid archive admission reason");
-  return withArchiveReceiptStore((db) => {
+  const result = await withArchiveReceiptStore((db) => {
     initialize(db);
     const existing = byOperation(db, input.operationId);
     if (existing) {
@@ -204,6 +219,8 @@ export async function reserveArchiveIntent(input: Pick<ArchiveIntent, "operation
     write(db, intent);
     return { intent, created: true };
   });
+  if (result.created) notifyArchiveIntents();
+  return result;
 }
 
 /** A different live process must never be mistaken for an interrupted owner. */
@@ -238,7 +255,7 @@ export async function adoptArchiveIntentAfterRestart(input: { deviceId: string; 
   validateIdentity(input.operationId, "operation ID");
   validateIdentity(input.deviceId, "device ID");
   if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) throw new Error("Invalid archive revision");
-  return withArchiveReceiptStore((db) => {
+  const next = await withArchiveReceiptStore((db) => {
     initialize(db);
     const previous = byOperation(db, input.operationId);
     if (!previous || previous.deviceId !== input.deviceId || previous.revision !== input.expectedRevision || previous.phase !== "waiting"
@@ -251,6 +268,8 @@ export async function adoptArchiveIntentAfterRestart(input: { deviceId: string; 
     write(db, next);
     return next;
   });
+  if (next) notifyArchiveIntents();
+  return next;
 }
 
 /** Record an explicit review before replacing an unresolved pre-move owner. */
@@ -258,7 +277,7 @@ export async function adoptArchiveIntentAfterReview(input: { deviceId: string; o
   validateIdentity(input.operationId, "operation ID");
   validateIdentity(input.deviceId, "device ID");
   if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) throw new Error("Invalid archive revision");
-  return withArchiveReceiptStore((db) => {
+  const next = await withArchiveReceiptStore((db) => {
     initialize(db);
     const previous = byOperation(db, input.operationId);
     if (!previous || previous.deviceId !== input.deviceId || previous.revision !== input.expectedRevision || previous.phase !== "blocked" || previous.manifest) return null;
@@ -276,6 +295,8 @@ export async function adoptArchiveIntentAfterReview(input: { deviceId: string; o
     write(db, next);
     return next;
   });
+  if (next) notifyArchiveIntents();
+  return next;
 }
 
 /** CAS prevents a stale cancellation or worker from replacing a newer archive phase. */
@@ -295,7 +316,7 @@ export async function transitionArchiveIntent(input: {
   if (input.reason != null && (typeof input.reason !== "string" || input.reason.length > 2_000)) throw new Error("Invalid archive reason");
   if (input.initialRuntimes) validateInitialRuntimes(input.initialRuntimes);
   if (input.backgroundWork) validateBackgroundWork(input.backgroundWork);
-  return withArchiveReceiptStore((db) => {
+  const next = await withArchiveReceiptStore((db) => {
     initialize(db);
     const previous = byOperation(db, input.operationId);
     if (!previous || previous.deviceId !== input.deviceId || previous.revision !== input.expectedRevision) return null;
@@ -324,4 +345,6 @@ export async function transitionArchiveIntent(input: {
     write(db, next);
     return next;
   });
+  if (next) notifyArchiveIntents();
+  return next;
 }

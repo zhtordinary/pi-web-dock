@@ -9,6 +9,7 @@ import { readSessionInfoReadOnly, resolveSessionPath } from "@/lib/session-reade
 import { listArchiveIntents, readArchiveIntent, type ArchiveIntent } from "@/lib/session-archive-intent";
 import { reserveObservedArchiveIntent } from "@/lib/session-archive-preflight";
 import { advanceArchiveIntent } from "@/lib/session-archive-coordinator";
+import { recoverArchiveIntent } from "@/lib/session-archive-recovery";
 import { cancelArchiveIntent } from "@/lib/session-archive-cancel";
 import { retryArchiveIntent } from "@/lib/session-archive-retry";
 import { reviewUnknownArchiveIntent } from "@/lib/session-archive-review";
@@ -58,11 +59,20 @@ async function changeIntent(req: Request, action: "cancel" | "retry" | "review")
       || (action === "review" && body.confirmation !== "unknown-paid-result-reviewed-v1")) throw new Error("invalid identity");
   } catch { return NextResponse.json({ error: "Invalid archive change request" }, { status: 400, headers }); }
   try {
+    const deviceId = localDeviceId();
     const operation = action === "cancel" ? cancelArchiveIntent : action === "retry" ? retryArchiveIntent : reviewUnknownArchiveIntent;
-    const result = await operation(localDeviceId(), body.operationId as string, body.revision as number);
-    return result.intent
-      ? NextResponse.json({ intent: project(result.intent) }, { headers })
-      : NextResponse.json({ error: result.reason ?? "archive_change_unavailable" }, { status: 409, headers });
+    const result = await operation(deviceId, body.operationId as string, body.revision as number);
+    if (!result.intent) return NextResponse.json({ error: result.reason ?? "archive_change_unavailable" }, { status: 409, headers });
+    if (result.intent.phase === "waiting") {
+      void advanceArchiveIntent(deviceId, result.intent.operationId).catch((error) => {
+        console.error("[archive] continuation after change failed:", error instanceof Error ? error.message : String(error));
+      });
+    } else if (result.intent.phase === "verifying") {
+      void recoverArchiveIntent(deviceId, result.intent.operationId).catch((error) => {
+        console.error("[archive] verification after change failed:", error instanceof Error ? error.message : String(error));
+      });
+    }
+    return NextResponse.json({ intent: project(result.intent) }, { headers });
   } catch { return NextResponse.json({ error: "Archive change unavailable" }, { status: 503, headers }); }
 }
 

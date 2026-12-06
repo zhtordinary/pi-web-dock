@@ -235,14 +235,7 @@ export class SessionArchiveConflictError extends Error {
   }
 }
 
-/**
- * External pi CLI instances do not expose a shared lease to Reader. Refuse a
- * recent write so an open session cannot be moved underneath its writer. A
- * successful Reader-owned move records the file signature so an unchanged
- * file does not impose another quiet window on an immediate round trip.
- * ponytail: fixed quiet window; replace with upstream cross-process lease when available.
- */
-export function isSessionFileRecentlyChanged(filePath: string): boolean {
+export function sessionFileWriteGuardRemainingMs(filePath: string): number {
   try {
     const stat = statSync(filePath);
     const key = resolvePath(filePath);
@@ -252,13 +245,24 @@ export function isSessionFileRecentlyChanged(filePath: string): boolean {
         && knownMove.ctimeMs === stat.ctimeMs
         && knownMove.size === stat.size
         && knownMove.ino === stat.ino;
-      if (unchanged) return false;
+      if (unchanged) return 0;
       getSessionArchiveMoveStates().delete(key);
     }
-    return Date.now() - stat.mtimeMs < RECENT_SESSION_WRITE_GUARD_MS;
+    return Math.max(0, RECENT_SESSION_WRITE_GUARD_MS - (Date.now() - stat.mtimeMs));
   } catch {
-    return false;
+    return 0;
   }
+}
+
+/**
+ * External pi CLI instances do not expose a shared lease to Reader. Refuse a
+ * recent write so an open session cannot be moved underneath its writer. A
+ * successful Reader-owned move records the file signature so an unchanged
+ * file does not impose another quiet window on an immediate round trip.
+ * ponytail: fixed quiet window; replace with upstream cross-process lease when available.
+ */
+export function isSessionFileRecentlyChanged(filePath: string): boolean {
+  return sessionFileWriteGuardRemainingMs(filePath) > 0;
 }
 
 interface SessionHeaderPatch {
