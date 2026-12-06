@@ -908,11 +908,9 @@ function isWindowsDirectoryRenameError(error: unknown): boolean {
 }
 
 function moveChildRootWithWindowsFallback(sourceRoot: string, targetRoot: string): void {
-  try {
+  if (process.platform !== "win32") {
     renameSync(sourceRoot, targetRoot);
     return;
-  } catch (error) {
-    if (!isWindowsDirectoryRenameError(error)) throw error;
   }
   mkdirSync(targetRoot, { recursive: false });
   const moveEntries = (source: string, target: string): void => {
@@ -921,14 +919,13 @@ function moveChildRootWithWindowsFallback(sourceRoot: string, targetRoot: string
       const sourcePath = join(source, entry.name);
       const targetPath = join(target, entry.name);
       if (entry.isDirectory()) {
-        try {
+        if (process.platform !== "win32") {
           renameSync(sourcePath, targetPath);
-        } catch (error) {
-          if (!isWindowsDirectoryRenameError(error)) throw error;
-          mkdirSync(targetPath, { recursive: false });
-          moveEntries(sourcePath, targetPath);
-          if (readdirSync(sourcePath).length === 0) rmdirSync(sourcePath);
+          continue;
         }
+        mkdirSync(targetPath, { recursive: false });
+        moveEntries(sourcePath, targetPath);
+        if (readdirSync(sourcePath).length === 0) rmdirSync(sourcePath);
       } else {
         renameSync(sourcePath, targetPath);
       }

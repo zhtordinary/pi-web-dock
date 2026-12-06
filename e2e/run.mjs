@@ -400,12 +400,17 @@ try {
     } else {
       assert.equal(thinkingCount, 0);
     }
-    // Process blocks may be split between the folded group and the final-answer view; check their transcript order together.
+    // Process blocks may be split between the folded group and the final-answer view; wait for the live tail before checking transcript order.
+    const processReasoningMarkers = ["E2E intermediate reasoning", "E2E follow-up reasoning", "E2E final reasoning"];
+    await page.waitForFunction((markers) => {
+      const text = document.body.innerText;
+      return markers.every((marker) => text.split(marker).length - 1 === 1);
+    }, processReasoningMarkers, { timeout: 10_000 });
     const processText = await page.locator("body").innerText();
     const processMarkers = ["E2E intermediate reasoning", "echo E2E tool output", "E2E follow-up reasoning", "E2E process note", "E2E final reasoning"]
       .filter((marker) => processText.includes(marker));
     assert.ok(processMarkers.length >= 2);
-    for (const marker of ["E2E intermediate reasoning", "E2E follow-up reasoning", "E2E final reasoning"]) {
+    for (const marker of processReasoningMarkers) {
       assert.equal(processText.split(marker).length - 1, 1, `Missing or duplicated reasoning marker: ${marker}`);
     }
     for (let index = 1; index < processMarkers.length; index++) {
