@@ -617,7 +617,7 @@ export function verifyArchiveManifest(manifest: ArchiveIntentManifest, location:
     if (!treeRel || resolvePath(tree.targetPath) !== resolvePath(join(roots.archivedSessionsDir, treeRel))) return false;
     const path = location === "source" ? tree.sourcePath : tree.targetPath;
     const opposite = location === "source" ? tree.targetPath : tree.sourcePath;
-    if (!isRealDirectory(path) || archiveEntryExists(opposite)) return false;
+    if (!isRealDirectory(path) || (archiveEntryExists(opposite) && !isIgnorableWriterResidue(opposite))) return false;
     try {
       if (archiveTreeDigest(path, archiveWriterSidecars(manifest, location)) !== (location === "source" ? tree.sourceSha256 : tree.targetSha256)) return false;
     } catch { return false; }
