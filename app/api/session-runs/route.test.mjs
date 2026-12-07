@@ -311,6 +311,7 @@ test("the ChatWindow Stop handler reaches the same session stop route and runtim
     latestUserMessageKey: "old-submission",
     abnormalUserMessageKeyRef: { current: null },
     setAbnormalRun: (value) => ui.push(["abnormal", value]),
+    setStopSettledScope: (value) => ui.push(["stop-settled", value]),
     setExecution: (value) => ui.push(["execution", value]),
     setActivityActive: (value) => ui.push(["activity", value]),
     clearSessionActivityCache: (url) => ui.push(["clear-cache", url]),
@@ -327,6 +328,7 @@ test("the ChatWindow Stop handler reaches the same session stop route and runtim
     { phase: "paired-stop", sessionId, operation: "stop" },
   ]);
   assert.ok(ui.some((entry) => entry[0] === "abnormal" && entry[1] === true));
+  assert.ok(ui.some((entry) => entry[0] === "stop-settled" && entry[1] === "local:same-stop-session"));
   const notice = ui.find((entry) => entry[0] === "notice");
   assert.equal(notice?.[1]?.type, "warning", "a retained queue is reported as a warning, not a stop failure");
 });

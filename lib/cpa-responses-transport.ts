@@ -13,7 +13,6 @@ import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 const PROVIDER = "CPA GPT";
 const COMPRESSION_THRESHOLD = 64 * 1024;
 const IDLE_TIMEOUT = 300_000;
-const SESSION_TTL = 300_000;
 const MAX_SESSIONS = 32;
 const TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
 const compress = promisify(zstdCompress);
@@ -23,7 +22,6 @@ interface Continuation { parameters: string; input: string[]; responseId: string
 interface Exchange { channel: Channel; body: Payload; completed: boolean; inputItems: number; bodyBytes: number; reused: boolean; persistent: boolean }
 interface TransportOptions {
   createSocket?: (url: string, options: WebSocket.ClientOptions) => WebSocket;
-  sessionTtlMs?: number;
 }
 
 function hash(value: unknown): string {
@@ -47,7 +45,6 @@ class Channel {
   private queue: { frame: Frame; bytes: number }[] = [];
   private queuedBytes = 0;
   private wake?: () => void;
-  private expiry?: ReturnType<typeof setTimeout>;
   private closing?: ReturnType<typeof setTimeout>;
 
   constructor(readonly sessionId: string | undefined, socket: WebSocket, readonly forget: () => void) {
@@ -78,7 +75,6 @@ class Channel {
   fail(error: Error): void {
     this.failure ??= error;
     this.continuation = undefined;
-    clearTimeout(this.expiry);
     this.forget();
     this.wake?.();
   }
@@ -103,7 +99,6 @@ class Channel {
   }
 
   acquire(): void {
-    clearTimeout(this.expiry);
     this.busy = true;
   }
 
@@ -133,15 +128,12 @@ class Channel {
     }
   }
 
-  release(ttlMs: number): void {
+  release(): void {
     this.busy = false;
-    this.expiry = setTimeout(() => this.close(), ttlMs);
-    this.expiry.unref?.();
   }
 
   close(): void {
     this.continuation = undefined;
-    clearTimeout(this.expiry);
     this.forget();
     if (this.socket.readyState === WebSocket.OPEN) {
       this.socket.close(1000, "reader-cpa-release");
@@ -159,12 +151,10 @@ export class CpaResponsesTransport {
   private readonly channels = new Map<string, Channel>();
   private readonly allChannels = new Set<Channel>();
   private readonly createSocket: NonNullable<TransportOptions["createSocket"]>;
-  private readonly sessionTtlMs: number;
   private readonly unregisterCleanup: () => void;
 
   constructor(options: TransportOptions = {}) {
     this.createSocket = options.createSocket ?? ((url, settings) => new WebSocket(url, settings));
-    this.sessionTtlMs = options.sessionTtlMs ?? SESSION_TTL;
     this.unregisterCleanup = registerSessionResourceCleanup((sessionId) => this.closeSession(sessionId));
   }
 
@@ -308,7 +298,7 @@ export class CpaResponsesTransport {
           input: [...current.body.input, ...reply].map(hash),
           responseId: message.responseId,
         };
-        if (current.persistent) channel.release(this.sessionTtlMs);
+        if (current.persistent) channel.release();
         else channel.close();
       } catch { channel.close(); }
     }, () => exchange?.channel.close());

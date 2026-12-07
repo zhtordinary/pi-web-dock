@@ -708,6 +708,10 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
 
   });
 
+  const sessionIdForAbnormal = session?.id ?? null;
+  const executionScope = `${remotePeer ?? "local"}:${sessionIdForAbnormal ?? ""}`;
+  const [stopSettledScope, setStopSettledScope] = useState<string | null>(null);
+
   const composerDraftKey = useMemo(
     () => session?.id ? sessionDraftKey(session.id, remotePeer) : newSessionDraftKey ?? undefined,
     [session?.id, remotePeer, newSessionDraftKey],
@@ -770,7 +774,9 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   const handleSend = useCallback(async (...args: Parameters<typeof handleSessionSend>) => {
     if (reader.getState().transcript.after !== null && !await reader.reset()) return false;
     setFollow(true);
-    return handleSessionSend(...args);
+    const result = await handleSessionSend(...args);
+    if (result.status === "confirmed" || result.status === "unknown") setStopSettledScope(null);
+    return result;
   }, [handleSessionSend, reader, setFollow]);
 
   unattendedRef.current = unattended;
@@ -820,8 +826,9 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   const parentAgentBusy = parentPromptBusy || bashRunning;
   const isStreaming = useStreamingSelector(streamingStore, selectIsStreaming);
   const hasStoreStreamingContent = useStreamingSelector(streamingStore, selectHasStreamingContent);
+  const stopSettled = stopSettledScope === executionScope;
   const sessionBusy = Boolean(
-    sessionRunning
+    (sessionRunning && !stopSettled)
       || agentRunning
       || bashRunning
       || isStreaming
@@ -1073,7 +1080,6 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   }, [onBranchDataChange]);
   // 仅当最新用户消息真正变化时清除异常标志；custom/历史 hydration 不会伪装成新提问。
   const abnormalUserMessageKeyRef = useRef<string | null>(null);
-  const sessionIdForAbnormal = session?.id ?? null;
   const latestUserMessageKey = useMemo(
     () => getLatestUserMessageKey(messages, entryIds),
     [entryIds, messages],
@@ -1090,10 +1096,14 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   const [execution, setExecution] = useState<SessionExecutionState | null>(null);
   const [activityActive, setActivityActive] = useState(false);
   const [stoppingExecution, setStoppingExecution] = useState(false);
-  const executionScope = `${remotePeer ?? "local"}:${sessionIdForAbnormal ?? ""}`;
   const executionScopeRef = useRef(executionScope);
   executionScopeRef.current = executionScope;
-  useEffect(() => { setExecution(null); setActivityActive(false); setStoppingExecution(false); }, [executionScope]);
+  useEffect(() => {
+    setExecution(null);
+    setActivityActive(false);
+    setStoppingExecution(false);
+    setStopSettledScope(null);
+  }, [executionScope]);
   const canStopExecution = Boolean(sessionBusy || activityActive || execution?.active || continueUi.kind === "running");
 
   const abnormalSessionIdRef = useRef(sessionIdForAbnormal);
@@ -1135,6 +1145,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       if (!response.ok || !result.stopped) throw new Error(result.error ?? (result.errors?.join(t("chat.errorSeparator")) || t("chat.stopAllPending")));
       abnormalUserMessageKeyRef.current = latestUserMessageKey;
       setAbnormalRun(true);
+      setStopSettledScope(scope);
       setExecution(null);
       setActivityActive(false);
       if (result.queuedCount) addNotice({ type: "warning", message: t("chat.stoppedQueueRetained") });

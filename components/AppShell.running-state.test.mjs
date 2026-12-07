@@ -70,9 +70,9 @@ function chatExpression(name, arguments_) {
   return new Function(...Object.keys(arguments_), `return (${initializer.getText(tree)});`)(...Object.values(arguments_));
 }
 
-function renderState(ids, { agentRunning = false, observedSessionRunning = false, bashRunning = false, isStreaming = false, isCompacting = false, activityActive = false, execution = { active: false }, continueUi = { kind: "idle" } } = {}) {
+function renderState(ids, { agentRunning = false, observedSessionRunning = false, stopSettled = false, bashRunning = false, isStreaming = false, isCompacting = false, activityActive = false, execution = { active: false }, continueUi = { kind: "idle" } } = {}) {
   const sessionBusy = chatExpression("sessionBusy", {
-    sessionRunning: ids.has("s"), observedSessionRunning, agentRunning, bashRunning,
+    sessionRunning: ids.has("s"), observedSessionRunning, stopSettled, agentRunning, bashRunning,
     isStreaming, isCompacting,
   });
   const canStop = chatExpression("canStopExecution", { sessionBusy, activityActive, execution, continueUi });
@@ -174,6 +174,14 @@ test("hidden tabs abort old reads and cannot apply their late snapshots", async 
 
 test("an obsolete local running hint cannot override settled authoritative signals", () => {
   const view = renderState(new Set(), { observedSessionRunning: true });
+  assert.equal(view.canStop, false);
+  assert.match(view.process, /aria-expanded="false"/);
+  assert.ok(view.message.includes(inPageFork));
+  assert.ok(view.answer.includes(inPageFork));
+});
+
+test("a confirmed stop masks a stale shell running hint", () => {
+  const view = renderState(new Set(["s"]), { stopSettled: true });
   assert.equal(view.canStop, false);
   assert.match(view.process, /aria-expanded="false"/);
   assert.ok(view.message.includes(inPageFork));
