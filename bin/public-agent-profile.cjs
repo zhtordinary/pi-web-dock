@@ -23,6 +23,24 @@ const PUBLIC_FULL_PROFILE = Object.freeze([
     kind: "plugin",
   }),
   Object.freeze({
+    name: "pi-image-generation",
+    version: "0.2.0",
+    source: "npm:pi-image-generation@0.2.0",
+    kind: "plugin",
+  }),
+  Object.freeze({
+    name: "session-recap-title",
+    version: "1.0.1",
+    source: "npm:session-recap-title@1.0.1",
+    kind: "plugin",
+  }),
+  Object.freeze({
+    name: "pi-prompt-suggester",
+    version: "0.3.11",
+    source: "npm:pi-prompt-suggester@0.3.11",
+    kind: "plugin",
+  }),
+  Object.freeze({
     name: "sharp",
     version: "0.34.5",
     source: "npm:sharp@0.34.5",
