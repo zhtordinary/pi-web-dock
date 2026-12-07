@@ -353,8 +353,9 @@ export const enLocale: LocalePlugin = {
     "sessionActivity.clearSearch": "Clear search",
 
     "archivePending.title": "Pending archives",
-    "archivePending.subtitle": "Pending work stays here until its result is confirmed.",
+    "archivePending.subtitle": "Pending archives stay here and continue automatically once background writes finish.",
     "archivePending.pendingSubtitle": "It will continue automatically after background writes finish, then disappear from here.",
+    "archivePending.blockedSubtitle": "Some archives are blocked; open pending archives to retry or cancel.",
     "archivePending.reviewRequired": "A result is unconfirmed and needs manual review; it will not retry automatically.",
     "archivePending.openPending": "Open pending archives",
     "archivePending.untitled": "Untitled session",

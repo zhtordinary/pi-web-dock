@@ -5,6 +5,7 @@ import { acquireStateWriteLock } from "./state-file-transaction";
 export interface ExpectedArchiveRuntimes {
   operationId: string;
   generations: ReadonlyMap<string, string>;
+  allowUnreadyBarrier?: boolean;
 }
 
 /** Closure refuses all owned work, including children whose files move with the parent. */
@@ -16,6 +17,7 @@ export async function closeIdleSession(sessionId: string, sessionFile: string, e
     if (getRpcSession(rpc.sessionId) !== rpc || expected.generations.get(rpc.sessionId) !== rpc.getRuntimeGeneration()) {
       throw Object.assign(new Error("Session runtime changed before archive shutdown"), { code: "session_busy" });
     }
+    if (expected.allowUnreadyBarrier) return;
     const observation = rpc.archiveBarrier("prepare", expected.operationId).observation;
     if (observation.status !== "ready" && observation.status !== "not_present") {
       throw Object.assign(new Error("Session background work is not ready for archive shutdown"), { code: "session_busy" });

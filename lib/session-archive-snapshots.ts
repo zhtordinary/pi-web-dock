@@ -32,7 +32,7 @@ export function mergeArchiveIntentSnapshots(current: SessionActivityResponse, pr
 export function archiveIntentSnapshot(intents: readonly SessionArchiveIntentView[]): SessionArchiveIntentView[] {
   return intents.slice(0, 500).map((item) => ({ operationId: item.operationId, sessionId: item.sessionId, deviceId: item.deviceId,
     phase: item.phase, revision: item.revision, createdAt: item.createdAt, updatedAt: item.updatedAt,
-    ...(item.reason ? { reason: item.reason } : {}), session: null,
+    ...(item.reason ? { reason: item.reason } : {}), ...(item.allowedActions ? { allowedActions: item.allowedActions } : {}), session: null,
     displayTitle: (resolvedArchiveDisplayTitle(item) ?? item.displayTitle ?? (item.session ? sessionDisplayTitle(item.session) : item.sessionId)).slice(0, 100),
     device: { id: item.deviceId, name: item.device.name }, ...(item.stale ? { stale: true } : {}) }));
 }

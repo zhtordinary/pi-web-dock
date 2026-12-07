@@ -31,43 +31,40 @@ export async function reserveObservedArchiveIntent(input: { operationId: string;
     for (const id of [...ids].filter((id) => id !== input.sessionId).sort()) {
       lease(id);
     }
-    let blockedReason = getRpcSessionTree(input.source).some((session) => !ids.has(session.sessionId)) ? "archive_initial_runtime_unknown" : undefined;
+    let pendingReason: string | undefined = getRpcSessionTree(input.source).some((session) => !ids.has(session.sessionId)) ? "archive_child_runtime_not_persisted" : undefined;
     const locked = new Set<string>();
     for (const [path, id] of members) {
-      if (getSessionBackgroundRunIds({ id, path }).length) blockedReason = "archive_initial_runtime_unknown";
+      if (getSessionBackgroundRunIds({ id, path }).length) pendingReason = "archive_session_busy";
       try { releases.push(acquireStateWriteLock(path)); locked.add(id); }
       catch (error) { if ((error as { code?: string }).code !== "ELOCKED") throw error; }
     }
     const sibling = await readSiblingExecution();
-    if (!sibling.complete) blockedReason = "archive_initial_runtime_unknown";
+    if (!sibling.complete) pendingReason ??= "archive_coordination_unavailable";
     const initialRuntimes: ArchiveInitialRuntime[] = [];
     for (const id of ids) {
       const local = getRpcSession(id);
       const localAlive = local?.isAlive() === true;
       const remoteAlive = Object.hasOwn(sibling.execution, id);
-      if (locked.has(id)) {
-        if (localAlive || remoteAlive) blockedReason = "archive_initial_runtime_unknown";
-        continue;
-      }
-      if (localAlive && remoteAlive) { blockedReason = "archive_initial_runtime_unknown"; continue; }
+      if (locked.has(id)) continue;
       if (localAlive) {
         initialRuntimes.push({ sessionId: id, location: "local", runtimeGeneration: local.getRuntimeGeneration() });
-      } else if (remoteAlive) {
+      }
+      if (remoteAlive) {
         try {
           const generation = await readSiblingRuntimeGeneration(id);
           if (generation) initialRuntimes.push({ sessionId: id, location: "sibling", runtimeGeneration: generation });
-          else blockedReason = "archive_initial_runtime_unknown";
-        } catch { blockedReason = "archive_initial_runtime_unknown"; }
-      } else {
-        blockedReason = "archive_initial_runtime_unknown";
+          else pendingReason ??= "archive_coordination_unavailable";
+        } catch { pendingReason ??= "archive_coordination_unavailable"; }
+      } else if (!localAlive) {
+        pendingReason ??= "archive_session_busy";
       }
     }
-    if ([...shared].some((id) => !initialRuntimes.some((runtime) => runtime.sessionId === id))) blockedReason = "archive_initial_runtime_unknown";
+    if ([...shared].some((id) => !initialRuntimes.some((runtime) => runtime.sessionId === id))) pendingReason ??= "archive_session_busy";
     return await reserveArchiveIntent({ operationId: input.operationId, deviceId: input.deviceId, sessionId: input.sessionId,
-      initialRuntimes, ...(blockedReason ? { blockedReason } : {}) });
+      initialRuntimes, ...(pendingReason ? { reason: pendingReason } : {}) });
   } catch (error) {
     if ((error as { code?: string }).code !== "archive_lifecycle_unavailable") throw error;
     return await reserveArchiveIntent({ operationId: input.operationId, deviceId: input.deviceId, sessionId: input.sessionId,
-      initialRuntimes: [], blockedReason: "archive_initial_runtime_unknown" });
+      initialRuntimes: [], reason: "archive_session_busy" });
   } finally { for (const release of releases.reverse()) release(); }
 }

@@ -6,7 +6,7 @@ import { readJsonWithinLimit } from "@/lib/request-body";
 import { getPiSessionRoots, readSessionId } from "@/lib/session-archive";
 import { resolvePiSubagentBundleRoot } from "@/lib/session-child-tree";
 import { readSessionInfoReadOnly, resolveSessionPath } from "@/lib/session-reader";
-import { listArchiveIntents, readArchiveIntent, type ArchiveIntent } from "@/lib/session-archive-intent";
+import { listArchiveIntents, projectArchiveIntent, readArchiveIntent } from "@/lib/session-archive-intent";
 import { reserveObservedArchiveIntent } from "@/lib/session-archive-preflight";
 import { advanceArchiveIntent } from "@/lib/session-archive-coordinator";
 import { recoverArchiveIntent } from "@/lib/session-archive-recovery";
@@ -23,11 +23,6 @@ import { projectIdentityKey } from "@/lib/project-identity";
 export const dynamic = "force-dynamic";
 const headers = { "cache-control": "no-store" };
 
-function project(intent: ArchiveIntent) {
-  return { operationId: intent.operationId, sessionId: intent.sessionId, deviceId: intent.deviceId, phase: intent.phase,
-    revision: intent.revision, createdAt: intent.createdAt, updatedAt: intent.updatedAt, ...(intent.reason ? { reason: intent.reason } : {}) };
-}
-
 export async function GET(req: Request) {
   if (!isApiRequestAllowed(req)) return NextResponse.json({ error: "Request denied" }, { status: 403, headers });
   try {
@@ -36,10 +31,10 @@ export async function GET(req: Request) {
     if (operationId) {
       const intent = readArchiveIntent(operationId, deviceId);
       const session = intent ? await readSessionInfoReadOnly(intent.sessionId).catch(() => null) : null;
-      return NextResponse.json({ intent: intent ? { ...project(intent), session } : null }, { headers });
+      return NextResponse.json({ intent: intent ? { ...projectArchiveIntent(intent), session } : null }, { headers });
     }
     const intents = listArchiveIntents(deviceId);
-    const rows = await Promise.all(intents.map(async (intent) => ({ ...project(intent), session: await readSessionInfoReadOnly(intent.sessionId).catch(() => null) })));
+    const rows = await Promise.all(intents.map(async (intent) => ({ ...projectArchiveIntent(intent), session: await readSessionInfoReadOnly(intent.sessionId).catch(() => null) })));
     if (new URL(req.url).searchParams.get("scope") !== "normal") return NextResponse.json({ intents: rows }, { headers });
     const hidden = readHiddenState(), favoriteIds = new Set(readFavoriteState().sessions), categories = readSessionCategoryState();
     return NextResponse.json({ intents: rows.filter((row) => matchesSessionStorageScope("normal", {
@@ -72,7 +67,7 @@ async function changeIntent(req: Request, action: "cancel" | "retry" | "review")
         console.error("[archive] verification after change failed:", error instanceof Error ? error.message : String(error));
       });
     }
-    return NextResponse.json({ intent: project(result.intent) }, { headers });
+    return NextResponse.json({ intent: projectArchiveIntent(result.intent) }, { headers });
   } catch { return NextResponse.json({ error: "Archive change unavailable" }, { status: 503, headers }); }
 }
 
@@ -96,10 +91,10 @@ export async function POST(req: Request) {
     const existing = readArchiveIntent(operationId, deviceId);
     if (existing) {
       if (existing.sessionId !== sessionId) return NextResponse.json({ error: "Archive operation belongs to another session" }, { status: 409, headers });
-      return NextResponse.json({ intent: project(existing) }, { status: existing.phase === "completed" ? 200 : 202, headers });
+      return NextResponse.json({ intent: projectArchiveIntent(existing) }, { status: existing.phase === "completed" ? 200 : 202, headers });
     }
     const active = listArchiveIntents(deviceId).find((intent) => intent.sessionId === sessionId);
-    if (active) return NextResponse.json({ intent: project(active) }, { status: 202, headers });
+    if (active) return NextResponse.json({ intent: projectArchiveIntent(active) }, { status: 202, headers });
     const source = await resolveSessionPath(sessionId, { archived: false });
     if (!source) return NextResponse.json({ error: "Active session not found" }, { status: 404, headers });
     if (resolve(resolvePiSubagentBundleRoot(source, getPiSessionRoots())) !== resolve(source)) {
@@ -115,7 +110,7 @@ export async function POST(req: Request) {
         });
       }
     }
-    return NextResponse.json({ intent: project(intent) }, { status: 202, headers });
+    return NextResponse.json({ intent: projectArchiveIntent(intent) }, { status: 202, headers });
   } catch (error) {
     const conflict = error instanceof Error && error.message.includes("belongs to another session");
     return NextResponse.json({ error: "Archive admission unavailable" }, { status: conflict ? 409 : 503, headers });

@@ -38,6 +38,8 @@ export interface SessionActivityDevice {
   error?: string;
 }
 
+export type ArchiveIntentAction = "cancel" | "retry";
+
 export interface SessionArchiveIntentView {
   operationId: string;
   sessionId: string;
@@ -47,10 +49,21 @@ export interface SessionArchiveIntentView {
   createdAt: string;
   updatedAt: string;
   reason?: string;
+  allowedActions?: ArchiveIntentAction[];
   session: SessionInfo | null;
   device: SessionActivityDevice;
   displayTitle?: string;
   stale?: boolean;
+}
+
+export function archiveIntentAllowedActions(
+  intent: Pick<SessionArchiveIntentView, "phase" | "allowedActions" | "stale">,
+): ArchiveIntentAction[] {
+  if (intent.stale) return [];
+  if (intent.allowedActions) return intent.allowedActions;
+  if (intent.phase === "blocked") return ["retry", "cancel"];
+  if (intent.phase === "waiting") return ["cancel"];
+  return [];
 }
 
 export function isSessionArchiveIntentView(value: unknown, deviceId: string): value is SessionArchiveIntentView {
@@ -66,6 +79,9 @@ export function isSessionArchiveIntentView(value: unknown, deviceId: string): va
     && Number.isSafeInteger(item.revision) && item.revision > 0
     && typeof item.createdAt === "string" && typeof item.updatedAt === "string"
     && (item.reason === undefined || (typeof item.reason === "string" && item.reason.length <= 2_000))
+    && (item.allowedActions === undefined || (Array.isArray(item.allowedActions)
+      && item.allowedActions.length <= 2
+      && item.allowedActions.every((action) => action === "cancel" || action === "retry")))
     && (item.session === null || (typeof item.session === "object" && item.session.id === item.sessionId));
 }
 

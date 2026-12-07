@@ -28,6 +28,17 @@ function fixture({ missing = false, child = false, hidden = false, blocked = fal
     "@/lib/session-archive-intent": {
       listArchiveIntents: () => intent ? [intent] : [],
       readArchiveIntent: (operation) => intent?.operationId === operation ? intent : null,
+      projectArchiveIntent: (row) => ({
+        operationId: row.operationId,
+        sessionId: row.sessionId,
+        deviceId: row.deviceId,
+        phase: row.phase,
+        revision: row.revision,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+        ...(row.reason ? { reason: row.reason } : {}),
+        allowedActions: row.phase === "waiting" ? (row.manifest ? [] : ["cancel"]) : row.phase === "blocked" ? (row.manifest ? ["retry"] : ["retry", "cancel"]) : [],
+      }),
     },
     "@/lib/session-archive-preflight": { reserveObservedArchiveIntent: async ({ source: _source, ...input }) => ({ intent: intent ??= { ...input, phase: blocked ? "blocked" : "waiting", ...(blocked ? { reason: "archive_initial_runtime_unknown" } : {}), revision: 1, createdAt: "t1", updatedAt: "t1" }, created: true }) },
     "@/lib/session-archive-coordinator": { advanceArchiveIntent: async (...args) => { advances.push(args); } },
@@ -64,6 +75,7 @@ test("archive admission returns a durable pending identity, not completed", asyn
   const first = (await response.json()).intent;
   assert.equal(first.phase, "waiting");
   assert.equal(first.deviceId, "device-a");
+  assert.deepEqual(first.allowedActions, ["cancel"]);
   assert.deepEqual(f.advances, [["device-a", "archive-1"]]);
   assert.deepEqual((await (await f.post({ operationId: "archive-1", sessionId: "parent" })).json()).intent, first);
   assert.deepEqual((await (await f.post({ operationId: "archive-2", sessionId: "parent" })).json()).intent, first);

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Archive, AlertTriangle } from "lucide-react";
 import { useI18n } from "@/hooks/useI18n";
 import { sessionDisplayTitle } from "@/lib/session-display";
-import { isSessionArchiveIntentView, type SessionArchiveIntentView } from "@/lib/session-activity-types";
+import { archiveIntentAllowedActions, isSessionArchiveIntentView, type ArchiveIntentAction, type SessionArchiveIntentView } from "@/lib/session-activity-types";
 
 function meaningfulArchiveTitle(intent: Pick<SessionArchiveIntentView, "session" | "sessionId" | "displayTitle">): string | undefined {
   if (intent.session) {
@@ -59,23 +59,21 @@ export function ArchivePendingGroup({ intents, localDeviceId, onChanged }: {
   onChanged: () => void;
 }) {
   const { t } = useI18n();
-  const [busy, setBusy] = useState<{ operationId: string; action: "cancel" | "retry" | "review" } | null>(null);
+  const [busy, setBusy] = useState<{ operationId: string; action: ArchiveIntentAction } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   if (!intents.length) return null;
 
-  const change = async (intent: SessionArchiveIntentView, action: "cancel" | "retry" | "review") => {
-    if (action === "review" && !window.confirm(t("archivePending.reviewConfirm"))) return;
+  const change = async (intent: SessionArchiveIntentView, action: ArchiveIntentAction) => {
     setBusy({ operationId: intent.operationId, action });
     setMessage(null);
     const remote = localDeviceId && intent.deviceId !== localDeviceId;
     const url = remote ? `/api/remote/session-archive-intents?peer=${encodeURIComponent(intent.deviceId)}` : "/api/session-archive-intents";
     try {
-      const response = await fetch(url, { method: action === "cancel" ? "DELETE" : action === "retry" ? "PATCH" : "PUT", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ operationId: intent.operationId, revision: intent.revision,
-          ...(action === "review" ? { confirmation: "unknown-paid-result-reviewed-v1" } : {}) }), signal: AbortSignal.timeout(15_000) });
+      const response = await fetch(url, { method: action === "cancel" ? "DELETE" : "PATCH", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ operationId: intent.operationId, revision: intent.revision }), signal: AbortSignal.timeout(15_000) });
       await response.json().catch(() => null);
       if (!response.ok) {
-        setMessage(response.status >= 500 ? t("archivePending.changeUnknown") : t(action === "cancel" ? "archivePending.cancelBlocked" : action === "retry" ? "archivePending.retryBlocked" : "archivePending.reviewBlocked"));
+        setMessage(response.status >= 500 ? t("archivePending.changeUnknown") : t(action === "cancel" ? "archivePending.cancelBlocked" : "archivePending.retryBlocked"));
       }
       onChanged();
       window.dispatchEvent(new Event("pi-archive-intents-changed"));
@@ -99,15 +97,14 @@ export function ArchivePendingGroup({ intents, localDeviceId, onChanged }: {
 
     <div style={{ marginTop: 8 }}>
       {intents.map((intent, index) => {
-        const unknown = intent.phase === "blocked" && /unknown|unconfirmed|interrupted|requires_confirmation/.test(intent.reason ?? "");
-        const status = intent.stale ? t("archivePending.offline") : intent.phase === "blocked" ? t(unknown ? "archivePending.unknown" : "archivePending.blocked") : t("archivePending.waiting");
+        const actions = archiveIntentAllowedActions({ phase: intent.phase, allowedActions: intent.allowedActions });
+        const status = intent.stale ? t("archivePending.offline") : intent.phase === "blocked" ? t("archivePending.blocked") : t("archivePending.waiting");
         const detail = intent.reason === "archive_sibling_upgrade_required" ? t("archivePending.siblingUpgrade") : null;
         const title = meaningfulArchiveTitle(intent) ?? (intent.session ? sessionDisplayTitle(intent.session) : intent.sessionId);
         const displayTitle = title === "(no messages)" ? t("archivePending.untitled") : title;
         const statusColor = intent.stale ? "var(--text-dim)" : intent.phase === "blocked" ? "var(--warning, #d97706)" : "var(--accent)";
-        const disabledCancel = busy !== null || Boolean(intent.stale) || intent.phase === "moving" || intent.phase === "verifying";
-        const disabledPrimary = busy !== null || Boolean(intent.stale);
-        const buttonStyle = (primary = false, disabled = false): React.CSSProperties => ({
+        const disabled = busy !== null || Boolean(intent.stale);
+        const buttonStyle = (primary = false): React.CSSProperties => ({
           minHeight: 28, padding: "0 9px", border: primary ? "1px solid var(--accent)" : "1px solid var(--border)", borderRadius: 7,
           background: primary ? "var(--accent)" : "var(--bg)", color: primary ? "#fff" : "var(--text-muted)", fontSize: 11, fontWeight: 600,
           lineHeight: 1.2, whiteSpace: "nowrap", cursor: disabled ? "default" : "pointer", opacity: disabled ? 0.55 : 1,
@@ -130,9 +127,8 @@ export function ArchivePendingGroup({ intents, localDeviceId, onChanged }: {
             </div>}
           </div>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", gap: 6, flex: "0 0 auto", marginLeft: "auto" }}>
-            {intent.phase === "blocked" && !unknown && <button type="button" disabled={disabledPrimary} onClick={() => void change(intent, "retry")} style={buttonStyle(false, disabledPrimary)}>{busy?.operationId === intent.operationId && busy.action === "retry" ? t("archivePending.retrying") : t("archivePending.retry")}</button>}
-            {unknown && <button type="button" disabled={disabledPrimary} onClick={() => void change(intent, "review")} style={buttonStyle(true, disabledPrimary)}>{busy?.operationId === intent.operationId && busy.action === "review" ? t("archivePending.reviewing") : t("archivePending.review")}</button>}
-            {!unknown && <button type="button" disabled={disabledCancel} onClick={() => void change(intent, "cancel")} style={buttonStyle(false, disabledCancel)}>{busy?.operationId === intent.operationId && busy.action === "cancel" ? t("archivePending.cancelling") : t("archivePending.cancel")}</button>}
+            {actions.includes("retry") && <button type="button" disabled={disabled} onClick={() => void change(intent, "retry")} style={buttonStyle(true)}>{busy?.operationId === intent.operationId && busy.action === "retry" ? t("archivePending.retrying") : t("archivePending.retry")}</button>}
+            {actions.includes("cancel") && <button type="button" disabled={disabled} onClick={() => void change(intent, "cancel")} style={buttonStyle(false)}>{busy?.operationId === intent.operationId && busy.action === "cancel" ? t("archivePending.cancelling") : t("archivePending.cancel")}</button>}
           </div>
         </article>;
       })}

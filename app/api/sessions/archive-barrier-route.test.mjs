@@ -15,7 +15,7 @@ function fixture({ intent = { operationId: "archive-1", sessionId: "parent", pha
     "@/lib/session-archive-intent": { readArchiveIntent: (operation, device) => { calls.push(["intent", operation, device]); return intent; } },
     "@/lib/session-archive": { readSessionArchiveMembers: () => new Map([["/session", member ? "child" : "other"]]) },
     "@/lib/session-reader": { resolveSessionPath: async () => "/session" },
-    "@/lib/session-close": { closeIdleSession: async (id, file, expected) => calls.push(["close", id, file, expected.operationId, [...expected.generations]]) },
+    "@/lib/session-close": { closeIdleSession: async (id, file, expected) => calls.push(["close", id, file, expected.operationId, [...expected.generations], Boolean(expected.allowUnreadyBarrier)]) },
     "@/lib/rpc-manager": { getRpcSession: () => alive ? { sessionFile: "/session", isAlive: () => true, archiveBarrier: (action, operation) => {
       calls.push(["barrier", action, operation]);
       return { runtimeGeneration: "boot-1", observation: { participant: "session-recap-title", status: "busy", kind: "recap", workId: "work-1" }, execution: { active: false, parentActive: false, retrying: false, backgroundRunIds: [], queuedCount: 0 } };
@@ -50,10 +50,11 @@ test("archive barrier rejects missing intent, wrong child and non-local calls", 
 
 test("archive shutdown carries the exact observed runtime generations", async () => {
   const f = fixture();
-  const response = await f.request("parent", { action: "close", operationId: "archive-1", expected: [{ sessionId: "parent", runtimeGeneration: "boot-1" }] });
+  const response = await f.request("parent", { action: "close", operationId: "archive-1", expected: [{ sessionId: "parent", runtimeGeneration: "boot-1" }], allowUnreadyBarrier: true });
   assert.deepEqual(await response.json(), { protocol: 1, archiveBarrier: 2, sessionId: "parent", hadRuntime: true, closed: true });
-  assert.deepEqual(f.calls.at(-1), ["close", "parent", "/session", "archive-1", [["parent", "boot-1"]]]);
+  assert.deepEqual(f.calls.at(-1), ["close", "parent", "/session", "archive-1", [["parent", "boot-1"]], true]);
   assert.equal((await f.request("parent", { action: "close", operationId: "archive-1", expected: [] })).status, 400);
+  assert.equal((await f.request("parent", { action: "close", operationId: "archive-1", expected: [{ sessionId: "parent", runtimeGeneration: "boot-1" }], allowUnreadyBarrier: "yes" })).status, 400);
 });
 
 test("absent runtimes are reported without inventing a ready acknowledgement", async () => {

@@ -93,13 +93,26 @@ export async function controlSiblingArchiveBarrier(sessionId: string, action: "p
   return { sessionId, hadRuntime: true, runtimeGeneration: result.runtimeGeneration, observation: result.observation, execution: result.execution };
 }
 
-export async function closeSiblingArchiveRuntimes(sessionId: string, operationId: string, generations: ReadonlyMap<string, string>): Promise<void> {
+export async function closeSiblingArchiveRuntimes(sessionId: string, operationId: string, generations: ReadonlyMap<string, string>, allowUnreadyBarrier = false): Promise<void> {
   const expected = [...generations].map(([id, runtimeGeneration]) => ({ sessionId: id, runtimeGeneration }));
-  const result = await siblingRequest(`/api/sessions/${encodeURIComponent(sessionId)}/archive-barrier?local=1`, "POST", { action: "close", operationId, expected });
-  if (!result) return;
-  if (result.archiveBarrier !== 2) throw Object.assign(new Error("Sibling Reader requires a compatible archive barrier"), { code: "sibling_archive_unsupported" });
-  if (result.sessionId !== sessionId || typeof result.hadRuntime !== "boolean" || (result.hadRuntime && result.closed !== true)) {
-    throw new Error("Sibling archive shutdown was not confirmed");
+  try {
+    const result = await siblingRequest(`/api/sessions/${encodeURIComponent(sessionId)}/archive-barrier?local=1`, "POST", {
+      action: "close",
+      operationId,
+      expected,
+      ...(allowUnreadyBarrier ? { allowUnreadyBarrier: true } : {}),
+    });
+    if (!result) return;
+    if (result.archiveBarrier !== 2) throw Object.assign(new Error("Sibling Reader requires a compatible archive barrier"), { code: "sibling_archive_unsupported" });
+    if (result.sessionId !== sessionId || typeof result.hadRuntime !== "boolean" || (result.hadRuntime && result.closed !== true)) {
+      throw new Error("Sibling archive shutdown was not confirmed");
+    }
+  } catch (error) {
+    if (allowUnreadyBarrier && error instanceof Error && error.message.includes("not ready for archive shutdown")) {
+      await controlSiblingSession(sessionId, "shutdown");
+      return;
+    }
+    throw error;
   }
 }
 

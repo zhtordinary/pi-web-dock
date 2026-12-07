@@ -41,7 +41,19 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
   };
   const ctx = {
     readConfig: () => ({}), localDevice: () => ({ id: "local" }),
-    listArchiveIntents: () => intents, pendingArchiveSessionIds, readSessionInfoReadOnly: async () => null,
+    listArchiveIntents: () => intents,
+    projectArchiveIntent: (intent) => ({
+      operationId: intent.operationId,
+      sessionId: intent.sessionId,
+      deviceId: intent.deviceId,
+      phase: intent.phase,
+      revision: intent.revision,
+      createdAt: intent.createdAt,
+      updatedAt: intent.updatedAt,
+      ...(intent.reason ? { reason: intent.reason } : {}),
+      allowedActions: intent.phase === "waiting" ? ["cancel"] : ["retry", "cancel"],
+    }),
+    pendingArchiveSessionIds, readSessionInfoReadOnly: async () => null,
     readSessionCatalogRows: async (archived, options) => {
       const version = listVersion;
       return { sessions: await list(archived, options), activity: new Map(), verify: async () => {

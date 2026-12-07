@@ -1,7 +1,8 @@
 import { localDeviceId } from "./activity-peers";
-import { archiveIntentOwnerStatus, listArchiveIntents, subscribeArchiveIntents, type ArchiveIntent } from "./session-archive-intent";
+import { archiveIntentOwnerStatus, isStructuralBlockedReason, listArchiveIntents, subscribeArchiveIntents, type ArchiveIntent } from "./session-archive-intent";
 import { archiveRecoveryRetryDelayMs, recoverArchiveIntent } from "./session-archive-recovery";
 import { advanceArchiveIntent } from "./session-archive-coordinator";
+import { retryArchiveIntent } from "./session-archive-retry";
 import { recoverUnownedWaitingArchive } from "./session-archive-review";
 import { registerSessionLivenessProvider } from "./session-liveness";
 import { subscribeRpcSessionLifecycle } from "./rpc-manager";
@@ -101,7 +102,7 @@ function syncArchiveRuntimeState(runtime: ArchiveRecoveryRuntime, deviceId = loc
   syncArchiveRecheck(runtime, intents);
 }
 
-/** Block uncertain pre-move work and reconcile only persisted move manifests. */
+/** Reconcile persisted archive intents across waiting, moving, verifying, and recoverable blocks. */
 export async function recoverPendingArchives(deviceId: string): Promise<void> {
   for (const intent of listArchiveIntents(deviceId)) {
     if (intent.phase === "waiting" && archiveIntentOwnerStatus(intent) === "current") {
@@ -109,7 +110,9 @@ export async function recoverPendingArchives(deviceId: string): Promise<void> {
     } else if (intent.phase === "waiting" && archiveIntentOwnerStatus(intent) === "gone") {
       const resumed = await recoverUnownedWaitingArchive(deviceId, intent.operationId, intent.revision);
       if (resumed.intent) await advanceArchiveIntent(deviceId, intent.operationId);
-      else await recoverArchiveIntent(deviceId, intent.operationId);
+    } else if (intent.phase === "blocked" && !intent.manifest && !isStructuralBlockedReason(intent.reason)) {
+      const resumed = await retryArchiveIntent(deviceId, intent.operationId, intent.revision);
+      if (resumed.intent) await advanceArchiveIntent(deviceId, intent.operationId);
     } else if (intent.phase === "moving" || intent.phase === "verifying") {
       await recoverArchiveIntent(deviceId, intent.operationId);
     }

@@ -14,7 +14,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   if (!isApiRequestAllowed(req) || !hasJsonContentType(req) || new URL(req.url).searchParams.get("local") !== "1") {
     return NextResponse.json({ error: "Request denied" }, { status: 403 });
   }
-  let body: { action?: unknown; operationId?: unknown; expected?: unknown };
+  let body: { action?: unknown; operationId?: unknown; expected?: unknown; allowUnreadyBarrier?: unknown };
   try {
     const value = await readJsonWithinLimit(req, 4 * 1024 * 1024);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid request body");
@@ -22,7 +22,8 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   } catch { return NextResponse.json({ error: "Invalid archive barrier request" }, { status: 400 }); }
   try {
     if ((body.action !== "prepare" && body.action !== "release" && body.action !== "close") || typeof body.operationId !== "string"
-      || !body.operationId.trim() || body.operationId.length > 200 || /[\0\r\n]/.test(body.operationId)) {
+      || !body.operationId.trim() || body.operationId.length > 200 || /[\0\r\n]/.test(body.operationId)
+      || (body.allowUnreadyBarrier !== undefined && typeof body.allowUnreadyBarrier !== "boolean")) {
       return NextResponse.json({ error: "Invalid archive barrier request" }, { status: 400 });
     }
     let generations: Map<string, string> | undefined;
@@ -51,7 +52,11 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     if (!session?.isAlive()) return NextResponse.json({ protocol: 1, archiveBarrier: 2, sessionId: id, hadRuntime: false });
     if (body.action === "close") {
       if (!session.sessionFile || !generations?.has(id)) return NextResponse.json({ error: "Archive runtime generation is unavailable" }, { status: 409 });
-      await closeIdleSession(id, session.sessionFile, { operationId: body.operationId, generations });
+      await closeIdleSession(id, session.sessionFile, {
+        operationId: body.operationId,
+        generations,
+        ...(body.allowUnreadyBarrier ? { allowUnreadyBarrier: true } : {}),
+      });
       return NextResponse.json({ protocol: 1, archiveBarrier: 2, sessionId: id, hadRuntime: true, closed: true });
     }
     return NextResponse.json({ protocol: 1, archiveBarrier: 2, sessionId: id, hadRuntime: true, ...session.archiveBarrier(body.action, body.operationId) });

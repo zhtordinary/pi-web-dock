@@ -56,21 +56,32 @@ function matchesParticipant(path: string | undefined, participant: typeof partic
 export function requestArchiveBarrier(input: {
   bus?: ArchiveBarrierBus;
   extensions: ArchiveExtension[];
-  errors: Array<{ path: string }>;
+  errors: Array<{ path: string; error?: string }>;
   action: "prepare" | "release";
   operationId: string;
   sessionId: string;
 }): ArchiveBarrierObservation {
-  if (input.errors.some((error) => matchesParticipant(error.path, "session-recap-title"))) return { status: "unavailable", reason: "recap_extension_failed_to_load" };
-  if (input.errors.some((error) => matchesParticipant(error.path, "pi-prompt-suggester"))) return { status: "unavailable", reason: "suggester_extension_failed_to_load" };
-  const expected = participants.filter((participant) => input.extensions.some((extension) => matchesParticipant(extension.path, participant) || matchesParticipant(extension.resolvedPath, participant)));
-  if (!expected.length) return { status: "not_present" };
+  const expectedCounts = new Map<typeof participants[number], number>();
+  for (const participant of participants) {
+    const loaded = input.extensions.filter((extension) => matchesParticipant(extension.path, participant) || matchesParticipant(extension.resolvedPath, participant));
+    if (loaded.length > 0) {
+      expectedCounts.set(participant, loaded.length);
+      continue;
+    }
+    // Only report load failure when no extension instance for this participant loaded;
+    // duplicate-declaration conflict diagnostics appear in errors even after loading succeeds.
+    if (input.errors.some((error) => matchesParticipant(error.path, participant))) {
+      return { status: "unavailable", reason: participant === "session-recap-title" ? "recap_extension_failed_to_load" : "suggester_extension_failed_to_load" };
+    }
+  }
+  if (!expectedCounts.size) return { status: "not_present" };
   if (!input.bus) return { status: "unavailable", reason: "archive_barrier_unavailable" };
   const request: ArchiveBarrierRequest = { version: 1, action: input.action, operationId: input.operationId, sessionId: input.sessionId, replies: [] };
   try { input.bus.emit(ARCHIVE_BARRIER_EVENT, request); }
   catch { return { status: "unavailable", reason: "archive_barrier_failed" }; }
-  if (request.replies.length !== expected.length || request.replies.some((reply) => !isArchiveBarrierObservation(reply) || !("participant" in reply))
-    || expected.some((participant) => request.replies.filter((reply) => reply.participant === participant).length !== 1)) {
+  const expectedTotal = [...expectedCounts.values()].reduce((sum, count) => sum + count, 0);
+  if (request.replies.length !== expectedTotal || request.replies.some((reply) => !isArchiveBarrierObservation(reply) || !("participant" in reply))
+    || [...expectedCounts].some(([participant, count]) => request.replies.filter((reply) => reply.participant === participant).length !== count)) {
     return { status: "unavailable", reason: "archive_barrier_incompatible" };
   }
   const reply = request.replies.find((item) => item.status === "blocked") ?? request.replies.find((item) => item.status === "busy") ?? request.replies[0];

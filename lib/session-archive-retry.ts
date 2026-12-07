@@ -1,9 +1,9 @@
 import { acquireSessionLifecycleLease } from "../bin/session-lifecycle-lease.cjs";
 import { emitActivityEvent } from "./activity-events";
 import { getPiSessionRoots } from "./session-archive";
-import { archiveIntentOwnerStatus, readArchiveIntent, transitionArchiveIntent, type ArchiveIntent } from "./session-archive-intent";
+import { readArchiveIntent, reopenBlockedArchiveIntent, type ArchiveIntent } from "./session-archive-intent";
 
-/** Recheck saved evidence without resubmitting an unknown paid request. */
+/** Reopen a blocked archive intent under the current process without resubmitting paid work. */
 export async function retryArchiveIntent(deviceId: string, operationId: string, expectedRevision: number): Promise<{ intent?: ArchiveIntent; reason?: string }> {
   let release: () => void;
   try { release = acquireSessionLifecycleLease(getPiSessionRoots().agentDir, `archive-intent:${operationId}`, "exclusive"); }
@@ -15,9 +15,7 @@ export async function retryArchiveIntent(deviceId: string, operationId: string, 
     const intent = readArchiveIntent(operationId, deviceId);
     if (!intent || intent.revision !== expectedRevision) return { reason: "archive_revision_changed" };
     if (intent.phase !== "blocked") return { reason: "archive_not_blocked" };
-    if (!intent.manifest && (intent.backgroundWork || /unknown|unconfirmed|interrupted|requires_confirmation/.test(intent.reason ?? "")
-      || archiveIntentOwnerStatus(intent) !== "current")) return { reason: "archive_background_result_unknown" };
-    const next = await transitionArchiveIntent({ deviceId, operationId, expectedRevision, phase: intent.manifest ? "verifying" : "waiting", reason: null });
+    const next = await reopenBlockedArchiveIntent({ deviceId, operationId, expectedRevision, reason: null });
     if (!next) return { reason: "archive_revision_changed" };
     emitActivityEvent({ kind: "session", sessionId: next.sessionId });
     return { intent: next };

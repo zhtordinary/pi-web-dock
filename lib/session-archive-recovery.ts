@@ -6,7 +6,7 @@ import { getPiSessionRoots, isSessionFileRecentlyChanged, listSideSessionFiles, 
 import { publishSessionBundleMove } from "./session-reader";
 import { clearSessionCaches } from "./session-caches";
 import { emitActivityEvent } from "./activity-events";
-import { archiveIntentOwnerStatus, readArchiveIntent, transitionArchiveIntent, type ArchiveIntent, type ArchiveIntentManifest } from "./session-archive-intent";
+import { readArchiveIntent, transitionArchiveIntent, type ArchiveIntent, type ArchiveIntentManifest } from "./session-archive-intent";
 
 export interface ArchiveRecoveryResult {
   intent: ArchiveIntent;
@@ -43,12 +43,6 @@ export function archiveRecoveryRetryDelayMs(intent: ArchiveIntent): number | nul
 export async function recoverArchiveIntent(deviceId: string, operationId: string): Promise<ArchiveRecoveryResult | null> {
   let intent = readArchiveIntent(operationId, deviceId);
   if (!intent) return null;
-  if (intent.phase === "waiting" && archiveIntentOwnerStatus(intent) === "gone") {
-    const blocked = await transitionArchiveIntent({ deviceId, operationId, expectedRevision: intent.revision, phase: "blocked", reason: "archive_background_result_unknown_after_restart" });
-    if (blocked) emitActivityEvent({ kind: "session", sessionId: blocked.sessionId });
-    intent = blocked ?? readArchiveIntent(operationId, deviceId);
-    return intent ? { intent, action: blocked ? "blocked" : "deferred" } : null;
-  }
   if (intent.phase !== "moving" && intent.phase !== "verifying") return { intent, action: "deferred" };
   const manifest = intent.manifest!;
   const roots = getPiSessionRoots();

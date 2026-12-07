@@ -977,6 +977,7 @@ export class AgentSessionWrapper {
   private readonly runtimeOwnership?: SessionRuntimeOwnership;
   private readonly archiveEventBus?: EventBus;
   private unsubscribeArchiveBarrierUpdate: (() => void) | null = null;
+  private readonly pendingArchiveReleases = new Set<string>();
   private bashExecution?: Promise<unknown>;
   private catalogPersistedPath?: string;
   private subagentExecution?: { completion: Promise<unknown>; cancel: () => void };
@@ -2076,11 +2077,21 @@ export class AgentSessionWrapper {
     return this.liveEventBootId;
   }
 
+  hasPendingArchiveRelease(): boolean {
+    return this.pendingArchiveReleases.size > 0;
+  }
+
   archiveBarrier(action: "prepare" | "release", operationId: string): ArchiveRuntimeBarrier {
     const observation = !this._alive || this.shuttingDown
       ? { status: "unavailable" as const, reason: "session_runtime_shutting_down" }
       : requestArchiveBarrier({ bus: this.archiveEventBus, ...this.inner.resourceLoader.getExtensions(), action, operationId, sessionId: this.sessionId });
-    if (action === "prepare" && observation.status === "busy") this.resetIdleTimer();
+    if (action === "prepare") {
+      this.pendingArchiveReleases.delete(operationId);
+      if (observation.status === "busy") this.resetIdleTimer();
+    } else if (action === "release" && this._alive && !this.shuttingDown) {
+      if (observation.status === "blocked" || observation.status === "busy") this.pendingArchiveReleases.add(operationId);
+      else this.pendingArchiveReleases.delete(operationId);
+    }
     return { runtimeGeneration: this.liveEventBootId, observation, execution: this.getExecutionState() };
   }
 
@@ -2858,6 +2869,13 @@ export class AgentSessionWrapper {
       if (!this._alive || this.shuttingDown) return;
       const event = payload && typeof payload === "object" ? payload as { sessionId?: unknown } : null;
       if (typeof event?.sessionId === "string" && event.sessionId !== this.sessionId) return;
+      if (this.pendingArchiveReleases.size > 0) {
+        const extensions = this.inner.resourceLoader.getExtensions();
+        for (const pendingOp of [...this.pendingArchiveReleases]) {
+          const release = requestArchiveBarrier({ bus: this.archiveEventBus, ...extensions, action: "release", operationId: pendingOp, sessionId: this.sessionId });
+          if (release.status === "ready" || release.status === "not_present") this.pendingArchiveReleases.delete(pendingOp);
+        }
+      }
       this.resetIdleTimer();
       notifyRpcSessionLifecycle({ type: "archive_barrier_updated", sessionId: this.sessionId });
     }) ?? null;

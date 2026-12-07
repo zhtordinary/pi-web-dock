@@ -4858,7 +4858,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
 
   const localDeviceId = activity.data?.device.id;
   const visibleArchiveIntents = (activity.data?.archiveIntents ?? []).filter((intent) => matchesActivityDevice(intent.deviceId, filters.device, activityScope));
-  const archiveNeedsReview = visibleArchiveIntents.some((intent) => intent.phase === "blocked" && /unknown|unconfirmed|interrupted|requires_confirmation/.test(intent.reason ?? ""));
+  const archiveBlocked = visibleArchiveIntents.some((intent) => intent.phase === "blocked");
   const mutateSubprojects = activity.mutateSubprojects;
   const toggleSubprojectVisibility = useCallback(async (deviceId: string, subproject: SubprojectDefinition): Promise<boolean> => {
     const result = await mutateSubprojects(deviceId, "PATCH", { id: subproject.id, hidden: !Boolean(subproject.hidden) });
@@ -5052,7 +5052,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
           onClick={() => setFilters({ archiveView: "archived" })}
           style={{ display: "flex", alignItems: "center", gap: 10, width: "calc(100% - 20px)", margin: "8px 10px", padding: "10px 12px", border: "1px solid var(--border)", borderRadius: 10, background: "var(--bg-panel, var(--bg))", color: "var(--text)", textAlign: "left", cursor: "pointer", boxShadow: "0 1px 2px rgba(0,0,0,0.05)" }}
         >
-          <span aria-hidden="true" style={{ display: "grid", placeItems: "center", width: 28, height: 28, flexShrink: 0, borderRadius: 8, background: "var(--bg-hover)", color: archiveNeedsReview ? "var(--warning, #d97706)" : "var(--accent)" }}>
+          <span aria-hidden="true" style={{ display: "grid", placeItems: "center", width: 28, height: 28, flexShrink: 0, borderRadius: 8, background: "var(--bg-hover)", color: archiveBlocked ? "var(--warning, #d97706)" : "var(--accent)" }}>
             <Archive size={14} strokeWidth={1.9} />
           </span>
           <span style={{ minWidth: 0, flex: 1 }}>
@@ -5060,7 +5060,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
               <span>{t("archivePending.title")}</span>
               <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", minWidth: 20, height: 20, padding: "0 6px", borderRadius: 10, background: "var(--bg-hover)", color: "var(--text-muted)", fontSize: 11, fontVariantNumeric: "tabular-nums" }}>{visibleArchiveIntents.length}</span>
             </span>
-            <span style={{ display: "block", marginTop: 3, color: archiveNeedsReview ? "var(--warning, #d97706)" : "var(--text-muted)", fontSize: 11, lineHeight: 1.45 }}>{t(archiveNeedsReview ? "archivePending.reviewRequired" : "archivePending.pendingSubtitle")}</span>
+            <span style={{ display: "block", marginTop: 3, color: archiveBlocked ? "var(--warning, #d97706)" : "var(--text-muted)", fontSize: 11, lineHeight: 1.45 }}>{t(archiveBlocked ? "archivePending.blockedSubtitle" : "archivePending.pendingSubtitle")}</span>
           </span>
           <span aria-hidden="true" style={{ color: "var(--text-dim)", fontSize: 22, lineHeight: 1, flexShrink: 0 }}>›</span>
         </button>}

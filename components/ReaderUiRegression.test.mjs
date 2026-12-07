@@ -84,11 +84,12 @@ test("generation and activity selectors use one floating checked-menu pattern", 
   assert.match(activityPanel, /export function SessionActivitySidebar[\s\S]*?ActivityNewSessionButton/);
 });
 
-test("pending archive entry explains automatic continuation and manual review", () => {
+test("pending archive entry explains automatic continuation and blocked states truthfully", () => {
   assert.match(activityPanel, /const visibleArchiveIntents = \(activity\.data\?\.archiveIntents \?\? \[\]\)\.filter/);
-  assert.match(activityPanel, /const archiveNeedsReview = visibleArchiveIntents\.some/);
+  assert.match(activityPanel, /const archiveBlocked = visibleArchiveIntents\.some/);
+  assert.doesNotMatch(activityPanel, /unknown\|unconfirmed/);
   assert.match(activityPanel, /archivePending\.pendingSubtitle/);
-  assert.match(activityPanel, /archivePending\.reviewRequired/);
+  assert.match(activityPanel, /archivePending\.blockedSubtitle/);
   assert.match(activityPanel, /archivePending\.openPending/);
   assert.match(activityPanel, /filters\.archiveView === "active" && visibleArchiveIntents\.length > 0/);
 });

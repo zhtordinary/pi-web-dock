@@ -3,7 +3,7 @@ import { projectSessionRuns } from "@/lib/session-run-projection";
 import { readActivityConfig, localDeviceIdentity, configuredPeerList, peerUrlForChannel } from "@/lib/activity-peers";
 import { NextResponse } from "next/server";
 import { attachSessionProjectInfo, mergeSessionLists, readSessionCatalogRows, readSessionIdentityLookup, readSessionInfoReadOnly, resolveParentSessionIdReadOnly, SessionInventoryError, SessionPathConflictError } from "@/lib/session-reader";
-import { listArchiveIntents } from "@/lib/session-archive-intent";
+import { listArchiveIntents, projectArchiveIntent } from "@/lib/session-archive-intent";
 import { pendingArchiveSessionIds } from "@/lib/session-archive-visibility";
 import { isSessionArchiveIntentView } from "@/lib/session-activity-types";
 import { recordScannedSessionActivityMetadata, type ScannedSessionActivityMetadata } from "@/lib/session-list-scanner";
@@ -391,8 +391,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
     const classification = sessionStorageScopeFor({ category: categoryBySessionId.get(intent.sessionId),
       favorite: favoriteSessionIds.has(intent.sessionId), hidden: isHiddenInState(hidden, device.id, intent.sessionId, projectKey) });
     if (!visibilityAvailable || (!completionView && classification !== storageScope)) return null;
-    return { operationId: intent.operationId, sessionId: intent.sessionId, deviceId: intent.deviceId, phase: intent.phase,
-      revision: intent.revision, createdAt: intent.createdAt, updatedAt: intent.updatedAt, ...(intent.reason ? { reason: intent.reason } : {}), session, device };
+    return { ...projectArchiveIntent(intent), session, device };
   }))).filter((intent): intent is SessionArchiveIntentView => intent !== null);
 
   const scopedProjectKeys = new Set(

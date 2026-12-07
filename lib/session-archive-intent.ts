@@ -22,6 +22,8 @@ function notifyArchiveIntents(): void {
   }
 }
 
+import type { ArchiveIntentAction } from "./session-activity-types";
+
 export type ArchiveIntentPhase = "waiting" | "moving" | "verifying" | "blocked" | "completed" | "cancelled";
 
 export interface ArchiveIntentMember {
@@ -51,6 +53,7 @@ export interface ArchiveBackgroundWork {
   runtimeGeneration: string;
   workId: string;
   kind: "title" | "recap" | "edit" | "suggester" | "seeder";
+  startedAt?: string;
 }
 
 export interface ArchiveIntent {
@@ -98,11 +101,52 @@ function validateInitialRuntimes(runtimes: ArchiveInitialRuntime[]): void {
   }
 }
 
+const STRUCTURAL_BLOCKED_REASONS = new Set([
+  "archive_source_unavailable",
+  "archive_source_outside_session_root",
+  "archive_child_requires_parent",
+  "archive_bundle_identity_changed",
+  "archive_bundle_conflict",
+  "archive_runtime_identity_changed",
+  "archive_sibling_upgrade_required",
+  "archive_manifest_outside_session_roots",
+  "archive_bundle_partially_moved_or_changed",
+  "archive_bundle_changed_during_verification",
+]);
+
+export function isStructuralBlockedReason(reason: string | undefined): boolean {
+  if (!reason) return false;
+  return STRUCTURAL_BLOCKED_REASONS.has(reason) || reason.startsWith("archive_recovery_failed:");
+}
+
+export function archiveIntentAllowedActionsFor(intent: Pick<ArchiveIntent, "phase" | "manifest">): ArchiveIntentAction[] {
+  if (intent.phase === "waiting") return intent.manifest ? [] : ["cancel"];
+  if (intent.phase === "blocked") return intent.manifest ? ["retry"] : ["retry", "cancel"];
+  return [];
+}
+
+export function projectArchiveIntent(intent: ArchiveIntent) {
+  return {
+    operationId: intent.operationId,
+    sessionId: intent.sessionId,
+    deviceId: intent.deviceId,
+    phase: intent.phase,
+    revision: intent.revision,
+    createdAt: intent.createdAt,
+    updatedAt: intent.updatedAt,
+    ...(intent.reason ? { reason: intent.reason } : {}),
+    allowedActions: archiveIntentAllowedActionsFor(intent),
+  };
+}
+
 function validateBackgroundWork(work: ArchiveBackgroundWork): void {
   if (!work || !["local", "sibling"].includes(work.location) || !["title", "recap", "edit", "suggester", "seeder"].includes(work.kind)) throw new Error("Invalid archive background work");
   validateIdentity(work.sessionId, "background session ID");
   validateIdentity(work.runtimeGeneration, "background runtime generation");
   validateIdentity(work.workId, "background work ID");
+  if (work.startedAt !== undefined && (typeof work.startedAt !== "string" || work.startedAt.length > 64 || Number.isNaN(Date.parse(work.startedAt)))) {
+    throw new Error("Invalid archive background start time");
+  }
 }
 
 function validateManifest(manifest: ArchiveIntentManifest, sessionId: string): void {
@@ -193,12 +237,12 @@ function write(db: DatabaseSync, intent: ArchiveIntent): void {
 }
 
 /** One accepted archive per physical device/session, including after client reload. */
-export async function reserveArchiveIntent(input: Pick<ArchiveIntent, "operationId" | "deviceId" | "sessionId" | "initialRuntimes"> & { blockedReason?: string }): Promise<{ intent: ArchiveIntent; created: boolean }> {
+export async function reserveArchiveIntent(input: Pick<ArchiveIntent, "operationId" | "deviceId" | "sessionId" | "initialRuntimes"> & { reason?: string }): Promise<{ intent: ArchiveIntent; created: boolean }> {
   validateIdentity(input.operationId, "operation ID");
   validateIdentity(input.deviceId, "device ID");
   validateIdentity(input.sessionId, "session ID");
   validateInitialRuntimes(input.initialRuntimes);
-  if (input.blockedReason !== undefined && (!input.blockedReason || input.blockedReason.length > 2_000)) throw new Error("Invalid archive admission reason");
+  if (input.reason !== undefined && (!input.reason || input.reason.length > 2_000)) throw new Error("Invalid archive admission reason");
   const result = await withArchiveReceiptStore((db) => {
     initialize(db);
     const existing = byOperation(db, input.operationId);
@@ -213,8 +257,8 @@ export async function reserveArchiveIntent(input: Pick<ArchiveIntent, "operation
     if (typeof startToken !== "string" || !startToken || startToken.endsWith(":")) throw new Error("Archive owner identity is unavailable");
     const intent: ArchiveIntent = {
       version: 1, operationId: input.operationId, deviceId: input.deviceId, sessionId: input.sessionId,
-      phase: input.blockedReason ? "blocked" : "waiting", revision: 1, owner: { pid: process.pid, startToken, instanceId },
-      initialRuntimes: input.initialRuntimes, ...(input.blockedReason ? { reason: input.blockedReason } : {}), createdAt: now, updatedAt: now,
+      phase: "waiting", revision: 1, owner: { pid: process.pid, startToken, instanceId },
+      initialRuntimes: input.initialRuntimes, ...(input.reason ? { reason: input.reason } : {}), createdAt: now, updatedAt: now,
     };
     write(db, intent);
     return { intent, created: true };
@@ -250,7 +294,7 @@ export function listArchiveIntents(deviceId: string): ArchiveIntent[] {
   }, []);
 }
 
-/** Adopt only a waiting owner whose admission recorded no outstanding work. */
+/** Adopt a waiting intent after its owning process exited; dead local runtimes cannot keep writing. */
 export async function adoptArchiveIntentAfterRestart(input: { deviceId: string; operationId: string; expectedRevision: number }): Promise<ArchiveIntent | null> {
   validateIdentity(input.operationId, "operation ID");
   validateIdentity(input.deviceId, "device ID");
@@ -258,13 +302,28 @@ export async function adoptArchiveIntentAfterRestart(input: { deviceId: string; 
   const next = await withArchiveReceiptStore((db) => {
     initialize(db);
     const previous = byOperation(db, input.operationId);
-    if (!previous || previous.deviceId !== input.deviceId || previous.revision !== input.expectedRevision || previous.phase !== "waiting"
-      || previous.manifest || previous.backgroundWork || previous.initialRuntimes.length || archiveIntentOwnerStatus(previous) !== "gone"
-      || (previous.reason !== undefined && previous.reason !== "archive_recovered_after_restart")) return null;
+    if (!previous || previous.deviceId !== input.deviceId || previous.revision !== input.expectedRevision
+      || previous.phase !== "waiting" || previous.manifest || archiveIntentOwnerStatus(previous) !== "gone") return null;
     const startToken = startIdentity(process.pid);
     if (typeof startToken !== "string" || !startToken || startToken.endsWith(":")) throw new Error("Archive owner identity is unavailable");
-    const next: ArchiveIntent = { ...previous, revision: previous.revision + 1, updatedAt: new Date().toISOString(),
-      owner: { pid: process.pid, startToken, instanceId }, reason: "archive_recovered_after_restart" };
+    const siblingRuntimes = previous.initialRuntimes.filter((runtime) => runtime.location === "sibling");
+    const siblingWork = previous.backgroundWork?.location === "sibling" ? previous.backgroundWork : undefined;
+    const droppedLocal = previous.initialRuntimes.length !== siblingRuntimes.length || (previous.backgroundWork && !siblingWork);
+    if (droppedLocal) {
+      console.warn(`[archive] previous owner exited during background work; resuming archive ${previous.operationId} for ${previous.sessionId}`);
+    }
+    const { reason: _reason, backgroundWork: _work, ...retained } = previous;
+    void _reason; void _work;
+    const reason = siblingWork ? previous.reason : "archive_recovered_after_restart";
+    const next: ArchiveIntent = {
+      ...retained,
+      revision: previous.revision + 1,
+      updatedAt: new Date().toISOString(),
+      owner: { pid: process.pid, startToken, instanceId },
+      initialRuntimes: siblingRuntimes,
+      ...(siblingWork ? { backgroundWork: siblingWork } : {}),
+      ...(reason ? { reason } : {}),
+    };
     write(db, next);
     return next;
   });
@@ -272,31 +331,39 @@ export async function adoptArchiveIntentAfterRestart(input: { deviceId: string; 
   return next;
 }
 
-/** Record an explicit review before replacing an unresolved pre-move owner. */
-export async function adoptArchiveIntentAfterReview(input: { deviceId: string; operationId: string; expectedRevision: number }): Promise<ArchiveIntent | null> {
+/** Reopen a blocked intent under the current process without resubmitting unknown requests. */
+export async function reopenBlockedArchiveIntent(input: { deviceId: string; operationId: string; expectedRevision: number; reason?: string | null }): Promise<ArchiveIntent | null> {
   validateIdentity(input.operationId, "operation ID");
   validateIdentity(input.deviceId, "device ID");
   if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) throw new Error("Invalid archive revision");
+  if (input.reason != null && (typeof input.reason !== "string" || input.reason.length > 2_000)) throw new Error("Invalid archive reason");
   const next = await withArchiveReceiptStore((db) => {
     initialize(db);
     const previous = byOperation(db, input.operationId);
-    if (!previous || previous.deviceId !== input.deviceId || previous.revision !== input.expectedRevision || previous.phase !== "blocked" || previous.manifest) return null;
-    if (!previous.backgroundWork && !/unknown|unconfirmed|interrupted|requires_confirmation/.test(previous.reason ?? "")) return null;
-    if ((previous.manualReviews?.length ?? 0) >= 20) throw new Error("Archive review limit reached");
+    if (!previous || previous.deviceId !== input.deviceId || previous.revision !== input.expectedRevision || previous.phase !== "blocked") return null;
     const startToken = startIdentity(process.pid);
     if (typeof startToken !== "string" || !startToken || startToken.endsWith(":")) throw new Error("Archive owner identity is unavailable");
-    const now = new Date().toISOString();
     const { reason: _reason, backgroundWork: _work, ...retained } = previous;
     void _reason; void _work;
-    const next: ArchiveIntent = { ...retained, phase: "waiting", revision: previous.revision + 1, updatedAt: now,
-      owner: { pid: process.pid, startToken, instanceId }, initialRuntimes: [], reason: "archive_manual_review_confirmed",
-      manualReviews: [...(previous.manualReviews ?? []), { at: now, reason: previous.reason ?? "background_work_unconfirmed",
-        initialRuntimes: previous.initialRuntimes, ...(previous.backgroundWork ? { backgroundWork: previous.backgroundWork } : {}) }] };
+    const next: ArchiveIntent = {
+      ...retained,
+      phase: previous.manifest ? "verifying" : "waiting",
+      revision: previous.revision + 1,
+      updatedAt: new Date().toISOString(),
+      owner: { pid: process.pid, startToken, instanceId },
+      initialRuntimes: previous.manifest ? previous.initialRuntimes : [],
+      ...(input.reason ? { reason: input.reason } : {}),
+    };
     write(db, next);
     return next;
   });
   if (next) notifyArchiveIntents();
   return next;
+}
+
+/** Compatibility alias for legacy review callers; adopts without requiring manual-review regexes. */
+export async function adoptArchiveIntentAfterReview(input: { deviceId: string; operationId: string; expectedRevision: number }): Promise<ArchiveIntent | null> {
+  return reopenBlockedArchiveIntent({ ...input, reason: "archive_manual_review_confirmed" });
 }
 
 /** CAS prevents a stale cancellation or worker from replacing a newer archive phase. */
