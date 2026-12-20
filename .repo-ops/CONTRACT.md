@@ -23,9 +23,9 @@
 - 交付目标是单一候选闭环：提交、治理、验证、合入、必需 checkout 对齐、任务资源清理和证据收口均绑定同一完整 SHA。
 - 已合入任务由所有者核对主线、设备、工作树路径、分支和完整 tip SHA。清理前检查 session header cwd、仍需原路径的持久会话、后台任务、文件句柄、SSH 通道、忽略对象及恢复引用；已结束且无需原路径恢复的只读历史不单独阻塞。任何未知项均主动核查，不能从 idle 或 Git 干净推断无需保留。
 - 用途结束的本任务独占进程，核验所有者、PID、启动时间、命令及 cwd 后通过所属工具正常停止，并确认退出；共享或归属不明的进程由其所有者处理，不按名称批量终止。已确认自身及关联任务均不依赖该目录的共享 SSH `ControlMaster` 保持运行，即使 cwd 指向该树也不单独阻塞；实际依赖或证据不足时保留现场。
-- 逐项核对忽略对象、空目录、符号链接、挂载和临时资源。正式资产随源码提交；必要证据与恢复材料按项目规则保留；仅处理确认属于本任务且可丢弃的精确对象。普通 Git 状态、AOCI Guide 或文件名均不能单独证明忽略对象可删除。
+- 逐项核对忽略对象、空目录、符号链接、挂载和临时资源。ignored objects 必须先通过 `deliver ignored inventory` 登记，再用 `ignored classify` 写入 `disposable`、`retain` 或 `unknown` 及归属；仅处理确认属于本任务且可丢弃的精确对象，并用 `ignored clean --confirm` 回读清理。必要证据与恢复材料可用 `ignored archive --confirm` 移入 Git common-dir 受管保留区；未归档的 retain、unknown、身份变化后尚未重新登记/分类、活动句柄或归属不明对象继续阻塞 close。正式资产随源码提交；必要证据与恢复材料按项目规则保留；普通 Git 状态、AOCI Guide 或文件名均不能单独证明忽略对象可删除。
 - 从主 checkout 运行 `deliver close --worktree <绝对路径> --branch <任务分支> --sha <完整tip> --attest-reviewed`。调用者先完成上述归属、持久会话与外部依赖复核；该声明不是程序自动证明。仅对已核实无路径依赖的共享 ControlMaster，使用 `--shared-ssh 'PID=PS_LSTART=SOCKET'` 指定精确 PID、`LC_ALL=C ps -p PID -o lstart=` 的启动时间及控制 socket 绝对路径，可重复指定。
-- `close` 复核物理身份、Git 登记、主 checkout 与已获取主线、祖先关系、Git 状态及隐藏改动标记、文件模式、忽略对象、挂载、特殊对象和 `lsof` 句柄；Linux 只放行经内核挂载表证明与工作树路径无交集且设备及子挂载设备均不同的 `lsof` 外部挂载告警，其他告警阻塞。共享 SSH 豁免只接受当前用户的 ControlMaster、同一启动时间、工作树外的有效控制 socket 和指向工作树的 cwd，并以 `ssh -O check` 复核控制连接 PID；身份变化即阻塞。允许已登记的未初始化空 Git 子模块目录；已初始化子模块须先由所有者按项目规则处理。命令不终止进程、不清理忽略对象，不跟随链接或使用 force。
+- `close` 复核物理身份、Git 登记、主 checkout 与已获取主线、祖先关系、Git 状态及隐藏改动标记、文件模式、ignored 清单、挂载、特殊对象和 `lsof` 句柄；发现 ignored objects 时自动登记 Git common-dir 清单，并给出后续 `ignored classify`、`ignored clean` 或 `ignored archive` 路径。Linux 只放行经内核挂载表证明与工作树路径无交集且设备及子挂载设备均不同的 `lsof` 外部挂载告警，其他告警阻塞。共享 SSH 豁免只接受当前用户的 ControlMaster、同一启动时间、工作树外的有效控制 socket 和指向工作树的 cwd，并以 `ssh -O check` 复核控制连接 PID；身份变化会让当前清单条目回到未分类并保留旧身份证据，未重新登记/分类前继续阻塞。允许已登记的未初始化空 Git 子模块目录；已初始化子模块须先由所有者按项目规则处理。命令不强删 ignored objects，不跟随链接或使用 force；只有完成分类、精确清理/归档并回读无 live ignored objects 后才收口。
 - `close` 在移除前保存同路径、分支、SHA 和文件身份的受管恢复记录；中断后先回读实际路径、Git 登记和分支，只用相同参数重试。它以 `git worktree remove` 和 `git branch -d` 完成并复核；非祖先分支保留，不自动删除。
 - 进程和文件检查只是瞬时快照；`close` 无法自动证明持久会话、远端任务或未来路径引用，也不能阻止绕过入口直接使用 Git。所有者保持单写者并在执行前后核验；依赖或身份无法确认时保留现场。
 

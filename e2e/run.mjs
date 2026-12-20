@@ -79,8 +79,8 @@ async function checkEnglishSettings(page, width) {
   await page.getByRole("button", { name: "Models", exact: true }).first().click({ timeout: 20_000 });
   const general = page.getByRole("button", { name: "General", exact: true });
   if (await general.count() === 0) {
-    const back = page.getByRole("button", { name: /^Back:/ }).first();
-    if (await back.isVisible()) await back.click();
+    const back = page.locator('button[aria-label^="Back:"]:visible').first();
+    if (await back.count() > 0) await back.click();
   }
   await general.click({ timeout: 20_000 });
   await assertEnglishUi(page, '[role="dialog"][aria-label="Settings"]', `${width}px settings`);

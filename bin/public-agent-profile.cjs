@@ -29,15 +29,15 @@ const PUBLIC_FULL_PROFILE = Object.freeze([
     kind: "plugin",
   }),
   Object.freeze({
-    name: "session-recap-title",
-    version: "1.0.1",
-    source: "npm:session-recap-title@1.0.1",
+    name: "pi-session-recap-title",
+    version: "2.0.0",
+    source: "npm:pi-session-recap-title@2.0.0",
     kind: "plugin",
   }),
   Object.freeze({
     name: "pi-prompt-suggester",
-    version: "0.3.11",
-    source: "npm:pi-prompt-suggester@0.3.11",
+    version: "0.3.16",
+    source: "npm:pi-prompt-suggester@0.3.16",
     kind: "plugin",
   }),
   Object.freeze({

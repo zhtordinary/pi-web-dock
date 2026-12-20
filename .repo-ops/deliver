@@ -24,10 +24,12 @@ from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 EXPECTED_FILES = {"CONTRACT.md", "deliver", "scan-root-empty.py", "MANIFEST.sha256"}
-STANDARD_LAYER_VERSION = "2026.12.20.1"
+STANDARD_LAYER_VERSION = "2026.12.20.2"
 CONFIG_REQUIRED_KEYS = {"schemaVersion", "mainBranch", "governance", "delivery"}
 CONFIG_KEYS = CONFIG_REQUIRED_KEYS | {"remote"}
 CURRENT_LOCK_FD: int | None = None
+IGNORED_CLASSES = {"unclassified", "disposable", "retain", "unknown"}
+IGNORED_OWNERS = {"task", "preexisting", "shared", "unknown"}
 PLACEHOLDER_RE = re.compile(r"<[^>\r\n]{1,256}>")
 IPV4_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9_])")
 USER_AT_HOST_RE = re.compile(r"(?<![A-Za-z0-9_])[^\s/@:]+@[^\s/@]+")
@@ -1426,6 +1428,320 @@ def _close_target(repo_root: Path, value: str) -> Path:
     return target
 
 
+def _ignored_target(repo_root: Path, worktree: str, branch: str, candidate: str) -> Path:
+    target = _close_target(repo_root, worktree)
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate):
+        reject("ignored 对象登记需要完整候选 SHA")
+    info = target.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        reject("ignored 对象登记目标不是当前用户拥有的物理目录")
+    matches = [record for record in _worktree_records(repo_root) if os.path.realpath(record["worktree"]) == str(target)]
+    if len(matches) != 1 or matches[0].get("HEAD") != candidate or matches[0].get("branch") != f"refs/heads/{branch}" or "locked" in matches[0] or "prunable" in matches[0]:
+        reject("ignored 对象登记的工作树、分支或候选身份不符")
+    if _branch_tip(repo_root, branch) != candidate or _candidate_sha(target) != candidate or _git_output(target, "branch", "--show-current") != branch:
+        reject("ignored 对象登记的任务分支或 HEAD 已变化")
+    metadata = _lstat_regular(target / ".git", "任务工作树 Git 元数据")
+    if metadata.st_uid != os.getuid() or metadata.st_nlink != 1:
+        reject("ignored 对象登记的 Git 元数据身份不符")
+    target_common = _git_output(target, "rev-parse", "--git-common-dir")
+    main_common = _git_output(repo_root, "rev-parse", "--git-common-dir")
+    if os.path.realpath(target / target_common) != os.path.realpath(repo_root / main_common):
+        reject("ignored 对象登记目标不属于当前 Git 仓库")
+    relative = target.relative_to(Path(os.path.realpath(repo_root))).as_posix()
+    if _run_git(repo_root, ["check-ignore", "--quiet", "--no-index", "--", relative], check=False).returncode != 0:
+        reject("任务工作树未被主 checkout 忽略")
+    return target
+
+
+def _ignored_child(target: Path, relative: str) -> Path:
+    relative = relative.rstrip("/")
+    parts = relative.split("/") if relative else []
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        reject("ignored 对象相对路径无效")
+    current = target
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            info = current.lstat()
+        except OSError:
+            reject(f"ignored 对象不可读取：{relative}")
+        if index < len(parts) - 1 and (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)):
+            reject(f"ignored 对象路径经过非目录或链接：{relative}")
+    return current
+
+
+def _ignored_entry(target: Path, relative: str) -> dict[str, Any]:
+    path = _ignored_child(target, relative)
+    info = path.lstat()
+    if stat.S_ISREG(info.st_mode):
+        kind = "file"
+    elif stat.S_ISDIR(info.st_mode):
+        kind = "directory"
+    elif stat.S_ISLNK(info.st_mode):
+        kind = "symlink"
+    else:
+        kind = "special"
+    return {
+        "path": relative.rstrip("/"),
+        "kind": kind,
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "size": info.st_size,
+        "mode": stat.S_IMODE(info.st_mode),
+        "nlink": info.st_nlink,
+        "mtimeNs": info.st_mtime_ns,
+    }
+
+
+def _ignored_current_entries(target: Path) -> list[dict[str, Any]]:
+    output = _run_git(target, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).stdout
+    entries = []
+    for raw in output.split("\0"):
+        if not raw:
+            continue
+        entries.append(_ignored_entry(target, raw))
+    return sorted(entries, key=lambda item: item["path"])
+
+
+def _ignored_manifest_key(worktree: Path, branch: str, candidate: str) -> str:
+    return hashlib.sha256((str(worktree) + "\0" + branch + "\0" + candidate).encode("utf-8")).hexdigest()
+
+
+def _ignored_manifest_path(state: Path, worktree: Path, branch: str, candidate: str) -> Path:
+    directory = state / "ignored" / _ignored_manifest_key(worktree, branch, candidate)
+    _ensure_owned_dir(directory)
+    return directory / "inventory.json"
+
+
+def _ignored_read_manifest(state: Path, path: Path) -> dict[str, Any]:
+    base = (state / "ignored").absolute()
+    path = path.absolute()
+    try:
+        path.relative_to(base)
+    except ValueError:
+        reject("ignored 清单必须位于仓库操作状态目录")
+    if path.name != "inventory.json" or not re.fullmatch(r"[0-9a-f]{64}", path.parent.name):
+        reject("ignored 清单路径格式无效")
+    info = _lstat_regular(path, "ignored 清单")
+    if info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077 or info.st_size > 4 * 1024 * 1024:
+        reject("ignored 清单身份或大小无效")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_pairs)
+    except (OSError, UnicodeError, json.JSONDecodeError, DuplicateKeyError):
+        reject("ignored 清单不可读取")
+    if (not isinstance(value, dict) or value.get("version") != 1 or not isinstance(value.get("worktree"), str)
+            or not isinstance(value.get("branch"), str) or not isinstance(value.get("candidate"), str)
+            or not isinstance(value.get("entries"), list)):
+        reject("ignored 清单格式无效")
+    return value
+
+
+def _ignored_write_manifest(path: Path, value: Mapping[str, Any]) -> None:
+    _write_json(path, value)
+
+
+def _ignored_manifest_target(repo_root: Path, state: Path, manifest_path: Path) -> tuple[Path, dict[str, Any]]:
+    manifest = _ignored_read_manifest(state, manifest_path)
+    target = _ignored_target(repo_root, manifest["worktree"], manifest["branch"], manifest["candidate"])
+    info = target.lstat()
+    if manifest.get("worktreeDevice") != info.st_dev or manifest.get("worktreeInode") != info.st_ino:
+        reject("ignored 清单的工作树身份已变化")
+    expected = _ignored_manifest_path(state, target, manifest["branch"], manifest["candidate"])
+    if expected != manifest_path.absolute():
+        reject("ignored 清单与工作树身份不匹配")
+    return target, manifest
+
+
+def _ignored_entry_for_manifest(target: Path, manifest: Mapping[str, Any], relative: str) -> dict[str, Any]:
+    for entry in manifest["entries"]:
+        if entry.get("path") == relative.rstrip("/"):
+            current = _ignored_entry(target, relative)
+            identity_keys = ("kind", "device", "inode", "size", "mode", "nlink", "mtimeNs")
+            if any(entry.get(key) != current.get(key) for key in identity_keys):
+                reject(f"ignored 对象身份已变化：{relative}")
+            if entry.get("status") in {"cleaned", "archived", "removed"}:
+                reject(f"ignored 对象已被处理或移除：{relative}")
+            return entry
+    reject(f"ignored 清单没有该对象：{relative}")
+
+
+def _ignored_inventory(state: Path, target: Path, branch: str, candidate: str) -> tuple[Path, list[dict[str, Any]]]:
+    manifest_path = _ignored_manifest_path(state, target, branch, candidate)
+    current = _ignored_current_entries(target)
+    old: dict[str, Any] | None = None
+    if manifest_path.exists() or manifest_path.is_symlink():
+        old = _ignored_read_manifest(state, manifest_path)
+        if old.get("worktree") != str(target) or old.get("branch") != branch or old.get("candidate") != candidate:
+            reject("ignored 清单身份与当前工作树不符")
+        old_entries = {entry.get("path"): entry for entry in old["entries"] if isinstance(entry, dict) and isinstance(entry.get("path"), str)}
+    else:
+        old_entries = {}
+    merged: list[dict[str, Any]] = []
+    current_paths = {entry["path"] for entry in current}
+    for entry in current:
+        previous = old_entries.get(entry["path"])
+        if previous:
+            identity_keys = ("kind", "device", "inode", "size", "mode", "nlink", "mtimeNs")
+            if any(previous.get(key) != entry.get(key) for key in identity_keys):
+                entry["previousIdentity"] = {key: previous.get(key) for key in identity_keys}
+                entry["previousStatus"] = previous.get("status", "unclassified")
+            elif previous.get("status") in {"cleaned", "archived"}:
+                reject(f"已处理的 ignored 对象重新出现：{entry['path']}")
+            else:
+                entry.update({key: previous.get(key) for key in ("status", "owner", "reason", "destination") if key in previous})
+        entry.setdefault("status", "unclassified")
+        entry.setdefault("owner", "unknown")
+        entry.setdefault("reason", "")
+        merged.append(entry)
+    for path, previous in old_entries.items():
+        if path not in current_paths and previous.get("status") in {"cleaned", "archived"}:
+            merged.append({**previous, "status": previous["status"]})
+        elif path not in current_paths:
+            merged.append({**previous, "status": "removed"})
+    value = {
+        "version": 1,
+        "worktree": str(target),
+        "worktreeDevice": target.lstat().st_dev,
+        "worktreeInode": target.lstat().st_ino,
+        "branch": branch,
+        "candidate": candidate,
+        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "entries": sorted(merged, key=lambda item: item["path"]),
+    }
+    _ignored_write_manifest(manifest_path, value)
+    return manifest_path, current
+
+
+def _ignored_prune_empty_parents(target: Path, path: Path) -> None:
+    parent = path.parent
+    while parent != target:
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def perform_ignored_inventory(repo_root: Path, state: Path, worktree: str, branch: str, candidate: str) -> None:
+    target = _ignored_target(repo_root, worktree, branch, candidate)
+    manifest_path, current = _ignored_inventory(state, target, branch, candidate)
+    print(json.dumps({"manifest": str(manifest_path), "status": "registered", "worktree": str(target),
+                      "ignoredCount": len(current), "paths": [entry["path"] for entry in current]}, ensure_ascii=False, sort_keys=True))
+
+
+def _ignored_selected_entries(target: Path, value: Mapping[str, Any], relatives: Sequence[str] | None, prefix: str | None) -> list[dict[str, Any]]:
+    if bool(relatives) == bool(prefix):
+        reject("ignored 命令必须指定 --path 或 --prefix（二选一）")
+    if prefix:
+        prefix = prefix.rstrip("/")
+        directory = _ignored_child(target, prefix)
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            reject("ignored --prefix 必须指向目录")
+        selected = [entry for entry in value["entries"] if entry.get("path") == prefix or entry.get("path", "").startswith(prefix + "/")]
+        if not selected:
+            reject(f"ignored 清单没有该前缀：{prefix}")
+        for entry in selected:
+            _ignored_entry_for_manifest(target, value, entry["path"])
+        return selected
+    return [_ignored_entry_for_manifest(target, value, relative) for relative in relatives or []]
+
+
+def perform_ignored_classify(repo_root: Path, state: Path, manifest: str, relatives: Sequence[str] | None, prefix: str | None, classification: str, owner: str, reason: str) -> None:
+    manifest_path = Path(manifest).absolute()
+    target, value = _ignored_manifest_target(repo_root, state, manifest_path)
+    if classification not in IGNORED_CLASSES or owner not in IGNORED_OWNERS:
+        reject("ignored 分类或归属无效")
+    if classification == "disposable" and owner != "task":
+        reject("disposable ignored 对象必须归属当前任务")
+    if classification != "disposable" and not reason:
+        reject("保留或未知 ignored 对象必须填写原因")
+    selected = _ignored_selected_entries(target, value, relatives, prefix)
+    for entry in selected:
+        entry.update({"status": classification, "owner": owner, "reason": reason or "task-owned disposable"})
+    value["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    _ignored_write_manifest(manifest_path, value)
+    print(json.dumps({"manifest": str(manifest_path), "status": classification, "owner": owner, "count": len(selected),
+                      "paths": [entry["path"] for entry in selected] if len(selected) <= 20 else None,
+                      "prefix": prefix}, ensure_ascii=False, sort_keys=True))
+
+
+def _remove_disposable_tree(target: Path, path: Path) -> None:
+    info = path.lstat()
+    if info.st_uid != os.getuid():
+        reject(f"ignored clean 对象不是当前用户所有：{path}")
+    if stat.S_ISLNK(info.st_mode):
+        path.unlink()
+    elif stat.S_ISREG(info.st_mode):
+        if info.st_nlink != 1:
+            reject(f"ignored clean 拒绝硬链接：{path}")
+        path.unlink()
+    elif stat.S_ISDIR(info.st_mode):
+        if info.st_dev != target.lstat().st_dev or os.path.ismount(path):
+            reject(f"ignored clean 拒绝挂载目录：{path}")
+        with os.scandir(path) as iterator:
+            children = [Path(child.path) for child in iterator]
+        for child in children:
+            _remove_disposable_tree(target, child)
+        path.rmdir()
+    else:
+        reject(f"ignored clean 拒绝特殊对象：{path}")
+
+
+def perform_ignored_clean(repo_root: Path, state: Path, manifest: str, relatives: Sequence[str] | None, prefix: str | None, confirmed: bool, shared_values: Sequence[str]) -> None:
+    if not confirmed:
+        reject("ignored clean 需要 --confirm")
+    manifest_path = Path(manifest).absolute()
+    target, value = _ignored_manifest_target(repo_root, state, manifest_path)
+    _close_handles(target, _shared_ssh_specs(shared_values))
+    selected = _ignored_selected_entries(target, value, relatives, prefix)
+    for entry in selected:
+        if entry.get("status") != "disposable" or entry.get("owner") != "task":
+            reject(f"ignored 对象未被标记为当前任务 disposable：{entry.get('path')}")
+    for entry in selected:
+        _remove_disposable_tree(target, _ignored_child(target, entry["path"]))
+        entry["status"] = "cleaned"
+        entry["cleanedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        value["updatedAt"] = entry["cleanedAt"]
+    _ignored_write_manifest(manifest_path, value)
+    _, current = _ignored_inventory(state, target, value["branch"], value["candidate"])
+    print(json.dumps({"manifest": str(manifest_path), "status": "cleaned", "remaining": [entry["path"] for entry in current]}, ensure_ascii=False, sort_keys=True))
+
+
+def perform_ignored_archive(repo_root: Path, state: Path, manifest: str, relatives: Sequence[str], confirmed: bool, shared_values: Sequence[str]) -> None:
+    if not confirmed:
+        reject("ignored archive 需要 --confirm")
+    if not relatives:
+        reject("ignored archive 需要至少一个 --path")
+    manifest_path = Path(manifest).absolute()
+    target, value = _ignored_manifest_target(repo_root, state, manifest_path)
+    _close_handles(target, _shared_ssh_specs(shared_values))
+    retention_root = state / "ignored-retained" / manifest_path.parent.name
+    _ensure_owned_dir(retention_root)
+    for relative in relatives:
+        entry = _ignored_entry_for_manifest(target, value, relative)
+        if entry.get("status") != "retain":
+            reject(f"ignored 对象未被标记为 retain：{relative}")
+        if entry.get("kind") != "file":
+            reject(f"ignored archive 只允许普通文件；目录请先逐项登记：{relative}")
+        path = _ignored_child(target, relative)
+        destination = retention_root / relative
+        _ensure_owned_dir(destination.parent)
+        if destination.exists() or destination.is_symlink():
+            reject(f"ignored archive 目标已存在：{destination}")
+        if path.stat().st_dev != destination.parent.stat().st_dev:
+            reject("ignored archive 需要工作树与保留目录位于同一文件系统")
+        os.rename(path, destination)
+        entry["status"] = "archived"
+        entry["destination"] = str(destination)
+        entry["archivedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        value["updatedAt"] = entry["archivedAt"]
+        _ignored_write_manifest(manifest_path, value)
+        _ignored_prune_empty_parents(target, path)
+    _, current = _ignored_inventory(state, target, value["branch"], value["candidate"])
+    print(json.dumps({"manifest": str(manifest_path), "status": "archived", "remaining": [entry["path"] for entry in current],
+                      "retentionRoot": str(retention_root)}, ensure_ascii=False, sort_keys=True))
+
+
 def _worktree_records(repo_root: Path) -> list[dict[str, str]]:
     output = _run_git(repo_root, ["worktree", "list", "--porcelain", "-z"]).stdout
     records: list[dict[str, str]] = []
@@ -1568,7 +1884,7 @@ def _unrelated_lsof_warnings(target: Path, stderr: bytes) -> bool:
     return found
 
 
-def _close_tree(repo_root: Path, target: Path, branch: str, candidate: str) -> tuple[int, int, int, int]:
+def _close_tree(repo_root: Path, target: Path, branch: str, candidate: str, ignored_manifest: Path | None = None) -> tuple[int, int, int, int]:
     info = target.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         reject("任务工作树不是当前用户拥有的物理目录")
@@ -1589,6 +1905,8 @@ def _close_tree(repo_root: Path, target: Path, branch: str, candidate: str) -> t
         reject("任务工作树未被主 checkout 忽略")
     _close_git_clean(target, "任务工作树")
     if _run_git(target, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).stdout:
+        if ignored_manifest is not None:
+            reject(f"任务工作树存在未处理的 Git 忽略对象；清单={ignored_manifest}；先完成 ignored classify、clean 或 archive")
         reject("任务工作树存在未处理的 Git 忽略对象")
     entries = _run_git(target, ["ls-files", "--stage", "-z"]).stdout.split("\0")
     gitlinks: set[str] = set()
@@ -1826,15 +2144,17 @@ def perform_close(repo_root: Path, config: Mapping[str, Any], worktree: str, bra
     if prior and prior["status"] == "prepared" and not matches:
         reject("另一项 close 尚待按原身份恢复")
     _root_scan(repo_root, repo_root)
+    ignored_manifest: Path | None = None
     if target.exists() or target.is_symlink():
-        identity = _close_tree(repo_root, target, branch, candidate)
+        ignored_manifest, _ = _ignored_inventory(state, target, branch, candidate)
+        identity = _close_tree(repo_root, target, branch, candidate, ignored_manifest)
         if prior and prior["status"] == "prepared" and (prior["device"], prior["inode"], prior["metadataDevice"], prior["metadataInode"]) != identity:
             reject("待恢复工作树身份已变化")
         observed = _close_handles(target, shared)
         intent = {"version": 1, "status": "prepared", "worktree": str(target), "branch": branch, "candidate": candidate, "device": identity[0], "inode": identity[1], "metadataDevice": identity[2], "metadataInode": identity[3]}
         _store_close_intent(intent_path, prior, intent)
         _close_main(repo_root, config, branch, candidate)
-        if _close_tree(repo_root, target, branch, candidate) != identity or _close_handles(target, shared) != observed:
+        if _close_tree(repo_root, target, branch, candidate, ignored_manifest) != identity or _close_handles(target, shared) != observed:
             reject("删除前工作树或共享连接身份已变化")
         result = _run_git(repo_root, ["worktree", "remove", "--", str(target)], check=False)
         if result.returncode != 0:
@@ -1895,6 +2215,36 @@ def build_parser() -> argparse.ArgumentParser:
     close.add_argument("--attest-reviewed", action="store_true", help="确认已核对所有权、持久会话及外部依赖")
     close.add_argument("--shared-ssh", action="append", default=[], metavar="PID=PS_LSTART=SOCKET", help="已确认不依赖工作树的共享 SSH ControlMaster 身份")
     close.add_argument("--wait-timeout", type=int, default=0, help="等待仓库交付锁的秒数（默认 0 立即拒绝）")
+    ignored = sub.add_parser("ignored", help="登记、分类、清理或归档任务工作树中的 ignored objects")
+    ignored_sub = ignored.add_subparsers(dest="ignored_command", required=True)
+    inventory = ignored_sub.add_parser("inventory", help="登记当前 ignored objects 并生成清单")
+    inventory.add_argument("--worktree", required=True)
+    inventory.add_argument("--branch", required=True)
+    inventory.add_argument("--sha", required=True)
+    inventory.add_argument("--wait-timeout", type=int, default=0)
+    classify = ignored_sub.add_parser("classify", help="为一个 ignored object 写入归属与处置分类")
+    classify.add_argument("--manifest", required=True)
+    classify_paths = classify.add_mutually_exclusive_group(required=True)
+    classify_paths.add_argument("--path")
+    classify_paths.add_argument("--prefix")
+    classify.add_argument("--class", dest="classification", required=True, choices=sorted(IGNORED_CLASSES))
+    classify.add_argument("--owner", required=True, choices=sorted(IGNORED_OWNERS))
+    classify.add_argument("--reason", default="")
+    classify.add_argument("--wait-timeout", type=int, default=0)
+    clean = ignored_sub.add_parser("clean", help="清理已确认属于本任务的 disposable ignored objects")
+    clean.add_argument("--manifest", required=True)
+    clean_paths = clean.add_mutually_exclusive_group(required=True)
+    clean_paths.add_argument("--path", action="append")
+    clean_paths.add_argument("--prefix")
+    clean.add_argument("--confirm", action="store_true")
+    clean.add_argument("--shared-ssh", action="append", default=[], metavar="PID=PS_LSTART=SOCKET")
+    clean.add_argument("--wait-timeout", type=int, default=0)
+    archive = ignored_sub.add_parser("archive", help="把必须保留的 ignored 文件移入仓库操作保留区")
+    archive.add_argument("--manifest", required=True)
+    archive.add_argument("--path", action="append", required=True)
+    archive.add_argument("--confirm", action="store_true")
+    archive.add_argument("--shared-ssh", action="append", default=[], metavar="PID=PS_LSTART=SOCKET")
+    archive.add_argument("--wait-timeout", type=int, default=0)
     sub.add_parser("secret-scan", help=argparse.SUPPRESS)
     return parser
 
@@ -1917,7 +2267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reject("不是已激活的候选外受信快照")
         elif args.command == "authorize-task":
             reject("任务规则意图只能由候选外受信入口登记")
-        elif args.command in ("commit", "check", "land", "resume", "close"):
+        elif args.command in ("commit", "check", "land", "resume", "close", "ignored"):
             snapshot = _active_snapshot(root)
             if repo_ops != snapshot:
                 if args.command == "close":
@@ -1952,6 +2302,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     perform_resume(root, config, sha, args.run_id, args.confirm, state)
                 elif args.command == "close":
                     perform_close(root, config, args.worktree, args.branch, args.sha, args.attest_reviewed, args.shared_ssh, state, run_id)
+                elif args.command == "ignored":
+                    if args.ignored_command == "inventory":
+                        perform_ignored_inventory(root, state, args.worktree, args.branch, args.sha)
+                    elif args.ignored_command == "classify":
+                        perform_ignored_classify(root, state, args.manifest, [args.path] if args.path else None, args.prefix, args.classification, args.owner, args.reason)
+                    elif args.ignored_command == "clean":
+                        perform_ignored_clean(root, state, args.manifest, args.path, args.prefix, args.confirm, args.shared_ssh)
+                    elif args.ignored_command == "archive":
+                        perform_ignored_archive(root, state, args.manifest, args.path, args.confirm, args.shared_ssh)
+                    else:
+                        reject("未知 ignored 子命令")
                 else:
                     reject("未知子命令")
             except (DeliveryError, OSError, UnicodeError) as error:
