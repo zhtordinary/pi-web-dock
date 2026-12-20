@@ -107,9 +107,14 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   ({ resetSessionScanIndexForTests } = scanner);
   const response = () => GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1`));
   const read = async () => {
-    const result = await response();
-    assert.equal(result.status, 200);
-    return (await result.json()).graph.worktrees.find((worktree) => worktree.path === repo).associatedSessions;
+    for (let attempt = 0; attempt < 150; attempt++) {
+      const result = await response();
+      assert.equal(result.status, 200);
+      const worktree = (await result.json()).graph.worktrees.find((item) => item.path === repo);
+      if (worktree) return worktree.associatedSessions;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.fail("registered worktree did not appear");
   };
   assert.equal((await response()).status, 500, "an unavailable watcher fails closed");
   for (let attempt = 0; attempt < 150 && failedWatchers < 2; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
