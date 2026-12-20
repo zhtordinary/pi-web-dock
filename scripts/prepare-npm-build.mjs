@@ -30,7 +30,13 @@ try {
   throw new Error("Production build metadata is invalid");
 }
 const appDir = required.appDir;
-if (typeof appDir !== "string" || (appDir !== anonymousRoot && resolve(appDir) !== packageRoot)) {
+let physicalAppDir;
+try {
+  physicalAppDir = appDir === anonymousRoot ? anonymousRoot : realpathSync(appDir);
+} catch {
+  physicalAppDir = null;
+}
+if (typeof appDir !== "string" || (appDir !== anonymousRoot && physicalAppDir !== packageRoot)) {
   throw new Error("Production build identity does not match the package root");
 }
 
