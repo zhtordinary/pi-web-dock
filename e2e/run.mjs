@@ -77,7 +77,7 @@ async function checkEnglishSettings(page, width) {
   const openedSessions = await sessionToggle.count() > 0 && await sessionToggle.getAttribute("aria-label") === "Show sessions";
   if (openedSessions) await sessionToggle.click();
   await page.getByRole("button", { name: "Models", exact: true }).first().click({ timeout: 20_000 });
-  const general = page.getByRole("button", { name: "General", exact: true });
+  const general = page.locator('[role="dialog"][aria-label="Settings"] button:visible').filter({ hasText: /^General$/ }).first();
   if (await general.count() === 0) {
     const back = page.locator('button[aria-label^="Back:"]:visible').first();
     if (await back.count() > 0) await back.click();
