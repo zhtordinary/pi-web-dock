@@ -42,9 +42,8 @@ function waitForCompactionRetry(delayMs: number, signal: AbortSignal | undefined
   if (cancelled.aborted) return Promise.reject(abortError(cancelled));
   if (signal?.aborted) return Promise.reject(abortError(signal));
   return new Promise((resolve, reject) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (error?: Error) => {
-      if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
       cancelled.removeEventListener("abort", onCancelled);
       if (error) reject(error);
@@ -52,9 +51,9 @@ function waitForCompactionRetry(delayMs: number, signal: AbortSignal | undefined
     };
     const onAbort = () => finish(abortError(signal!));
     const onCancelled = () => finish(abortError(cancelled));
+    const timer = setTimeout(() => finish(), delayMs);
     signal?.addEventListener("abort", onAbort, { once: true });
     cancelled.addEventListener("abort", onCancelled, { once: true });
-    timer = setTimeout(() => finish(), delayMs);
   });
 }
 

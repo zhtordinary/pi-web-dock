@@ -118,11 +118,10 @@ async function spawnAgyModels(binary: string, signal?: AbortSignal): Promise<str
       });
       let output = "";
       let finished = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (value: string) => {
         if (finished) return;
         finished = true;
-        if (timer) clearTimeout(timer);
+        clearTimeout(timer);
         signal?.removeEventListener("abort", abort);
         resolve(value);
       };
@@ -130,6 +129,10 @@ async function spawnAgyModels(binary: string, signal?: AbortSignal): Promise<str
         child.kill();
         finish("");
       };
+      const timer = setTimeout(() => {
+        child.kill();
+        finish("");
+      }, MODELS_TIMEOUT_MS);
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
         if (finished) return;
@@ -142,10 +145,6 @@ async function spawnAgyModels(binary: string, signal?: AbortSignal): Promise<str
       });
       child.on("error", () => finish(""));
       child.on("close", (code) => finish(code === 0 ? output : ""));
-      timer = setTimeout(() => {
-        child.kill();
-        finish("");
-      }, MODELS_TIMEOUT_MS);
       if (signal?.aborted) abort();
       else signal?.addEventListener("abort", abort, { once: true });
     });

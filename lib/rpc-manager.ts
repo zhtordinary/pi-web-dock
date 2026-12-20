@@ -39,6 +39,7 @@ import {
   turnSchedulerKey,
   type SchedulerState,
 } from "./continue-logic";
+import { chainRestorer, continueRetryOrQueuedMessages, installRetryQueueBoundaryGuard } from "./retry-queue-boundary";
 import { writeUnflushedSession } from "./session-file-write";
 import { invalidateModelsCache } from "./models-cache";
 import {
@@ -1091,7 +1092,7 @@ export class AgentSessionWrapper {
       const operation = prompt(...args);
       return continuation ? this.trackManualCompactionWork(operation) : operation;
     };
-    this.controlQueueCaptureRestore = this.installControlQueueCapture();
+    this.controlQueueCaptureRestore = chainRestorer(this.installControlQueueCapture(), installRetryQueueBoundaryGuard(inner));
     try {
       this.queueIdentityTracker = new ReaderQueueIdentity(this.inner.agent, this.liveEventBootId, () => this.emitQueueUpdate());
     } catch {
@@ -3736,8 +3737,7 @@ export class AgentSessionWrapper {
       if (session._agentRunAbortRequested || this.abortRequested) return;
       await session.agent.prompt(prepared);
       while (await session._handlePostAgentRun()) {
-        if (!prepareRetry(false)) break;
-        await session.agent.continue();
+        if (!await continueRetryOrQueuedMessages(session, prepareRetry)) break;
       }
     } catch (err) {
       retryFailed = true;

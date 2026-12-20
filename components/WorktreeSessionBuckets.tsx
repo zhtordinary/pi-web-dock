@@ -650,28 +650,6 @@ export function WorktreeSessionBuckets<T>({ items, sessionOf, deviceOf, renderIt
     virtualization?.onInteractionChange?.(id ? `bucket:${id}` : "", Boolean(id));
   }, [deletingKey, renamingKey, virtualization]);
 
-  if (showProjectPath && !virtualization) {
-    const projects = new Map<string, T[]>();
-    for (const item of items) {
-      const session = sessionOf(item);
-      const key = JSON.stringify([deviceOf?.(item) ?? "local", session.projectKey ?? session.projectRoot ?? session.cwd]);
-      const rows = projects.get(key) ?? [];
-      rows.push(item);
-      projects.set(key, rows);
-    }
-    return [...projects].map(([key, rows]) => {
-      const session = sessionOf(rows[0]);
-      const path = session.projectRoot ?? session.cwd;
-      return <section key={key}>
-        <div style={{ padding: "4px 10px", color: "#60a5fa", overflowWrap: "anywhere", fontSize: 11 }}>{path}</div>
-        <WorktreeSessionBuckets items={rows} sessionOf={sessionOf} deviceOf={deviceOf} renderItems={renderItems}
-          mainLabel={mainLabel} worktreeLabel={worktreeLabel} focusSessionId={focusSessionId} focusSessionKey={focusSessionKey}
-          inventoryProjectKey={session.projectKey} inventoryProjectRoot={path} inventoryDeviceId={deviceOf?.(rows[0])}
-          inventoryUrl={`/api/worktrees?cwd=${encodeURIComponent(path)}`} onNewSession={onNewSession} />
-      </section>;
-    });
-  }
-
   const partitions = showProjectPath && virtualization
     ? [...projects].map(([id, project]) => ({ id, items: project.items, root: project.root, projectKey: project.projectKey, deviceId: project.deviceId }))
     : [{ id: inventoryUrl ?? "", items, root: inventoryProjectRoot, projectKey: inventoryProjectKey, deviceId: inventoryDeviceId }];
@@ -764,6 +742,29 @@ export function WorktreeSessionBuckets<T>({ items, sessionOf, deviceOf, renderIt
     window.addEventListener("pi-web:worktree-bulk-toggle", handleBulkToggle);
     return () => window.removeEventListener("pi-web:worktree-bulk-toggle", handleBulkToggle);
   }, [setCollapsed, worktreeCollapseStore, worktreeToggleScope]);
+
+  if (showProjectPath && !virtualization) {
+    const projectSections = new Map<string, T[]>();
+    for (const item of items) {
+      const session = sessionOf(item);
+      const key = JSON.stringify([deviceOf?.(item) ?? "local", session.projectKey ?? session.projectRoot ?? session.cwd]);
+      const rows = projectSections.get(key) ?? [];
+      rows.push(item);
+      projectSections.set(key, rows);
+    }
+    return [...projectSections].map(([key, rows]) => {
+      const session = sessionOf(rows[0]);
+      const path = session.projectRoot ?? session.cwd;
+      return <section key={key}>
+        <div style={{ padding: "4px 10px", color: "#60a5fa", overflowWrap: "anywhere", fontSize: 11 }}>{path}</div>
+        <WorktreeSessionBuckets items={rows} sessionOf={sessionOf} deviceOf={deviceOf} renderItems={renderItems}
+          mainLabel={mainLabel} worktreeLabel={worktreeLabel} focusSessionId={focusSessionId} focusSessionKey={focusSessionKey}
+          inventoryProjectKey={session.projectKey} inventoryProjectRoot={path} inventoryDeviceId={deviceOf?.(rows[0])}
+          inventoryUrl={`/api/worktrees?cwd=${encodeURIComponent(path)}`} onNewSession={onNewSession} />
+      </section>;
+    });
+  }
+
   const groupIsClosed = (group: WorktreeSessionGroup, groupItems: T[] = itemsForGroup(group)) => collapsed[group.key] !== undefined
     ? collapsed[group.key]
     : group.kind === "worktree" && !hasGroupFocus(groupItems);
