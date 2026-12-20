@@ -18,24 +18,26 @@ import {
   type GitPorcelainEntry,
 } from "./git-status";
 import { hasParentDirectorySegment } from "./path-security";
-import { projectGitEnvironment } from "./git-environment.ts";
+import { readOnlyGitEnvironment } from "./git-environment.ts";
 
 const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_STATUS_MAX_BUFFER = 8 * 1024 * 1024;
+const GIT_DIFF_MAX_BYTES = 16 * 1024 * 1024;
 
-async function git(cwd: string, args: string[], maxBuffer = GIT_STATUS_MAX_BUFFER): Promise<string> {
-  const { stdout } = await execFileAsync("git", ["-C", cwd, ...args], {
+async function git(cwd: string, args: string[], maxBuffer = GIT_STATUS_MAX_BUFFER, signal?: AbortSignal): Promise<string> {
+  const { stdout } = await execFileAsync("git", ["-C", cwd, "-c", "diff.autoRefreshIndex=false", ...args], {
     timeout: GIT_TIMEOUT_MS,
     maxBuffer,
-    env: projectGitEnvironment(),
+    signal,
+    env: readOnlyGitEnvironment(),
   });
   return stdout;
 }
 
-async function findRepositoryRoot(cwd: string): Promise<string | null> {
+async function findRepositoryRoot(cwd: string, signal?: AbortSignal): Promise<string | null> {
   try {
-    return (await git(cwd, ["rev-parse", "--show-toplevel"])).trim() || null;
+    return (await git(cwd, ["rev-parse", "--show-toplevel"], GIT_STATUS_MAX_BUFFER, signal)).trim() || null;
   } catch {
     return null;
   }
@@ -244,6 +246,8 @@ function toGitPath(filePath: string): string {
 async function readStatusEntries(
   repositoryRoot: string,
   gitConfig: readonly string[] = [],
+  signal?: AbortSignal,
+  pathspec?: string,
 ): Promise<GitPorcelainEntry[]> {
   const output = await git(repositoryRoot, [
     ...gitConfig,
@@ -251,13 +255,15 @@ async function readStatusEntries(
     "--porcelain=v1",
     "-z",
     "--untracked-files=all",
-  ]);
+    ...(pathspec === undefined ? [] : ["--", pathspec]),
+  ], GIT_STATUS_MAX_BUFFER, signal);
   return parseGitPorcelainV1(output);
 }
 
 async function readTrackedLineStats(
   repositoryRoot: string,
   cwd: string,
+  signal?: AbortSignal,
 ): Promise<{ additions: number; deletions: number }> {
   const relativeCwd = toGitPath(path.relative(repositoryRoot, cwd));
   const pathspec = relativeCwd || ".";
@@ -270,7 +276,7 @@ async function readTrackedLineStats(
       "HEAD",
       "--",
       pathspec,
-    ]);
+    ], GIT_STATUS_MAX_BUFFER, signal);
     let additions = 0;
     let deletions = 0;
     for (const line of output.split(/\r?\n/)) {
@@ -300,8 +306,9 @@ function countUntrackedTextLines(filePath: string): number {
   }
 }
 
-export async function getGitStatus(cwd: string): Promise<GitStatusResponse> {
-  const repositoryRoot = await findRepositoryRoot(cwd);
+export async function getGitStatus(cwd: string, signal?: AbortSignal): Promise<GitStatusResponse> {
+  const repositoryRoot = await findRepositoryRoot(cwd, signal);
+  signal?.throwIfAborted();
   if (!repositoryRoot) {
     return {
       isGitRepository: false,
@@ -320,12 +327,13 @@ export async function getGitStatus(cwd: string): Promise<GitStatusResponse> {
   const physicalCwd = physicalPath(cwd);
 
   const [entries, trackedLineStats, gitInfo] = await Promise.all([
-    readStatusEntries(repositoryRoot),
+    readStatusEntries(repositoryRoot, [], signal),
     physicalCwd
-      ? readTrackedLineStats(repositoryRoot, physicalCwd)
+      ? readTrackedLineStats(repositoryRoot, physicalCwd, signal)
       : Promise.resolve({ additions: 0, deletions: 0 }),
     readGitInfo(repositoryRoot),
   ]);
+  signal?.throwIfAborted();
   const files = entries.flatMap((entry): GitFileStatus[] => {
     if (!physicalCwd) return [];
     const filePath = path.resolve(repositoryRoot, entry.path);
@@ -394,10 +402,29 @@ async function createTrackedFilePatch(
       "HEAD",
       "--",
       ...paths,
-    ], TEXT_PREVIEW_MAX_BYTES * 4);
+    ], GIT_DIFF_MAX_BYTES);
   } catch {
     return null;
   }
+}
+
+/** A path-limited status reports a staged rename as an addition; recover its old index path. */
+async function readStagedRenameSource(repositoryRoot: string, relativePath: string, gitConfig: readonly string[]): Promise<string | undefined> {
+  try {
+    const records = (await git(repositoryRoot, [
+      ...gitConfig, "diff", "--cached", "--no-ext-diff", "-M", "--name-status", "-z", "HEAD",
+    ])).split("\0");
+    for (let index = 0; index < records.length && records[index];) {
+      const status = records[index];
+      if (status.startsWith("R") || status.startsWith("C")) {
+        if (status.startsWith("R") && records[index + 2] === relativePath) return records[index + 1];
+        index += 3;
+      } else index += 2;
+    }
+  } catch {
+    // An unborn HEAD or an unavailable index has no rename source.
+  }
+  return undefined;
 }
 
 // The file's own repository, not the cwd's: a session may start in a plain folder
@@ -440,9 +467,15 @@ export async function getGitFileDiff(cwd: string, filePath: string): Promise<Git
   const resolvedFilePath = physicalGitTarget(physicalRepositoryRoot, filePath);
   if (!resolvedFilePath) return { supported: false };
   const relativePath = toGitPath(path.relative(physicalRepositoryRoot, resolvedFilePath));
-  const entries = await readStatusEntries(physicalRepositoryRoot, gitConfig);
-  const entry = entries.find((candidate) => candidate.path === relativePath);
+  // Ask Git only about the clicked path; a whole-repository status can stat
+  // thousands of files for one preview request.
+  const entries = await readStatusEntries(physicalRepositoryRoot, gitConfig, undefined, relativePath);
+  let entry = entries.find((candidate) => candidate.path === relativePath);
   if (!entry) return { supported: false };
+  if (entry.indexStatus === "A") {
+    const originalPath = await readStagedRenameSource(physicalRepositoryRoot, relativePath, gitConfig);
+    if (originalPath) entry = { ...entry, indexStatus: "R", originalPath };
+  }
 
   const { status } = classifyGitStatus(entry);
   if (status === "deleted") {

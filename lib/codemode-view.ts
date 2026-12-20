@@ -3,6 +3,9 @@
 // mirror the SDK's `CodemodeToolDetails` / `CodemodeNestedCall`, read
 // defensively because a third-party tool may also be called `codemode`.
 
+import { formatCostAmount } from "./session-stats-format.ts";
+import { truncateGraphemes } from "./text-truncate.ts";
+
 export const CODEMODE_TOOL_NAME = "codemode";
 
 export type CodemodeCallStatus = "running" | "ok" | "error" | "cancelled";
@@ -88,9 +91,9 @@ export function formatCodemodeDuration(ms: number | undefined): string {
   return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
-/** Cents for larger amounts, two significant digits for the fractions of a cent classifier calls cost. */
+/** Two decimals like every other amount; a sub-cent call reads as <$0.01, not a fraction. */
 export function formatCodemodeCost(cost: number): string {
-  return `$${cost >= 0.01 ? cost.toFixed(2) : cost.toPrecision(2)}`;
+  return formatCostAmount(cost);
 }
 
 /** The total cost of the script's model calls, when more than one reported one. */
@@ -123,8 +126,6 @@ export function getCodemodeProgress(partialResult: unknown): string | null {
   const { calls } = codemodeCalls(partialResult.details);
   const call = calls.findLast((candidate) => candidate.status === "running") ?? calls.at(-1);
   if (!call) return null;
-  const args = call.args.length > PROGRESS_ARGS_LENGTH
-    ? `${call.args.slice(0, PROGRESS_ARGS_LENGTH - 3)}...`
-    : call.args;
+  const args = truncateGraphemes(call.args, PROGRESS_ARGS_LENGTH - 3, { ellipsis: "..." });
   return args ? `${call.name} ${args}` : call.name;
 }

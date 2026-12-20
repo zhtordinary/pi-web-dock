@@ -22,13 +22,14 @@ function fixture({ missing = false, child = false, hidden = false, blocked = fal
     "@/lib/project-identity": { projectIdentityKey: value => value },
     "@/lib/request-security": { isApiRequestAllowed: () => true, hasJsonContentType: () => true },
     "@/lib/request-body": { readJsonWithinLimit },
-    "@/lib/session-archive": { getPiSessionRoots: () => ({}), readSessionId: () => "parent" },
+    "@/lib/session-archive": { getPiSessionRoots: () => ({}), readNativeSubagentOwner: () => undefined, readSessionId: () => "parent" },
     "@/lib/session-child-tree": { resolvePiSubagentBundleRoot: (file) => child ? "/active/other.jsonl" : file },
     "@/lib/session-reader": { resolveSessionPath: async () => missing ? null : "/active/parent.jsonl", readSessionInfoReadOnly: async () => null },
     "@/lib/session-archive-intent": {
-      listArchiveIntents: () => intent ? [intent] : [],
+      listSessionMoveIntents: () => intent ? [intent] : [],
       readArchiveIntent: (operation) => intent?.operationId === operation ? intent : null,
-      projectArchiveIntent: (row) => ({
+      sessionMoveDestination: (row) => row.destination ?? "archive",
+      projectSessionMoveIntent: (row) => ({ operation: row.destination ?? "archive",
         operationId: row.operationId,
         sessionId: row.sessionId,
         deviceId: row.deviceId,
@@ -40,7 +41,7 @@ function fixture({ missing = false, child = false, hidden = false, blocked = fal
         allowedActions: row.phase === "waiting" ? (row.manifest ? [] : ["cancel"]) : row.phase === "blocked" ? (row.manifest ? ["retry"] : ["retry", "cancel"]) : [],
       }),
     },
-    "@/lib/session-archive-preflight": { reserveObservedArchiveIntent: async ({ source: _source, ...input }) => ({ intent: intent ??= { ...input, phase: blocked ? "blocked" : "waiting", ...(blocked ? { reason: "archive_initial_runtime_unknown" } : {}), revision: 1, createdAt: "t1", updatedAt: "t1" }, created: true }) },
+    "@/lib/session-archive-preflight": { reserveObservedSessionMoveIntent: async ({ source: _source, ...input }) => ({ intent: intent ??= { ...input, phase: blocked ? "blocked" : "waiting", ...(blocked ? { reason: "archive_initial_runtime_unknown" } : {}), revision: 1, createdAt: "t1", updatedAt: "t1" }, created: true }) },
     "@/lib/session-archive-coordinator": { advanceArchiveIntent: async (...args) => { advances.push(args); } },
     "@/lib/session-archive-recovery": { recoverArchiveIntent: async (...args) => { recoveries.push(args); return null; } },
     "@/lib/activity-events": { emitActivityEvent: (event) => events.push(event) },
@@ -82,6 +83,15 @@ test("archive admission returns a durable pending identity, not completed", asyn
   assert.equal((await f.post({ operationId: "archive-1", sessionId: "different" })).status, 409);
   assert.deepEqual((await (await f.get()).json()).intents, [{ ...first, session: null }]);
   assert.deepEqual(f.events, [{ kind: "session", sessionId: "parent" }]);
+});
+
+test("delete admission records a direct deleted-session move", async () => {
+  const f = fixture();
+  const response = await f.post({ operationId: "delete-1", sessionId: "parent", destination: "delete" });
+  assert.equal(response.status, 202);
+  const intent = (await response.json()).intent;
+  assert.equal(intent.operation, "delete");
+  assert.deepEqual(f.advances, [["device-a", "delete-1"]]);
 });
 
 test("blocked admission does not auto-continue an uncertain result", async () => {

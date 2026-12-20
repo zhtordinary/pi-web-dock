@@ -1,7 +1,8 @@
 "use client";
 
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode, type SyntheticEvent } from "react";
+import { createContext, Fragment, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode, type SyntheticEvent } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
+import type { Element, Root } from "hast";
 import { Maximize2 } from "lucide-react";
 import { parsePdfPageFragment, resolveLocalFileHref, shouldOpenLocalFileInApp } from "@/lib/file-links";
 import { fileApiPath } from "@/lib/file-api";
@@ -17,6 +18,7 @@ import { ImageLightbox } from "./ImageLightbox";
 import { MermaidBlock, CodeBlock } from "./MermaidBlock";
 import { SvgBlock } from "./SvgBlock";
 import { MarkdownTable } from "./MarkdownTable";
+import { parseFenceBlock, splitMarkdownBlocks } from "@/lib/markdown-blocks";
 
 const MarkdownLinkContext = createContext(false);
 
@@ -201,7 +203,7 @@ function MathDisplay({ source, children }: { source: string; children: ReactNode
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   return (
-    <div className="markdown-math-display">
+    <div className="markdown-math-display" dir="ltr">
       {children}
       <button type="button" className="markdown-code-action markdown-math-copy" onClick={() => {
         void copyText(source).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }).catch(() => {});
@@ -209,6 +211,35 @@ function MathDisplay({ source, children }: { source: string; children: ReactNode
     </div>
   );
 }
+
+// Use the browser's first-strong-character rule for prose. Code, formulas and
+// bare URLs are explicit LTR isolates so they cannot reverse surrounding text.
+function markdownDirectionPlugin() {
+  return (tree: Root): void => {
+    const visit = (parent: Root | Element): void => {
+      for (const child of parent.children) {
+        if (child.type !== "element") continue;
+        const { tagName, properties } = child;
+        const className = properties.className;
+        if (tagName === "span" && Array.isArray(className) && className.includes("katex")) {
+          properties.dir = "ltr";
+          continue;
+        }
+        visit(child);
+        if (properties.dir != null) continue;
+        if (tagName === "ol" || tagName === "ul" || tagName === "blockquote" || tagName === "table") {
+          properties.dir = "auto";
+        } else if (tagName === "a" && child.children.length === 1) {
+          const label = child.children[0];
+          if (label.type === "text" && /^(?:[a-z][a-z0-9+.-]*:\/\/|www\.)\S+$/i.test(label.value)) properties.dir = "ltr";
+        }
+      }
+    };
+    visit(tree);
+  };
+}
+
+const markdownBidiRehypePlugins = [...(markdownDocumentRehypePlugins ?? []), markdownDirectionPlugin];
 
 interface MarkdownBodyProps {
   children: string;
@@ -259,6 +290,7 @@ export function MarkdownBody({ children, className, isStreaming, cwd, sessionId,
       return (
         <code
           className="markdown-inline-code"
+          dir="ltr"
           {...props}
         >
           {children}
@@ -368,21 +400,41 @@ export function MarkdownBody({ children, className, isStreaming, cwd, sessionId,
       if (typeof source === "string") return <MathDisplay source={source}>{children}</MathDisplay>;
       return <div {...props}>{children}</div>;
     },
-    table({ children }) {
-      return <MarkdownTable>{children}</MarkdownTable>;
+    table({ children, dir }) {
+      return <MarkdownTable dir={dir}>{children}</MarkdownTable>;
     },
   }), [cwd, dedupeImages, imageGenerationCosts, isStreaming, onNavigateLink, onOpenFile, remotePeer, sessionId]);
 
+  const markdownBlocks = isStreaming ? splitMarkdownBlocks(normalizedMarkdown) : [normalizedMarkdown];
   return (
-    <div ref={rootRef} className={`markdown-body ${className || ""}`}>
-      <ReactMarkdown
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={markdownDocumentRehypePlugins}
-        components={components}
-        urlTransform={onOpenFile || onNavigateLink ? markdownUrlTransform : markdownSafeUrlTransform}
-      >
-        {normalizedMarkdown}
-      </ReactMarkdown>
+    <div ref={rootRef} dir="auto" className={`markdown-body markdown-bidi ${className || ""}`}>
+      {markdownBlocks.map((block, index) => {
+        const fence = isStreaming ? parseFenceBlock(block) : null;
+        if (fence && ["mermaid", "svg"].includes(fence.lang)) {
+          const diagramStreaming = !fence.closed;
+          return (
+            <Fragment key={`streaming-fence-${index}`}>
+              {fence.lang === "mermaid"
+                ? <MermaidBlock code={fence.code} isStreaming={diagramStreaming} defaultPreview />
+                : <SvgBlock code={fence.code} isStreaming={diagramStreaming} />}
+            </Fragment>
+          );
+        }
+        if (fence) {
+          return <CodeBlock key={`streaming-fence-${index}`} code={fence.code} lang={fence.lang} isStreaming />;
+        }
+        return (
+          <ReactMarkdown
+            key={`markdown-block-${index}`}
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={markdownBidiRehypePlugins}
+            components={components}
+            urlTransform={onOpenFile || onNavigateLink ? markdownUrlTransform : markdownSafeUrlTransform}
+          >
+            {block}
+          </ReactMarkdown>
+        );
+      })}
     </div>
   );
 }

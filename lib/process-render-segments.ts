@@ -1,6 +1,7 @@
 import type { AgentMessage, AssistantMessage } from "./types.ts";
 import { isSessionPeerAgentMessage } from "./session-peer-message.ts";
 import { SESSION_CONTROL_INITIAL_MESSAGE_CUSTOM_TYPE } from "./session-control-display.ts";
+import { readQuestionnaireReceipt } from "./inline-questionnaire.ts";
 
 export { SESSION_CONTROL_INITIAL_MESSAGE_CUSTOM_TYPE } from "./session-control-display.ts";
 
@@ -16,6 +17,7 @@ export type ProcessDetailItem =
 export type ProcessRenderSegment =
   | { kind: "details"; items: ProcessDetailItem[] }
   | { kind: "session-control"; index: number }
+  | { kind: "questionnaire"; index: number }
   | { kind: "answer"; index: number; message: AssistantMessage };
 
 export function splitProcessRenderSegments(
@@ -48,6 +50,9 @@ export function splitProcessRenderSegments(
     if (item.kind === "message" && isSessionControlDisplayMessage(messages[item.index])) {
       flushDetails();
       segments.push({ kind: "session-control", index: item.index });
+    } else if (item.kind === "message" && readQuestionnaireReceipt(messages[item.index])) {
+      flushDetails();
+      segments.push({ kind: "questionnaire", index: item.index });
     } else detailItems.push(item);
   }
   flushDetails();

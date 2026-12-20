@@ -11,7 +11,7 @@ import { configuredManagedModelPreferences } from "@/lib/provider-listing-runtim
 import { filterHiddenModels, normalizeHiddenModelReferences } from "@/lib/model-visibility";
 import { getModelThinkingDefaults, readModelsConfig } from "@/lib/models-config-store";
 import { projectTrustReloadOptions } from "@/lib/project-trust";
-import { createReaderAgentSessionServices } from "@/lib/model-runtime";
+import { getModelRuntimeForCwd } from "@/lib/model-runtime";
 import { cwdMissingBody } from "@/lib/missing-cwd";
 
 export const dynamic = "force-dynamic";
@@ -76,12 +76,10 @@ async function loadModels(cwd: string): Promise<ModelsData> {
   // runs a repository's .pi/extensions factories, so honor project trust here
   // too (see lib/project-trust.ts, #236).
   const trustReloadOptions = projectTrustReloadOptions(cwd, agentDir);
-  const services = await createReaderAgentSessionServices({
-    cwd,
-    agentDir,
-    ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
-  });
-  const modelError = services.modelRuntime.getError();
+  const runtimeOptions = { resourceLoaderReloadOptions: trustReloadOptions };
+  const services = await getModelRuntimeForCwd(cwd, agentDir, runtimeOptions.resourceLoaderReloadOptions);
+  try {
+    const modelError = services.modelRuntime.getError();
   const settings: SettingsManager = services.settingsManager;
   // `enabledModels` supports globs and fuzzy patterns, so resolve it the same
   // way the CLI does instead of comparing pattern strings literally (#307).
@@ -147,22 +145,25 @@ async function loadModels(cwd: string): Promise<ModelsData> {
     ?? null;
 
   const modelErrorLogPath = modelError ? await recordModelError(cwd, modelError) : undefined;
-  return withModelRuntimeError(
-    {
-      models: Object.fromEntries(nameMap),
-      modelList,
-      defaultModel,
-      defaultThinkingLevel,
-      savedDefaultThinkingLevel: settings.getDefaultThinkingLevel() ?? null,
-      thinkingLevels,
-      thinkingLevelMaps,
-      thinkingLevelPins,
-      thinkingLevelDefaults,
-      ...(warnings.length > 0 ? { modelScopeWarnings: warnings } : {}),
-    },
-    modelError,
-    modelErrorLogPath,
-  );
+    return withModelRuntimeError(
+      {
+        models: Object.fromEntries(nameMap),
+        modelList,
+        defaultModel,
+        defaultThinkingLevel,
+        savedDefaultThinkingLevel: settings.getDefaultThinkingLevel() ?? null,
+        thinkingLevels,
+        thinkingLevelMaps,
+        thinkingLevelPins,
+        thinkingLevelDefaults,
+        ...(warnings.length > 0 ? { modelScopeWarnings: warnings } : {}),
+      },
+      modelError,
+      modelErrorLogPath,
+    );
+  } finally {
+    services.release();
+  }
 }
 
 const EMPTY_MODELS: ModelsData = {

@@ -15,7 +15,7 @@ const { clampChatContentWidth } = await jiti.import("../hooks/useChatAppearance.
 const widthVariable = /var\(--chat-content-max-width, 90%\)/g;
 
 test("chat content keeps the shared 90% default behind one variable", () => {
-  assert.equal((chatWindow.match(widthVariable) ?? []).length, 2);
+  assert.equal((chatWindow.match(widthVariable) ?? []).length, 4);
   assert.equal((chatInput.match(widthVariable) ?? []).length, 1);
   assert.match(globals, /--chat-content-max-width: 90%;/);
   assert.match(chatWindow, /className="chat-content relative flex h-full/);
@@ -67,4 +67,10 @@ test("chat settings offer width only and ignore stored font-size overrides", () 
 test("new-session composer does not apply the percentage column twice", () => {
   assert.match(chatInput, /maxWidth: constrainWidth \? "var\(--chat-content-max-width, 90%\)" : "100%"/);
   assert.match(chatWindow, /constrainWidth=\{!isEmptyNew\}/);
+});
+
+test("inline questionnaire aligns with the composer column without duplicating width limits", async () => {
+  const inlineQuestionnaire = await readFile(new URL("./InlineQuestionnaire.tsx", import.meta.url), "utf8");
+  assert.match(chatWindow, /inlineQuestionnaire\.element && \(\s*<div[\s\S]*?paddingLeft: CHAT_COLUMN_PADDING,[\s\S]*?paddingRight: `calc\(\$\{isMobile \? CHAT_COLUMN_PADDING : CHAT_COLUMN_PADDING \+ CHAT_MINIMAP_WIDTH\}px \+ var\(--chat-scrollbar, 0px\)\)`,[\s\S]*?maxWidth: isEmptyNew \? "100%" : "var\(--chat-content-max-width, 90%\)",[\s\S]*?\{inlineQuestionnaire\.element\}/);
+  assert.doesNotMatch(inlineQuestionnaire, /--chat-content-max-width/);
 });

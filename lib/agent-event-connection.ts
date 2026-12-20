@@ -54,6 +54,8 @@ export interface AgentEventConnectionOptions {
    */
   silenceTimeoutMs?: number;
   onUnexpectedError?(error: unknown): void;
+  /** A ready stream dropped and connected again; the caller must reread missed events. */
+  onResumed?(sessionId: string): void;
 }
 
 const EVENT_SOURCE_OPEN = 1;
@@ -73,12 +75,15 @@ export class AgentEventConnection {
   private current: Connection | null = null;
   private retry: { sessionId: string; timer: ReturnType<typeof setTimeout> } | null = null;
   private retryGeneration = 0;
+  /** The session whose ready stream dropped; its next connected event resumes it. */
+  private lostSessionId: string | null = null;
 
   constructor(private readonly options: AgentEventConnectionOptions) {}
 
   close(): void {
     this.stopRetrying();
     if (this.current) this.discard(this.current, new AgentEventConnectionError("closed"));
+    this.lostSessionId = null;
   }
 
   /** Recheck wall-clock silence after a page or network resume. */
@@ -140,6 +145,7 @@ export class AgentEventConnection {
 
   private open(sessionId: string): Connection {
     if (this.current) this.discard(this.current, new AgentEventConnectionError("closed"));
+    if (this.lostSessionId !== sessionId) this.lostSessionId = null;
 
     let source: AgentEventSourceLike;
     try {
@@ -222,6 +228,10 @@ export class AgentEventConnection {
         return;
       }
       this.options.onEvent(event);
+      if (event.type === "connected" && this.lostSessionId === sessionId && this.current === connection) {
+        this.lostSessionId = null;
+        this.options.onResumed?.(sessionId);
+      }
     };
     source.onerror = () => {
       const status = !attempt.ready && source.readyState === EVENT_SOURCE_CLOSED ? "startup_error" : "closed";
@@ -239,6 +249,7 @@ export class AgentEventConnection {
   }
 
   private discard(connection: Connection, error: AgentEventConnectionError): void {
+    if (connection.attempt.ready && this.current === connection) this.lostSessionId = connection.sessionId;
     if (connection.watchdog !== null) {
       clearInterval(connection.watchdog);
       connection.watchdog = null;

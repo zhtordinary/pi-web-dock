@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { clearFileTabAnchor, getFileTabId, openFileTab, replaceFileTab, saveFileViewerState } from "./file-tab-state.ts";
+import { clearFileTabAnchor, getFileTabId, MAX_KEPT_FILE_TABS, openFileTab, replaceFileTab, saveFileViewerState, updateKeptFileTabIds } from "./file-tab-state.ts";
 
 const tabA = {
   id: "file:/repo/a.ts",
@@ -200,4 +200,23 @@ test("changing a tab project root remounts without changing its device identity"
   assert.equal(next.cwd, "/repo/worktree-a");
   assert.equal(next.projectRoot, "/repo-b");
   assert.equal(next.viewerRevision, 1);
+});
+
+test("updateKeptFileTabIds keeps the active tab plus the two most recent tabs", () => {
+  assert.equal(MAX_KEPT_FILE_TABS, 3);
+  const tabs = [tabA, tabB,
+    { id: "file:/repo/c.ts", filePath: "/repo/c.ts" },
+    { id: "file:/repo/d.ts", filePath: "/repo/d.ts" }];
+  let kept = updateKeptFileTabIds([], [tabs[0]], tabs[0].id);
+  assert.deepEqual(kept, [tabs[0].id]);
+  kept = updateKeptFileTabIds(kept, tabs.slice(0, 2), tabs[1].id);
+  assert.deepEqual(kept, [tabs[1].id, tabs[0].id]);
+  kept = updateKeptFileTabIds(kept, tabs.slice(0, 3), tabs[2].id);
+  assert.deepEqual(kept, [tabs[2].id, tabs[1].id, tabs[0].id]);
+  kept = updateKeptFileTabIds(kept, tabs, tabs[0].id);
+  assert.deepEqual(kept, [tabs[0].id, tabs[2].id, tabs[1].id]);
+  kept = updateKeptFileTabIds(kept, tabs, tabs[3].id);
+  assert.deepEqual(kept, [tabs[3].id, tabs[0].id, tabs[2].id]);
+  assert.strictEqual(updateKeptFileTabIds(kept, tabs, "terminal:1"), kept);
+  assert.deepEqual(updateKeptFileTabIds(kept, tabs.slice(1), tabs[3].id), [tabs[3].id, tabs[2].id]);
 });

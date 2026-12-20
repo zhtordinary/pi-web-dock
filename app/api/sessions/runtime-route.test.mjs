@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -94,7 +94,7 @@ test("deleting an unpersisted session shuts down its runtime and invalidates cac
       assert.match(responseBody.path, /[\\/]deleted_sessions[\\/]/);
       await readFile(responseBody.path);
       const childHeader = await readFile(childPath, "utf8");
-      assert.doesNotMatch(childHeader, new RegExp(filePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+      assert.equal(JSON.parse(childHeader).parentSession, filePath, "an independent fork retains its original source");
       await rm(childPath, { force: true });
     } else {
       assert.equal(responseBody.path, undefined);
@@ -282,6 +282,8 @@ test("deletes a session when its parent file is already missing", async (t) => {
     cwd: dir,
     parentSession: missingParent,
   })}\n`);
+  const old = new Date(Date.now() - 120_000);
+  await utimes(filePath, old, old);
   cacheSessionPath(sessionId, filePath);
   invalidateSessionListCache();
   t.after(async () => {

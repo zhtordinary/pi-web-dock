@@ -24,8 +24,10 @@ test("unattended retries are observed from the server, never invented by history
   assert.match(source, /serverStateKnownRef\.current = true/);
 });
 
-test("explicit stop control still disables unattended mode", () => {
+test("explicit stop control preserves the unattended preference", () => {
   const start = source.indexOf("const stopAutoRetry = useCallback");
   const end = source.indexOf("// Manual recovery", start);
-  assert.match(source.slice(start, end), /setUnattended\(false\)/);
+  const stopSource = source.slice(start, end);
+  assert.doesNotMatch(stopSource, /setUnattended\(false\)/);
+  assert.match(stopSource, /resetFlow\(\)/);
 });

@@ -84,7 +84,13 @@ export const BUILTIN_RUNTIME_EXTENSIONS = [
     category: "capability",
     sourcePath: "lib/session-control.ts",
     ...readerInline,
-    capabilities: [{ kind: "tool", name: "session_control" }],
+    capabilities: [
+      { kind: "tool", name: "session_control_enable" },
+      { kind: "tool", name: "session_control" },
+      { kind: "tool", name: "session_waits" },
+      { kind: "tool", name: "session_schedules" },
+      { kind: "tool", name: "session_checkpoints" },
+    ],
   },
   {
     id: BUILTIN_RUNTIME_EXTENSION_NAMES.worktreeCreate,

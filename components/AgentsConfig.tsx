@@ -200,6 +200,8 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
   const reloadNeeded = reloadIdentity !== null && reloadNeededFor === reloadIdentity;
   const [reloading, setReloading] = useState(false);
   const [maxConcurrent, setMaxConcurrent] = useState(10);
+  const [subagentRetryEnabled, setSubagentRetryEnabled] = useState(true);
+  const [subagentMaxRetries, setSubagentMaxRetries] = useState(5);
   const [, setBuiltInLoading] = useState(true);
   const [profiles, setProfiles] = useState<SubagentProfile[]>([]);
   const [, setLoadingProfiles] = useState(true);
@@ -412,6 +414,10 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
       if (res.ok && typeof data.maxConcurrent === "number") {
         setMaxConcurrent(data.maxConcurrent);
       }
+      if (res.ok && data.retry && typeof data.retry === "object") {
+        if (typeof data.retry.enabled === "boolean") setSubagentRetryEnabled(data.retry.enabled);
+        if (typeof data.retry.maxRetries === "number") setSubagentMaxRetries(data.retry.maxRetries);
+      }
     } catch (err) {
       void err;
     } finally {
@@ -530,6 +536,26 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
     }
   };
 
+  const updateSubagentRetry = async (patch: { enabled?: boolean; maxRetries?: number }) => {
+    try {
+      const res = await fetch(apiPathForPeer(remotePeer, "subagents/settings"), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ retry: patch }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error || !data.retry || typeof data.retry !== "object") {
+        throw new Error(data.error ?? "Save failed");
+      }
+      if (typeof data.retry.enabled === "boolean") setSubagentRetryEnabled(data.retry.enabled);
+      if (typeof data.retry.maxRetries === "number") setSubagentMaxRetries(data.retry.maxRetries);
+      setError(null);
+    } catch (err) {
+      await fetchSettings();
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const persistProfileOrder = useCallback(async (nextProfiles: SubagentProfile[]) => {
     setProfiles(nextProfiles);
     setReordering(true);
@@ -629,6 +655,11 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
   const speedProvider = currentPrimaryProvider || draft.modelProvider || sessionEvidence?.provider;
   const speedModelId = currentPrimaryModelId || draft.modelId || sessionEvidence?.modelId;
   const speedCapabilities = modelList.find((model) => model.provider === speedProvider && model.id === speedModelId);
+  const effectiveModelReference = (draft.modelSource === "parent"
+    ? [sessionEvidence?.provider, sessionEvidence?.modelId]
+    : [draft.modelProvider, draft.modelId])
+    .filter((value): value is string => Boolean(value))
+    .join("/");
   const draftReader = readerOptions(draft);
   const readerChatOnly = draft.toolsExplicit !== false
     && !draft.tools.some((tool) => BUILTIN_TOOLS.some((builtin) => builtin === tool))
@@ -646,9 +677,18 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
     setDraftsByKey(next);
   }, [draft, isCreating, isProfileEditable, selectedKey, selectedProfile]);
 
+  const draftIsDirty = Object.keys(draftsByKey).length > 0 || (isProfileEditable && (
+    isCreating ? hasNewDraftChanges(draft) : Boolean(selectedProfile && !profilesEqual(draft, selectedProfile))
+  ));
+  const confirmDraftSwitch = () => !draftIsDirty || window.confirm(t("settings.discardChanges"));
+  const clearDraftState = () => {
+    draftsRef.current = {};
+    setDraftsByKey({});
+  };
+
   const handleSelect = (p: SubagentProfile) => {
-    const key = profileKey(p);
     rememberCurrentDraft();
+    const key = profileKey(p);
     const nextDraft = !isCreating && selectedKey === key ? draft : draftsRef.current[key] ?? draftsByKey[key] ?? p;
     setSavedOk(false);
     setIsCreating(false);
@@ -661,15 +701,14 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
   };
 
   const handleStartCreate = () => {
-    const newDraft = isCreating
-      ? draft
-      : draftsRef.current[NEW_DRAFT_KEY] ?? {
-          ...DEFAULT_DRAFT,
-          scope: newScopeRef.current ?? (cwd ? "project" : "global"),
-          tools: [...BUILTIN_TOOLS],
-          toolsExplicit: true,
-        };
-    rememberCurrentDraft();
+    if (!confirmDraftSwitch()) return;
+    const newDraft = {
+      ...DEFAULT_DRAFT,
+      scope: newScopeRef.current ?? (cwd ? "project" : "global"),
+      tools: [...BUILTIN_TOOLS],
+      toolsExplicit: true,
+    };
+    clearDraftState();
     setSavedOk(false);
     setIsCreating(true);
     isCreatingRef.current = true;
@@ -679,12 +718,8 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
   };
 
   const handleDuplicate = () => {
-    if (!draft) return;
-    rememberCurrentDraft();
-    const nextDrafts = { ...draftsRef.current };
-    delete nextDrafts[NEW_DRAFT_KEY];
-    draftsRef.current = nextDrafts;
-    setDraftsByKey(nextDrafts);
+    if (!draft || !confirmDraftSwitch()) return;
+    clearDraftState();
     setSavedOk(false);
     setIsCreating(true);
     isCreatingRef.current = true;
@@ -876,20 +911,11 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
     }
   }, [draft, fetchProfiles, isCreating, isProfileEditable, profiles, reloadIdentity, remotePeer, saveProfile, selectedKey, selectedProfile, sessionId]);
 
-  const isDirty = useCallback(() => {
-    if (Object.keys(draftsByKey).length > 0) return true;
-    if (!isProfileEditable) return false;
-    if (isCreating) return hasNewDraftChanges(draft);
-    if (selectedProfile) {
-      return !profilesEqual(draft, selectedProfile);
-    }
-    return false;
-  }, [draftsByKey, isProfileEditable, isCreating, draft, selectedProfile]);
+  const isDirty = useCallback(() => draftIsDirty, [draftIsDirty]);
 
   const discard = useCallback(() => {
     setError(null);
-    draftsRef.current = {};
-    setDraftsByKey({});
+    clearDraftState();
     if (isCreating) {
       setIsCreating(false);
       isCreatingRef.current = false;
@@ -898,6 +924,12 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
       setDraft(cloneProfile(selectedProfile));
     }
   }, [isCreating, selectedProfile]);
+
+  const requestClose = () => {
+    if (isDirty() && !window.confirm(t("settings.discardChanges"))) return;
+    discard();
+    onClose?.();
+  };
 
   useEffect(() => {
     if (!controllerRef) return;
@@ -939,79 +971,23 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
 
   const content = (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
-      <div className="config-resource-toolbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text)" }}>
-            {t("agents.builtInTitle")}
-          </span>
-          <div ref={builtInInfoRef} style={{ position: "relative", display: "inline-flex" }}>
-            <button
-              type="button"
-              onClick={() => setShowBuiltInInfo((prev) => !prev)}
-              aria-label={`${t("agents.executionNotice")}\n${t("agents.executionPending")}`}
-              title={`${t("agents.executionNotice")}\n${t("agents.executionPending")}`}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                width: 18,
-                height: 18,
-                borderRadius: "50%",
-                background: showBuiltInInfo ? "var(--accent)" : "var(--bg-hover)",
-                color: showBuiltInInfo ? "#fff" : "var(--text-muted)",
-                fontSize: 11,
-                cursor: "pointer",
-                border: "none",
-                padding: 0,
-                transition: "background-color 0.12s, color 0.12s",
-              }}
-            >
-              ⓘ
-            </button>
-            {showBuiltInInfo && (
-              <div
-                style={{
-                  position: "absolute",
-                  top: "calc(100% + 6px)",
-                  left: 0,
-                  zIndex: 100,
-                  width: 320,
-                  maxWidth: "85vw",
-                  padding: "10px 12px",
-                  borderRadius: 6,
-                  background: "var(--bg-panel)",
-                  border: "1px solid var(--border)",
-                  boxShadow: "0 4px 16px rgba(0, 0, 0, 0.15)",
-                  fontSize: 12,
-                  lineHeight: 1.5,
-                  color: "var(--text)",
-                }}
-              >
-                <div style={{ marginBottom: 6, color: "var(--text)", fontWeight: 500 }}>
-                  {t("agents.builtInDescription")}
-                </div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)", borderTop: "1px solid var(--border)", paddingTop: 6 }}>
-                  <div>{t("agents.executionNotice")}</div>
-                  <div style={{ marginTop: 4, color: "var(--accent)" }}>
-                    {t("agents.executionPending")}
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
+      <div className="config-resource-toolbar" data-agents-toolbar="true">
+        <div className="agents-toolbar-heading">
+          <span className="agents-toolbar-title">{t("agents.runtimeSettings")}</span>
         </div>
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexShrink: 0, marginLeft: "auto" }}>
+        <div className="agents-feature-actions">
           {reloadNeeded && sessionId && (
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8, color: "#d97706", fontSize: 11 }}>
+            <span className="agents-reload-notice">
               <span>{t("agents.reloadRequired")}</span>
               <ConfigButton size="small" onClick={() => void reloadSession()} disabled={reloading}>
                 {reloading ? t("agents.reloading") : t("agents.reloadSession")}
               </ConfigButton>
             </span>
           )}
-          <label title={t("agents.maxConcurrentDescription")} style={{ display: "inline-flex", alignItems: "center", gap: 7, color: "var(--text-muted)", fontSize: 12 }}>
-            <span>{t("agents.maxConcurrent")}</span>
+          <label className="agents-toolbar-number-field" title={t("agents.maxConcurrentDescription")}>
+            <span>{t("agents.maxConcurrentShort")}</span>
             <input
+              className="agents-toolbar-number-input"
               aria-label={t("agents.maxConcurrent")}
               type="number"
               min={1}
@@ -1020,14 +996,62 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
               value={maxConcurrent}
               onChange={(event) => setMaxConcurrent(Number(event.target.value))}
               onBlur={() => void updateMaxConcurrent(maxConcurrent)}
-              style={{ width: 52, height: 22, padding: "1px 4px", fontSize: 12, border: "1px solid var(--border)", borderRadius: 4, background: "var(--bg)", color: "var(--text)" }}
             />
           </label>
-          <ConfigSwitch
-            checked={builtInEnabled}
-            label={t("agents.builtInTitle")}
-            onChange={toggleBuiltIn}
-          />
+          <label className="agents-toolbar-number-field" title={t("agents.retryCountDescription")}>
+            <span>{t("agents.retryCountShort")}</span>
+            <input
+              className="agents-toolbar-number-input"
+              aria-label={t("agents.retryCount")}
+              type="number"
+              min={0}
+              max={20}
+              step={1}
+              value={subagentMaxRetries}
+              onChange={(event) => setSubagentMaxRetries(Number(event.target.value))}
+              onBlur={() => void updateSubagentRetry({ maxRetries: subagentMaxRetries })}
+            />
+          </label>
+          <div className="agents-toolbar-switch-field" title={t("agents.retryEnabled")}>
+            <span>{t("agents.retryEnabledShort")}</span>
+            <ConfigSwitch
+              checked={subagentRetryEnabled}
+              label={t("agents.retryEnabled")}
+              onChange={(enabled) => {
+                setSubagentRetryEnabled(enabled);
+                void updateSubagentRetry({ enabled });
+              }}
+            />
+          </div>
+          <div className="agents-toolbar-switch-field" title={t("agents.builtInTitle")}>
+            <span>{t("agents.builtInShortTitle")}</span>
+            <div ref={builtInInfoRef} className="agents-toolbar-info">
+              <ConfigSwitch
+                checked={builtInEnabled}
+                label={t("agents.builtInTitle")}
+                onChange={toggleBuiltIn}
+              />
+              <button
+                type="button"
+                className={`agents-toolbar-info-button${showBuiltInInfo ? " is-open" : ""}`}
+                onClick={() => setShowBuiltInInfo((prev) => !prev)}
+                aria-label={`${t("agents.executionNotice")}\n${t("agents.executionPending")}`}
+                aria-expanded={showBuiltInInfo}
+                title={`${t("agents.executionNotice")}\n${t("agents.executionPending")}`}
+              >
+                ⓘ
+              </button>
+              {showBuiltInInfo && (
+                <div className="agents-toolbar-info-popover">
+                  <div className="agents-toolbar-info-title">{t("agents.builtInDescription")}</div>
+                  <div className="agents-toolbar-info-copy">
+                    <div>{t("agents.executionNotice")}</div>
+                    <div className="agents-toolbar-info-status">{t("agents.executionPending")}</div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1490,7 +1514,7 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
                     : draft.modelSource === "default"
                     ? t("agents.modelDefaultSource")
                     : t("agents.modelParentSource")}
-                  {sessionEvidence?.loaded ? ` · ${sessionEvidence.provider}` : ` · ${t("agents.executionPending")}`}
+                  {effectiveModelReference ? ` · ${effectiveModelReference}` : ` · ${t("agents.executionPending")}`}
                 </div>
               )}
               {modelError && <div style={{ color: "#ef4444", fontSize: 11 }}>{modelError}</div>}
@@ -1766,7 +1790,7 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
         justifyContent: "center",
       }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose?.();
+        if (e.target === e.currentTarget) requestClose();
       }}
     >
       <div
@@ -1799,7 +1823,7 @@ export function AgentsConfig({ cwd = "", sessionId = null, remotePeer, onClose, 
           </span>
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             style={{
               background: "none",
               border: "none",

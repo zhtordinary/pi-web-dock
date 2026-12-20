@@ -41,7 +41,7 @@ function mountViewport({ innerHeight = 900, height = 810, scale = 1 } = {}) {
   };
   flush();
   return {
-    root, viewport, window, properties, timers,
+    root, viewport, window, document, properties, timers,
     focus() { document.activeElement = new HTMLElement(); window.dispatchEvent(new Event("focusin")); flush(); },
     blur() { document.activeElement = null; window.dispatchEvent(new Event("focusout")); flush(); },
     resize(height, innerHeight = window.innerHeight, scale = viewport.scale) {
@@ -81,5 +81,38 @@ test("zoom while typing normalizes the saved full visual viewport", () => {
   assert.equal(h.root.dataset.keyboardOpen, "true");
   h.resize(844 / 1.3, 844, 1.3);
   assert.equal(h.root.dataset.keyboardOpen, undefined);
+  h.unmount();
+});
+
+test("editable activity updates stay active in capture phase even if a child stops propagation", () => {
+  const h = mountViewport({ innerHeight: 844, height: 844 });
+  const captureEvents = [];
+  const origAdd = h.document.addEventListener.bind(h.document);
+  h.document.addEventListener = (type, fn, opts) => {
+    if (type === "compositionstart" || type === "compositionupdate" || type === "compositionend" || type === "input" || type === "keyup") {
+      captureEvents.push([type, opts === true || Boolean(opts?.capture)]);
+    }
+    return origAdd(type, fn, opts);
+  };
+  let cleanup;
+  const context = {
+    exports: {},
+    window: h.window,
+    document: h.document,
+    HTMLElement: h.document.activeElement?.constructor ?? class {},
+    useEffect: (effect) => { cleanup = effect(); },
+  };
+  vm.runInNewContext(ts.transpileModule(source.replace('import { useEffect } from "react";', ""), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, context);
+  context.exports.useViewportHeight();
+  assert.deepEqual(captureEvents, [
+    ["compositionstart", true],
+    ["compositionupdate", true],
+    ["compositionend", true],
+    ["input", true],
+    ["keyup", true],
+  ]);
+  cleanup();
   h.unmount();
 });

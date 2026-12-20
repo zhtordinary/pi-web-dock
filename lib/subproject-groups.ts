@@ -117,6 +117,8 @@ export function sortSubprojectBuckets<T>(
   ).map((id, index) => [id, index]));
   const preferred = new Map(buckets.map((bucket) => [bucket.id, preferredItem(bucket.items, options.compareItems)]));
   return [...buckets].sort((left, right) => {
+    const contentDelta = Number(right.items.length > 0) - Number(left.items.length > 0);
+    if (contentDelta !== 0) return contentDelta;
     if (mode === "alpha") {
       return left.label.localeCompare(right.label) || originalOrder.get(left.id)! - originalOrder.get(right.id)!;
     }
@@ -137,7 +139,7 @@ export function sortSubprojectBuckets<T>(
   });
 }
 
-/** Keep every defined bucket, then place unassigned rows in implicit bucket. */
+/** Keep every defined bucket, add unassigned rows, and put empty buckets last. */
 export function groupBySubproject<T extends { subprojectId?: string; session?: { subprojectId?: string } }>(
   items: readonly T[],
   definitions: readonly SubprojectDefinition[],
@@ -157,7 +159,8 @@ export function groupBySubproject<T extends { subprojectId?: string; session?: {
     owned.map((subproject) => ({ id: subproject.id, label: subproject.label, subproject, items: byId.get(subproject.id)! })),
     options,
   );
-  return unclassified.length > 0
+  const result = unclassified.length > 0
     ? [...buckets, { id: UNCLASSIFIED_SUBPROJECT_ID, label: unclassifiedLabel, items: unclassified }]
     : buckets;
+  return sortSubprojectBuckets(result, options);
 }

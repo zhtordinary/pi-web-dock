@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { subscribeSubagentActivityChanges } from "./subagent-activity.ts";
 import type { SessionRunStatus } from "./session-activity-types";
 
 /**
@@ -21,6 +22,9 @@ export interface ActivityEvent {
   kind: ActivityEventKind;
   /** run 事件：带会话/run/状态；session 事件（消息落盘及删除/归档/改名/隐藏）只作变更通知。 */
   sessionId?: string;
+  /** A verified worktree association changed; consumers may refresh this project. */
+  worktreeAssociationChanged?: boolean;
+  worktreeProjectKey?: string;
   runId?: string;
   status?: SessionRunStatus;
   /** Run start time lets clients reject delayed events from older runs. */
@@ -84,6 +88,13 @@ export function subscribeActivityEvents(listener: (event: ActivityEvent) => void
   return () => {
     state.listeners.delete(listener);
   };
+}
+
+/** Convert external subagent status changes into a parent-session refresh event. */
+export function subscribeSubagentActivityRefreshes(): () => void {
+  return subscribeSubagentActivityChanges(({ sessionId }) => {
+    emitActivityEvent({ kind: "session", sessionId });
+  });
 }
 
 /** 返回当前进程 seq 之后的事件（含缓冲回放，供晚到订阅者/断线重连补齐）。 */

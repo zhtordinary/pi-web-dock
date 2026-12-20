@@ -4,10 +4,27 @@ const KEY = "disable-model-invocation";
 const KEY_LINE = `[ \\t]*(?:${KEY}|"${KEY}"|'${KEY}')[ \\t]*:`;
 const NEWLINE = "\\r\\n|\\n|\\r";
 
+/** Lines a root key's value may continue on, including blank separators. */
+function continuation(indent: string): string {
+  return `(?:(?:${NEWLINE})[ \\t]*)*?(?:${NEWLINE})${indent}[ \\t]+[^\\r\\n]*`;
+}
+
 interface FrontmatterBlock {
   openingEnd: number;
   closingStart: number;
   newline: string;
+}
+
+/** The indentation of a block-style root mapping; flow mappings are not safe to edit surgically. */
+function rootIndent(head: string): string {
+  for (const line of head.split(/\r\n|\n|\r/)) {
+    if (!line.trim() || line.trimStart().startsWith("#")) continue;
+    if (line.trimStart().startsWith("{")) throw new Error(`Cannot edit ${KEY}: unsupported frontmatter formatting`);
+    const match = line.match(/^([ \t]*)(?:["']?[^:#\s]+["']?)[ \t]*:/);
+    if (match) return match[1];
+    throw new Error(`Cannot edit ${KEY}: unsupported frontmatter formatting`);
+  }
+  return "";
 }
 
 function findFrontmatterBlock(content: string): FrontmatterBlock | undefined {
@@ -53,7 +70,8 @@ export function setDisableModelInvocation(content: string, disable: boolean): st
     if (hasKey) {
       if (!block) throw new Error(`Cannot edit ${KEY}: unsupported frontmatter formatting`);
       const head = content.slice(block.openingEnd, block.closingStart);
-      const keyLine = new RegExp(`(^|${NEWLINE})(${KEY_LINE})[^\\r\\n]*`);
+      const indent = rootIndent(head);
+      const keyLine = new RegExp(`(^|${NEWLINE})(${indent}${KEY_LINE})[^\\r\\n]*(?:${continuation(indent)})*`);
       if (!keyLine.test(head)) throw new Error(`Cannot edit ${KEY}: unsupported frontmatter formatting`);
       const updated = head.replace(keyLine, "$1$2 true");
       return content.slice(0, block.openingEnd) + updated + content.slice(block.closingStart);
@@ -78,7 +96,8 @@ export function setDisableModelInvocation(content: string, disable: boolean): st
   const head = content.slice(block.openingEnd, block.closingStart);
   // Keep the preceding newline, when present, and consume the key line's own
   // newline so the surrounding frontmatter retains exactly one line break.
-  const keyLine = new RegExp(`(^|${NEWLINE})${KEY_LINE}[^\\r\\n]*(?:${NEWLINE}|$)`);
+  const indent = rootIndent(head);
+  const keyLine = new RegExp(`(^|${NEWLINE})${indent}${KEY_LINE}[^\\r\\n]*(?:${continuation(indent)})*(?:${NEWLINE}|$)`);
   if (!keyLine.test(head)) throw new Error(`Cannot edit ${KEY}: unsupported frontmatter formatting`);
   const updated = head.replace(keyLine, "$1");
   return content.slice(0, block.openingEnd) + updated + content.slice(block.closingStart);

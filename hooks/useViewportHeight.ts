@@ -173,11 +173,11 @@ export function useViewportHeight(): void {
     window.addEventListener("focusin", scheduleUpdate);
     window.addEventListener("focusout", scheduleUpdate);
     window.addEventListener("pageshow", scheduleUpdate);
-    document.addEventListener("compositionstart", onEditableActivity);
-    document.addEventListener("compositionupdate", onEditableActivity);
-    document.addEventListener("compositionend", onEditableActivity);
-    document.addEventListener("input", onEditableActivity);
-    document.addEventListener("keyup", onEditableActivity);
+    document.addEventListener("compositionstart", onEditableActivity, true);
+    document.addEventListener("compositionupdate", onEditableActivity, true);
+    document.addEventListener("compositionend", onEditableActivity, true);
+    document.addEventListener("input", onEditableActivity, true);
+    document.addEventListener("keyup", onEditableActivity, true);
 
     return () => {
       viewport.removeEventListener("resize", scheduleUpdate);
@@ -188,11 +188,11 @@ export function useViewportHeight(): void {
       window.removeEventListener("focusin", scheduleUpdate);
       window.removeEventListener("focusout", scheduleUpdate);
       window.removeEventListener("pageshow", scheduleUpdate);
-      document.removeEventListener("compositionstart", onEditableActivity);
-      document.removeEventListener("compositionupdate", onEditableActivity);
-      document.removeEventListener("compositionend", onEditableActivity);
-      document.removeEventListener("input", onEditableActivity);
-      document.removeEventListener("keyup", onEditableActivity);
+      document.removeEventListener("compositionstart", onEditableActivity, true);
+      document.removeEventListener("compositionupdate", onEditableActivity, true);
+      document.removeEventListener("compositionend", onEditableActivity, true);
+      document.removeEventListener("input", onEditableActivity, true);
+      document.removeEventListener("keyup", onEditableActivity, true);
       if (frameId !== null) window.cancelAnimationFrame(frameId);
       for (const timer of settleTimers) window.clearTimeout(timer);
       settleTimers.clear();

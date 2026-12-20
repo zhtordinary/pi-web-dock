@@ -364,30 +364,14 @@ test("a transient session state read keeps settings usable and retries automatic
   assert.ok(writes.some(([name, value]) => name === "setAutoCompactionEnabled" && value === false));
 });
 
-test("stopAutoRetry syncs set_unattended(false) when active without waking cold off-sessions", async () => {
+test("stopAutoRetry only clears the local retry flow", () => {
   const callback = source.slice(source.indexOf("  const stopAutoRetry = useCallback"), source.indexOf("  const handleThinkingLevelChange = useCallback"));
-  for (const [unattended, runtimeAvailable, expectedFlushes] of [[true, true, 1], [true, false, 1], [false, true, 1], [false, false, 0]]) {
-    const flushes = [];
-    const ctx = {
-      useCallback: fn => fn,
-      isNew: false,
-      newSessionPromotedRef: { current: false },
-      unattendedOverrideRef: { current: true },
-      pendingUnattendedRef: { current: null },
-      sessionIdRef: { current: "s-1" },
-      runtimeAvailableRef: { current: runtimeAvailable },
-      unattended,
-      stopAutoRetryLocal: () => flushes.push("local"),
-      flushPendingUnattended: async (sid) => { flushes.push(["flush", sid, ctx.pendingUnattendedRef.current]); },
-      addNotice: assert.fail,
-    };
-    vm.createContext(ctx);
-    vm.runInContext(stripTypeScriptTypes(`${callback} globalThis.stop = stopAutoRetry;`), ctx);
-    ctx.stop();
-    await Promise.resolve();
-    assert.equal(ctx.pendingUnattendedRef.current, false);
-    assert.deepEqual(flushes, expectedFlushes ? ["local", ["flush", "s-1", false]] : ["local"]);
-  }
+  const calls = [];
+  const ctx = { useCallback: fn => fn, stopAutoRetryLocal: () => calls.push("local") };
+  vm.createContext(ctx);
+  vm.runInContext(stripTypeScriptTypes(`${callback} globalThis.stop = stopAutoRetry;`), ctx);
+  ctx.stop();
+  assert.deepEqual(calls, ["local"]);
 });
 
 test("single-flight joins only the same scope and run; late old finally cannot clear a new flight", async () => {

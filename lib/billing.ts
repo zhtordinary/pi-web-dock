@@ -12,8 +12,10 @@ import type { SessionCompactionCost } from "./session-cost";
 import { isSessionRecapUsageEntry } from "./session-recap";
 import { SIDE_META_TYPE } from "./side-session";
 import { imageGenerationOutputFromTask, imageGenerationOutputFromTool, readImageGenerationBilling, readImageGenerationOutput, readProviderCharge, providerCharge, type ImageGenerationBilling, type ImageGenerationCost, type ImageGenerationOutput, type ProviderCharge } from "./image-generation-cost";
+import { loadImageGenerationPackage, readPublicPricingConfig, type GenerationPublicPricingFallback } from "./image-generation-package";
 import { officialImageOutputTokenEstimate, officialImageProviderForModel } from "./official-image-pricing";
 import { canonicalHistoricalOpenAIProvider } from "./openai-provider-aliases";
+import { isSyntheticAgyBridgeUsage, type AssistantUsageCandidate } from "./turn-usage";
 import { billingScriptCandidates } from "../packages/reader-usage-pricing/index";
 import { observedResponseServiceTier } from "../packages/reader-usage-pricing/discovery";
 
@@ -80,6 +82,59 @@ function officialImageEstimateInput(record: ReaderUsageRecord): BillingUsageInpu
     usageAvailable: true,
     timestamp: record.usage.timestamp ?? new Date(billing.startedAt).toISOString(),
   };
+}
+
+/**
+ * Configured manual rate for one provider/model, using the installed package contract
+ * so the quote endpoint and this estimate cannot drift apart.
+ */
+function manualImagePricing(provider: string, model: string): GenerationPublicPricingFallback | undefined {
+  try {
+    const config = readPublicPricingConfig();
+    return config ? loadImageGenerationPackage().genPublicPricingFallback?.(config, provider, model) : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * Price a token-priced record from the configured manual fallback.
+ * Only reached when the shared upstream catalog has no usable rate, so an
+ * upstream entry always wins without any extra precedence logic here.
+ */
+function manualPricingCost(usage: BillingUsageInput, fallback: GenerationPublicPricingFallback): BillingCost | undefined {
+  const perMillion = (name: string): number | undefined => {
+    const row = fallback.rows.find((item) => item.name === name && (!item.unit || item.unit === "million-tokens"));
+    return row && Number.isFinite(row.amount) && row.amount >= 0 ? row.amount : undefined;
+  };
+  if (fallback.unit !== "million-tokens") return undefined;
+  const textInput = perMillion("text_input");
+  const imageInput = perMillion("image_input");
+  const imageOutput = perMillion("image_output");
+  if (textInput === undefined && imageInput === undefined && imageOutput === undefined) return undefined;
+  // Image counts are subsets of the totals; price the remainder as text and the
+  // subset at the image rate, mirroring how genai-prices splits the same usage.
+  const inputImage = usage.inputImage ?? 0;
+  const outputImage = usage.outputImage ?? 0;
+  const input = (usage.input ?? 0) - inputImage;
+  const output = (usage.output ?? 0) - outputImage;
+  if (input < 0 || output < 0) return undefined;
+  const cost = {
+    input: (input / 1_000_000) * (textInput ?? 0) + (inputImage / 1_000_000) * (imageInput ?? 0),
+    output: (output / 1_000_000) * (textInput ?? 0) + (outputImage / 1_000_000) * (imageOutput ?? 0),
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 0,
+  };
+  cost.total = cost.input + cost.output;
+  return cost;
+}
+
+function manualImageEstimate(record: ReaderUsageRecord): PricedBillingUsage | undefined {
+  const fallback = manualImagePricing(record.provider, record.model);
+  if (!fallback) return undefined;
+  const cost = manualPricingCost(record.usage, fallback);
+  if (!cost) return undefined;
+  return { usage: usageFromInput(record.usage), cost,
+    pricing: { configured: true, currency: "USD", source: fallback.source, priceEngine: "manual-fallback", imageTokenPricing: true } };
 }
 
 function normalizeBillingTimestamp(value: unknown): string {
@@ -447,7 +502,11 @@ function pricingInput(input: BillingUsageInput): BillingUsageInput {
   return { ...pricedInput, serviceTier: undefined };
 }
 
-function runPriceProcess(scriptPath: string, payload: readonly BillingUsageInput[]): Promise<string> {
+function runPriceProcess(
+  scriptPath: string,
+  payload: readonly BillingUsageInput[],
+  processTimeoutMs = PRICE_PROCESS_TIMEOUT_MS,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn("python3", ["-c", PRICE_ADAPTER, scriptPath], {
       env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
@@ -462,7 +521,7 @@ function runPriceProcess(scriptPath: string, payload: readonly BillingUsageInput
       timedOut = true;
       child.kill("SIGTERM");
       killTimer = setTimeout(() => child.kill("SIGKILL"), 250);
-    }, PRICE_PROCESS_TIMEOUT_MS);
+    }, processTimeoutMs);
     const finish = (error?: Error): void => {
       if (settled) return;
       settled = true;
@@ -504,6 +563,7 @@ function runPriceProcess(scriptPath: string, payload: readonly BillingUsageInput
 async function priceEstimatedTokenUsages(
   inputs: readonly BillingUsageInput[],
   scriptPath = findBillingScript(),
+  processTimeoutMs = PRICE_PROCESS_TIMEOUT_MS,
 ): Promise<PricedBillingUsage[]> {
   const normalized = inputs.map(normalizeInput);
   if (normalized.length === 0) return [];
@@ -511,7 +571,7 @@ async function priceEstimatedTokenUsages(
 
   const pricingBatch = normalized.map(pricingInput);
   try {
-    const stdout = await runPriceProcess(scriptPath, pricingBatch);
+    const stdout = await runPriceProcess(scriptPath, pricingBatch, processTimeoutMs);
     const parsed: unknown = JSON.parse(stdout.trim());
     if (!Array.isArray(parsed) || parsed.length !== normalized.length) return normalized.map(unavailablePricing);
     return normalized.map((input, index) => parsePricedUsage(parsed[index], input));
@@ -522,9 +582,17 @@ async function priceEstimatedTokenUsages(
 }
 
 /** Confirmed supplier amounts bypass estimates, even when tokens or the price engine are unavailable. */
-export async function priceTokenUsages(inputs: readonly BillingUsageInput[], scriptPath = findBillingScript()): Promise<PricedBillingUsage[]> {
+export async function priceTokenUsages(
+  inputs: readonly BillingUsageInput[],
+  scriptPath = findBillingScript(),
+  processTimeoutMs = PRICE_PROCESS_TIMEOUT_MS,
+): Promise<PricedBillingUsage[]> {
   const normalized = inputs.map(normalizeInput);
-  const estimated = await priceEstimatedTokenUsages(normalized.filter((input) => !input.providerCharge && input.usageAvailable !== false), scriptPath);
+  const estimated = await priceEstimatedTokenUsages(
+    normalized.filter((input) => !input.providerCharge && input.usageAvailable !== false),
+    scriptPath,
+    processTimeoutMs,
+  );
   let estimateIndex = 0;
   return normalized.map((input) => input.providerCharge ? {
     usage: usageFromInput(input),
@@ -536,8 +604,9 @@ export async function priceTokenUsages(inputs: readonly BillingUsageInput[], scr
 export async function priceTokenUsage(
   input: BillingUsageInput,
   scriptPath = findBillingScript(),
+  processTimeoutMs = PRICE_PROCESS_TIMEOUT_MS,
 ): Promise<PricedBillingUsage> {
-  return (await priceTokenUsages([input], scriptPath))[0];
+  return (await priceTokenUsages([input], scriptPath, processTimeoutMs))[0];
 }
 
 export function findBillingScript(): string | null {
@@ -965,6 +1034,7 @@ export async function extractReaderUsageRecords(filePath: string): Promise<Reade
       if (message?.role === "assistant") {
         if (typeof message.provider === "string" && message.provider.trim()) currentProvider = message.provider.trim();
         if (typeof message.model === "string" && message.model.trim()) currentModel = message.model.trim();
+        if (isSyntheticAgyBridgeUsage(message as AssistantUsageCandidate)) continue;
         provider = currentProvider || "unknown";
         model = currentModel || "unknown";
         usageValue = message.usage;
@@ -1139,9 +1209,10 @@ function compactionCostsFromPriced(
 export async function calculateCompactionCosts(
   filePath: string,
   scriptPath = findBillingScript(),
+  processTimeoutMs = PRICE_PROCESS_TIMEOUT_MS,
 ): Promise<Record<string, SessionCompactionCost>> {
   const inputs = await readCompactionBillingInputs(filePath);
-  return compactionCostsFromPriced(inputs, await priceTokenUsages(inputs, scriptPath));
+  return compactionCostsFromPriced(inputs, await priceTokenUsages(inputs, scriptPath, processTimeoutMs));
 }
 
 function summaryForPricedRecords(
@@ -1189,7 +1260,11 @@ function summaryForPricedRecords(
   };
 }
 
-export async function calculateSessionCost(filePath: string, scriptPath: string | null): Promise<SessionCostResult> {
+export async function calculateSessionCost(
+  filePath: string,
+  scriptPath: string | null,
+  processTimeoutMs = PRICE_PROCESS_TIMEOUT_MS,
+): Promise<SessionCostResult> {
   const childPaths = await findChildSessionPaths(filePath);
   const parentRecords = await extractReaderUsageRecords(filePath);
   const [uniqueParent, ...uniqueChildren] = uniqueReaderUsageRecordGroups([
@@ -1197,7 +1272,7 @@ export async function calculateSessionCost(filePath: string, scriptPath: string 
     ...await Promise.all(childPaths.map(extractReaderUsageRecords)),
   ]);
   const uniqueRecords = [uniqueParent, ...uniqueChildren].flat();
-  const pricedRecords = await priceTokenUsages(uniqueRecords.map((record) => record.usage), scriptPath);
+  const pricedRecords = await priceTokenUsages(uniqueRecords.map((record) => record.usage), scriptPath, processTimeoutMs);
   const officialEstimateIndexes: number[] = [];
   const officialEstimateInputs: BillingUsageInput[] = [];
   uniqueRecords.forEach((record, index) => {
@@ -1208,7 +1283,7 @@ export async function calculateSessionCost(filePath: string, scriptPath: string 
     officialEstimateInputs.push(input);
   });
   if (officialEstimateInputs.length > 0) {
-    const officialEstimates = await priceTokenUsages(officialEstimateInputs, scriptPath);
+    const officialEstimates = await priceTokenUsages(officialEstimateInputs, scriptPath, processTimeoutMs);
     officialEstimateIndexes.forEach((index, estimateIndex) => {
       const estimate = officialEstimates[estimateIndex];
       if (!estimate?.pricing.configured || !estimate.cost) return;
@@ -1216,6 +1291,18 @@ export async function calculateSessionCost(filePath: string, scriptPath: string 
     });
   }
   const officialEstimatedIndexes = new Set(officialEstimateIndexes.filter((index) => pricedRecords[index]?.pricing.configured && pricedRecords[index]?.cost));
+  // Upstream rates and official-token estimates both ran above; a configured manual
+  // fallback only fills the records neither could price, so it never overrides them.
+  const manualEstimatedIndexes = new Set<number>();
+  uniqueRecords.forEach((record, index) => {
+    if (index >= uniqueParent.length) return;
+    if (pricedRecords[index]?.pricing.configured) return;
+    if (!record.imageBilling || record.usage.providerCharge) return;
+    const estimate = manualImageEstimate(record);
+    if (!estimate) return;
+    pricedRecords[index] = { ...estimate, usage: pricedRecords[index].usage };
+    manualEstimatedIndexes.add(index);
+  });
   const parentPriced = pricedRecords.slice(0, uniqueParent.length);
   const childPriced = pricedRecords.slice(uniqueParent.length);
   const parentCost = summaryForPricedRecords(
@@ -1304,10 +1391,14 @@ export async function calculateSessionCost(filePath: string, scriptPath: string 
       const priced = parentPriced[index];
       const confirmed = !!record.usage.providerCharge;
       const amount = priced.pricing.configured && priced.cost ? priced.cost.total : null;
-      const estimated = !confirmed && officialEstimatedIndexes.has(index);
+      const manual = !confirmed && manualEstimatedIndexes.has(index);
+      const estimated = !confirmed && (officialEstimatedIndexes.has(index) || manual);
+      const fallback = manual ? manualImagePricing(record.provider, record.model) : undefined;
       return [{ id: record.usageEventId ?? record.entryId, provider: record.provider, model: record.model,
-        billing: estimated ? { ...record.imageBilling, reason: "official-rate-estimate" } : record.imageBilling,
+        billing: estimated ? { ...record.imageBilling, reason: manual ? "manual-rate-estimate" : "official-rate-estimate" } : record.imageBilling,
         amount, ...(record.imageOutputs ? { outputs: record.imageOutputs } : {}),
+        ...(estimated ? { estimateSource: manual ? "manual" as const : "genai-prices" as const } : {}),
+        ...(fallback ? { estimateFallback: { source: fallback.source, ...(fallback.effectiveAt ? { effectiveAt: fallback.effectiveAt } : {}) } } : {}),
         status: confirmed ? "confirmed" : amount !== null ? "estimated" : record.imageBilling.status === "pending" ? "pending" : "unavailable" }];
     }),
     compactionCosts,

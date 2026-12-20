@@ -48,8 +48,11 @@ export function isArchiveBarrierObservation(value: unknown): value is ArchiveBar
 
 const participants = ["session-recap-title", "pi-prompt-suggester"] as const;
 function matchesParticipant(path: string | undefined, participant: typeof participants[number]): boolean {
-  return typeof path === "string" && (path.split(/[\\/]/).includes(participant)
-    || (participant === "pi-prompt-suggester" && path === "builtin:prompt-suggester"));
+  if (typeof path !== "string") return false;
+  const segments = path.split(/[\\/]/);
+  return segments.includes(participant)
+    || (participant === "session-recap-title" && segments.includes("pi-session-recap-title"))
+    || (participant === "pi-prompt-suggester" && path === "builtin:prompt-suggester");
 }
 
 /** The event is synchronous: an old, missing, or ambiguous participant fails closed. */

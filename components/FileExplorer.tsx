@@ -274,9 +274,9 @@ async function allowOutsideLink(linkPath: string, target: string, peer?: string)
   if (!res.ok) throw await responseError(res, "Failed to allow the linked folder");
 }
 
-async function fetchGitStatus(cwd: string, peer?: string): Promise<GitStatusResponse> {
+async function fetchGitStatus(cwd: string, peer?: string, signal?: AbortSignal): Promise<GitStatusResponse> {
   const params = new URLSearchParams({ cwd });
-  const res = await fetch(`${apiFor(peer, `git/status?${params.toString()}`)}`);
+  const res = await fetch(`${apiFor(peer, `git/status?${params.toString()}`)}`, { signal });
   if (!res.ok) throw new Error(`Failed to load Git status (HTTP ${res.status})`);
   return res.json() as Promise<GitStatusResponse>;
 }
@@ -2337,6 +2337,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     const generation = workspaceRef.current.generation;
     gitStatusGenerationRef.current = null;
     gitAiRequestRef.current += 1;
@@ -2362,7 +2363,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     setGitFiles([]);
     setGitLineStats({ additions: 0, deletions: 0 });
     const requestPeer = remotePeer;
-    fetchGitStatus(cwd, requestPeer)
+    fetchGitStatus(cwd, requestPeer, controller.signal)
       .then((status) => {
         if (!cancelled && generation === workspaceRef.current.generation) {
           gitStatusGenerationRef.current = status.isGitRepository ? generation : null;
@@ -2383,7 +2384,10 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
           setGitLineStats({ additions: 0, deletions: 0 });
         }
       });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [cwd, remotePeer, refreshKey, treeRefreshKey]);
 
   const runGitAi = useCallback(async (mode: GitAiMode) => {
@@ -2777,9 +2781,9 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
             <button
               type="button"
               onClick={closeFilterSettings}
-              style={{ border: "none", background: "none", color: "var(--text-dim)", cursor: "pointer", fontSize: 12 }}
-              onMouseEnter={(e) => { e.currentTarget.style.color = "var(--text)"; }}
-              onMouseLeave={(e) => { e.currentTarget.style.color = "var(--text-dim)"; }}
+              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", height: 28, padding: "0 8px", borderRadius: 6, border: "1px solid var(--border)", background: "var(--bg)", color: "var(--text-muted)", cursor: "pointer", fontSize: 12 }}
+              onMouseEnter={(e) => { e.currentTarget.style.color = "var(--text)"; e.currentTarget.style.background = "var(--bg-hover)"; e.currentTarget.style.borderColor = "var(--text-muted)"; }}
+              onMouseLeave={(e) => { e.currentTarget.style.color = "var(--text-muted)"; e.currentTarget.style.background = "var(--bg)"; e.currentTarget.style.borderColor = "var(--border)"; }}
             >
               {t("settings.saveAndClose")}
             </button>
@@ -2829,10 +2833,13 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
             <input type="checkbox" checked={filter.hideDot} onChange={(e) => applyFilter({ ...filter, hideDot: e.target.checked })} />
             {t("explorerFilter.hideDot")}
           </label>
-          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text)", marginBottom: 12, cursor: "pointer" }}>
-            <input type="checkbox" checked={filter.hideGitIgnored} onChange={(e) => applyFilter({ ...filter, hideGitIgnored: e.target.checked })} />
-            {t("explorerFilter.hideGitIgnored")}
-          </label>
+          <div style={{ marginBottom: 12 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text)", cursor: "pointer" }}>
+              <input type="checkbox" checked={filter.hideGitIgnored} onChange={(e) => applyFilter({ ...filter, hideGitIgnored: e.target.checked })} />
+              {t("explorerFilter.hideGitIgnored")}
+            </label>
+            <div style={{ marginTop: 4, paddingLeft: 21, fontSize: 11, color: "var(--text-dim)", lineHeight: 1.45 }}>{t("explorerFilter.gitIgnoredHint")}</div>
+          </div>
           <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 6 }}>{t("explorerFilter.customNames")}</div>
           <textarea
             value={draftCustomText}
@@ -2864,7 +2871,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
             })}
           </div>
           <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 6 }}>{t("explorerFilter.fileFormats")}</div>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4, marginBottom: 10, maxHeight: 140, overflowY: "auto" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4, maxHeight: 140, overflowY: "auto" }}>
             {HIDEABLE_FILE_EXTS.map((ext) => {
               const checked = filter.hideExts.includes(ext.toLowerCase());
               return (
@@ -2884,11 +2891,30 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
               );
             })}
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" onClick={() => { setDraftCustomText(""); applyFilter(DEFAULT_EXPLORER_FILTER); }} style={{ height: 28, padding: "0 10px", borderRadius: 6, border: "1px solid var(--border)", background: "var(--bg)", color: "var(--text-muted)", cursor: "pointer", fontSize: 11 }}>{t("explorerFilter.restoreDefaults")}</button>
-            <button type="button" onClick={closeFilterSettings} style={{ height: 28, padding: "0 10px", borderRadius: 6, border: "1px solid var(--accent)", background: "var(--accent)", color: "#fff", cursor: "pointer", fontSize: 11 }}>{t("explorerFilter.done")}</button>
+          <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)", display: "flex", alignItems: "center", justifyContent: "flex-start", gap: 8 }}>
+            <button
+              type="button"
+              onClick={() => { setDraftCustomText(""); applyFilter(DEFAULT_EXPLORER_FILTER); }}
+              style={{ display: "inline-flex", alignItems: "center", gap: 5, height: 28, padding: "0 14px", borderRadius: 6, border: "1px solid color-mix(in srgb, var(--text-muted) 35%, transparent)", background: "color-mix(in srgb, var(--text-muted) 10%, var(--bg))", color: "var(--text-muted)", cursor: "pointer", fontSize: 12, fontWeight: 600 }}
+              onMouseEnter={(e) => { e.currentTarget.style.background = "color-mix(in srgb, var(--text-muted) 16%, var(--bg))"; }}
+              onMouseLeave={(e) => { e.currentTarget.style.background = "color-mix(in srgb, var(--text-muted) 10%, var(--bg))"; }}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                <path d="M3 3v5h5" />
+              </svg>
+              {t("explorerFilter.restoreDefaults")}
+            </button>
+            <button
+              type="button"
+              onClick={closeFilterSettings}
+              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", height: 28, padding: "0 14px", borderRadius: 6, border: "1px solid color-mix(in srgb, var(--accent) 35%, transparent)", background: "color-mix(in srgb, var(--accent) 10%, var(--bg))", color: "var(--accent)", cursor: "pointer", fontSize: 12, fontWeight: 600 }}
+              onMouseEnter={(e) => { e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 16%, var(--bg))"; }}
+              onMouseLeave={(e) => { e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 10%, var(--bg))"; }}
+            >
+              {t("explorerFilter.done")}
+            </button>
           </div>
-          <div style={{ marginTop: 8, fontSize: 10, color: "var(--text-dim)", lineHeight: 1.45 }}>{t("explorerFilter.gitIgnoredHint")}</div>
         </div>
       )}
 

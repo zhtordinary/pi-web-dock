@@ -25,15 +25,21 @@ export interface ReaderSelectOptionAction {
   onClick: () => void;
 }
 
+export interface ReaderSelectOptionToggle {
+  checked: boolean;
+  onChange: () => void;
+}
+
 export interface ReaderSelectOption {
   value: string;
   label: ReactNode;
   menuLabel?: ReactNode;
-  kind?: "option" | "group";
+  kind?: "option" | "group" | "toggle";
   disabled?: boolean;
   onContextMenu?: MouseEventHandler<HTMLButtonElement>;
   onContextMenuKey?: KeyboardEventHandler<HTMLButtonElement>;
   action?: ReaderSelectOptionAction;
+  toggle?: ReaderSelectOptionToggle;
 }
 
 export interface ReaderSelectTriggerRenderProps {
@@ -47,7 +53,6 @@ export interface ReaderSelectTriggerRenderProps {
 }
 
 type MenuPlacement = "above" | "below";
-type MenuAlign = "start" | "end";
 type MenuPosition = { top: number; left: number };
 
 export function announceReaderMenuOpen(id: string): void {
@@ -79,7 +84,6 @@ interface ReaderFloatingCommonProps {
   appearance?: "field";
   containerClassName?: string;
   placement?: MenuPlacement;
-  align?: MenuAlign;
   containerStyle?: CSSProperties;
   triggerStyle?: CSSProperties;
   triggerLabel?: ReactNode;
@@ -128,7 +132,6 @@ function ReaderFloatingMenu(props: ReaderFloatingMenuProps) {
     ariaLabel,
     title,
     placement = "below",
-    align = "start",
     containerStyle,
     triggerStyle,
     menuMinWidth = "max-content",
@@ -168,7 +171,7 @@ function ReaderFloatingMenu(props: ReaderFloatingMenuProps) {
     const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
     const margin = 8;
     const left = Math.min(
-      Math.max(margin, align === "end" ? rect.right - menuWidth : rect.left),
+      Math.max(margin, rect.left),
       Math.max(margin, viewportWidth - menuWidth - margin),
     );
     let top = placement === "above" ? rect.top - menuHeight - 4 : rect.bottom + 4;
@@ -181,7 +184,7 @@ function ReaderFloatingMenu(props: ReaderFloatingMenuProps) {
       left,
       top: Math.min(Math.max(margin, top), Math.max(margin, viewportHeight - menuHeight - margin)),
     });
-  }, [align, placement]);
+  }, [placement]);
 
   useEffect(() => {
     if (!open) {
@@ -256,6 +259,10 @@ function ReaderFloatingMenu(props: ReaderFloatingMenuProps) {
 
   const selectOption = (option: ReaderSelectOption) => {
     if (disabled || option.disabled || option.kind === "group") return;
+    if (option.kind === "toggle") {
+      option.toggle?.onChange();
+      return;
+    }
     if (props.mode === "multiple") {
       if (option.value === allValue) {
         props.onChange([]);
@@ -341,13 +348,16 @@ function ReaderFloatingMenu(props: ReaderFloatingMenuProps) {
             </div>
           );
         }
-        const isSelected = props.mode === "multiple"
-          ? option.value === allValue ? props.values.length === 0 : selectedValues.has(option.value)
-          : option.value === props.value;
+        const isToggle = option.kind === "toggle";
+        const isSelected = isToggle
+          ? Boolean(option.toggle?.checked)
+          : props.mode === "multiple"
+            ? option.value === allValue ? props.values.length === 0 : selectedValues.has(option.value)
+            : option.value === props.value;
         const content = props.renderOption
           ? props.renderOption(option, isSelected)
           : <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{option.menuLabel ?? option.label}</span>;
-        if (props.mode === "single" && props.renderOption && !option.action) {
+        if (props.mode === "single" && props.renderOption && !option.action && !isToggle) {
           return (
             <SelectorRow
               key={option.value}
@@ -368,7 +378,8 @@ function ReaderFloatingMenu(props: ReaderFloatingMenuProps) {
           minHeight: optionMinHeight,
           padding: "7px 12px",
           border: "none",
-          borderRadius: 4,
+          borderTop: isToggle ? "1px solid color-mix(in srgb, var(--border) 72%, transparent)" : "none",
+          borderRadius: isToggle ? 0 : 4,
           background: isSelected ? "var(--bg-selected)" : "none",
           color: isSelected ? "var(--text)" : "var(--text-muted)",
           cursor: "pointer",
@@ -391,6 +402,8 @@ function ReaderFloatingMenu(props: ReaderFloatingMenuProps) {
             key={option.value}
             role="option"
             aria-selected={isSelected}
+            aria-pressed={isToggle ? isSelected : undefined}
+            data-reader-floating-toggle={isToggle ? "true" : undefined}
             disabled={option.disabled}
             onClick={() => selectOption(option)}
             onContextMenu={option.onContextMenu}

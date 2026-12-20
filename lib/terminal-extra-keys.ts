@@ -1,11 +1,13 @@
-export type TerminalExtraKey = "Escape" | "Tab" | "/" | "-" | "Home" | "End"
+export type TerminalExtraKey = "Escape" | "Tab" | "Enter" | "/" | "-" | "Home" | "End"
   | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "PageUp" | "PageDown";
 export type TerminalModifier = "ctrl" | "alt";
 export interface TerminalModifiers { ctrl: boolean; alt: boolean }
 
+export const NO_TERMINAL_MODIFIERS: TerminalModifiers = Object.freeze({ ctrl: false, alt: false });
+
 export const TERMINAL_EXTRA_KEYS: readonly (TerminalExtraKey | TerminalModifier)[] = [
   "Escape", "/", "-", "Home", "ArrowUp", "End", "PageUp",
-  "Tab", "ctrl", "alt", "ArrowLeft", "ArrowDown", "ArrowRight", "PageDown",
+  "Tab", "ctrl", "alt", "ArrowLeft", "ArrowDown", "ArrowRight", "PageDown", "Enter",
 ];
 
 export function applyTerminalModifiers(data: string, modifiers: TerminalModifiers): string {
@@ -32,6 +34,7 @@ export function terminalExtraKeySequence(key: TerminalExtraKey, modifiers: Termi
     const code = key === "PageUp" ? 5 : 6;
     return parameter > 1 ? `\x1b[${code};${parameter}~` : `\x1b[${code}~`;
   }
+  if (key === "Enter") return modifiers.alt ? "\x1b\r" : "\r";
   if (key === "Escape") return modifiers.alt ? "\x1b\x1b" : "\x1b";
   if (key === "Tab") return modifiers.alt ? "\x1b\t" : "\t";
   return applyTerminalModifiers(key, modifiers);

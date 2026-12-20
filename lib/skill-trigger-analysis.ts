@@ -25,13 +25,13 @@ import { getGlobalSettingsPath, readGlobalSettings, updateGlobalSettings } from 
 import { ResourceSettingsError } from "@/lib/resource-config-file";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { applyFastModeToPayload, assertFastModeAvailable, readResponseSpeedSetting, type FastModeModelLike, type FastModeSelection } from "@/lib/fast-mode";
+import { DEFAULT_MODEL_MAX_RETRIES, parseModelMaxRetries } from "@/lib/model-retry";
 
 const STORE_VERSION = 2;
 const STORE_FILE_NAME = "skill-trigger-modes.json";
 const MAX_SKILL_CONTENT_CHARS = 28_000;
 const MAX_REASON_CHARS = 240;
 const ANALYSIS_TIMEOUT_MS = 30_000;
-const ANALYSIS_MAX_TOKENS = 180;
 /** Upper bound for one refresh batch so a stalled model cannot run forever. */
 const REFRESH_BUDGET_MS = 8_000;
 /** Upper bound for resolving the analysis runtime (services + model lookup). */
@@ -41,6 +41,7 @@ const STORE_LOCK_RETRY_MS = 25;
  *  budget must still record fallback metadata rather than drop it. */
 const STORE_LOCK_TIMEOUT_MS = 5_000;
 const STORE_LOCK_STALE_MS = 30_000;
+const LEGACY_PACKAGE_KEY = /^(global:package:.+)@([0-9a-f]{40})(:skills\/.*)$/i;
 
 export const SKILL_TRIGGER_ANALYSIS_PROMPT_VERSION = 3;
 const MANUAL_DECLARATION_REASON = "技能声明仅手动调用";
@@ -67,7 +68,7 @@ type CompletionRuntime = {
       systemPrompt: string;
       messages: Array<{ role: "user"; content: string; timestamp: number }>;
     },
-    options: { maxTokens: number; maxRetries: number; timeoutMs: number; reasoning?: string; onPayload?: (payload: unknown, model: FastModeModelLike) => unknown },
+    options: { maxRetries: number; timeoutMs: number; reasoning?: string; onPayload?: (payload: unknown, model: FastModeModelLike) => unknown },
   ) => Promise<{
     stopReason?: string;
     errorMessage?: string;
@@ -84,6 +85,7 @@ export interface SkillTriggerAnalysisStats {
 
 export const SKILL_TRIGGER_ANALYSIS_MODEL_SETTING = "piWebSkillTriggerAnalysisModel";
 export const SKILL_TRIGGER_ANALYSIS_THINKING_SETTING = "piWebSkillTriggerAnalysisThinking";
+export const SKILL_TRIGGER_ANALYSIS_RETRY_SETTING = "piWebSkillTriggerAnalysisMaxRetries";
 const SKILL_TRIGGER_ANALYSIS_SPEED_SETTING = "piWebSkillTriggerAnalysisResponseSpeed";
 export type SkillTriggerAnalysisModelSelection = { provider: string; modelId: string };
 export type SkillTriggerAnalysisThinking = string;
@@ -92,6 +94,7 @@ export interface SkillTriggerAnalysisModelSetting {
   model: SkillTriggerAnalysisModelSelection | null;
   thinking: SkillTriggerAnalysisThinking;
   fastMode: FastModeSelection;
+  maxRetries: number;
   revision: string;
 }
 
@@ -121,7 +124,12 @@ export function parseSkillTriggerAnalysisThinking(value: unknown): SkillTriggerA
 }
 
 function analysisSettingsRevision(settings: Record<string, unknown>): string {
-  return createHash("sha256").update(JSON.stringify(settings)).digest("hex");
+  return createHash("sha256").update(JSON.stringify({
+    model: settings[SKILL_TRIGGER_ANALYSIS_MODEL_SETTING],
+    thinking: settings[SKILL_TRIGGER_ANALYSIS_THINKING_SETTING],
+    speed: settings[SKILL_TRIGGER_ANALYSIS_SPEED_SETTING],
+    maxRetries: settings[SKILL_TRIGGER_ANALYSIS_RETRY_SETTING],
+  })).digest("hex");
 }
 
 export async function readSkillTriggerAnalysisModelSetting(
@@ -131,6 +139,7 @@ export async function readSkillTriggerAnalysisModelSetting(
     model: parseSkillTriggerAnalysisModel(settings[SKILL_TRIGGER_ANALYSIS_MODEL_SETTING]),
     thinking: parseSkillTriggerAnalysisThinking(settings[SKILL_TRIGGER_ANALYSIS_THINKING_SETTING]),
     fastMode: readResponseSpeedSetting(settings[SKILL_TRIGGER_ANALYSIS_SPEED_SETTING]),
+    maxRetries: parseModelMaxRetries(settings[SKILL_TRIGGER_ANALYSIS_RETRY_SETTING]),
     revision: analysisSettingsRevision(settings),
   }));
 }
@@ -141,9 +150,11 @@ export async function writeSkillTriggerAnalysisModelSetting(
   model: SkillTriggerAnalysisModelSelection | null,
   thinking: SkillTriggerAnalysisThinking = "auto",
   fastMode: FastModeSelection = "default",
+  maxRetries = DEFAULT_MODEL_MAX_RETRIES,
 ): Promise<SkillTriggerAnalysisModelSetting> {
   const nextModel = parseSkillTriggerAnalysisModel(model);
   const nextThinking = parseSkillTriggerAnalysisThinking(thinking);
+  const nextMaxRetries = parseModelMaxRetries(maxRetries);
   return updateGlobalSettings(getGlobalSettingsPath(agentDir), (settings) => {
     const revision = analysisSettingsRevision(settings);
     if (revision !== expectedRevision) {
@@ -155,7 +166,9 @@ export async function writeSkillTriggerAnalysisModelSetting(
     else settings[SKILL_TRIGGER_ANALYSIS_THINKING_SETTING] = nextThinking;
     if (fastMode === "default") delete settings[SKILL_TRIGGER_ANALYSIS_SPEED_SETTING];
     else settings[SKILL_TRIGGER_ANALYSIS_SPEED_SETTING] = readResponseSpeedSetting(fastMode);
-    return { model: nextModel, thinking: nextThinking, fastMode, revision: analysisSettingsRevision(settings) };
+    if (nextMaxRetries === DEFAULT_MODEL_MAX_RETRIES) delete settings[SKILL_TRIGGER_ANALYSIS_RETRY_SETTING];
+    else settings[SKILL_TRIGGER_ANALYSIS_RETRY_SETTING] = nextMaxRetries;
+    return { model: nextModel, thinking: nextThinking, fastMode, maxRetries: nextMaxRetries, revision: analysisSettingsRevision(settings) };
   });
 }
 
@@ -177,7 +190,36 @@ function normalizePath(filePath: string): string {
   return resolve(filePath);
 }
 
-function readStore(agentDir: string, scope: StoreScope = "global", cwd = agentDir): SkillTriggerStore {
+function normalizeStoredKey(key: string): string {
+  const match = key.match(LEGACY_PACKAGE_KEY);
+  return match ? `${match[1]}${match[3]}` : key;
+}
+
+function metadataTimestamp(metadata: SkillTriggerMetadata): string {
+  return typeof metadata.analyzedAt === "string" ? metadata.analyzedAt : "";
+}
+
+function normalizeStore(store: SkillTriggerStore): { store: SkillTriggerStore; changed: boolean } {
+  const skills: Record<string, SkillTriggerMetadata> = {};
+  const legacy = new Map<string, boolean>();
+  let changed = false;
+  for (const [key, metadata] of Object.entries(store.skills)) {
+    const normalizedKey = normalizeStoredKey(key);
+    const isLegacy = normalizedKey !== key;
+    const previous = skills[normalizedKey];
+    const previousIsLegacy = legacy.get(normalizedKey) ?? false;
+    if (!previous
+      || (previousIsLegacy && !isLegacy)
+      || (previousIsLegacy === isLegacy && metadataTimestamp(metadata) >= metadataTimestamp(previous))) {
+      skills[normalizedKey] = metadata;
+      legacy.set(normalizedKey, isLegacy);
+    }
+    if (isLegacy || (previous && previous !== metadata)) changed = true;
+  }
+  return { store: { version: STORE_VERSION, skills }, changed };
+}
+
+function readStoreFile(agentDir: string, scope: StoreScope = "global", cwd = agentDir): SkillTriggerStore {
   try {
     const parsed = JSON.parse(readFileSync(storePath(agentDir, scope, cwd), "utf8")) as Partial<SkillTriggerStore>;
     if (parsed.version !== STORE_VERSION || !parsed.skills || typeof parsed.skills !== "object") {
@@ -187,6 +229,10 @@ function readStore(agentDir: string, scope: StoreScope = "global", cwd = agentDi
   } catch {
     return { version: STORE_VERSION, skills: {} };
   }
+}
+
+function readStore(agentDir: string, scope: StoreScope = "global", cwd = agentDir): SkillTriggerStore {
+  return normalizeStore(readStoreFile(agentDir, scope, cwd)).store;
 }
 
 function resolveStoreWritePath(target: string): string {
@@ -216,7 +262,11 @@ function isProjectSkill(skill: SkillKeyInput): boolean {
   return skill.sourceInfo?.scope === "project";
 }
 
-/** Stable for global resources across device home directories. */
+function stablePackageSource(source: string): string {
+  return source.replace(/@([0-9a-f]{40})$/i, "");
+}
+
+/** Stable for global resources across device home directories and Package revisions. */
 export function skillTriggerMetadataKey(skill: SkillKeyInput): string {
   if (isProjectSkill(skill)) return `project:path:${normalizePath(skill.filePath)}`;
   const sourceInfo = skill.sourceInfo;
@@ -227,23 +277,23 @@ export function skillTriggerMetadataKey(skill: SkillKeyInput): string {
   const baseDir = sourceInfo?.baseDir ?? "";
   const relativePath = relative(baseDir, skill.filePath).replaceAll("\\", "/") || basename(skill.filePath);
   if (install?.source) {
-    return `global:package:${install.source}:${install.skillPath ?? skill.pluginResourceKey ?? relativePath}`;
+    return `global:package:${stablePackageSource(install.source)}:${install.skillPath ?? skill.pluginResourceKey ?? relativePath}`;
   }
   if (sourceInfo?.origin === "package" && sourceInfo.source) {
-    return `global:package:${sourceInfo.source}:${skill.pluginResourceKey ?? relativePath}`;
+    return `global:package:${stablePackageSource(sourceInfo.source)}:${skill.pluginResourceKey ?? relativePath}`;
   }
   return `global:top-level:${sourceInfo?.source ?? "auto"}:${relativePath}`;
 }
 
-/** Merge metadata into agentDir-owned store; deployment may symlink its global file. */
-function mergeStore(
+type StoreMutation = (store: SkillTriggerStore) => { store: SkillTriggerStore; changed: boolean };
+
+function updateStoreWithLock(
   agentDir: string,
-  updates: Record<string, SkillTriggerMetadata>,
   timeoutMs: number,
   scope: StoreScope,
   cwd: string,
+  mutation: StoreMutation,
 ): boolean {
-  if (Object.keys(updates).length === 0) return true;
   const target = storePath(agentDir, scope, cwd);
   const lockPath = `${target}.lock`;
   const deadline = Date.now() + timeoutMs;
@@ -269,8 +319,9 @@ function mergeStore(
   }
   if (!held) return false;
   try {
-    const merged = { ...readStore(agentDir, scope, cwd).skills, ...updates };
-    writeStore(agentDir, { version: STORE_VERSION, skills: merged }, scope, cwd);
+    const normalized = normalizeStore(readStoreFile(agentDir, scope, cwd));
+    const result = mutation(normalized.store);
+    if (normalized.changed || result.changed) writeStore(agentDir, result.store, scope, cwd);
     return true;
   } finally {
     try {
@@ -279,6 +330,61 @@ function mergeStore(
       // Another writer already cleared the stale lock.
     }
   }
+}
+
+/** Merge metadata into agentDir-owned store; deployment may symlink its global file. */
+function mergeStore(
+  agentDir: string,
+  updates: Record<string, SkillTriggerMetadata>,
+  timeoutMs: number,
+  scope: StoreScope,
+  cwd: string,
+): boolean {
+  if (Object.keys(updates).length === 0) return true;
+  return updateStoreWithLock(agentDir, timeoutMs, scope, cwd, (store) => ({
+    store: { version: STORE_VERSION, skills: { ...store.skills, ...updates } },
+    changed: true,
+  }));
+}
+
+export interface SkillTriggerMetadataPruneResult {
+  removed: number;
+  deferred: boolean;
+}
+
+/** Keep the derived Package cache aligned with the currently discovered catalog. */
+export function pruneSkillTriggerMetadata(
+  skills: SkillKeyInput[],
+  agentDir = getAgentDir(),
+  scope: "global" | "project" = "global",
+  cwd = agentDir,
+  timeoutMs = STORE_LOCK_TIMEOUT_MS,
+): SkillTriggerMetadataPruneResult {
+  const currentPackageKeys = new Set(
+    skills
+      .filter((skill) => scope === "global" && !isProjectSkill(skill)
+        && (skill.install?.source || skill.sourceInfo?.origin === "package"))
+      .map((skill) => skillTriggerMetadataKey(skill)),
+  );
+  let removed = 0;
+  const updated = updateStoreWithLock(agentDir, timeoutMs, scope, cwd, (store) => {
+    const next: Record<string, SkillTriggerMetadata> = {};
+    let changed = false;
+    for (const [key, metadata] of Object.entries(store.skills)) {
+      const normalizedKey = normalizeStoredKey(key);
+      if (scope === "global"
+        && normalizedKey.startsWith("global:package:")
+        && !currentPackageKeys.has(normalizedKey)) {
+        removed += 1;
+        changed = true;
+        continue;
+      }
+      next[normalizedKey] = metadata;
+      if (normalizedKey !== key) changed = true;
+    }
+    return { store: { version: STORE_VERSION, skills: next }, changed };
+  });
+  return { removed, deferred: !updated };
 }
 
 function hashContent(content: string): string {
@@ -492,6 +598,7 @@ type ResolvedAnalysisModel = {
   model: unknown;
   thinking?: string;
   fastMode: FastModeSelection;
+  maxRetries: number;
 };
 
 async function resolveAnalysisModel(cwd: string, agentDir: string): Promise<ResolvedAnalysisModel> {
@@ -530,7 +637,7 @@ async function resolveAnalysisModelUnbounded(cwd: string, agentDir: string): Pro
   }
   // SAFETY: ModelRuntime implements completeSimple and conforms to CompletionRuntime at runtime.
   const runtime = services.modelRuntime as unknown as CompletionRuntime;
-  return { runtime, model: selected.model, fastMode: configured.fastMode, ...(thinking ? { thinking } : {}) };
+  return { runtime, model: selected.model, fastMode: configured.fastMode, maxRetries: configured.maxRetries, ...(thinking ? { thinking } : {}) };
 }
 
 async function analyzeWithModel(
@@ -547,8 +654,7 @@ async function analyzeWithModel(
       timestamp: Date.now(),
     }],
   }, {
-    maxTokens: ANALYSIS_MAX_TOKENS,
-    maxRetries: 1,
+    maxRetries: model.maxRetries,
     timeoutMs: Math.min(ANALYSIS_TIMEOUT_MS, timeoutMs),
     ...(model.thinking ? { reasoning: model.thinking } : {}),
     onPayload: (payload, requestModel) => applyFastModeToPayload(payload, model.fastMode, requestModel),

@@ -8,6 +8,106 @@ const source = await readFile(new URL("./SessionSidebar.tsx", import.meta.url), 
 const appShell = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
 const sessionItemSource = source.slice(source.indexOf("function SessionItem("));
 
+function compileSourceExpression(expression, context) {
+  const output = ts.transpileModule(`globalThis.__compiled = (${expression});`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  runInNewContext(output, context);
+  return context.__compiled;
+}
+
+function sourceCallback(startMarker, endMarker) {
+  const start = source.indexOf(startMarker);
+  const end = source.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, `missing production callback: ${startMarker}`);
+  const block = source.slice(start, end);
+  const open = block.indexOf("useCallback(") + "useCallback(".length;
+  const deps = block.lastIndexOf("  }, [");
+  assert.ok(open >= "useCallback(".length && deps > open, `missing callback dependencies: ${startMarker}`);
+  return block.slice(open, deps + 3).replace(/,\\s*$/, "");
+}
+
+function sourceEffect(startMarker, endMarker) {
+  const start = source.indexOf(startMarker);
+  const end = source.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, `missing production effect: ${startMarker}`);
+  const block = source.slice(source.lastIndexOf("useEffect(() => {", start), end + endMarker.length);
+  const open = block.indexOf("useEffect(") + "useEffect(".length;
+  const deps = block.lastIndexOf("  }, [");
+  assert.ok(open >= "useEffect(".length && deps > open, `missing effect dependencies: ${startMarker}`);
+  return block.slice(open, deps + 3).replace(/,\\s*$/, "");
+}
+
+function sessionRefreshHarness() {
+  const loadExpression = sourceCallback(
+    "  const loadSessions = useCallback",
+    "  useEffect(() => {",
+  );
+  const runningExpression = sourceEffect(
+    "    const snapshotReady = !loading && sessionListSnapshotView === showArchived;",
+    "  }, [effectiveRunningSessionIds, selectedSessionId, allSessions, loadSessions, onBackgroundTaskDone, loading, sessionListSnapshotView, showArchived]);",
+  );
+  const state = {
+    loading: true,
+    snapshotView: null,
+    allSessions: [],
+    running: new Set(),
+    unread: new Set(),
+    requests: [],
+    loads: [],
+    completed: [],
+  };
+  const refs = {
+    currentArchiveView: { current: false },
+    sessionLoadRequest: { current: 0 },
+    sessionLoadInFlight: { current: null },
+    previousRunning: { current: new Set() },
+    pendingRunning: { current: { view: false, ids: new Set() } },
+    pendingCompleted: { current: { view: false, ids: new Set() } },
+  };
+  const fetch = (url) => new Promise((resolve, reject) => state.requests.push({ url, resolve, reject }));
+  const loadSessionActivityTimes = async () => {};
+  const runLoad = (...args) => {
+    const promise = loadSessions(...args);
+    state.loads.push(promise);
+    return promise;
+  };
+  const base = {
+    fetch,
+    URLSearchParams,
+    showArchived: false,
+    currentArchiveViewRef: refs.currentArchiveView,
+    sessionLoadRequestRef: refs.sessionLoadRequest,
+    sessionLoadInFlightRef: refs.sessionLoadInFlight,
+    loadSessionActivityTimes,
+    shouldApplySessionListResponse: (requestId, currentId) => requestId === currentId,
+    setLoading: (value) => { state.loading = value; },
+    setAllSessions: (value) => { state.allSessions = typeof value === "function" ? value(state.allSessions) : value; },
+    setSessionListSnapshotView: (value) => { state.snapshotView = value; },
+    setError: () => {},
+  };
+  const loadSessions = compileSourceExpression(loadExpression, base);
+  const applyRunning = (running) => {
+    state.running = running;
+    const context = {
+      effectiveRunningSessionIds: running,
+      selectedSessionId: null,
+      allSessions: state.allSessions,
+      loadSessions: runLoad,
+      onBackgroundTaskDone: (ids) => state.completed.push(Array.from(ids)),
+      loading: state.loading,
+      sessionListSnapshotView: state.snapshotView,
+      showArchived: false,
+      pendingRunningRefreshRef: refs.pendingRunning,
+      pendingBackgroundDoneRef: refs.pendingCompleted,
+      previousRunningSessionIdsRef: refs.previousRunning,
+      setUnreadSessionIds: (update) => { state.unread = typeof update === "function" ? update(state.unread) : update; },
+    };
+    return compileSourceExpression(runningExpression, context)();
+  };
+  return { state, load: runLoad, applyRunning };
+}
+
 test("local unread storage follows other tabs without using filtered session lists", () => {
   const start = source.indexOf('const UNREAD_SESSIONS_STORAGE_KEY =');
   const end = source.indexOf('/**\n * Return all projects', start);
@@ -80,7 +180,8 @@ test("search source labels render once and retain relative time", () => {
 
 test("context-injected sessions use the context icon without the fork glyph", () => {
   assert.match(sessionItemSource, /session\.contextSourceSessionId && \(\n/);
-  assert.match(sessionItemSource, /session\.parentSessionId \|\| \(!session\.contextSourceSessionId && depth > 0\)/);
+  assert.match(sessionItemSource, /session\.parentSessionId \|\| session\.relation\?\.kind === "fork" \|\| \(!session\.contextSourceSessionId && depth > 0\)/);
+  assert.match(sessionItemSource, /forkOriginLabelKey\(session\.relation\)/);
   assert.doesNotMatch(sessionItemSource, /session\.parentSessionId \|\| session\.contextSourceSessionId \|\|/);
 });
 
@@ -174,12 +275,48 @@ test("offers the downstream context-menu hook only on a normal session row", () 
   );
 });
 
+test("initial running events wait for the first session snapshot before forcing refresh", async () => {
+  const h = sessionRefreshHarness();
+  const initialLoad = h.load(true, false, true);
+  assert.deepEqual(h.state.requests.map(({ url }) => url), ["/api/sessions?summary=1"]);
+
+  h.applyRunning(new Set(["running-before-first-frame"]));
+  assert.deepEqual(h.state.requests.map(({ url }) => url), ["/api/sessions?summary=1"], "loading must not issue force=1");
+
+  h.state.requests[0].resolve({ ok: true, json: async () => ({ sessions: [] }) });
+  await initialLoad;
+  assert.equal(h.state.loading, false);
+  assert.equal(h.state.snapshotView, false);
+
+  h.applyRunning(new Set(["running-before-first-frame"]));
+  assert.deepEqual(h.state.requests.map(({ url }) => url), ["/api/sessions?summary=1", "/api/sessions?force=1"], "the pending unlisted run refreshes after the first frame");
+});
+
+test("first-frame running completion refreshes and reports background completion", async () => {
+  const h = sessionRefreshHarness();
+  const initialLoad = h.load(true, false, true);
+  h.applyRunning(new Set(["background-session"]));
+  h.state.requests[0].resolve({ ok: true, json: async () => ({ sessions: [] }) });
+  await initialLoad;
+  h.applyRunning(new Set(["background-session"]));
+  h.state.requests[1].resolve({ ok: true, json: async () => ({ sessions: [{ id: "background-session" }] }) });
+  await h.state.loads[1];
+
+  h.state.allSessions = [{ id: "background-session" }];
+  h.applyRunning(new Set());
+  assert.deepEqual(h.state.requests.map(({ url }) => url), ["/api/sessions?summary=1", "/api/sessions?force=1", "/api/sessions?force=1"]);
+  assert.deepEqual(h.state.completed, [["background-session"]]);
+  assert.ok(h.state.unread.has("background-session"));
+});
+
 test("manual and lifecycle refreshes bypass the server session-list cache", () => {
-  assert.match(source, /force \? "\/api\/sessions\?force=1" : "\/api\/sessions"/);
+  assert.match(source, /params\.set\("force", "1"\)/);
+  assert.match(source, /params\.set\("summary", "1"\)/);
+  assert.match(source, /fetch\(`\/api\/sessions\$\{query \? `\?\$\{query\}` : ""\}`/);
   assert.match(source, /cache: "no-store"/);
   assert.match(source, /const previousShowArchivedRef = useRef\(showArchived\);/);
   assert.match(source, /const viewChanged = previousShowArchivedRef\.current !== showArchived;/);
-  assert.match(source, /loadSessions\(isFirst \|\| viewChanged, !isFirst && !viewChanged\)/);
+  assert.match(source, /loadSessions\(isFirst \|\| viewChanged, !isFirst && !viewChanged, isFirst && !showArchived\)/);
   assert.match(source, /onClick=\{handleRefreshSessions\}/);
   assert.match(source, /loadSessions\(false, true\);[\s\S]*?onBackgroundTaskDone/);
 });
@@ -201,6 +338,41 @@ test("archive action releases its busy state after a successful response", () =>
   const searchResultSource = source.slice(source.indexOf("function SearchResultItem("));
   assert.match(searchResultSource, /if \(busy \|\| isRunning \|\| lifecycleManagedByParent\) return;/);
   assert.match(searchResultSource, /disabled=\{isRunning \|\| lifecycleManagedByParent\}/);
+  const searchArchive = searchResultSource.slice(searchResultSource.indexOf("const archive = async"), searchResultSource.indexOf("const remove = async"));
+  assert.doesNotMatch(searchArchive, /confirmSessionLifecycleScope|window\.confirm/);
+  assert.match(searchArchive, /fetch\(`\/api\/sessions\/\$\{encodeURIComponent\(hit\.id\)\}\/archive`/);
+  const searchRemove = searchResultSource.slice(searchResultSource.indexOf("const remove = async"));
+  assert.doesNotMatch(searchRemove, /confirmSessionLifecycleScope|window\.confirm/);
+  assert.match(searchRemove, /fetch\(`\/api\/sessions\/\$\{encodeURIComponent\(hit\.id\)\}`, \{ method: "DELETE" \}\)/);
+  const performDelete = sessionItemSource.slice(sessionItemSource.indexOf("const performDelete"), sessionItemSource.indexOf("const handleDeleteClick"));
+  assert.doesNotMatch(performDelete, /confirmSessionLifecycleScope|window\.confirm/);
+  assert.match(performDelete, /fetch\(`\/api\/sessions\/\$\{encodeURIComponent\(session\.id\)\}`, \{ method: "DELETE" \}\)/);
+});
+
+test("archive and restore submit directly without a lifecycle confirmation", async () => {
+  const expression = sourceCallback("  const handleArchiveClick = useCallback", "  const handleContextMenu = useCallback");
+  for (const [archived, ok] of [[false, true], [true, true], [false, false]]) {
+    const requests = [], busy = [], errors = [], completed = [], events = [];
+    let confirmations = 0;
+    const callback = compileSourceExpression(expression, {
+      session: { id: "session/id", archived }, archiving: false, isRunning: false, lifecycleManagedByParent: false, Error,
+      setArchiveError: (value) => errors.push(value), setArchiving: (value) => busy.push(value),
+      confirmSessionLifecycleScope: async () => { confirmations += 1; return false; },
+      fetch: async (url, init) => { requests.push({ url, method: init.method, body: JSON.parse(init.body) }); return { ok }; },
+      assertSessionMutationOk: async (response) => { if (!response.ok) throw new Error("rejected"); },
+      clearSessionActivityCache: () => {}, onArchived: (id) => completed.push(id),
+      window: { dispatchEvent: (event) => events.push(event.type) }, Event: class { constructor(type) { this.type = type; } },
+    });
+    let stopped = false;
+    await callback({ stopPropagation: () => { stopped = true; } });
+    assert.equal(stopped, true);
+    assert.equal(confirmations, 0);
+    assert.deepEqual(requests, [{ url: "/api/sessions/session%2Fid/archive", method: "POST", body: { archived: !archived } }]);
+    assert.deepEqual(busy, [true, false]);
+    assert.deepEqual(completed, ok ? ["session/id"] : []);
+    assert.deepEqual(events, ok ? ["pi-archive-intents-changed"] : []);
+    assert.deepEqual(errors, ok ? [null] : [null, "rejected"]);
+  }
 });
 
 test("deleting a search result invalidates the active chat and checks the response", () => {
@@ -247,7 +419,7 @@ test("sidebar coalesces passive requests without swallowing forced freshness", (
 test("keeps session and search empty states behind their loading states", () => {
   assert.match(
     source,
-    /loadSessions\(isFirst \|\| viewChanged, !isFirst && !viewChanged\)/,
+    /loadSessions\(isFirst \|\| viewChanged, !isFirst && !viewChanged, isFirst && !showArchived\)/,
   );
   assert.match(
     source,

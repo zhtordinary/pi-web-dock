@@ -510,7 +510,7 @@ test("production session-info UI follows metadata and cost requests from loading
     assert.match(topStatusAfter[0].textContent, /\$2\.50/);
     assert.match(afterPricing, /100/);
     assert.match(afterPricing, /25\.0%/);
-    assert.match(afterPricing, /\$2\.5000/);
+    assert.match(afterPricing, /\$2\.50/);
     assert.match(afterPricing, /2 subagent costs/);
     assert.match(afterPricing, /Compaction cost/);
     assert.match(afterPricing, /Recap cost/);
@@ -585,7 +585,7 @@ test("production session-info UI keeps partial, cached, and unknown cost states 
     assert.equal(topStatus.length, 1);
     assert.match(topStatus[0].textContent, /CH 8\.7%/);
     assert.match(topStatus[0].textContent, /≥\$1\.25/);
-    assert.match(container.textContent, /≥\$1\.2500/);
+    assert.match(container.textContent, /≥\$1\.25/);
     assert.match(container.textContent, /fixture\/unpriced/);
     assert.doesNotMatch(container.textContent, ZERO_COST);
   } finally {
@@ -701,6 +701,78 @@ test("production session-info UI marks an actual cost request failure as unavail
     const text = container.textContent;
     assert.match(text, /Unpriced/);
     assert.doesNotMatch(text, ZERO_COST);
+  } finally {
+    await React.act(async () => {
+      root.unmount();
+      await tick();
+    });
+    details.clearSessionDetailsCache();
+    controlled.restore();
+    restoreReactDomShim(previous);
+  }
+});
+
+test("top bar and session info panel display real antigravity cache hit rate and token counts from reader stats and cost", async () => {
+  const previous = installReactDomShim();
+  const controlled = installControlledFetch();
+  details.clearSessionDetailsCache();
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(RealSessionInfoHarness, { sessionId: "agy-real-stats", onTiming() {} }));
+      await tick();
+    });
+    const metadataRequest = controlled.requests.find((request) => request.url.includes("metadataOnly=1"));
+    const costRequest = controlled.requests.find((request) => request.url.includes("/cost"));
+    assert.ok(metadataRequest);
+    assert.ok(costRequest);
+
+    await React.act(async () => {
+      await resolvePendingRequests(controlled, (request) => request.url.includes("metadataOnly=1"), {
+        ...metadataResponseBody,
+        sessionId: "agy-real-stats",
+        stats: {
+          ...metadataResponseBody.stats,
+          sessionId: "agy-real-stats",
+          tokens: { input: 44354, output: 5365, cacheRead: 170519, cacheWrite: 0, total: 220238 },
+        },
+      });
+      await tick();
+    });
+    assert.match(container.textContent, /44\.4K/);
+    assert.match(container.textContent, /170\.5K/);
+    assert.match(container.textContent, /\(79\.4%\)/);
+    assert.doesNotMatch(container.textContent, /CH 79\.4%/);
+
+    await React.act(async () => {
+      const agyUsage = usage({ inputTokens: 44354, cachedInputTokens: 170519, cacheWriteTokens: 0, outputTokens: 5365, totalTokens: 220238 });
+      costRequest.resolve(response({
+        ...partialCostBody,
+        amount: 0,
+        status: "partial",
+        missingPriceModels: ["antigravity/gemini-4-hydrogen"],
+        pendingUsageCount: 0,
+        pendingUsageModels: [],
+        usage: agyUsage,
+        parentCost: { ...costSummary(0, 1, agyUsage), status: "partial", missingPriceModels: ["antigravity/gemini-4-hydrogen"] },
+        childCost: costSummary(0, 0, usage({ inputTokens: 0, outputTokens: 0, totalTokens: 0 })),
+        mainCost: { ...costSummary(0, 1, agyUsage), status: "partial", missingPriceModels: ["antigravity/gemini-4-hydrogen"] },
+        compactionCost: undefined,
+        recapCost: costSummary(0, 0, usage({ inputTokens: 0, outputTokens: 0, totalTokens: 0 })),
+        extensionCosts: [],
+        totalCost: { ...costSummary(0, 1, agyUsage), status: "partial", missingPriceModels: ["antigravity/gemini-4-hydrogen"] },
+      }));
+      costRequest.settled = true;
+      await tick();
+      await tick();
+    });
+    assert.match(container.textContent, /CH 79\.4%/);
+    assert.match(container.textContent, /44\.4K/);
+    assert.match(container.textContent, /5\.4K/);
+    assert.match(container.textContent, /170\.5K/);
+    assert.match(container.textContent, /\(79\.4%\)/);
   } finally {
     await React.act(async () => {
       root.unmount();

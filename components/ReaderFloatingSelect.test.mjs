@@ -40,6 +40,18 @@ test("floating menu consumes touch and click events before it closes", () => {
   assert.match(menu, /onClick=\{\(event\) => event\.stopPropagation\(\)\}/);
 });
 
+test("floating menus anchor their panel to the trigger's left edge", async () => {
+  assert.match(source, /Math\.max\(margin, rect\.left\)/);
+  assert.doesNotMatch(source, /rect\.right - menuWidth/);
+
+  for (const name of await readdir(new URL("./", import.meta.url))) {
+    if (!name.endsWith(".tsx")) continue;
+    const text = await readFile(new URL(name, import.meta.url), "utf8");
+    if (!text.includes("ReaderFloatingSelect")) continue;
+    assert.doesNotMatch(text, /\balign\s*=/, `${name} must use the shared left alignment`);
+  }
+});
+
 test("all Reader dropdown definitions reuse the shared menu instead of OS-native popups", async () => {
   for (const name of await readdir(new URL("./", import.meta.url))) {
     if (!name.endsWith(".tsx")) continue;

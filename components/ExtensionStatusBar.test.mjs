@@ -105,3 +105,22 @@ test("renders widgets and status text in one footer", () => {
   assert.match(html, /usage/);
   assert.match(html, /connected/);
 });
+
+test("custom footer replaces the regular status line but keeps widgets", () => {
+  const html = renderStatusBar({
+    statuses: [{ key: "status", text: "hidden" }],
+    footer: ["custom footer"],
+    widgets: [{ key: "usage", lines: ["42%"], placement: "belowEditor" }],
+  });
+
+  assert.match(html, /extension-footer/);
+  assert.match(html, /custom footer/);
+  assert.match(html, /extension-widget-triggers/);
+  assert.doesNotMatch(html, /extension-status-line/);
+});
+
+test("header and footer CSS provide bounded scrollable surfaces", async () => {
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+  assert.match(css, /\.extension-header[\s\S]*max-height:/);
+  assert.match(css, /\.extension-footer[\s\S]*overflow-y:\s*auto/);
+});

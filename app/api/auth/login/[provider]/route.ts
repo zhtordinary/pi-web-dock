@@ -201,6 +201,12 @@ export async function GET(
                 intervalSeconds: event.intervalSeconds ?? null,
                 expiresInSeconds: event.expiresInSeconds ?? null,
               });
+            } else if (event.type === "info") {
+              send({
+                type: "info",
+                message: event.message,
+                links: (event.links ?? []).map((link) => ({ url: link.url, label: link.label ?? null })),
+              });
             } else {
               send({ type: "progress", message: event.message });
             }

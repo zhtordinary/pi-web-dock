@@ -1,4 +1,10 @@
 import type { AgentMessage, AgentUsage, SessionEntry, SessionMessage, SessionUsageMetadata } from "./types";
+import { isSyntheticAgyBridgeUsage } from "./turn-usage";
+
+/** Maximum ids accepted by one stats request. */
+export const MAX_SESSION_STATS_IDS = 200;
+/** Yield between fixed-size groups so a long stats read does not monopolize Node's event loop. */
+export const SESSION_STATS_BATCH_SIZE = 20;
 
 export interface SessionFileStats {
   userMessages: number;
@@ -51,7 +57,7 @@ function addMessage(stats: SessionFileStats, message: SessionMessage): void {
     if (Array.isArray(message.content)) {
       stats.toolCalls += message.content.filter((c) => c.type === "toolCall").length;
     }
-    addUsage(stats, message.usage);
+    if (!isSyntheticAgyBridgeUsage(message)) addUsage(stats, message.usage);
   }
 }
 

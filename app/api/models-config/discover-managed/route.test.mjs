@@ -69,6 +69,26 @@ test("managed discovery rejects conflicting prices after endpoint normalization"
   }
 });
 
+test("managed discovery rejects non-HTTP plugin endpoints without fetching or writing", async () => {
+  const originalFetch = globalThis.fetch;
+  const original = JSON.stringify({ providers: { bridge: { api: "openai-completions", baseUrl: "agy-bridge://fixture", apiKey: "fixture-not-a-credential", models: [{ id: "one" }] } } });
+  await writeFile(modelsPath, original);
+  let requests = 0;
+  globalThis.fetch = async () => { requests += 1; throw new Error("unexpected fetch"); };
+  try {
+    const response = await POST(new Request("http://localhost/api/models-config/discover-managed", {
+      method: "POST", headers: { "Content-Type": "application/json", Host: "localhost" },
+      body: JSON.stringify({ providerName: "bridge" }),
+    }));
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, /No model-list endpoint/);
+    assert.equal(requests, 0);
+    assert.equal(await readFile(modelsPath, "utf8"), original);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("managed discovery exposes and rejects same-provider IDs at different endpoints", () => {
   const conflicts = collectModelEndpointConflicts("synthetic", [
     { id: "shared", api: "openai-completions", baseUrl: "https://east.example/v1" },

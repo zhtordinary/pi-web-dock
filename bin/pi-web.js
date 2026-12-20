@@ -22,7 +22,7 @@ const { getHelpText, parseLaunchOptions } = require("./pi-web-options");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { getNextNodeArgs } = require("./pi-web-node-args");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { wireChildProcessLifecycle } = require("./process-lifecycle");
+const { ignoreClosedOutput, wireChildProcessLifecycle } = require("./process-lifecycle");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { rotatePreviewSecrets } = require("./rotate-preview-secrets");
 
@@ -75,6 +75,7 @@ function startPiWeb({
   processImpl = process,
   rotateSecrets = rotatePreviewSecrets,
 } = {}) {
+  ignoreClosedOutput([processImpl.stdout, processImpl.stderr]);
   const launchOptions = parseLaunchOptions(args, env);
   if (launchOptions.help) return { help: true, started: false };
 
@@ -131,10 +132,12 @@ function startPiWeb({
   // Always run next's JS entry with node directly — avoids .bin symlink issues
   // and path-with-spaces problems on Windows when shell: true is used.
   const childEnv = { ...env, PI_WEB_HOSTNAME: hostname, PI_WEB_BOUND_PORT: port };
+  // Keep the Next.js process tied to this launcher. The IPC channel closes even
+  // when the launcher is killed, allowing instrumentation-node to stop Next.
   const child = spawnImpl(processImpl.execPath, getNextNodeArgs(nextBin, nextArgs), {
     cwd: packageDir,
-    stdio: ["inherit", "pipe", "inherit"],
-    env: childEnv,
+    stdio: ["inherit", "pipe", "inherit", "ipc"],
+    env: { ...childEnv, PI_WEB_LAUNCHER_IPC: "1" },
   });
   wireLifecycle(child);
 

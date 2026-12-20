@@ -106,12 +106,21 @@ test("graph removal never requests force, requires explicit confirmation for ign
   assert.match(testTranslator("en")("worktreeGraph.removeConfirmIgnored"), /ignored files/i);
 });
 
-test("mainline checkout renders directly under the main head node with one dirty status badge", () => {
+test("main worktree renders directly under the main head node with one dirty status badge", () => {
   assert.match(source, /const nodeMain = \(node\.mainPaths \?\? \[\]\)/);
   assert.match(source, /nodeMain\.map\(\(wt\) => renderWorktreeRow\(wt\)\)/);
   assert.match(source, /data-testid="worktree-wip-inline"/);
-  const nodeHeader = source.slice(source.indexOf("{/* Node Header Row */}"), source.indexOf("{/* Mainline Checkout Worktree */}"));
+  const nodeHeader = source.slice(source.indexOf("{/* Node Header Row */}"), source.indexOf("{/* Main Worktree */}"));
   assert.doesNotMatch(nodeHeader, /dirtySummary|wipFiles|worktree-wip-inline/);
+});
+
+test("main worktree uses the primary label and hides associated sessions", () => {
+  assert.match(source, /const showAssociatedSessions = Boolean\(selectedWorktree && !selectedWorktree\.isMain\)/);
+  assert.match(source, /\{showAssociatedSessions && \(\s*<section data-testid="worktree-associated-sessions"/);
+  assert.equal(testTranslator("en")("worktreeGraph.sourceMain"), "Main Worktree");
+  assert.equal(testTranslator("zh-CN")("worktreeGraph.sourceMain"), "主工作树");
+  assert.equal(testTranslator("zh-TW")("worktreeGraph.sourceMain"), "主工作樹");
+  assert.equal(testTranslator("zh-CN")("worktreeGraph.newSessionFromMain"), "在主工作树新建会话");
 });
 
 test("shortPath uses shortenPath and does not hardcode dot or main branch", () => {
@@ -125,6 +134,21 @@ test("github buttons render when project has a GitHub remote", () => {
   assert.match(source, /worktreeGraph\.openInGithub/);
   assert.match(source, /worktreeGraph\.openBranchInGithub/);
   assert.match(source, /GitHubIcon/);
+});
+
+test("HEAD history renders a paginated load-more control", () => {
+  assert.match(source, /hasMoreCommits/);
+  assert.match(source, /loadMoreInspectionCommits/);
+  assert.match(source, /data-testid="worktree-commits-load-more"/);
+  assert.match(source, /commitLimit/);
+  assert.match(source, /commitSkip/);
+  assert.match(source, /worktreeGraph\.loadMoreCommits/);
+});
+
+test("Git graph does not subscribe to background refresh events while open", () => {
+  assert.doesNotMatch(source, /openReaderEventSource/);
+  assert.doesNotMatch(source, /pi-web:worktree-management-changed/);
+  assert.match(source, /onClick=\{\(\) => \{[\s\S]*?fetchGraph\(true\)/);
 });
 
 test("dirty files and scoped commits render as separate sections", () => {

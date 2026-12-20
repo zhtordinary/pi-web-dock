@@ -1,9 +1,10 @@
 import { getGlobalSettingsPath, updateGlobalSettings } from "@/lib/global-settings-file";
 import { NextResponse } from "next/server";
 import { refreshRpcSessionModels, MODEL_RUNTIME_REFRESH_TIMEOUT_MS } from "@/lib/rpc-manager";
-import { ContextWindowError, normalizeContextWindowOverrides } from "@/lib/model-context";
+import { checkModelDefaultOverrides, ContextWindowError, ModelDefaultOverrideError, normalizeContextWindowOverrides } from "@/lib/model-context";
 import { ProviderEntryError, checkProviderEntries } from "@/lib/model-provider-check";
 import { ModelImageLimitError, checkModelImageLimits } from "@/lib/model-image-limits";
+import { SamplingParamsError, checkSamplingParams } from "@/lib/model-sampling-params";
 import {
   ModelsConfigReadError,
   ModelsConfigRevisionConflictError,
@@ -53,10 +54,12 @@ export async function PUT(req: Request) {
     const expectedRevision = expectedModelsConfigRevision(req.headers.get("if-match"));
     const rawBody = await req.json() as Record<string, unknown>;
     const body = normalizeContextWindowOverrides(rawBody);
+    checkModelDefaultOverrides(body);
     // Refuse an entry pi itself would drop on load: saving it would leave a
     // provider that never appears, with no hint which entry caused it.
     checkProviderEntries(body);
     checkModelImageLimits(body);
+    checkSamplingParams(body);
     const editor = isEditorRequest(req);
     const saved = updateModelsConfigAtRevision(expectedRevision, (current) => {
       const providerRenames = detectProviderRenames(current, body);
@@ -81,7 +84,7 @@ export async function PUT(req: Request) {
       { headers: { ETag: `\"${saved.revision}\"`, "Cache-Control": "no-store" } },
     );
   } catch (error) {
-    if (error instanceof ContextWindowError || error instanceof ProviderEntryError || error instanceof ModelImageLimitError) {
+    if (error instanceof ContextWindowError || error instanceof ModelDefaultOverrideError || error instanceof ProviderEntryError || error instanceof ModelImageLimitError || error instanceof SamplingParamsError) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
     if (error instanceof ModelsConfigReadError || error instanceof ModelsConfigRevisionConflictError) {

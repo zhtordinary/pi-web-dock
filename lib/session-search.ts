@@ -1,23 +1,9 @@
-import type { AssistantMessage, SessionInfo } from "./types";
+import type { AssistantMessage } from "./types";
 import { splitFinalAssistantBlocks } from "./message-display";
 import { MAX_SEARCHABLE_MARKDOWN_CHARS, parseSessionSearchTerms, visibleMarkdownText } from "./session-search-text";
 export { parseSessionSearchTerms };
 import { skillExpansionToCommand } from "./slash-display";
 import { readSessionRecap } from "./session-recap";
-
-export interface SessionSearchResult {
-  session: SessionInfo;
-  entryId?: string;
-  blockIndex: number;
-  before: string;
-  match: string;
-  after: string;
-}
-
-export interface SessionSearchResponse {
-  results: SessionSearchResult[];
-  truncated: boolean;
-}
 
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";

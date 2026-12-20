@@ -86,6 +86,21 @@ test("keeps conflict strategies and writes complete atomic upload bytes", async 
   assert.deepEqual(fs.readdirSync(workspace), ["existing.txt"]);
 });
 
+test("overwrite cannot replace the same target twice in one upload batch", async () => {
+  const destination = path.join(workspace, "same-batch.txt");
+  fs.writeFileSync(destination, "before");
+  const response = await post([
+    { name: "same-batch.txt", content: "first" },
+    { name: "same-batch.txt", content: "second" },
+  ], "overwrite");
+  assert.equal(response.status, 207);
+  const body = await response.json();
+  assert.deepEqual(body.uploaded, ["same-batch.txt"]);
+  assert.equal(body.errors.length, 1);
+  assert.equal(body.errors[0].name, "same-batch.txt");
+  assert.equal(fs.readFileSync(destination, "utf8"), "first");
+});
+
 test("preserves old bytes when the atomic replacement fails", async () => {
   const destination = path.join(workspace, "replace-failure.txt");
   fs.writeFileSync(destination, "old bytes survive");

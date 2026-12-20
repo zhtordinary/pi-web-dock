@@ -4,14 +4,14 @@ import { useState, type ReactNode } from "react";
 import { MoveHorizontal, WrapText } from "lucide-react";
 import { useI18n } from "@/hooks/useI18n";
 
-export function MarkdownTable({ children }: { children: ReactNode }) {
+export function MarkdownTable({ children, dir }: { children: ReactNode; dir?: string }) {
   const [wrapText, setWrapText] = useState(true);
   const { t } = useI18n();
   const nextModeLabel = t(wrapText ? "markdown.tableScroll" : "markdown.tableWrap");
   const ToggleIcon = wrapText ? MoveHorizontal : WrapText;
 
   return (
-    <div className={`markdown-table-wrap${wrapText ? " markdown-table-wrap--wrap" : ""}`}>
+    <div dir={dir} className={`markdown-table-wrap${wrapText ? " markdown-table-wrap--wrap" : ""}`}>
       <div className="markdown-table-toolbar">
         <button
           type="button"

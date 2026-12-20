@@ -61,7 +61,7 @@ export interface CodemodeSelfTestOptions {
 
 /**
  * The SDK's codemode tool definition, taken from its public extension factory.
- * Only `registerTool` is used while loading; the stubs cover what a script
+ * Loading also expects lifecycle and active-tool access; the stubs cover what a script
  * without tool calls, store writes, or `models` reaches at run time.
  */
 async function sdkCodemodeDefinition(): Promise<ToolDefinition> {
@@ -70,11 +70,15 @@ async function sdkCodemodeDefinition(): Promise<ToolDefinition> {
     registerTool: (tool: ToolDefinition) => {
       definition = tool;
     },
+    on: () => () => {},
     getSettings: () => ({}),
     getAllTools: () => [],
+    getActiveTools: () => [],
     appendEntry: () => {},
-  } as unknown as ExtensionAPI;
-  await createCodemodeExtension({ models: false })(pi);
+  };
+  // SAFETY: the sandbox self-test supplies only the ExtensionAPI methods the SDK factory reads;
+  // no extension callback can escape this object before the returned tool is executed.
+  await createCodemodeExtension({ models: false })(pi as unknown as ExtensionAPI);
   if (!definition) throw new Error("the codemode extension registered no tool");
   return definition;
 }

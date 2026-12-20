@@ -2,6 +2,7 @@
 
 import { useMemo } from "react";
 import { AnsiUp } from "ansi_up";
+import { wrapTerminalCells } from "@/lib/ansi";
 
 /**
  * Renders ANSI SGR escape sequences (as emitted by pi extension widgets such
@@ -17,10 +18,10 @@ import { AnsiUp } from "ansi_up";
  * click never navigates the session away. `ansi_up` only emits http(s) links,
  * and with the rest escaped, `<a href="` can only come from it.
  */
-export function AnsiText({ text }: { text: string }) {
-  const html = useMemo(
-    () => new AnsiUp().ansi_to_html(text).replaceAll('<a href="', '<a target="_blank" rel="noopener noreferrer" href="'),
-    [text],
-  );
+export function AnsiText({ text, cells = false }: { text: string; cells?: boolean }) {
+  const html = useMemo(() => {
+    const rendered = new AnsiUp().ansi_to_html(text).replaceAll('<a href="', '<a target="_blank" rel="noopener noreferrer" href="');
+    return cells ? wrapTerminalCells(rendered) : rendered;
+  }, [cells, text]);
   return <span dangerouslySetInnerHTML={{ __html: html }} />;
 }

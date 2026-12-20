@@ -774,7 +774,9 @@ export function ExtensionWidgets({
       {},
       requestedIds,
     ));
-    setChildRootToWorkflow({});
+    // Keep the last coverage during same-session refreshes; clearing it briefly
+    // resurrects standalone child roots already covered by the workflow.
+    if (!sameScope) setChildRootToWorkflow({});
 
     const params = new URLSearchParams({ sessionId, ids: asyncSnapshotIdsKey });
     fetch(apiPathForPeer(remotePeer, `subagents/async-metadata?${params.toString()}`), { cache: "no-store" })
@@ -837,7 +839,6 @@ export function ExtensionWidgets({
                 className="extension-widget-panel"
                 aria-labelledby={triggerId}
               >
-                <div className="extension-widget-panel-heading">{widget.key}</div>
                 {(() => {
                   const snapshot = parseAsyncStatusSnapshot(widget.lines);
                   return snapshot ? (
@@ -848,7 +849,7 @@ export function ExtensionWidgets({
                     />
                   ) : (
                     <pre className="extension-widget-content">
-                      <AnsiText text={formatExtensionWidgetContent(widget.lines)} />
+                      <AnsiText text={formatExtensionWidgetContent(widget.lines)} cells />
                     </pre>
                   );
                 })()}

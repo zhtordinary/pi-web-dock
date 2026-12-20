@@ -38,9 +38,10 @@ class ReplayWorker {
     });
   }
 
-  drain(bootId: string): Promise<void> {
+  drain(bootId: string, root?: string): Promise<void> {
     const outstanding = [...this.submitted, ...this.queue].filter(({ command }) =>
-      command.kind === "append" && command.input.bootId === bootId);
+      command.kind === "append" && command.input.bootId === bootId
+      && (root === undefined || command.root === root));
     if (!outstanding.length) return Promise.resolve();
     return new Promise(resolve => {
       let remaining = outstanding.length;
@@ -105,18 +106,18 @@ const replayKey = Symbol.for("pi-web.live-event-replay-worker");
 const globals = globalThis as Record<symbol, ReplayWorker | undefined>;
 const replay = globals[replayKey] ??= new ReplayWorker();
 
-export function drainLiveEventReplay(bootId: string): Promise<void> {
-  return replay.drain(bootId);
+export function drainLiveEventReplay(bootId: string, root?: string): Promise<void> {
+  return replay.drain(bootId, root);
 }
 
-export async function enqueueLiveEvent(input: LiveEventAppend): Promise<number | undefined> {
-  const result = await replay.request({ root: liveEventLedgerRoot(), kind: "append", input });
+export async function enqueueLiveEvent(input: LiveEventAppend, root = liveEventLedgerRoot()): Promise<number | undefined> {
+  const result = await replay.request({ root, kind: "append", input });
   return typeof result === "number" ? result : undefined;
 }
 
-export async function readLiveEventReplay(sessionId: string, options?: ReadOptions): Promise<LedgerSnapshot> {
-  const result = await replay.request({ root: liveEventLedgerRoot(), kind: "read", sessionId, options });
+export async function readLiveEventReplay(sessionId: string, options?: ReadOptions, root = liveEventLedgerRoot()): Promise<LedgerSnapshot> {
+  const result = await replay.request({ root, kind: "read", sessionId, options });
   if (result && typeof result === "object") return result;
   return { records: [], durableAvailable: false, coverageComplete: false, writeFailureObserved: true,
-    path: liveEventLedgerPath(sessionId, options?.deviceId), lastPersistedCursor: null };
+    path: liveEventLedgerPath(sessionId, options?.deviceId, root), lastPersistedCursor: null };
 }

@@ -3,6 +3,7 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import ts from "typescript";
+import { takeGraphemes, takeLastGraphemes } from "../lib/text-truncate.ts";
 
 test("QuoteAnnotationModal keeps IME confirmation Enter out of annotation submit", async () => {
   const source = await readFile(new URL("./QuoteAnnotationModal.tsx", import.meta.url), "utf8");
@@ -111,6 +112,9 @@ test("ChatInput and ChatWindow support segregated image and quote groups with dr
   const applyHighlightsSnippet = applyHighlights.getText(syntax);
   assert.match(applyHighlightsSnippet, /quoteBlockAncestor/, "must join text across inline Markdown elements without a false line break");
   assert.match(applyHighlightsSnippet, /lastBlockParent/, "must track rendered block boundaries rather than every parent element");
+  assert.match(applyHighlightsSnippet, /takeGraphemes\(firstLine, 25\)/, "must use the shared grapheme prefix helper");
+  assert.match(applyHighlightsSnippet, /takeLastGraphemes\(lastLine, 25\)/, "must use the shared grapheme suffix helper");
+  assert.doesNotMatch(applyHighlightsSnippet, /quoteGraphemes/, "must not duplicate grapheme segmentation in ChatWindow");
   assert.doesNotMatch(applyHighlightsSnippet, /lastParent && lastParent !== parent/, "must not treat inline parent changes as block boundaries");
   assert.doesNotMatch(
     applyHighlightsSnippet,
@@ -138,7 +142,9 @@ test("cross-inline quote ranges preserve the original message text nodes", async
   ];
   const container = { querySelectorAll: () => [row], normalize() { assert.fail("React text must not be normalized"); } };
   row.parentElement = container;
-  const find = new Function("document", "NodeFilter", stripTypeScriptTypes(source.slice(start, end)) + "; return findQuoteHighlights;")(document, { SHOW_TEXT: 4 });
+  const find = new Function("document", "NodeFilter", "takeGraphemes", "takeLastGraphemes", stripTypeScriptTypes(source.slice(start, end)) + "; return findQuoteHighlights;")(
+    document, { SHOW_TEXT: 4 }, takeGraphemes, takeLastGraphemes,
+  );
   assert.deepEqual(find(container, []), []);
   const result = find(container, [{ id: "q", text: "alpha beta", sourceEntryId: "entry" }]);
   assert.equal(result.length, 1);

@@ -7,6 +7,7 @@ import { createJiti } from "jiti";
 
 const test = (name, fn) => nodeTest(name, { timeout: 5000 }, fn);
 const { promptWritePosition } = await createJiti(import.meta.url, { interopDefault: true }).import("../lib/branch-navigation.ts");
+const { pendingPromptMatchesDraft } = await createJiti(import.meta.url, { interopDefault: true }).import("../lib/prompt-outbox.ts");
 const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
 const syntax = ts.createSourceFile("useAgentSession.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 function actual(name, context) {
@@ -42,7 +43,7 @@ function harness() {
     editEntryId: null, composerDraftKey: "draft",
     historyDraftKey: (sid, peer) => ({ kind: "history", sessionId: sid, peer: peer ?? null }),
     sessionDraftKey: (sid, peer) => ({ kind: "session", sessionId: sid, peer: peer ?? null }),
-    pendingHistoryEdits: new Map(), cacheKeyForSession: sid => sid, getDraft: () => null, setEdit: noop,
+    pendingHistoryEdits: new Map(), cacheKeyForSession: sid => sid, getDraft: () => null, pendingPromptMatchesDraft, setEdit: noop,
     sessionStatePendingRef: ref(false), agentRunningRef: ref(false), bashRunningRef: ref(false), activeToolIdsRef: ref(new Set()), toolEventRevisionRef: ref(0),
     isCompacting: false, streamState, streamingStore: { getState: () => streamState }, localCompactionPendingRef: ref(false),
     promptRunIdRef: ref(0), stateRunRevisionRef: ref(0), rpcPromptPendingRef: ref(false), activeOutboxRef: ref(null),
@@ -55,7 +56,7 @@ function harness() {
     remotePeerRef: ref(null), sdkAgentActiveRef: ref(false), currentAgentRunIdRef: ref(null),
     executeBashRef: ref(async (command, excluded) => actions.push(["bash", command, excluded])),
     sessionRunningRef: ref(false), sessionSettlementGenerationRef: ref(0),
-    pendingScrollToUserRef: ref(false), pendingSessionLoadRef: ref(null),
+    pendingScrollToUserRef: ref(false), openingLandingPendingRef: ref(false), pendingSessionLoadRef: ref(null),
     queuedDraftProjectionRef: ref({ generation: 0 }),
     messagesRef: ref(messages), entryIdsRef: ref([]),
     onRetryContinueStartedRef: ref(noop), latestRetryErrorEntry: () => "failed-entry",
@@ -68,10 +69,12 @@ function harness() {
     newSessionContextSourceId: null, newSessionSubprojectId: null, newSessionWorktreeBinding: null, toolPreset: "configured",
     getToolNamesForPreset: () => undefined, applyNewSessionResponse: result => { context.sessionIdRef.current = result.sessionId; },
     promoteNewSession: async () => {}, promptIntentKey: async () => "fixture-intent",
+    resolveComposerDraftKey: key => key, consumeSubmittedDraft: () => true,
     withOccurrence: message => message,
     removeMessage: (current, message) => current.filter(item => item !== message),
     appendMessage: message => messages.push(message),
     appendOptimisticPrompt: (id, message) => messages.push({ role: "user", content: message, __readerClientMessageId: id }),
+    reconcileOptimisticPrompt: noop,
     removeOptimisticPrompt: id => {
       for (let index = messages.length - 1; index >= 0; index -= 1) {
         if (messages[index].__readerClientMessageId === id) messages.splice(index, 1);
@@ -104,11 +107,17 @@ function harness() {
     isBranchPositionError: () => false,
     console: { error: noop }, Map, AbortController, window: { setTimeout, clearTimeout }, apiPath: path => path,
     fetch: async () => ({ ok: true, json: async () => ({ running: true, state: { isPromptRunning: false, isStreaming: false } }) }),
+    t: key => key,
   };
   let savedPrompt;
   context.reservePendingPrompt = async prompt => { savedPrompt = prompt; return prompt; };
   context.updatePendingPrompt = async (_id, update) => { savedPrompt = update(savedPrompt); return true; };
   context.removePendingPrompt = async () => { savedPrompt = null; };
+  context.removeRejectedPendingPrompt = async () => {
+    if (savedPrompt?.phase !== "rejected") return false;
+    savedPrompt = null;
+    return true;
+  };
   context.submitSavedPrompt = async (_id, options) => {
     let sid = savedPrompt.sessionId;
     if (!sid) {
@@ -130,7 +139,7 @@ function harness() {
         : { status: "pending", sessionId: sid, reason: "transport" };
     }
   };
-  for (const name of ["settleUiStage", "confirmPromptDelivery", "notifyPromptStage", "finishPromptWithoutStream", "waitForPromptSettlement", "restoreLoadedRunState", "reconcileAgentState"]) {
+  for (const name of ["settleUiStage", "markPromptAdmitted", "confirmPromptDelivery", "notifyPromptStage", "finishPromptWithoutStream", "waitForPromptSettlement", "restoreLoadedRunState", "reconcileAgentState"]) {
     context[name] = actual(name, context);
   }
   return { context, ready, accepted, posting, messages, commands, restored, actions, notices, completions, get saved() { return savedPrompt; } };
@@ -180,6 +189,68 @@ test("only confirmed slash prompts schedule settlement polling", async () => {
   }
 });
 
+test("confirmed submissions remove their durable outbox record", async () => {
+  const h = harness();
+  const sending = actual("handleSend", h.context)("confirmed input");
+  await within(h.posting.promise, "prompt dispatch");
+  h.accepted.resolve();
+  assert.equal((await sending).status, "confirmed");
+  assert.equal(h.saved, null);
+});
+
+test("a handled extension command removes its optimistic placeholder", async () => {
+  const h = harness();
+  h.context.submitSavedPrompt = async () => ({ status: "confirmed", sessionId: "session", handled: true });
+  const result = await actual("handleSend", h.context)("/recap");
+  assert.equal(result.status, "confirmed");
+  assert.equal(h.messages.length, 0);
+  assert.equal(h.saved, null);
+});
+
+test("an admitted submission remains recoverable when its draft cannot be safely consumed", async () => {
+  const h = harness(), c = h.context;
+  c.consumeSubmittedDraft = () => false;
+  c.submitSavedPrompt = async () => {
+    await c.updatePendingPrompt("client-message", entry => ({ ...entry, phase: "admitted" }));
+    return { status: "confirmed", sessionId: "session" };
+  };
+  const result = await actual("handleSend", c)("input", undefined, undefined, { value: "input", images: [], intentId: "owner" });
+  assert.equal(result.status, "confirmed");
+  assert.equal(h.saved?.phase, "admitted");
+});
+
+test("the composer is released only after the outbox is durable", async () => {
+  const h = harness(), c = h.context, saved = deferred(), entered = deferred(), order = [];
+  const reserve = c.reservePendingPrompt;
+  c.reservePendingPrompt = async prompt => { order.push("reserve"); entered.resolve(); await saved.promise; return reserve(prompt); };
+  const sending = actual("handleSend", c)("input", undefined, undefined, { value: "input", images: [], intentId: "owner" }, () => { order.push("release"); return true; });
+  await within(entered.promise);
+  assert.deepEqual(order, ["reserve"]);
+  assert.equal(h.commands.length, 0);
+  saved.resolve();
+  await within(h.posting.promise);
+  assert.deepEqual(order, ["reserve", "release"]);
+  h.accepted.resolve();
+  assert.equal((await sending).status, "confirmed");
+});
+
+test("a conflicting draft prevents dispatch after outbox reservation", async () => {
+  const h = harness();
+  const result = await actual("handleSend", h.context)("input", undefined, undefined, { value: "input", images: [], intentId: "owner" }, () => "conflict");
+  assert.equal(result.status, "rejected");
+  assert.equal(h.commands.length, 0);
+  assert.equal(h.saved, null);
+});
+
+test("a draft storage failure keeps the saved outbox for recovery", async () => {
+  const h = harness();
+  const result = await actual("handleSend", h.context)("input", undefined, undefined, { value: "input", images: [], intentId: "owner" }, () => "unavailable");
+  assert.equal(result.status, "rejected");
+  assert.equal(h.commands.length, 0);
+  assert.equal(h.saved.phase, "saved");
+  assert.equal(h.saved.error, "chat.draftPersistenceUnavailable");
+});
+
 test("a storage failure never dispatches a prompt or removes the draft", async () => {
   const h = harness(), c = h.context;
   c.reservePendingPrompt = async () => { throw new Error("fixture quota exceeded"); };
@@ -190,6 +261,141 @@ test("a storage failure never dispatches a prompt or removes the draft", async (
   assert.equal(h.notices.length, 1);
 });
 
+test("a newer or empty draft cannot recover an older new-session submission", () => {
+  const currentKey = "new:/fixture";
+  assert.equal(
+    pendingPromptMatchesDraft(
+      { draftKey: currentKey, draftIntentId: "submitted-intent" },
+      currentKey,
+      { value: "new input", images: [], intentId: "new-intent" },
+    ),
+    false,
+  );
+  assert.equal(
+    pendingPromptMatchesDraft(
+      { draftKey: currentKey, draftIntentId: "submitted-intent" },
+      currentKey,
+      null,
+    ),
+    false,
+  );
+  assert.equal(
+    pendingPromptMatchesDraft(
+      { draftKey: currentKey, draftIntentId: "submitted-intent" },
+      currentKey,
+      null,
+      { allowEmptyCurrentDraft: true },
+    ),
+    true,
+  );
+  assert.equal(
+    pendingPromptMatchesDraft(
+      { draftKey: currentKey },
+      currentKey,
+      { value: "new input", images: [], intentId: "new-intent" },
+    ),
+    false,
+  );
+  assert.equal(
+    pendingPromptMatchesDraft(
+      { draftKey: currentKey },
+      currentKey,
+      null,
+      { allowEmptyCurrentDraft: true },
+    ),
+    true,
+  );
+  assert.equal(
+    pendingPromptMatchesDraft(
+      { draftKey: currentKey, draftIntentId: "submitted-intent" },
+      currentKey,
+      { value: "submitted input", images: [], intentId: "submitted-intent" },
+    ),
+    true,
+  );
+  assert.equal(
+    pendingPromptMatchesDraft(
+      { draftKey: "new:/other", draftIntentId: "submitted-intent" },
+      currentKey,
+      { value: "new input", images: [], intentId: "submitted-intent" },
+    ),
+    false,
+  );
+});
+
+test("a stable-key admitted submission cannot auto-recover into a new composer", async () => {
+  for (const currentDraft of [null, { value: "new input", images: [], intentId: "new-intent" }]) {
+    const h = harness(), c = h.context;
+    let submitCalls = 0;
+    const record = {
+      id: "old-submission", peer: null, sessionId: "old-session", expectedLeafId: null,
+      draftKey: "new:/fixture", draft: { value: "old input", intentId: "old-intent" },
+      command: { type: "prompt", message: "old input" }, phase: "admitted",
+    };
+    Object.assign(c, {
+      isNew: true, session: null, newSessionCwd: "/fixture", newSessionDraftKey: "new:/fixture",
+      composerDraftKey: "new:/fixture", sessionIdRef: ref(null), remotePeerRef: ref(null), branchScopeRef: ref("local:new"),
+      recoveringPromptsRef: ref(new Set()), getDraft: () => currentDraft, readPendingPrompt: async () => record,
+      pendingPromptDraft: () => ({ value: "old input", images: [], intentId: "old-intent" }),
+      submitSavedPrompt: async () => { submitCalls += 1; return { status: "confirmed", sessionId: "old-session" }; },
+      setPromptRecoveryError: () => {}, opts: { chatInputRef: ref(null) },
+    });
+    await actual("recoverSavedPrompt", c)(record.id);
+    assert.equal(submitCalls, 0, currentDraft ? "new intent" : "empty composer");
+    assert.equal(c.sessionIdRef.current, null, currentDraft ? "new intent" : "empty composer");
+  }
+});
+
+test("checking an unowned submission preserves a nonempty new composer", async () => {
+  const h = harness(), c = h.context, warnings = [];
+  let submitCalls = 0;
+  Object.assign(c, {
+    isNew: true, session: null, newSessionCwd: "/fixture", newSessionDraftKey: "new:/fixture",
+    composerDraftKey: "new:/fixture", sessionIdRef: ref(null), branchScopeRef: ref("local:new"),
+    recoveringPromptsRef: ref(new Set()),
+    getDraft: () => ({ value: "new input", images: [], intentId: "new" }),
+    readPendingPrompt: async () => ({ id: "old", peer: null, draftKey: "new:/fixture", draft: { value: "old", intentId: "old" }, command: { message: "old" }, phase: "unknown" }),
+    setPromptRecoveryError: message => warnings.push(message),
+    submitSavedPrompt: async () => { submitCalls += 1; },
+  });
+  await actual("recoverSavedPrompt", c)("old", false, true);
+  assert.equal(submitCalls, 0);
+  assert.deepEqual(warnings, ["chat.promptCheckNeedsSpace"]);
+  assert.equal(c.sessionIdRef.current, null);
+});
+
+test("explicit recovery may open an unowned saved submission in an empty composer", async () => {
+  const h = harness(), c = h.context;
+  let submitCalls = 0;
+  const record = {
+    id: "old-submission", peer: null, sessionId: "old-session", expectedLeafId: null,
+    draftKey: "new:/fixture", draft: { value: "old input", intentId: "old-intent" },
+    command: { type: "prompt", message: "old input" }, phase: "admitted",
+  };
+  Object.assign(c, {
+    isNew: true, session: null, newSessionCwd: "/fixture", newSessionDraftKey: "new:/fixture",
+    composerDraftKey: "new:/fixture", sessionIdRef: ref(null), remotePeerRef: ref(null), branchScopeRef: ref("local:new"),
+    getDraft: () => null, readPendingPrompt: async () => record,
+    recoveringPromptsRef: ref(new Set()),
+    pendingPromptDraft: () => ({ value: "old input", images: [], intentId: "old-intent" }),
+    submitSavedPrompt: async () => { submitCalls += 1; return { status: "confirmed", sessionId: "old-session" }; },
+    promoteNewSession: async () => true, setPromptRecoveryError: () => {}, opts: { chatInputRef: ref(null) },
+  });
+  await actual("recoverSavedPrompt", c)(record.id, true, true);
+  assert.equal(submitCalls, 1);
+});
+
+test("durably restored rejected sends leave no recovery record", async () => {
+  const h = harness(), c = h.context;
+  c.submitSavedPrompt = async () => {
+    await c.updatePendingPrompt("client-message", entry => ({ ...entry, phase: "rejected", error: "denied" }));
+    return { status: "rejected", reason: "denied" };
+  };
+  const result = await actual("handleSend", c)("rejected input");
+  assert.equal(result.status, "rejected");
+  assert.equal(h.saved, null, "a draft restored into the composer no longer needs an outbox banner");
+});
+
 test("rejected submissions restore the original quote draft, not its formatted prompt", async () => {
   for (const failure of ["busy", "storage", "rejected"]) {
     const h = harness(), c = h.context;
@@ -198,7 +404,10 @@ test("rejected submissions restore the original quote draft, not its formatted p
     const draft = { value: "question", images: [{ data: "AAAA", mimeType: "image/png" }], quotes: [quote], intentId: "intent" };
     if (failure === "busy") c.agentRunningRef.current = true;
     if (failure === "storage") c.reservePendingPrompt = async () => { throw new Error("storage unavailable"); };
-    if (failure === "rejected") c.submitSavedPrompt = async () => ({ status: "rejected", reason: "denied" });
+    if (failure === "rejected") c.submitSavedPrompt = async () => {
+      await c.updatePendingPrompt("client-message", entry => ({ ...entry, phase: "rejected", error: "denied" }));
+      return { status: "rejected", reason: "denied" };
+    };
     const result = await actual("handleSend", c)("> quoted text\n\nquestion", images, undefined, draft);
     assert.ok(["rejected", "early-return"].includes(result.status), failure);
     assert.equal(h.restored.length, 1, failure);
@@ -206,6 +415,7 @@ test("rejected submissions restore the original quote draft, not its formatted p
     assert.equal(h.restored[0][1], images);
     assert.equal(h.restored[0][2], "draft");
     assert.equal(h.restored[0][3], draft.quotes);
+    if (failure === "rejected") assert.equal(h.saved, null, "a durably restored rejection is no longer a recovery record");
   }
 });
 
@@ -216,6 +426,7 @@ test("an unknown submission keeps its saved identity without restoring or replay
   const result = await actual("handleSend", h.context)("> quote\n\nquestion", undefined, undefined, draft);
   assert.equal(result.status, "unknown");
   assert.equal(h.restored.length, 0);
+  assert.equal(h.saved.phase, "saved");
   assert.equal(h.saved.draft.quotes, draft.quotes);
   assert.equal(h.commands.length, 0);
 });
@@ -303,6 +514,22 @@ for (const retry of [false, true]) {
   });
 }
 
+test("Stop during outbox reservation does not re-add a restored optimistic message", async () => {
+  const h = harness(), c = h.context, reserveStarted = deferred(), releaseReserve = deferred();
+  c.reservePendingPrompt = async prompt => {
+    reserveStarted.resolve();
+    await releaseReserve.promise;
+    return prompt;
+  };
+  const pending = actual("handleSend", c)("cancelled input");
+  await reserveStarted.promise;
+  await actual("handleAbort", c)();
+  releaseReserve.resolve();
+  await pending;
+  assert.equal(h.messages.length, 0);
+  assert.deepEqual(h.restored, [["cancelled input", undefined, "draft"]]);
+});
+
 test("a new session sends to its original device after its view changes during creation", async () => {
   const h = harness(), c = h.context, created = deferred(), requests = [];
   Object.assign(c, {
@@ -341,6 +568,58 @@ test("a detached new session keeps its original device and subproject assignment
   assert.deepEqual(published, []);
 });
 
+test("new-session promotion publishes a session and rekeys its draft", async () => {
+  const h = harness(), c = h.context, published = [], rekeyed = [];
+  Object.assign(c, {
+    isNew: true,
+    newSessionCwd: "/fixture",
+    newSessionDraftKey: "draft",
+    newSessionLifecycleGenerationRef: ref(1),
+    newSessionPromotedRef: ref(false),
+    sessionIdRef: ref("session"),
+    remotePeerRef: ref(null),
+    remotePeer: undefined,
+    getDraft: () => ({ value: "new input", images: [], intentId: "new-intent" }),
+    opts: { chatInputRef: ref({ rekeyDraft: (...args) => rekeyed.push(args) }) },
+    draftKeyAliasesRef: ref(new Map()),
+    onSessionCreated: (...args) => published.push(args),
+  });
+  assert.equal(await actual("promoteNewSession", c)(1, "submitted", {
+    sessionId: "session",
+    peer: null,
+    draftKey: "draft",
+    draftIntentId: "new-intent",
+  }), true);
+  assert.deepEqual(rekeyed, [["draft", { kind: "session", sessionId: "session", peer: null }]]);
+  assert.equal(published.length, 1);
+});
+
+test("new-session promotion rejects a newer draft intent", async () => {
+  const h = harness(), c = h.context, published = [], rekeyed = [];
+  Object.assign(c, {
+    isNew: true,
+    newSessionCwd: "/fixture",
+    newSessionDraftKey: "draft",
+    newSessionLifecycleGenerationRef: ref(1),
+    newSessionPromotedRef: ref(false),
+    sessionIdRef: ref("session"),
+    remotePeerRef: ref(null),
+    remotePeer: undefined,
+    getDraft: () => ({ value: "new input", images: [], intentId: "new-intent" }),
+    opts: { chatInputRef: ref({ rekeyDraft: (...args) => rekeyed.push(args) }) },
+    draftKeyAliasesRef: ref(new Map()),
+    onSessionCreated: (...args) => published.push(args),
+  });
+  assert.equal(await actual("promoteNewSession", c)(1, "submitted", {
+    sessionId: "session",
+    peer: null,
+    draftKey: "draft",
+    draftIntentId: "submitted-intent",
+  }), false);
+  assert.deepEqual(rekeyed, []);
+  assert.deepEqual(published, []);
+});
+
 test("late promotion completion does not publish into a new draft generation", async () => {
   const h = harness(), c = h.context, pending = deferred(), requested = deferred(), published = [], rekeyed = [];
   Object.assign(c, {
@@ -357,7 +636,7 @@ test("late promotion completion does not publish into a new draft generation", a
   c.sessionIdRef.current = "other-session";
   pending.resolve({ ok: true });
   assert.equal(await promotion, true);
-  assert.equal(rekeyed.length, 1);
+  assert.equal(rekeyed.length, 0);
   assert.deepEqual(published, []);
 });
 
@@ -389,6 +668,79 @@ test("initialization opens read-only observation before waiting for runtime read
   const pending = actual("sendAgentCommandR", c)("session", { type: "initialize_runtime" });
   assert.deepEqual(calls, [["observe", "session"], ["command", "initialize_runtime"]]);
   h.ready.resolve(); await pending;
+});
+
+test("a delivered mobile prompt can settle after its terminal event is missed", async () => {
+  const h = harness(), c = h.context;
+  const images = [{ data: "image-data", mimeType: "image/png" }];
+  const pending = actual("handleSend", c)("input with image", images);
+  await within(h.posting.promise);
+  const owner = c.rpcPromptPendingRef.current;
+  const revision = c.stateRunRevisionRef.current;
+  Object.assign(c, {
+    transcriptMutationRevisionRef: ref(0), pendingPeerMessageIdsRef: ref(new Set()),
+    isSessionPeerAgentMessage: () => false, normalizeToolCalls: message => message,
+    canWriteBranch: () => false, invalidateSessionDetailsForSession() {}, appendMessage() {},
+  });
+  c.reader.followPersistedTail = () => false;
+  c.reader.recordUnseenEntry = () => {};
+  actual("handleAgentEvent", c)({ type: "message_end", clientMessageId: "client-message", entryId: "user-entry", message: { role: "user", content: "input with image" } });
+  assert.equal(c.rpcPromptPendingRef.current, true, "the persisted message confirms admission even while the response is pending");
+  assert.equal(c.stateRunRevisionRef.current, revision + 1, "older idle reads cannot settle the admitted run");
+  assert.equal(owner.requestStarted, true);
+
+  c.fetch = async () => ({ ok: true, json: async () => ({ running: true, state: { isStreaming: true, isPromptRunning: true } }) });
+  await c.reconcileAgentState("session");
+  assert.equal(c.agentRunningRef.current, true, "a live server run remains running");
+  assert.equal(h.completions.length, 0);
+
+  c.fetch = async () => ({ ok: true, json: async () => ({ running: true, state: { isStreaming: false, isPromptRunning: false } }) });
+  await c.reconcileAgentState("session");
+  assert.equal(c.agentRunningRef.current, false);
+  assert.equal(c.rpcPromptPendingRef.current, false);
+  assert.equal(h.completions.length, 1);
+  h.accepted.resolve();
+  assert.equal((await pending).status, "confirmed");
+  assert.equal(c.agentRunningRef.current, false, "a late admission response cannot resurrect the run");
+  assert.equal(c.rpcPromptPendingRef.current, false);
+  assert.equal(h.commands.length, 1, "recovery never resends the prompt or image");
+  assert.equal(h.commands[0].images[0].data, "image-data");
+  assert.equal(h.restored.length, 0);
+  assert.equal(h.completions.length, 1);
+});
+
+test("a late unknown response does not restore settled prompt bookkeeping", async () => {
+  const h = harness(), c = h.context;
+  const pending = actual("handleSend", c)("input");
+  await within(h.posting.promise);
+  c.confirmPromptDelivery("client-message");
+  await c.reconcileAgentState("session");
+  assert.equal(c.rpcPromptPendingRef.current, false);
+  assert.equal(c.agentRunningRef.current, false);
+  h.accepted.reject(new Error("transport lost"));
+  assert.equal((await pending).status, "confirmed", "the durable message is stronger evidence than the lost response");
+  assert.equal(c.rpcPromptPendingRef.current, false);
+  assert.equal(c.agentRunningRef.current, false);
+  assert.equal(h.commands.length, 1);
+  assert.equal(h.restored.length, 0);
+});
+
+test("delivery confirmation cannot release a different or stopping submission", async () => {
+  for (const change of ["run", "stopping", "peer"]) {
+    const h = harness(), c = h.context;
+    const pending = actual("handleSend", c)("input");
+    await within(h.posting.promise);
+    const owner = c.rpcPromptPendingRef.current;
+    const revision = c.stateRunRevisionRef.current;
+    if (change === "run") c.promptRunIdRef.current += 1;
+    if (change === "stopping") owner.stopping = true;
+    if (change === "peer") c.remotePeerRef.current = "other-device";
+    c.confirmPromptDelivery("client-message");
+    assert.equal(c.rpcPromptPendingRef.current, owner, change);
+    assert.equal(c.stateRunRevisionRef.current, revision, change);
+    h.accepted.resolve();
+    await pending;
+  }
 });
 
 test("a terminal event before the POST response cannot resurrect a completed prompt", async () => {
@@ -464,6 +816,71 @@ test("persisted client identity resolves an unknown receipt without another subm
   assert.deepEqual(removed, ["client-message"]);
 });
 
+test("stale recovery ignores an outbox removed by the confirmed send", async () => {
+  const h = harness(), c = h.context, warnings = [];
+  let present = true;
+  const record = { id: "client-message", peer: null, sessionId: "session", expectedLeafId: "old-entry",
+    command: { type: "prompt", message: "input" }, draft: { value: "input", intentId: "draft-id" }, phase: "unknown" };
+  Object.assign(c, {
+    recoveringPromptsRef: ref(new Set()),
+    readPendingPrompt: async () => present ? record : undefined,
+    pendingPromptDraft: () => ({ value: "input", images: [], intentId: "draft-id" }),
+    submitSavedPrompt: async () => { present = false; throw new Error("The saved submission is unavailable"); },
+    setPromptRecoveryError: value => warnings.push(value),
+    opts: { chatInputRef: ref(null) },
+    reader: { reconcileTail: async () => {}, getState: () => ({ requestedScope: { sessionId: "session" }, transcript: { items: new Map() } }) },
+  });
+  await actual("recoverSavedPrompt", c)(record.id);
+  assert.deepEqual(warnings, [null]);
+  assert.equal(h.messages.length, 0, "the stale recovery must not leave an optimistic duplicate");
+});
+
+test("a late live delivery clears the admitted Side draft without clearing a newer draft", async () => {
+  const h = harness(), c = h.context, cleared = [], removed = [], phases = [];
+  let record = {
+    id: "client-message", peer: null, sessionId: "session", expectedLeafId: "old-entry",
+    command: { type: "prompt", message: "input" }, draft: { value: "input", images: [{ data: "AQID", mimeType: "image/png" }], intentId: "draft-id" }, phase: "unknown",
+  };
+  Object.assign(c, {
+    opts: { chatInputRef: ref({ confirmPendingDraft: draft => { cleared.push(draft.intentId); return true; } }) },
+    readPendingPrompt: async () => record,
+    pendingPromptDraft: entry => entry.draft,
+    updatePendingPrompt: async (_id, update) => { record = update(record); phases.push(record.phase); return true; },
+    removePendingPrompt: async id => removed.push(id),
+  });
+  c.promptDeliveriesRef.current.set("client-message", { sessionId: "session", peer: null, runId: 1, confirmed: false });
+  c.confirmPromptDelivery("client-message");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(cleared, ["draft-id"]);
+  assert.deepEqual(phases, ["admitted"]);
+  assert.deepEqual(removed, ["client-message"]);
+
+  record = { ...record, phase: "unknown" };
+  c.opts.chatInputRef.current.confirmPendingDraft = () => false;
+  c.promptDeliveriesRef.current.set("client-message", { sessionId: "session", peer: null, runId: 2, confirmed: false });
+  c.confirmPromptDelivery("client-message");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(removed, ["client-message"], "a newer draft must keep the old admitted record recoverable");
+});
+
+test("persisted recovery removes the matching optimistic row before clearing outbox", async () => {
+  const h = harness(), c = h.context, removed = [];
+  h.messages.push({ role: "user", content: "input", __readerClientMessageId: "client-message" });
+  const record = { id: "client-message", peer: null, sessionId: "session", expectedLeafId: "old-entry",
+    command: { type: "prompt", message: "input" }, draft: { value: "input", intentId: "draft-id" }, phase: "unknown" };
+  Object.assign(c, {
+    recoveringPromptsRef: ref(new Set()), readPendingPrompt: async () => record,
+    pendingPromptDraft: () => ({ value: "input", images: [], intentId: "draft-id" }),
+    removePendingPrompt: async id => removed.push(id), setPromptRecoveryError: () => {},
+    opts: { chatInputRef: ref(null) },
+    reader: { reconcileTail: async () => {}, getState: () => ({ requestedScope: { sessionId: "session" },
+      transcript: { items: new Map([["entry", { clientMessageId: "client-message" }]]) } }) },
+  });
+  await actual("recoverSavedPrompt", c)(record.id);
+  assert.equal(h.messages.length, 0);
+  assert.deepEqual(removed, ["client-message"]);
+});
+
 test("recovery verifies subproject assignment without overwriting another choice", async () => {
   const h = harness(), c = h.context, removed = [], warnings = [], requests = [];
   let actualSubproject = "different";
@@ -512,6 +929,26 @@ test("a rejected image draft remains durable when the current draft cannot be re
   assert.deepEqual(removed, ["client-message"]);
 });
 
+test("restoring a legacy rejected submission recovers its command text without retrying", async () => {
+  const h = harness(), c = h.context, removed = [], restored = [], warnings = [];
+  const record = { id: "client-message", peer: null, sessionId: "session", expectedLeafId: "old-entry",
+    command: { type: "prompt", message: "original" }, phase: "rejected" };
+  Object.assign(c, {
+    recoveringPromptsRef: ref(new Set()), readPendingPrompt: async () => record,
+    pendingPromptDraft: () => undefined,
+    removePendingPrompt: async id => removed.push(id),
+    submitSavedPrompt: async () => { throw new Error("must not retry"); },
+    setPromptRecoveryError: value => warnings.push(value),
+    opts: { chatInputRef: ref({ restorePendingDraft: draft => { restored.push(draft); return true; } }) },
+  });
+  await actual("recoverSavedPrompt", c)(record.id, false, true, true);
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0].value, "original");
+  assert.equal(restored[0].images.length, 0);
+  assert.deepEqual(removed, ["client-message"]);
+  assert.deepEqual(warnings, [null]);
+});
+
 test("a failed Stop remains visible in its original session only", async () => {
   for (const switched of [false, true]) {
     const h = harness(), c = h.context, result = deferred();
@@ -525,6 +962,22 @@ test("a failed Stop remains visible in its original session only", async () => {
     assert.equal(h.notices.length, switched ? 0 : 1);
     if (!switched) assert.match(h.notices[0].message, /Stop was not confirmed$/);
   }
+});
+
+test("a failed Stop can be retried for the same pending submission", async () => {
+  const h = harness(), c = h.context;
+  c.rpcPromptPendingRef.current = { runId: 1, requestStarted: true, stopping: false };
+  c.promptRunIdRef.current = 1;
+  let attempts = 0;
+  c.sendAgentCommandR = async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error("Stop was not confirmed");
+    return {};
+  };
+  await actual("handleAbort", c)();
+  assert.equal(c.rpcPromptPendingRef.current.stopping, false);
+  await actual("handleAbort", c)();
+  assert.equal(attempts, 2);
 });
 
 test("an ambiguous POST failure leaves local ownership without replaying the prompt", async () => {

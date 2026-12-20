@@ -26,7 +26,7 @@ function siblingHeaders(origin: string): Record<string, string> {
 }
 
 /** Only a refused listener is absent; timeout and incompatible versions remain unknown. */
-async function siblingRequest(path: string, method: "GET" | "POST", body: Record<string, unknown> = {}) {
+async function siblingRequest(path: string, method: "GET" | "POST" | "PATCH", body: Record<string, unknown> = {}) {
   const origin = siblingOrigin();
   if (!origin) return null;
   let response: Response;
@@ -34,8 +34,8 @@ async function siblingRequest(path: string, method: "GET" | "POST", body: Record
     response = await fetch(`${origin}${path}`, {
       method,
       headers: siblingHeaders(origin),
-      ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(method === "POST" ? 20_000 : 5_000), redirect: "error",
+      ...(method !== "GET" ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(method === "GET" ? 5_000 : 20_000), redirect: "error",
     });
   } catch (error) {
     if ((error as { cause?: { code?: string } }).cause?.code === "ECONNREFUSED") return null;
@@ -77,6 +77,17 @@ export async function controlSiblingSession(sessionId: string, action: "stop" | 
   } | null;
   if (result && result.sessionId !== sessionId) throw new Error("Sibling Reader returned an incompatible session identity");
   if (result && action === "shutdown" && result.ok !== true) throw new Error("Sibling Reader shutdown was not confirmed");
+  return result;
+}
+
+/** Route a rename to the paired Reader when it owns the live runtime. */
+export async function renameSiblingSession(sessionId: string, name: string): Promise<{ protocol: number; sessionId: string; ok?: boolean } | null> {
+  const result = await siblingRequest(`/api/sessions/${encodeURIComponent(sessionId)}?local=1`, "PATCH", { name }) as {
+    protocol: number; sessionId: string; ok?: boolean;
+  } | null;
+  if (!result) return null;
+  if (result.sessionId !== sessionId) throw new Error("Sibling Reader returned an incompatible session identity");
+  if (result.ok !== true) throw new Error("Sibling Reader rename was not confirmed");
   return result;
 }
 

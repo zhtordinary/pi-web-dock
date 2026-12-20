@@ -31,11 +31,18 @@ interface WebPushEnvironment {
   listSessionNames: () => Promise<Map<string, string>>;
 }
 
+export interface AwaitingUserIdentity {
+  deviceId: string;
+  sessionId: string;
+  requestId: string;
+}
+
 export interface WebPushNotifier {
   getVapidPublicKey: () => string;
   addSubscription: (subscription: PushSubscriptionRecord) => void;
   removeSubscription: (endpoint: string) => boolean;
   notifySessionComplete: (sessionId: string, identity?: SessionCompletionIdentity) => Promise<void>;
+  notifySessionAwaiting: (identity: AwaitingUserIdentity) => Promise<void>;
 }
 
 function stateFilePath(): string {
@@ -152,6 +159,26 @@ export function createWebPushNotifier(environment: WebPushEnvironment): WebPushN
       if (state.subscriptions.length !== before) saveState();
       return state.subscriptions.length !== before;
     },
+    async notifySessionAwaiting(identity) {
+      if (state.subscriptions.length === 0) return;
+      const { deviceId, sessionId, requestId } = identity;
+      if (![deviceId, sessionId, requestId].every((value) => typeof value === "string" && value.trim())) return;
+      const tag = `pi-session-awaiting:${encodeURIComponent(deviceId)}:${encodeURIComponent(sessionId)}:${encodeURIComponent(requestId)}`;
+      const url = `/?session=${encodeURIComponent(sessionId)}&device=${encodeURIComponent(deviceId)}&request=${encodeURIComponent(requestId)}`;
+      for (const subscription of [...state.subscriptions]) {
+        try {
+          await environment.send(subscription, JSON.stringify({
+            title: subscription.locale === "zh-CN" ? "等待输入" : "Waiting for input",
+            body: subscription.locale === "zh-CN" ? "等待你的回答。" : "Waiting for your answer.",
+            url, tag, renotify: false, deviceId, sessionId, requestId,
+          }), state.vapidKeys);
+        } catch (error) {
+          const statusCode = pushStatusCode(error);
+          if (statusCode === 404 || statusCode === 410) state.subscriptions = state.subscriptions.filter((s) => s.endpoint !== subscription.endpoint);
+        }
+      }
+      saveState();
+    },
     async notifySessionComplete(sessionId, identity) {
       if (state.subscriptions.length === 0) return;
       const sessionName = (await environment.listSessionNames()).get(sessionId);
@@ -216,4 +243,9 @@ export function removeSubscription(endpoint: string): Promise<boolean> {
 export async function notifySessionComplete(sessionId: string, identity?: SessionCompletionIdentity): Promise<void> {
   const notifier = await getNotifier();
   await notifier.notifySessionComplete(sessionId, identity);
+}
+
+export async function notifySessionAwaiting(identity: AwaitingUserIdentity): Promise<void> {
+  const notifier = await getNotifier();
+  await notifier.notifySessionAwaiting(identity);
 }

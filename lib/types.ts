@@ -97,6 +97,7 @@ export interface AssistantMessage extends ReaderMessageTiming {
   content: AssistantContentBlock[];
   model: string;
   provider: string;
+  api?: string;
   stopReason?: string;
   errorMessage?: string;
   /** Milliseconds from the provider request start to this response, measured by Pi 1.1. */
@@ -142,6 +143,8 @@ export interface ToolResultMessage extends ReaderMessageTiming {
   content: (TextContent | ImageContent)[];
   /** Reader display-only marker; full text is loaded when its tool call expands. */
   deferredText?: boolean;
+  /** Reader display-only marker for a live partial tool result. */
+  isPartial?: boolean;
   /** Reader display-only source entry id for deferred result loading. */
   entryId?: string;
   usage?: AgentUsage;
@@ -175,8 +178,8 @@ export interface BashExecutionMessage extends ReaderMessageTiming {
 
 export type AgentMessage = UserMessage | AssistantMessage | ToolResultMessage | CustomMessage | BashExecutionMessage;
 
-export type ExtensionUiRequest = { runtimeGeneration?: string; createdAt?: number } & (
-  | {
+type ExtensionUiRequestBody = (
+  {
       type: "extension_ui_request";
       id: string;
       method: "select";
@@ -244,6 +247,18 @@ export type ExtensionUiRequest = { runtimeGeneration?: string; createdAt?: numbe
   | {
       type: "extension_ui_request";
       id: string;
+      method: "setHeader";
+      headerLines?: string[];
+    }
+  | {
+      type: "extension_ui_request";
+      id: string;
+      method: "setFooter";
+      footerLines?: string[];
+    }
+  | {
+      type: "extension_ui_request";
+      id: string;
       method: "setTitle";
       title: string;
     }
@@ -259,17 +274,18 @@ export type ExtensionUiRequest = { runtimeGeneration?: string; createdAt?: numbe
       method: "set_editor_suggestion";
       suggestion: string | null;
     }
-  | {
-      type: "extension_ui_request";
-      id: string;
-      method: "custom";
-      lines: string[];
-      closed?: boolean;
-    });
+  );
+
+export type ExtensionUiRequest = {
+  runtimeGeneration?: string;
+  createdAt?: number;
+  toolCallId?: string;
+  toolName?: string;
+} & ExtensionUiRequestBody;
 
 export type BlockingExtensionUiRequest = Extract<
   ExtensionUiRequest,
-  { method: "select" | "confirm" | "input" | "editor" | "custom" }
+  { method: "select" | "confirm" | "input" | "editor" }
 >;
 
 export type ExtensionUiResponse =
@@ -424,7 +440,7 @@ export interface SessionInfo {
   detailsPending?: boolean;
   parentSessionId?: string; // fork source or subagent parent
   relation?:
-    | { kind: "fork"; originSessionId?: string }
+    | { kind: "fork"; originSessionId?: string; originStatus?: "active" | "archived" | "deleted" | "unavailable" }
     | { kind: "side"; parentSessionId: string }
     | { kind: "subagent"; parentSessionId: string; profile: string; description: string; model?: string; status: SubagentSessionStatus };
   /** Reader-only Talk Map context source; does not represent a Pi fork. */

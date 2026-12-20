@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
 import { existsSync } from "fs";
+import { basename, dirname, join } from "node:path";
 import {
   addWorktree,
   buildWorktreeGraph,
   findCurrentWorktreePath,
   inspectWorktreeNode,
-  listWorktrees,
+  listRawWorktrees,
   removeWorktree,
   renameWorktreeBranch,
   resolveProject,
@@ -13,13 +14,22 @@ import {
 } from "@/lib/worktree";
 import { isExistingDirectory } from "@/lib/file-access";
 import { projectIdentityKey } from "@/lib/project-identity";
-import { filterHiddenSessions } from "@/lib/hidden-filter";
-import { readSessionSummaries } from "@/lib/session-reader";
+import { readFavoriteState } from "@/lib/favorite-state";
+import { isHiddenInState, readHiddenState } from "@/lib/hidden-state";
+import { readSessionCategoryState, sessionCategoryFromState } from "@/lib/session-category-state";
+import { localDeviceId } from "@/lib/activity-peers";
+import { getRpcSession } from "@/lib/rpc-manager";
 import { assertWorktreeRemovalSafe } from "@/lib/worktree-removal-safety";
-import { readWorktreeAssociationSlice, verifyWorktreeAssociationResult } from "@/lib/worktree-association-reader";
-import { readWorktreeAssociationHints, saveWorktreeAssociationHints } from "@/lib/worktree-association-index";
-import { readRecentManagedBindings } from "@/lib/worktree-recent-bindings";
+import { getWorktreeAssociationRegistry, isCurrentAssociationSession } from "@/lib/worktree-association-runtime";
+import type { WorktreeSessionAssociation } from "@/lib/worktree-associations";
+
+function parseOptionalNonNegativeInteger(value: string | null): number | undefined {
+  if (value === null || value.trim() === "") return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
+import { cwdMissingBody } from "@/lib/missing-cwd";
 
 function validateCwd(cwd: string): NextResponse | null {
   if (!isExistingDirectory(cwd)) return NextResponse.json({ error: "cwd must be an existing directory" }, { status: 400 });
@@ -51,12 +61,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function associationKey(sessionId: string, worktreePath: string): string {
-  const normalized = worktreePath.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
-  return `${sessionId}:${/^[a-z]:\//i.test(normalized) ? normalized.toLowerCase() : normalized}`;
-}
-
-// GET /api/worktrees?cwd=&graph=1&refresh=1&inspect=
+// GET /api/worktrees?cwd=&associations=1&graph=1&refresh=1&inspect=
 export async function GET(req: Request) {
   try {
     const searchParams = new URL(req.url).searchParams;
@@ -69,7 +74,10 @@ export async function GET(req: Request) {
     if (!cwdExists && inspectPath) return validateCwd(cwd) ?? NextResponse.json({ error: "cwd must be an existing directory" }, { status: 400 });
     if (inspectPath) {
       try {
-        const inspection = await inspectWorktreeNode(cwd, inspectPath);
+        const inspection = await inspectWorktreeNode(cwd, inspectPath, {
+          commitLimit: parseOptionalNonNegativeInteger(searchParams.get("commitLimit")),
+          commitSkip: parseOptionalNonNegativeInteger(searchParams.get("commitSkip")),
+        });
         return NextResponse.json({ inspection });
       } catch (error) {
         if (error instanceof Error && error.message.startsWith("Not a worktree of this repository:")) {
@@ -79,77 +87,113 @@ export async function GET(req: Request) {
       }
     }
 
-    const project = await resolveProject(cwd);
-    if (!cwdExists && !project.isGit) return validateCwd(cwd) ?? NextResponse.json({ error: "cwd must be an existing directory" }, { status: 400 });
-    let worktrees: Awaited<ReturnType<typeof listWorktrees>> = [];
-    let currentWorktreePath: string | null = null;
-    let isGit = true;
-    try {
-      // For a removed-worktree cwd (session of a deleted worktree), fall back
-      // to the inferred project root so the switcher still shows the project.
-      worktrees = await listWorktrees(existsSync(cwd) ? cwd : project.projectRoot);
-      currentWorktreePath = findCurrentWorktreePath(worktrees, cwd);
-    } catch {
-      isGit = false;
-    }
-    const projectKey = projectIdentityKey(project.projectRoot);
-    if (searchParams.get("creationHistory") === "1") {
-      if (!isGit) return NextResponse.json({ error: "Not a Git repository" }, { status: 400 });
-      const summaries = await readSessionSummaries({ readOnly: true });
-      const sessions = filterHiddenSessions(summaries.sessions)
-        .filter((session) => (session.projectKey ?? projectIdentityKey(session.projectRoot ?? session.cwd)) === projectKey);
-      const paths = worktrees.map((worktree) => worktree.path);
-      const prioritySessionId = searchParams.get("sessionId") || undefined;
-      const deadline = performance.now() + 80;
-      let scan = await readWorktreeAssociationSlice(sessions, project.projectRoot, paths, {
-        retry: searchParams.get("retry") === "1", prioritySessionId,
-      });
-      for (let slice = 1; slice < 16 && scan.history.progress.running && performance.now() < deadline; slice++) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        scan = await readWorktreeAssociationSlice(sessions, project.projectRoot, paths, { prioritySessionId });
-      }
-      const history = await verifyWorktreeAssociationResult(scan);
-      const inventoryIncomplete = !summaries.complete || !await summaries.isCurrent();
-      const prioritySessions = prioritySessionId ? sessions.filter((session) => session.id === prioritySessionId) : [];
-      const recent = prioritySessions.length === 1 && (history.priorityPending || history.failure)
-        ? readRecentManagedBindings(prioritySessions[0], project.projectRoot, paths) : [];
-      const bindings = [...history.bindings];
-      for (const binding of recent) {
-        if (!bindings.some((item) => item.sessionId === binding.sessionId && item.relation === binding.relation
-          && associationKey(item.sessionId, item.worktreePath) === associationKey(binding.sessionId, binding.worktreePath))) {
-          bindings.push({ ...binding, source: "structured" });
+    let project = await resolveProject(cwd);
+    if (!project.isGit) {
+      const parent = dirname(cwd);
+      const grandparent = dirname(parent);
+      const fallbackRoot = basename(parent) === ".worktrees"
+        ? grandparent
+        : parent.endsWith("-worktrees")
+          ? parent.slice(0, -"-worktrees".length)
+          : null;
+      if (fallbackRoot && existsSync(join(fallbackRoot, ".git"))) {
+        const fallbackProject = await resolveProject(fallbackRoot);
+        if (fallbackProject.isGit) {
+          project = { ...fallbackProject, isWorktree: true, branch: basename(cwd), isTopLevel: true };
         }
       }
-      const structuredKeys = new Set(bindings
-        .filter((binding) => binding.relation === "creator")
-        .map((binding) => associationKey(binding.sessionId, binding.worktreePath)));
-      const records = history.records.filter((record) => !structuredKeys.has(associationKey(record.sessionId, record.worktreePath)));
-      const partial = history.partial || inventoryIncomplete;
-      const unknown = history.unknown || inventoryIncomplete;
-      const incomplete = partial;
-      const state = unknown ? "unknown" : incomplete ? "incomplete" : "complete";
-      const provisionalRecords = partial
-        ? readWorktreeAssociationHints(project.projectRoot, sessions, paths)
-          .filter((record) => record.sessionId !== prioritySessionId || history.priorityPending)
-        : [];
-      if (!partial || records.length) {
-        saveWorktreeAssociationHints(project.projectRoot, sessions, paths, records, !partial);
-      }
-      return NextResponse.json({
-        ...history,
-        records,
-        bindings,
-        partial,
-        incomplete,
-        unknown,
-        state,
-        ...(inventoryIncomplete && !history.failure ? { failure: "unavailable" } : {}),
-        provisionalRecords,
-      }, { headers: { "Cache-Control": "no-store" } });
     }
-    const graph = searchParams.get("graph") === "1" && isGit
-      ? await buildWorktreeGraph(existsSync(cwd) ? cwd : project.projectRoot, { forceRefresh: searchParams.get("refresh") === "1" })
+    if (!cwdExists && !project.isWorktree) {
+      if (!project.isGit) return validateCwd(cwd) ?? NextResponse.json({ error: "cwd must be an existing directory" }, { status: 400 });
+      return NextResponse.json(cwdMissingBody(cwd), { status: 400 });
+    }
+    let rawWorktrees: Awaited<ReturnType<typeof listRawWorktrees>> = [];
+    let currentWorktreePath: string | null = null;
+    let isGit = true;
+    let removedWorktree = false;
+    try {
+      rawWorktrees = await listRawWorktrees(cwd);
+      currentWorktreePath = findCurrentWorktreePath(rawWorktrees, cwd);
+      removedWorktree = project.isWorktree && currentWorktreePath === null;
+    } catch {
+      isGit = false;
+      removedWorktree = project.isWorktree;
+      try {
+        rawWorktrees = await listRawWorktrees(project.projectRoot);
+      } catch {
+        rawWorktrees = [];
+      }
+    }
+    const worktrees = rawWorktrees.map(({ path, branch, isMain }) => ({ path, branch, isMain }));
+    const projectKey = projectIdentityKey(project.projectRoot);
+    const wantsGraph = searchParams.get("graph") === "1";
+    const wantsAssociations = searchParams.get("associations") === "1";
+    const mainSessionId = searchParams.get("mainSessionId");
+    let associatedSessions: Record<string, WorktreeSessionAssociation[]> = {};
+    if (isGit && (wantsGraph || wantsAssociations)) {
+      const registry = await getWorktreeAssociationRegistry();
+      const favorites = wantsGraph ? (() => {
+        try { return new Set(readFavoriteState().sessions); } catch { return new Set<string>(); }
+      })() : undefined;
+      const categoryState = wantsGraph ? (() => {
+        try { return readSessionCategoryState(); } catch { return { to_discuss: [], to_revise: [], to_verify: [], completed: [] }; }
+      })() : { to_discuss: [], to_revise: [], to_verify: [], completed: [] };
+      const categoryBySessionId = new Map<string, "to_discuss" | "to_revise" | "to_verify" | "completed">();
+      for (const id of [...categoryState.to_discuss, ...categoryState.to_revise, ...categoryState.to_verify, ...categoryState.completed]) {
+        const category = sessionCategoryFromState(categoryState, id);
+        if (category) categoryBySessionId.set(id, category);
+      }
+      associatedSessions = registry.lookup({
+        projectRoot: project.projectRoot,
+        worktrees: wantsGraph ? worktrees : worktrees.filter((worktree) => !worktree.isMain),
+        favoriteSessionIds: favorites,
+        categoryBySessionId,
+        isCurrent: isCurrentAssociationSession,
+        runtime: wantsGraph ? (id) => {
+          const rpc = getRpcSession(id);
+          const execution = rpc?.getExecutionState?.();
+          const status = rpc?.hasPendingUserInteraction() ? "waiting_user"
+            : execution?.retrying ? "retrying"
+            : rpc?.isRunning() || execution?.active === true ? "running" : "completed";
+          return { status, ...(execution ? { execution } : {}) };
+        } : undefined,
+      });
+      if (wantsGraph) {
+        const hiddenState = (() => {
+          try { return readHiddenState(); }
+          catch { return null; /* Keep graph navigation conservative when visibility metadata is unavailable. */ }
+        })();
+        if (hiddenState) {
+          const deviceId = localDeviceId();
+          for (const path of Object.keys(associatedSessions)) {
+            associatedSessions[path] = associatedSessions[path]!.map((session) => (
+              isHiddenInState(hiddenState, deviceId, session.session.id, session.session.projectKey, session.archived)
+                ? { ...session, hidden: true }
+                : session
+            ));
+          }
+        }
+      }
+      if (wantsGraph && mainSessionId !== null) {
+        for (const worktree of worktrees) {
+          if (worktree.isMain) {
+            associatedSessions[worktree.path] = mainSessionId
+              ? (associatedSessions[worktree.path] ?? []).filter((session) => session.id === mainSessionId)
+              : [];
+          }
+        }
+      }
+    }
+    const graph = wantsGraph && isGit
+      ? await buildWorktreeGraph(existsSync(cwd) ? cwd : project.projectRoot, { forceRefresh: searchParams.get("refresh") === "1", worktrees: rawWorktrees })
       : undefined;
+    const projectedGraph = graph ? {
+      ...graph,
+      worktrees: graph.worktrees.map((worktree) => ({
+        ...worktree,
+        associatedSessions: associatedSessions[worktree.path] ?? [],
+      })),
+    } : undefined;
     const sessionCwd = searchParams.get("sessionCwd");
     const sessionWorktreePath = sessionCwd && isExistingDirectory(sessionCwd) ? findCurrentWorktreePath(worktrees, sessionCwd) : null;
     return NextResponse.json({
@@ -159,8 +203,16 @@ export async function GET(req: Request) {
       isTopLevel: project.isTopLevel,
       currentWorktreePath,
       ...(searchParams.has("sessionCwd") ? { sessionWorktreePath } : {}),
+      ...(removedWorktree ? { removedWorktree: true } : {}),
       worktrees,
-      ...(graph ? { graph: { ...graph, projectKey } } : {}),
+      ...(isGit && wantsAssociations ? {
+        associationsAvailable: true,
+        worktreeAssociations: Object.fromEntries(worktrees.filter((worktree) => !worktree.isMain).map((worktree) => [
+          worktree.path,
+          (associatedSessions[worktree.path] ?? []).map(({ id, relations }) => ({ id, relations })),
+        ])),
+      } : {}),
+      ...(projectedGraph ? { graph: { ...projectedGraph, projectKey } } : {}),
       ...(graph?.githubRepository ? { githubRepository: graph.githubRepository } : {}),
       ...(graph?.githubUrl ? { githubUrl: graph.githubUrl } : {}),
     });

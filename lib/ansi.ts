@@ -1,4 +1,5 @@
 import type { CSSProperties } from "react";
+import { eastAsianWidth } from "get-east-asian-width";
 
 const ANSI_ESCAPE_RE = /\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
 const ANSI_ESCAPE_AT_START_RE = /^\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/;
@@ -222,4 +223,56 @@ export function parseAnsiLine(line: string): AnsiSegment[] {
   }
 
   return segments;
+}
+
+let graphemeSegmenter: Intl.Segmenter | null | undefined;
+function graphemes(text: string): Iterable<string> {
+  if (graphemeSegmenter === undefined) {
+    graphemeSegmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+  }
+  if (!graphemeSegmenter) return Array.from(text);
+  return Array.from(graphemeSegmenter.segment(text), ({ segment }) => segment);
+}
+const NON_ASCII_RE = /[^\x00-\x7E]/;
+const LEADING_NON_PRINTING_RE = /^[\p{Default_Ignorable_Code_Point}\p{Cc}\p{Cf}\p{M}]+/u;
+const SYMBOL_RE = /^\p{S}/u;
+
+export function graphemeCells(grapheme: string): number {
+  if (grapheme.length === 1) {
+    const code = grapheme.charCodeAt(0);
+    if (code >= 0x20 && code <= 0x7e) return 1;
+  }
+  const base = grapheme.replace(LEADING_NON_PRINTING_RE, "");
+  const cp = base.codePointAt(0);
+  if (cp === undefined) return 0;
+  if (base.includes("\uFE0F") || base.includes("\u200D") || (cp >= 0x1f1e6 && cp <= 0x1f1ff)) return 2;
+  return eastAsianWidth(cp);
+}
+
+export function terminalWidth(text: string): number {
+  if (!NON_ASCII_RE.test(text)) return text.length;
+  let columns = 0;
+  for (const segment of graphemes(text)) columns += graphemeCells(segment);
+  return columns;
+}
+
+function boxedCells(grapheme: string): number {
+  const cells = graphemeCells(grapheme);
+  if (cells === 2) return 2;
+  if (cells !== 1 || !SYMBOL_RE.test(grapheme)) return 0;
+  const cp = grapheme.codePointAt(0)!;
+  return (cp >= 0x2190 && cp <= 0x21ff) || (cp >= 0x2500 && cp <= 0x259f) ? 0 : 1;
+}
+
+export function wrapTerminalCells(html: string): string {
+  if (!NON_ASCII_RE.test(html)) return html;
+  return html.split(/(<[^>]*>)/).map((part, index) => {
+    if (index % 2 === 1 || !NON_ASCII_RE.test(part)) return part;
+    let out = "";
+    for (const segment of graphemes(part)) {
+      const cells = NON_ASCII_RE.test(segment) ? boxedCells(segment) : 0;
+      out += cells ? `<span class="ansi-cell-${cells}">${segment}</span>` : segment;
+    }
+    return out;
+  }).join("");
 }

@@ -12,7 +12,7 @@ import {
 import { resolveVisibleModels } from "@/lib/model-scope";
 import { invalidateModelsCache } from "@/lib/models-cache";
 import { projectTrustReloadOptions } from "@/lib/project-trust";
-import { createReaderAgentSessionServices } from "@/lib/model-runtime";
+import { getModelRuntimeForCwd } from "@/lib/model-runtime";
 
 export const dynamic = "force-dynamic";
 
@@ -72,12 +72,10 @@ export async function PUT(req: Request) {
   try {
     const agentDir = getAgentDir();
     const trustReloadOptions = projectTrustReloadOptions(cwd, agentDir);
-    const services = await createReaderAgentSessionServices({
-      cwd,
-      agentDir,
-      ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
-    });
-    const { settingsManager } = services;
+    const runtimeOptions = { resourceLoaderReloadOptions: trustReloadOptions };
+    const services = await getModelRuntimeForCwd(cwd, agentDir, runtimeOptions.resourceLoaderReloadOptions);
+    try {
+      const { settingsManager } = services;
 
     const shadowed = shadowingProjectKeys(settingsManager, edit);
     if (shadowed.length > 0) {
@@ -100,13 +98,16 @@ export async function PUT(req: Request) {
       }
     }
 
-    await writeDefaultPreferences(settingsManager, edit);
-    invalidateModelsCache();
-    return Response.json({
-      ok: true,
-      ...(edit.model ? { defaultModel: edit.model } : {}),
-      ...(edit.thinkingLevel ? { defaultThinkingLevel: edit.thinkingLevel } : {}),
-    });
+      await writeDefaultPreferences(settingsManager, edit);
+      invalidateModelsCache();
+      return Response.json({
+        ok: true,
+        ...(edit.model ? { defaultModel: edit.model } : {}),
+        ...(edit.thinkingLevel ? { defaultThinkingLevel: edit.thinkingLevel } : {}),
+      });
+    } finally {
+      services.release();
+    }
   } catch (error) {
     return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
   }

@@ -1,5 +1,13 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { createModelRuntimeWithExtensions, disposeModelRuntime } from "@/lib/model-runtime";
+import {
+  isAntigravityProvider,
+  refreshAntigravityModelCatalog,
+} from "@/lib/antigravity-model-catalog";
+import {
+  createModelRuntimeWithExtensions,
+  disposeModelRuntime,
+  invalidateModelRuntimeWithExtensions,
+} from "@/lib/model-runtime";
 import { invalidateModelsCache } from "@/lib/models-cache";
 
 /**
@@ -22,7 +30,10 @@ import { invalidateModelsCache } from "@/lib/models-cache";
  * This runs the network pass in pi-web, behind the Models panel's refresh
  * button. It only has to write `models-store.json`: the overlay reaches the UI
  * through the ordinary `/api/models` and `/api/models/enabled` loads, which
- * build a fresh runtime that restores the store.
+ * build a fresh runtime that restores the store. The Antigravity bridge is the
+ * one exception: its static extension owns an `agy models` cache rather than a
+ * `refreshModels` hook, so the adapter updates that cache and invalidates the
+ * extension runtime instead.
  *
  * Deliberately never on an unrelated request's path. A pass fetches a catalog
  * per authenticated provider, and a save must not wait on a slow catalog — the
@@ -46,7 +57,7 @@ export interface CatalogRefreshResult {
   /** The visible model list moved, so cached `/api/models` payloads were dropped. */
   changed: boolean;
   /** Set when the pass could not run at all. `offline` means `PI_OFFLINE` is set. */
-  reason?: "offline" | "runtime";
+  reason?: "offline" | "runtime" | "unsupported";
 }
 
 export interface CatalogRefreshOptions {
@@ -64,13 +75,23 @@ export interface CatalogRefreshOptions {
 export function modelCatalogSignature(models: readonly CatalogModel[]): string {
   return models
     .map((model) => `${model.provider}\u0000${model.id}\u0000${model.name}`)
-    .sort()
+    .sort((a, b) => a.localeCompare(b))
     .join("\n");
 }
 
 /** pi reads any `PI_OFFLINE` value, empty included, as "never touch the network". */
 export function isModelNetworkDisabled(): boolean {
   return process.env.PI_OFFLINE !== undefined;
+}
+
+function isRefreshableProvider(
+  runtime: ModelRuntime,
+  providerId: string,
+  antigravityProviders: readonly string[],
+): boolean {
+  const provider = runtime.getProvider(providerId);
+  return Boolean(provider)
+    && (typeof provider?.refreshModels === "function" || antigravityProviders.includes(providerId));
 }
 
 /**
@@ -98,24 +119,42 @@ export async function refreshModelCatalogs(
   }
 
   try {
+    const selected = options.providers ? [...new Set(options.providers)] : undefined;
+    const providerIds = selected ?? runtime.getProviders().map((provider) => provider.id);
+    const antigravityProviders = providerIds.filter((id) => isAntigravityProvider(id, runtime.getModels(id)));
+    if (selected?.some((id) => !isRefreshableProvider(runtime, id, antigravityProviders))) {
+      return { completed: false, changed: false, reason: "unsupported" };
+    }
+
     // `createAgentSessionServices()` has already restored the stored overlay, so
     // this is exactly the list the panel is showing right now.
     const before = modelCatalogSignature(runtime.getModels());
-    let completed = false;
-    try {
-      const result = await runtime.refresh({
-        ...(options.providers ? { providers: options.providers } : {}),
-        force: true,
+    let completed = true;
+    let changed = false;
+
+    for (const providerId of antigravityProviders) {
+      const result = await refreshAntigravityModelCatalog({
+        currentModels: runtime.getModels(providerId),
         signal,
       });
-      completed = !result.aborted && result.errors.size === 0;
-    } catch {
-      completed = false;
+      completed = completed && result.completed;
+      changed = changed || result.changed;
+      if (result.completed && result.changed) invalidateModelRuntimeWithExtensions();
+    }
+
+    const piProviders = providerIds.filter((id) => !antigravityProviders.includes(id));
+    if (piProviders.length > 0) {
+      try {
+        const result = await runtime.refresh({ providers: piProviders, force: true, signal });
+        completed = completed && !result.aborted && result.errors.size === 0;
+      } catch {
+        completed = false;
+      }
     }
 
     // A pass that failed for one provider can still have persisted another's
     // catalog, so compare regardless of the outcome.
-    const changed = modelCatalogSignature(runtime.getModels()) !== before;
+    changed = changed || modelCatalogSignature(runtime.getModels()) !== before;
     if (changed) invalidateModelsCache();
     return { completed, changed };
   } finally {
@@ -142,7 +181,9 @@ function getPasses(): Map<string, Promise<CatalogRefreshResult>> {
 export function shareModelCatalogRefresh(
   options: CatalogRefreshOptions = {},
 ): Promise<CatalogRefreshResult> {
-  const key = options.providers ? [...options.providers].sort().join(",") : "";
+  const key = options.providers
+    ? [...options.providers].sort((a, b) => a.localeCompare(b)).join(",")
+    : "";
   const passes = getPasses();
   const running = passes.get(key);
   if (running) return running;

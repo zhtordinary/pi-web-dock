@@ -1,0 +1,1977 @@
+#!/usr/bin/env python3
+"""Self-contained repository operations bridge for POSIX projects."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import urlsplit
+
+EXPECTED_FILES = {"CONTRACT.md", "deliver", "scan-root-empty.py", "MANIFEST.sha256"}
+STANDARD_LAYER_VERSION = "2026.12.20.1"
+CONFIG_REQUIRED_KEYS = {"schemaVersion", "mainBranch", "governance", "delivery"}
+CONFIG_KEYS = CONFIG_REQUIRED_KEYS | {"remote"}
+CURRENT_LOCK_FD: int | None = None
+PLACEHOLDER_RE = re.compile(r"<[^>\r\n]{1,256}>")
+IPV4_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9_])")
+USER_AT_HOST_RE = re.compile(r"(?<![A-Za-z0-9_])[^\s/@:]+@[^\s/@]+")
+PEM_BLOCK_RE = re.compile(rb"-----BEGIN [^-]{1,80} PRIVATE KEY-----.*?-----END [^-]{1,80} PRIVATE KEY-----", re.S)
+PEM_HEADER_BODY_RE = re.compile(rb"-----BEGIN [^-]{1,80} PRIVATE KEY-----[ \t]*\r?\n[A-Za-z0-9+/=]{16,}")
+SECRET_ASSIGN_RE = re.compile(
+    rb"\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|private[_-]?key)\b\s*[:=]\s*(?:(['\"])([^'\"\r\n]{6,})\2|([^\s,;'\"]+))",
+    re.IGNORECASE,
+)
+DOTTED_IDENT_RE = re.compile(rb"[A-Za-z_]+(?:\.[A-Za-z_]+)+")
+CAMEL_IDENT_RE = re.compile(rb"[a-z]+[A-Z][A-Za-z]+")
+CALL_EXPR_RE = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*\(")
+CONTROL_PATH_RE = re.compile(r"(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+|[A-Za-z0-9_.-]+\.[A-Za-z0-9]+)")
+DARWIN_ROOT_ALIASES = {
+    "/etc": "private/etc",
+    "/tmp": "private/tmp",
+    "/var": "private/var",
+}
+
+
+class DeliveryError(Exception):
+    """A user-safe, non-sensitive operation failure."""
+
+
+class DuplicateKeyError(ValueError):
+    pass
+
+
+def reject(message: str) -> None:
+    raise DeliveryError(message)
+
+
+def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateKeyError(f"repo-ops.json 含重复键：{key}")
+        result[key] = value
+    return result
+
+
+def _is_posix() -> bool:
+    return os.name == "posix" and sys.platform in {"darwin", "linux"}
+
+
+def _lstat_regular(path: Path, label: str) -> os.stat_result:
+    try:
+        info = path.lstat()
+    except OSError as error:
+        reject(f"{label} 不可读取")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        reject(f"{label} 必须是普通文件")
+    return info
+
+
+def _repo_ops_dir() -> Path:
+    return Path(__file__).absolute().parent
+
+
+def verify_standard_layer(repo_ops: Path | None = None) -> Path:
+    if not _is_posix():
+        reject("仅支持 macOS/Linux POSIX 平台")
+    repo_ops = repo_ops or _repo_ops_dir()
+    try:
+        directory_info = repo_ops.lstat()
+    except OSError:
+        reject(".repo-ops 标准层不存在")
+    if stat.S_ISLNK(directory_info.st_mode) or not stat.S_ISDIR(directory_info.st_mode):
+        reject(".repo-ops 必须是物理目录")
+    try:
+        names = {entry.name for entry in os.scandir(repo_ops)}
+    except OSError:
+        reject("无法读取 .repo-ops 标准层")
+    if names != EXPECTED_FILES:
+        missing = sorted(EXPECTED_FILES - names)
+        extra = sorted(names - EXPECTED_FILES)
+        reject(f"标准层文件集合不匹配（缺失={missing!r}，多余={extra!r}）")
+    for name in EXPECTED_FILES:
+        info = _lstat_regular(repo_ops / name, f".repo-ops/{name}")
+        if name == "deliver" and stat.S_IMODE(info.st_mode) != 0o755:
+            reject(".repo-ops/deliver 必须为 0755")
+    manifest = repo_ops / "MANIFEST.sha256"
+    try:
+        lines = manifest.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        reject("MANIFEST.sha256 不是可读 UTF-8 文件")
+    parsed: dict[str, str] = {}
+    for line in lines:
+        if not line or not re.fullmatch(r"[0-9a-f]{64}  [^\t ]+", line):
+            reject("MANIFEST.sha256 格式无效")
+        digest, name = line.split("  ", 1)
+        if name in parsed:
+            reject("MANIFEST.sha256 含重复条目")
+        parsed[name] = digest
+    expected_manifest_names = EXPECTED_FILES - {"MANIFEST.sha256"}
+    if set(parsed) != expected_manifest_names:
+        reject("MANIFEST.sha256 条目集合不匹配")
+    for name, expected in parsed.items():
+        actual = hashlib.sha256((repo_ops / name).read_bytes()).hexdigest()
+        if actual != expected:
+            reject(f"标准层摘要不匹配：{name}")
+    return repo_ops
+
+
+def _reject_common_string(value: str, field: str) -> None:
+    if PLACEHOLDER_RE.search(value):
+        reject(f"配置字段含占位符：{field}")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        reject(f"配置字段含控制字符：{field}")
+    if "\\" in value:
+        reject(f"配置字段不得使用反斜杠路径：{field}")
+    if any(part == ".." for part in value.split("/")):
+        reject(f"配置路径不得越界：{field}")
+    if IPV4_RE.search(value) or re.search(r"\[[0-9A-Fa-f:]+\]", value):
+        reject(f"配置不得包含 IP 字面量：{field}")
+    if USER_AT_HOST_RE.search(value):
+        reject(f"配置不得包含 user@host 字面量：{field}")
+    if "://" in value:
+        try:
+            parsed = urlsplit(value)
+            if parsed.query or parsed.fragment or parsed.username or parsed.password or "@" in parsed.netloc:
+                reject(f"URL 不得包含凭据、query 或 fragment：{field}")
+            if parsed.hostname:
+                try:
+                    ipaddress.ip_address(parsed.hostname)
+                except ValueError:
+                    pass
+        except ValueError:
+            reject(f"URL 无效：{field}")
+
+
+def _string(value: Any, field: str, *, nonempty: bool = True) -> str:
+    if not isinstance(value, str) or (nonempty and not value):
+        reject(f"配置字段类型无效：{field}")
+    _reject_common_string(value, field)
+    return value
+
+
+def _exact_keys(value: Mapping[str, Any], expected: set[str], field: str) -> None:
+    unknown = sorted(set(value) - expected)
+    missing = sorted(expected - set(value))
+    if unknown or missing:
+        reject(f"配置字段集合无效：{field}（缺失={missing!r}，未知={unknown!r}）")
+
+
+def _relative_path(value: Any, field: str, *, allow_empty: bool = False) -> str:
+    text = _string(value, field, nonempty=not allow_empty)
+    if not text or text.startswith("/") or text.startswith("~"):
+        reject(f"配置相对路径无效：{field}")
+    if text == "." or text.endswith("/"):
+        reject(f"配置相对路径无效：{field}")
+    return text
+
+
+def _darwin_root_alias_is_allowed(path: Path, info: os.stat_result) -> bool:
+    if sys.platform != "darwin" or path.parent != Path("/") or not stat.S_ISLNK(info.st_mode):
+        return False
+    expected_target = DARWIN_ROOT_ALIASES.get(str(path))
+    if expected_target is None:
+        return False
+    try:
+        return os.readlink(path) == expected_target
+    except OSError:
+        return False
+
+
+def _argv(value: Any, field: str) -> list[str]:
+    if not isinstance(value, list) or not value:
+        reject(f"配置命令必须是非空 argv 数组：{field}")
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or (index == 0 and not item) or any(ord(char) < 32 or ord(char) == 127 for char in item):
+            reject(f"配置命令参数无效：{field}[{index}]")
+    if any(part == ".." for part in value[0].split("/")):
+        reject(f"配置命令路径不得越界：{field}[0]")
+    return value
+
+
+def validate_config(config: Any, repo_root: Path) -> dict[str, Any]:
+    if not isinstance(config, dict):
+        reject("repo-ops.json 顶层必须是 object")
+    unknown = set(config) - CONFIG_KEYS
+    missing = CONFIG_REQUIRED_KEYS - set(config)
+    if unknown or missing:
+        reject(f"配置字段集合无效：root（缺失={sorted(missing)!r}，未知={sorted(unknown)!r}）")
+    if type(config["schemaVersion"]) is not int or config["schemaVersion"] != 2:
+        reject("schemaVersion 必须为整数 2")
+    branch = _string(config["mainBranch"], "mainBranch")
+    if branch.startswith("-") or _run_git(repo_root, ["check-ref-format", "--branch", branch], check=False).returncode != 0:
+        reject("mainBranch 格式无效")
+    remote = _string(config.get("remote", "origin"), "remote")
+    if remote.startswith("-") or _run_git(repo_root, ["check-ref-format", f"refs/remotes/{remote}/probe"], check=False).returncode != 0:
+        reject("remote 名称无效")
+    governance = config["governance"]
+    if not isinstance(governance, dict):
+        reject("governance 必须为 object")
+    _exact_keys(governance, {"mode"}, "governance")
+    if governance["mode"] not in ("none", "aoci"):
+        reject("governance.mode 仅支持 aoci 或 none")
+    delivery = config["delivery"]
+    if not isinstance(delivery, dict):
+        reject("delivery 必须为 object")
+    if delivery.get("mode") == "external":
+        _exact_keys(delivery, {"mode", "check", "land"}, "delivery")
+        _argv(delivery["check"], "delivery.check")
+        _argv(delivery["land"], "delivery.land")
+    elif delivery.get("mode") == "builtin":
+        allowed = {"mode", "checks", "pushPolicy", "checkMode"}
+        unknown = sorted(set(delivery) - allowed)
+        missing = sorted({"mode", "checks", "pushPolicy"} - set(delivery))
+        if unknown or missing:
+            reject(f"配置字段集合无效：delivery（缺失={missing!r}，未知={unknown!r}）")
+        if "checkMode" in delivery and delivery["checkMode"] not in ("worktree", "snapshot"):
+            reject("builtin delivery.checkMode 仅支持 worktree 或 snapshot")
+        if delivery["pushPolicy"] not in ("confirm", "auto"):
+            reject("builtin delivery 的 pushPolicy 仅支持 confirm 或 auto")
+        checks = delivery["checks"]
+        if not isinstance(checks, list) or not checks:
+            reject("builtin delivery.checks 必须为非空 argv 数组的数组")
+        for index, check in enumerate(checks):
+            _argv(check, f"delivery.checks[{index}]")
+    else:
+        reject("delivery.mode 仅支持 external 或 builtin")
+    return config
+
+
+def load_config(repo_root: Path) -> dict[str, Any]:
+    path = repo_root / "repo-ops.json"
+    _lstat_regular(path, "repo-ops.json")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_pairs)
+    except DuplicateKeyError as error:
+        reject(str(error))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        reject("repo-ops.json 不是有效 UTF-8 JSON")
+    return validate_config(value, repo_root)
+
+
+def _repo_root(repo_ops: Path) -> Path:
+    root = repo_ops.parent
+    try:
+        info = root.lstat()
+    except OSError:
+        reject("仓库根目录不可读取")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        reject("仓库根目录必须是物理目录")
+    return root
+
+
+def _run_git(repo_root: Path, args: Sequence[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), *args], input=input_text, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+    except OSError:
+        reject("Git 不可用")
+    if check and result.returncode != 0:
+        reject(f"Git 操作失败：{' '.join(args[:3])}")
+    return result
+
+
+def _git_output(repo_root: Path, *args: str) -> str:
+    return _run_git(repo_root, list(args)).stdout.strip()
+
+
+def ensure_git_root(repo_root: Path) -> None:
+    top = _git_output(repo_root, "rev-parse", "--show-toplevel")
+    if os.path.realpath(top) != os.path.realpath(str(repo_root)):
+        reject("当前目录不是 Git 仓库根")
+
+
+def ensure_gitignore(repo_root: Path, config: Mapping[str, Any]) -> None:
+    if _run_git(repo_root, ["check-ignore", "--quiet", "--no-index", "--", ".worktrees/repo-ops-ignore-probe"], check=False).returncode != 0:
+        reject("Git 未忽略 /.worktrees/ 下的任务工作树")
+
+
+def ensure_clean(repo_root: Path) -> None:
+    status = _git_output(repo_root, "status", "--porcelain=v1", "--untracked-files=all")
+    if status:
+        reject("工作树必须干净")
+
+
+def _candidate_sha(repo_root: Path) -> str:
+    value = _git_output(repo_root, "rev-parse", "--verify", "HEAD^{commit}")
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        reject("当前候选不是完整提交 SHA")
+    return value
+
+
+def _repo_identity(repo_root: Path) -> tuple[Path, tuple[int, int], tuple[int, int], tuple[int, int]]:
+    ensure_git_root(repo_root)
+    root_info = repo_root.lstat()
+    git_dir = Path(_git_output(repo_root, "rev-parse", "--absolute-git-dir")).resolve(strict=True)
+    common = Path(_git_output(repo_root, "rev-parse", "--git-common-dir"))
+    if not common.is_absolute():
+        common = repo_root / common
+    common = common.resolve(strict=True)
+    git_info, common_info = git_dir.stat(), common.stat()
+    if not stat.S_ISDIR(root_info.st_mode) or not stat.S_ISDIR(git_info.st_mode) or not stat.S_ISDIR(common_info.st_mode):
+        reject("无法核验仓库物理身份")
+    return common, (root_info.st_dev, root_info.st_ino), (git_info.st_dev, git_info.st_ino), (common_info.st_dev, common_info.st_ino)
+
+
+def _state_root(repo_root: Path, config: Mapping[str, Any]) -> Path:
+    return _repo_identity(repo_root)[0] / "repo-ops" / "v2"
+
+
+def _ensure_owned_dir(path: Path) -> None:
+    path = path.absolute()
+    missing: list[Path] = []
+    current = path
+    while True:
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            missing.append(current)
+            if current == current.parent:
+                break
+            current = current.parent
+            continue
+        except OSError:
+            reject(f"状态目录无法核验：{path}")
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            reject(f"状态目录不是物理目录：{current}")
+        break
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700)
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        reject(f"状态目录不是当前用户拥有的物理目录：{path}")
+    os.chmod(path, 0o700)
+
+
+@contextlib.contextmanager
+def operation_lock(repo_root: Path, config: Mapping[str, Any] | None = None, wait_timeout: int = 0):
+    global CURRENT_LOCK_FD
+    if wait_timeout < 0:
+        reject("--wait-timeout 必须为非负整数")
+    identity = _repo_identity(repo_root)
+    lock_dir = identity[0] / "repo-ops"
+    try:
+        lock_dir.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    info = lock_dir.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        reject("仓库操作锁目录身份或权限无效")
+    path = lock_dir / "operation.lock"
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    locked = False
+    try:
+        lock_info = os.fstat(fd)
+        if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != os.getuid() or lock_info.st_nlink != 1:
+            reject("仓库操作锁文件身份无效")
+        deadline = time.monotonic() + wait_timeout
+        announced = False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    reject("已有同仓库交付操作持锁")
+                if not announced:
+                    print(f"repo-ops 等待同仓库交付锁（最多 {wait_timeout} 秒）", file=sys.stderr, flush=True)
+                    announced = True
+                time.sleep(min(0.2, remaining))
+        if _repo_identity(repo_root) != identity:
+            reject("取得锁后仓库物理身份已变化")
+        if path.lstat().st_ino != lock_info.st_ino or path.lstat().st_dev != lock_info.st_dev:
+            reject("仓库操作锁文件身份已变化")
+        os.fchmod(fd, 0o600)
+        state = lock_dir / "v2"
+        _ensure_owned_dir(state)
+        CURRENT_LOCK_FD = fd
+        yield state
+    finally:
+        CURRENT_LOCK_FD = None
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _write_json(path: Path, value: Mapping[str, Any]) -> None:
+    _ensure_owned_dir(path.parent)
+    try:
+        old = path.lstat()
+    except FileNotFoundError:
+        old = None
+    if old is not None and (not stat.S_ISREG(old.st_mode) or old.st_uid != os.getuid() or old.st_nlink != 1):
+        reject("回执目标身份不安全")
+    temp = path.with_name(f".{path.name}-{os.urandom(16).hex()}")
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    created = os.fstat(fd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            current = path.lstat()
+        except FileNotFoundError:
+            current = None
+        if (None if current is None else (current.st_dev, current.st_ino)) != (None if old is None else (old.st_dev, old.st_ino)):
+            reject("回执目标发生变化")
+        os.replace(temp, path)
+        directory = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            info = temp.lstat()
+            if (info.st_dev, info.st_ino) == (created.st_dev, created.st_ino):
+                temp.unlink()
+        except FileNotFoundError:
+            pass
+    if json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_pairs) != value:
+        reject("回执写入后回读不一致")
+
+
+def _new_run_id() -> str:
+    return os.urandom(16).hex()
+
+
+def _attempt_dir(state: Path, candidate: str, run_id: str) -> Path:
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|unknown)", candidate) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        reject("回执身份无效")
+    path = state / "candidates" / candidate / run_id
+    _ensure_owned_dir(path)
+    return path
+
+
+def record_failure(state: Path, *, candidate: str, run_id: str, stage: str, message: str) -> None:
+    receipt = {"candidate": candidate, "runId": run_id, "stage": stage, "status": "failed",
+               "reason": message[:500], "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    _write_json(_attempt_dir(state, candidate, run_id) / "failure.json", receipt)
+
+
+def record_success(state: Path, *, candidate: str, status: str, mode: str, base: str | None = None, run_id: str | None = None, governance: Mapping[str, str] | None = None, details: Mapping[str, Any] | None = None) -> None:
+    run_id = run_id or _new_run_id()
+    receipt = {
+        "base": base,
+        "candidate": candidate,
+        "governance": governance,
+        "mode": mode,
+        "runId": run_id,
+        "status": status,
+        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    if details:
+        receipt.update(details)
+    attempt = _attempt_dir(state, candidate, run_id)
+    _write_json(attempt / f"{status}-{os.urandom(8).hex()}.json", receipt)
+    _write_json(attempt / f"{status}.json", receipt)
+    _write_json(state / "latest-receipt.json", receipt)
+    _write_json(state / f"latest-{status}-receipt.json", receipt)
+
+
+def _run_argv(argv: Sequence[str], repo_root: Path, *, stage: str, env: Mapping[str, str] | None = None,
+              log_path: Path | None = None, allow_failure: bool = False, pass_fds: Sequence[int] = ()) -> int:
+    merged = os.environ.copy()
+    if env:
+        merged.update(env)
+    try:
+        timeout = float(merged.get("REPO_OPS_TIMEOUT_SECONDS", "7200"))
+    except ValueError:
+        reject("子进程超时设置无效")
+    if not 0 < timeout <= 86400:
+        reject("子进程超时设置越界")
+    log = None
+    if log_path is not None:
+        _ensure_owned_dir(log_path.parent)
+        fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        log = os.fdopen(fd, "w", encoding="utf-8")
+    try:
+        try:
+            child = subprocess.Popen(list(argv), cwd=str(repo_root), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, env=merged, start_new_session=True, pass_fds=tuple(pass_fds))
+        except OSError:
+            reject(f"{stage} 命令不可执行")
+        assert child.stdout is not None
+        selector = selectors.DefaultSelector()
+        selector.register(child.stdout, selectors.EVENT_READ)
+        started = time.monotonic()
+        pending = b""
+        private = False
+        skip_long = False
+        timed_out = False
+        interrupted = False
+
+        def emit(raw: bytes) -> None:
+            nonlocal private
+            line = raw.decode("utf-8", errors="replace")
+            if "-----BEGIN " in line and "PRIVATE KEY-----" in line:
+                private = True
+                line = "[private key redacted]"
+            elif private:
+                if "-----END " in line and "PRIVATE KEY-----" in line:
+                    private = False
+                return
+            line = "".join(ch for ch in line if ch == "\t" or ord(ch) >= 32 and ord(ch) != 127)
+            line = re.sub(r"(?i)(authorization|api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|private[_-]?key)(\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+", r"\1\2[redacted]", line)
+            line = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/@]+@", r"\1[redacted]@", line)
+            print(line, flush=True)
+            if log:
+                log.write(line + "\n")
+                log.flush()
+
+        try:
+            while selector.get_map():
+                if time.monotonic() - started >= timeout:
+                    timed_out = True
+                    if child.poll() is None:
+                        child.terminate()
+                        try:
+                            child.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                    break
+                for key, _ in selector.select(timeout=0.1):
+                    chunk = os.read(key.fileobj.fileno(), 4096)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    pending += chunk
+                    while b"\n" in pending:
+                        line, pending = pending.split(b"\n", 1)
+                        if not skip_long:
+                            emit(line)
+                        skip_long = False
+                    if len(pending) > 8192:
+                        pending = b""
+                        if not skip_long:
+                            emit(b"[long output line omitted]")
+                        skip_long = True
+                if child.poll() is not None and not selector.get_map():
+                    break
+        except KeyboardInterrupt:
+            interrupted = True
+            if child.poll() is None:
+                child.terminate()
+        finally:
+            selector.close()
+            if child.poll() is None:
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+            child.wait()
+            child.stdout.close()
+        if pending and not skip_long:
+            emit(pending)
+        if timed_out:
+            emit(b"[child timed out]")
+        if interrupted:
+            emit(b"[child interrupted]")
+        code = child.returncode if not timed_out and not interrupted else (-1 if timed_out else -2)
+        if code != 0 and not allow_failure:
+            reject(f"{stage} 失败（退出码 {code}）")
+        return code
+    finally:
+        if log:
+            log.close()
+
+
+def _run_governance(repo_root: Path, config: Mapping[str, Any]) -> dict[str, str] | None:
+    if config["governance"]["mode"] == "none":
+        return None
+    requested = os.environ.get("AOCI_BIN")
+    managed = sorted(Path.home().joinpath(".local/share/aoci").glob("*/aoci"), reverse=True)
+    selected = requested or shutil.which("aoci") or (str(managed[0]) if managed else "")
+    try:
+        cli = Path(selected).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        reject("AOCI CLI 不可用")
+    if not cli.is_file() or not os.access(cli, os.X_OK):
+        reject("AOCI CLI 不可执行")
+    agent = os.environ.get("REPO_OPS_AGENT") or os.environ.get("AOCI_AGENT")
+    if not agent or any(ord(char) < 32 or ord(char) == 127 for char in agent):
+        reject("AOCI 需要调用方通过 REPO_OPS_AGENT 或 AOCI_AGENT 指明 agent 身份")
+    version = subprocess.run([str(cli), "--version"], cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    if version.returncode != 0 or not version.stdout.strip():
+        reject("无法读取 AOCI 版本")
+    commands = [
+        [str(cli), "--repo", str(repo_root), "verify", "--json"],
+        [str(cli), "--repo", str(repo_root), "check", "--json"],
+        [str(cli), "--repo", str(repo_root), "index", "agent", "guide", "--agent", agent, "--json"],
+    ]
+    outputs: list[Any] = []
+    for index, argv in enumerate(commands):
+        try:
+            result = subprocess.run(argv, cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        except OSError:
+            reject("AOCI 命令不可执行")
+        if result.returncode != 0:
+            reject(f"AOCI 阶段失败（序号 {index + 1}，退出码 {result.returncode}）")
+        try:
+            outputs.append(json.loads(result.stdout))
+        except (TypeError, json.JSONDecodeError):
+            reject("AOCI 输出不是有效 JSON")
+    guide = outputs[-1]
+    if not isinstance(guide, dict) or guide.get("complete") is not True or guide.get("next_action") != "none":
+        reject("AOCI Guide 必须为 complete=true 且 next_action=none 的对象")
+    return {"cliPath": str(cli), "cliVersion": version.stdout.strip()[:500], "agent": agent}
+
+
+def _has_secret(data: bytes) -> bool:
+    if PEM_BLOCK_RE.search(data) or PEM_HEADER_BODY_RE.search(data):
+        return True
+    for match in SECRET_ASSIGN_RE.finditer(data):
+        if match.group(3) is not None:
+            return True
+        value = match.group(4)
+        if len(value) < 6:
+            continue
+        bare = value.lstrip(b"(").rstrip(b")]")
+        if bare.lower() == match.group(1).lower():
+            continue
+        if DOTTED_IDENT_RE.fullmatch(bare) or CAMEL_IDENT_RE.fullmatch(bare) or CALL_EXPR_RE.match(value):
+            continue
+        return True
+    return False
+
+
+def _secret_scan(repo_root: Path) -> None:
+    result = _run_git(repo_root, ["ls-files", "-z"])
+    names = [name for name in result.stdout.split("\0") if name]
+    hits: list[str] = []
+    for name in names:
+        path = repo_root / name
+        try:
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            data = path.read_bytes()
+        except OSError:
+            reject("secret-scan 无法读取已跟踪文件")
+        if _has_secret(data):
+            hits.append(name)
+    if hits:
+        reject(f"secret-scan 检测到 {len(hits)} 个文件含敏感模式")
+
+
+def _export_snapshot(repo_root: Path, candidate: str, dest: Path) -> None:
+    dest_root = os.path.realpath(str(dest))
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", str(repo_root), "archive", "--format=tar", candidate],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError:
+        reject("无法导出候选源码快照")
+    try:
+        assert proc.stdout is not None
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            for member in archive:
+                raw_name = member.name
+                parts = Path(raw_name).parts
+                if not raw_name or raw_name.startswith("/") or ".." in parts:
+                    reject("候选源码快照含越界路径")
+                target_path = os.path.normpath(os.path.join(dest_root, raw_name))
+                if target_path != dest_root and not target_path.startswith(dest_root + os.sep):
+                    reject("候选源码快照路径越界")
+                if member.isdev():
+                    reject("候选源码快照含特殊设备")
+                if member.issym() or member.islnk():
+                    link_base = os.path.dirname(target_path) if member.issym() else dest_root
+                    resolved = os.path.normpath(os.path.join(link_base, member.linkname))
+                    if os.path.isabs(member.linkname) or (resolved != dest_root and not resolved.startswith(dest_root + os.sep)):
+                        reject("候选源码快照含越界链接")
+                archive.extract(member, path=dest_root)
+        stderr = proc.stderr.read() if proc.stderr is not None else b""
+        if proc.wait() != 0:
+            reject("导出候选源码快照失败" + ("（git archive 非零退出）" if stderr else ""))
+    except (tarfile.TarError, OSError):
+        proc.kill()
+        proc.wait()
+        reject("解包候选源码快照失败")
+
+
+def _run_builtin_checks(repo_root: Path, config: Mapping[str, Any], candidate: str | None = None) -> None:
+    check_mode = config["delivery"].get("checkMode", "worktree")
+    checks = config["delivery"]["checks"]
+    if check_mode == "snapshot":
+        if not candidate or not re.fullmatch(r"[0-9a-f]{40}", candidate):
+            reject("snapshot 检查需要完整候选 SHA")
+        with tempfile.TemporaryDirectory(prefix="repo-ops-snapshot-") as temp_dir:
+            snapshot_root = Path(temp_dir)
+            _export_snapshot(repo_root, candidate, snapshot_root)
+            for argv in checks:
+                if argv == ["secret-scan"]:
+                    _secret_scan(repo_root)
+                else:
+                    _run_argv(argv, snapshot_root, stage=f"builtin check {argv[0]}")
+        return
+    for argv in checks:
+        if argv == ["secret-scan"]:
+            _secret_scan(repo_root)
+        else:
+            _run_argv(argv, repo_root, stage=f"builtin check {argv[0]}")
+
+
+def _configured_command(config: Mapping[str, Any], name: str) -> list[str]:
+    return list(config["delivery"][name])
+
+
+def _remote_oid(repo_root: Path, remote: str, branch: str) -> str:
+    if _run_git(repo_root, ["remote", "get-url", remote], check=False).returncode != 0:
+        reject("交付远端未配置")
+    ref = f"refs/heads/{branch}"
+    result = _run_git(repo_root, ["ls-remote", "--refs", remote, ref], check=False)
+    lines = result.stdout.splitlines()
+    if result.returncode != 0 or len(lines) != 1:
+        reject("无法独立核验远端主线")
+    oid, separator, returned_ref = lines[0].partition("\t")
+    if not separator or returned_ref != ref or not re.fullmatch(r"[0-9a-f]{40}", oid):
+        reject("远端主线身份无效")
+    return oid
+
+
+def _fetch_remote(repo_root: Path, remote: str, branch: str) -> str:
+    before = _remote_oid(repo_root, remote, branch)
+    result = _run_git(repo_root, ["fetch", "--no-tags", "--no-write-fetch-head", remote, f"refs/heads/{branch}"], check=False)
+    if result.returncode != 0:
+        reject("获取远端主线失败")
+    after = _remote_oid(repo_root, remote, branch)
+    if before != after:
+        reject("远端主线在获取期间发生变化")
+    if _run_git(repo_root, ["cat-file", "-e", f"{after}^{{commit}}"], check=False).returncode != 0:
+        reject("远端主线对象不可用")
+    return after
+
+
+def _remote_ref(repo_root: Path, branch: str, remote: str = "origin") -> str:
+    return _fetch_remote(repo_root, remote, branch)
+
+
+def _ensure_candidate_descends(repo_root: Path, base: str, candidate: str) -> None:
+    result = _run_git(repo_root, ["merge-base", "--is-ancestor", base, candidate], check=False)
+    if result.returncode != 0:
+        reject("候选不在当前主线基线上")
+
+
+def perform_doctor(repo_root: Path) -> None:
+    config = load_config(repo_root)
+    ensure_git_root(repo_root)
+    ensure_gitignore(repo_root, config)
+    print(json.dumps({"config": "valid", "repo": str(repo_root), "standardLayer": "valid",
+                      "standardLayerVersion": STANDARD_LAYER_VERSION, "schemaVersion": 2,
+                      "manifestSha256": hashlib.sha256((_repo_ops_dir() / "MANIFEST.sha256").read_bytes()).hexdigest()},
+                     ensure_ascii=False, sort_keys=True))
+
+
+def perform_commit(repo_root: Path, config: Mapping[str, Any], message: str, files: list[str], attest_owned: bool, state: Path, run_id: str) -> None:
+    if not message.strip() or not files:
+        reject("commit 需要非空 --message 和显式 --files")
+    ensure_git_root(repo_root)
+    index: dict[str, str] = {}
+    for entry in filter(None, _run_git(repo_root, ["ls-files", "--stage", "-z"]).stdout.split("\0")):
+        metadata, separator, path = entry.partition("\t")
+        fields = metadata.split(" ")
+        if not separator or len(fields) != 3 or fields[2] != "0" or path in index:
+            reject("索引含冲突或无效条目")
+        index[path] = fields[0]
+    normalized: list[str] = []
+    for value in files:
+        parts = value.split("/")
+        if (not value or value.startswith("/") or "\\" in value or
+                any(part in {"", ".", ".."} or part.lower() == ".git" for part in parts) or
+                any(ord(char) < 32 or ord(char) == 127 for char in value)):
+            reject("--files 只接受仓库内显式相对路径")
+        if value in index and index[value] not in {"100644", "100755"}:
+            reject(f"--files 索引目标不是普通文件：{value}")
+        path = repo_root
+        for pos, part in enumerate(parts):
+            path /= part
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                if value not in index:
+                    reject(f"--files 目标不存在：{value}")
+                break
+            if pos < len(parts) - 1:
+                if not stat.S_ISDIR(info.st_mode):
+                    reject(f"--files 祖先不是物理目录：{value}")
+            elif not stat.S_ISREG(info.st_mode):
+                reject(f"--files 目标不是普通文件：{value}")
+        normalized.append(value)
+    if len(set(normalized)) != len(normalized):
+        reject("--files 不得重复")
+    flags = _run_git(repo_root, ["ls-files", "-v", "-z"]).stdout.split("\0")
+    if any(entry and not entry.startswith("H ") for entry in flags):
+        reject("索引含隐藏改动标记")
+    status = _run_git(repo_root, ["-c", "status.renames=false", "status", "--porcelain=v1", "-z", "--untracked-files=all"]).stdout.split("\0")
+    changed: set[str] = set()
+    for entry in filter(None, status):
+        if len(entry) < 4 or entry[2] != " ":
+            reject("Git 状态格式无效")
+        code, path = entry[:2], entry[3:]
+        if path not in normalized or (code != "??" and not (attest_owned and code in {" M", " D"})):
+            reject("commit 只接管显式列出的未跟踪文件及经声明的任务自有修改，拒绝预存暂存改动或其他 WIP")
+        changed.add(path)
+    if changed != set(normalized):
+        reject("工作树变更与显式文件列表不一致")
+    _run_git(repo_root, ["--literal-pathspecs", "add", "-A", "--", *normalized])
+    staged = _run_git(repo_root, ["diff", "--cached", "--no-renames", "--name-only", "-z", "--"]).stdout.split("\0")
+    if set(filter(None, staged)) != set(normalized):
+        reject("暂存文件与显式文件列表不一致")
+    before_tree = _git_output(repo_root, "write-tree")
+    _run_git(repo_root, ["commit", "-m", message])
+    after_tree = _git_output(repo_root, "rev-parse", "HEAD^{tree}")
+    if before_tree != after_tree:
+        reject("提交钩子改变了候选 tree")
+    if _git_output(repo_root, "diff", "--cached", "--name-only", "--"):
+        reject("提交钩子留下了暂存改动")
+    if _git_output(repo_root, "status", "--porcelain=v1", "--untracked-files=all"):
+        reject("提交钩子改变了工作树")
+    candidate = _candidate_sha(repo_root)
+    record_success(state, candidate=candidate, status="committed", mode="commit", run_id=run_id)
+    print(json.dumps({"candidate": candidate, "runId": run_id, "status": "committed"}, sort_keys=True))
+
+
+def _control_directory(repo_root: Path) -> Path:
+    common = _repo_identity(repo_root)[0]
+    control = common / "repo-ops" / "control"
+    for path in (common / "repo-ops", control, control / "snapshots", control / "tasks"):
+        try:
+            info = path.lstat()
+        except OSError:
+            reject("缺少候选外受信控制入口")
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            reject("受信控制目录身份或权限不安全")
+    return control
+
+
+def _read_control_json(path: Path) -> dict[str, Any]:
+    info = _lstat_regular(path, "受信控制记录")
+    if info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077 or info.st_size > 65536:
+        reject("受信控制记录身份不安全")
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_pairs)
+    except (OSError, UnicodeError, json.JSONDecodeError, DuplicateKeyError):
+        reject("受信控制记录不可读取")
+    if not isinstance(result, dict):
+        reject("受信控制记录必须是对象")
+    return result
+
+
+def _active_snapshot(repo_root: Path) -> Path:
+    control = _control_directory(repo_root)
+    active = _read_control_json(control / "active.json")
+    digest = active.get("manifestSha256")
+    if set(active) != {"version", "manifestSha256"} or active.get("version") != 1 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        reject("受信控制快照登记格式无效")
+    path = control / "snapshots" / digest
+    try:
+        info = path.lstat()
+    except OSError:
+        reject("受信控制快照不存在")
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        reject("受信控制快照身份不安全")
+    return path
+
+
+def _scope_path(value: str) -> str:
+    if not value or value.startswith("/") or "\\" in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        reject("任务规则范围必须是仓库内字面相对路径")
+    parts = value.rstrip("/").split("/")
+    if any(part in ("", ".", "..") or part.lower() == ".git" for part in parts):
+        reject("任务规则范围不得越界")
+    return value
+
+
+def _task_intent_path(repo_root: Path) -> Path:
+    branch = _git_output(repo_root, "branch", "--show-current")
+    key = hashlib.sha256((str(repo_root) + "\0" + (branch or "<detached>")).encode("utf-8")).hexdigest()
+    return _control_directory(repo_root) / "tasks" / f"{key}.json"
+
+
+def _authorize_task(repo_root: Path, task_id: str, scopes: list[str], attested: bool) -> None:
+    if _repo_ops_dir() != _active_snapshot(repo_root):
+        reject("任务规则意图须由候选外受信入口登记")
+    if not attested or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", task_id) or not scopes:
+        reject("任务规则意图需要可信发起者的用户意图声明及显式路径范围")
+    scopes = sorted(set(_scope_path(value) for value in scopes))
+    info = repo_root.lstat()
+    value = {"version": 1, "taskId": task_id, "worktree": str(repo_root),
+             "worktreeDevice": info.st_dev, "worktreeInode": info.st_ino,
+             "branch": _git_output(repo_root, "branch", "--show-current"), "controlPaths": scopes}
+    path = _task_intent_path(repo_root)
+    if path.exists() or path.is_symlink():
+        if _read_control_json(path) != value:
+            reject("该工作树已有不同任务规则意图，必须保留现场")
+    else:
+        _write_json(path, value)
+    print(json.dumps({"status": "task-intent-recorded", "taskId": task_id, "controlPaths": scopes}, ensure_ascii=False, sort_keys=True))
+
+
+def _task_intent(repo_root: Path) -> dict[str, Any] | None:
+    path = _task_intent_path(repo_root)
+    if not path.exists() and not path.is_symlink():
+        return None
+    value = _read_control_json(path)
+    info = repo_root.lstat()
+    if (set(value) != {"version", "taskId", "worktree", "worktreeDevice", "worktreeInode", "branch", "controlPaths"}
+            or value.get("version") != 1 or value.get("worktree") != str(repo_root)
+            or value.get("worktreeDevice") != info.st_dev or value.get("worktreeInode") != info.st_ino
+            or value.get("branch") != _git_output(repo_root, "branch", "--show-current")
+            or not isinstance(value.get("taskId"), str) or not value["taskId"]
+            or not isinstance(value.get("controlPaths"), list) or not value["controlPaths"]
+            or any(not isinstance(item, str) or _scope_path(item) != item for item in value["controlPaths"])):
+        reject("任务规则意图身份或范围无效")
+    return value
+
+
+def _control_references(repo_root: Path, shas: tuple[str, str], path: str, known_paths: set[str]) -> set[str]:
+    found: set[str] = set()
+    for sha in shas:
+        size = _run_git(repo_root, ["cat-file", "-s", f"{sha}:{path}"], check=False)
+        if size.returncode != 0 or not size.stdout.strip().isdigit() or int(size.stdout.strip()) > 1024 * 1024:
+            continue
+        try:
+            text = _run_git(repo_root, ["show", f"{sha}:{path}"], check=False).stdout
+        except UnicodeError:
+            continue
+        for match in CONTROL_PATH_RE.finditer(text):
+            token = match.group(0)
+            parts = token.split("/")
+            candidates = ["/".join(parts[i:]) for i in range(len(parts))] if len(parts) > 1 else [token]
+            for candidate_path in candidates:
+                try:
+                    candidate_path = _scope_path(candidate_path)
+                except DeliveryError:
+                    continue
+                if candidate_path in known_paths:
+                    found.add(candidate_path)
+    return found
+
+
+def _control_script_like(path: str) -> bool:
+    return path.endswith((".sh", ".bash", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".rb", ".pl", ".php")) or Path(path).name in ("Makefile", "makefile", "GNUmakefile")
+
+
+def _configured_control_paths(repo_root: Path, base: str, candidate: str, config: Mapping[str, Any]) -> set[str]:
+    source = _run_git(repo_root, ["show", f"{base}:repo-ops.json"], check=False)
+    if source.returncode != 0:
+        baseline = {}
+    else:
+        try:
+            baseline = json.loads(source.stdout, object_pairs_hook=_pairs)
+        except (json.JSONDecodeError, DuplicateKeyError):
+            baseline = {}
+    paths: set[str] = set()
+    for document in (baseline, config):
+        if not isinstance(document, dict) or not isinstance(document.get("delivery"), dict):
+            continue
+        delivery = document["delivery"]
+        entries: list[Any] = []
+        if isinstance(delivery.get("checks"), list):
+            entries.extend(delivery["checks"])
+        for field in ("check", "land"):
+            if field in delivery:
+                entries.append(delivery[field])
+        old = delivery.get("externalCommands")
+        if isinstance(old, dict):
+            entries.extend(old.values())
+        for entry in entries:
+            if isinstance(entry, str):
+                try:
+                    entry = shlex.split(entry)
+                except ValueError:
+                    continue
+            if not isinstance(entry, list):
+                continue
+            if entry and entry[0] in ("npm", "npx", "pnpm", "yarn", "node"):
+                paths.update(("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"))
+            if entry and entry[0] in ("make", "gmake"):
+                paths.update(("Makefile", "makefile", "GNUmakefile"))
+            for token in entry:
+                if not isinstance(token, str):
+                    continue
+                candidate_path = token[2:] if token.startswith("./") else token
+                if candidate_path.startswith("-") and "=" in candidate_path:
+                    candidate_path = candidate_path.split("=", 1)[1]
+                try:
+                    _scope_path(candidate_path)
+                except DeliveryError:
+                    continue
+                if any(_run_git(repo_root, ["cat-file", "-e", f"{sha}:{candidate_path}"], check=False).returncode == 0 for sha in (base, candidate)):
+                    paths.add(candidate_path)
+    known_paths: set[str] = set()
+    for sha in (base, candidate):
+        listing = _run_git(repo_root, ["ls-tree", "-r", "--name-only", "-z", sha], check=False)
+        if listing.returncode == 0:
+            known_paths.update(filter(None, listing.stdout.split("\0")))
+    for path in list(paths):
+        if _control_script_like(path):
+            paths.update(_control_references(repo_root, (base, candidate), path, known_paths))
+    return paths
+
+
+def _require_control(repo_root: Path, config: Mapping[str, Any], candidate: str, base: str) -> dict[str, Any]:
+    snapshot = _active_snapshot(repo_root)
+    if _repo_ops_dir() != snapshot:
+        reject("正式门禁须从候选外受信控制快照运行")
+    digest = hashlib.sha256((snapshot / "MANIFEST.sha256").read_bytes()).hexdigest()
+    if digest != snapshot.name:
+        reject("受信控制快照身份不符")
+    verify_standard_layer(repo_root / ".repo-ops")
+    changed = set(filter(None, _run_git(repo_root, ["diff", "--no-renames", "--name-only", "-z", base, candidate, "--"]).stdout.split("\0")))
+    direct = _configured_control_paths(repo_root, base, candidate, config)
+    controls = sorted(path for path in changed if path == "repo-ops.json" or path.startswith(".repo-ops/") or path in direct)
+    intent = _task_intent(repo_root)
+    if controls:
+        if not intent or any(not any(path == scope or scope.endswith("/") and path.startswith(scope) for scope in intent["controlPaths"]) for path in controls):
+            reject("控制面变更缺少可信发起者声明的任务意图或超出其路径范围")
+    if config["delivery"]["mode"] == "builtin" and config["delivery"]["pushPolicy"] == "auto":
+        source = _run_git(repo_root, ["show", f"{base}:repo-ops.json"], check=False)
+        try:
+            baseline = json.loads(source.stdout, object_pairs_hook=_pairs) if source.returncode == 0 else {}
+        except (json.JSONDecodeError, DuplicateKeyError):
+            baseline = {}
+        delivery = baseline.get("delivery", {}) if isinstance(baseline, dict) else {}
+        base_auto = isinstance(delivery, dict) and delivery.get("mode") == "builtin" and delivery.get("pushPolicy") == "auto"
+        if not base_auto and (not intent or "repo-ops.json" not in intent["controlPaths"]):
+            reject("pushPolicy=auto 未获可信任务意图授权")
+    return {"manifestSha256": digest, "controlChanges": controls, "taskId": intent["taskId"] if intent else None}
+
+
+def _run_external(repo_root: Path, config: Mapping[str, Any], state: Path, *, stage: str, candidate: str,
+                  base: str, run_id: str, allow_failure: bool = False, label: str | None = None) -> tuple[int, Path, Path]:
+    attempt = _attempt_dir(state, candidate, run_id)
+    label = label or stage + "-" + os.urandom(8).hex()
+    receipt_path, log_path = attempt / f"{label}.adapter.json", attempt / f"{label}.log"
+    fd = os.open(str(receipt_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.fsync(fd)
+    os.close(fd)
+    if CURRENT_LOCK_FD is None:
+        reject("external 阶段需要已持有的仓库锁")
+    env = {"REPO_OPS_PROTOCOL": "2", "REPO_OPS_RUN_ID": run_id, "REPO_OPS_STAGE": stage,
+           "REPO_OPS_CANDIDATE": candidate, "REPO_OPS_BASE": base, "REPO_OPS_REMOTE": config.get("remote", "origin"),
+           "REPO_OPS_MAIN_BRANCH": config["mainBranch"], "REPO_OPS_RECEIPT": str(receipt_path),
+           "REPO_OPS_LOCK_FD": str(CURRENT_LOCK_FD)}
+    command = _configured_command(config, "check" if stage == "check" else "land")
+    code = _run_argv(command, repo_root, stage=f"external {stage}", env=env, log_path=log_path,
+                     allow_failure=allow_failure, pass_fds=(CURRENT_LOCK_FD,))
+    return code, receipt_path, log_path
+
+
+def _adapter_receipt(path: Path, *, candidate: str, base: str, run_id: str, stage: str) -> dict[str, Any] | None:
+    info = _lstat_regular(path, "external 结构化回执")
+    if info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077 or info.st_size > 65536:
+        reject("external 结构化回执身份不安全")
+    if info.st_size == 0:
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_pairs)
+    except (OSError, UnicodeError, json.JSONDecodeError, DuplicateKeyError):
+        reject("external 结构化回执不可读取")
+    if (not isinstance(value, dict) or value.get("protocol") not in (2, "2") or value.get("candidate") != candidate
+            or value.get("base") != base or value.get("runId") != run_id or value.get("stage") != stage
+            or value.get("gateResult") not in ("passed", "failed", "unknown")):
+        reject("external 结构化回执身份不符")
+    followup = value.get("requiredFollowup", [])
+    if not isinstance(followup, list) or any(not isinstance(item, str) or not item for item in followup):
+        reject("external 后置义务格式无效")
+    if value.get("followupResult", "not-required") not in ("passed", "failed", "unknown", "not-required"):
+        reject("external 后置结果格式无效")
+    if followup and value.get("followupResult", "not-required") == "not-required":
+        reject("external 后置义务缺少结果")
+    return value
+
+
+def perform_check(repo_root: Path, config: Mapping[str, Any], state: Path, run_id: str, requested_sha: str | None = None) -> None:
+    ensure_git_root(repo_root)
+    ensure_clean(repo_root)
+    candidate = _candidate_sha(repo_root)
+    if requested_sha and requested_sha != candidate:
+        reject("resume SHA 与当前候选不一致")
+    remote, branch = config.get("remote", "origin"), config["mainBranch"]
+    base = _fetch_remote(repo_root, remote, branch)
+    _ensure_candidate_descends(repo_root, base, candidate)
+    approval = _require_control(repo_root, config, candidate, base)
+    governance = _run_governance(repo_root, config)
+    details: dict[str, Any] = {"controlManifestSha256": approval["manifestSha256"],
+                               "controlChanges": approval["controlChanges"], "taskId": approval["taskId"]}
+    if config["delivery"]["mode"] == "external":
+        _, receipt_path, log_path = _run_external(repo_root, config, state, stage="check", candidate=candidate, base=base, run_id=run_id)
+        receipt = _adapter_receipt(receipt_path, candidate=candidate, base=base, run_id=run_id, stage="check")
+        if not receipt or receipt["gateResult"] != "passed":
+            reject("external check 缺少通过的结构化门禁回执")
+        details.update({"adapterReceipt": str(receipt_path), "logPath": str(log_path)})
+    else:
+        _run_builtin_checks(repo_root, config, candidate=candidate)
+    if _candidate_sha(repo_root) != candidate:
+        reject("候选在检查期间发生变化")
+    ensure_clean(repo_root)
+    if _remote_oid(repo_root, remote, branch) != base:
+        reject("远端主线在检查期间发生变化")
+    if _require_control(repo_root, config, candidate, base) != approval:
+        reject("检查期间受信控制授权发生变化")
+    record_success(state, candidate=candidate, status="checked", mode=config["delivery"]["mode"], run_id=run_id,
+                   base=base, governance=governance, details=details)
+    print(json.dumps({"candidate": candidate, "runId": run_id, "mode": config["delivery"]["mode"], "status": "checked"}, sort_keys=True))
+
+
+def _read_intent(path: Path, candidate: str, run_id: str) -> dict[str, Any]:
+    info = _lstat_regular(path, "交付意图")
+    if info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077:
+        reject("交付意图身份不安全")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_pairs)
+    except (OSError, UnicodeError, json.JSONDecodeError, DuplicateKeyError):
+        reject("交付意图不可读取")
+    if (not isinstance(value, dict) or value.get("version") != 2 or value.get("candidate") != candidate
+            or value.get("runId") != run_id or value.get("phase") not in ("prepared", "dispatching", "unknown", "landed", "settled")
+            or not isinstance(value.get("base"), str) or not re.fullmatch(r"[0-9a-f]{40}", value["base"])
+            or not isinstance(value.get("remote"), str) or not isinstance(value.get("mainBranch"), str)
+            or value.get("mode") not in ("builtin", "external")):
+        reject("交付意图格式或身份无效")
+    return value
+
+
+def _intents_for_candidate(state: Path, candidate: str) -> list[tuple[Path, dict[str, Any]]]:
+    parent = state / "candidates" / candidate
+    if not parent.exists():
+        return []
+    if parent.is_symlink() or not parent.is_dir():
+        reject("候选状态目录身份无效")
+    result = []
+    for attempt in sorted(parent.iterdir()):
+        if not re.fullmatch(r"[0-9a-f]{32}", attempt.name) or attempt.is_symlink() or not attempt.is_dir():
+            reject("候选尝试目录身份无效")
+        path = attempt / "intent.json"
+        if path.exists() or path.is_symlink():
+            result.append((path, _read_intent(path, candidate, attempt.name)))
+    return result
+
+
+def _landed_receipt(state: Path, intent: Mapping[str, Any], remote_head: str,
+                    governance: Mapping[str, str] | None = None, adapter: Mapping[str, Any] | None = None,
+                    adapter_path: Path | None = None, log_path: Path | None = None, execution_exit: int = 0) -> bool:
+    if intent["mode"] == "builtin":
+        gate, required, followup = "passed", [], "not-required"
+    elif adapter:
+        gate = adapter["gateResult"]
+        required = adapter.get("requiredFollowup", [])
+        followup = adapter.get("followupResult", "not-required")
+    else:
+        gate, required, followup = "unknown", ["unknown"], "unknown"
+    complete = gate == "passed" and followup in ("passed", "not-required") and execution_exit == 0
+    details = {"remote": intent["remote"], "mainBranch": intent["mainBranch"], "remoteHead": remote_head,
+               "landingResult": "landed", "gateResult": gate, "requiredFollowup": required,
+               "followupResult": followup, "executionExitCode": execution_exit,
+               "controlManifestSha256": intent.get("controlManifestSha256"),
+               "controlChanges": intent.get("controlChanges", []), "taskId": intent.get("taskId"),
+               "adapterReceipt": str(adapter_path) if adapter_path else None, "logPath": str(log_path) if log_path else None}
+    record_success(state, candidate=intent["candidate"], status="landed", mode=intent["mode"],
+                   base=intent["base"], run_id=intent["runId"], governance=governance or intent.get("governance"), details=details)
+    land_receipt = intent.get("landReceipt")
+    if adapter_path and adapter and adapter.get("stage") == "land":
+        land_receipt = str(adapter_path)
+    _write_json(_attempt_dir(state, intent["candidate"], intent["runId"]) / "intent.json",
+                {**intent, "phase": "settled" if complete else "landed", "remoteHead": remote_head,
+                 "gateResult": gate, "requiredFollowup": required, "followupResult": followup,
+                 "landReceipt": land_receipt, "latestAdapterReceipt": str(adapter_path) if adapter_path else None})
+    return complete
+
+
+def perform_land(repo_root: Path, config: Mapping[str, Any], confirm: bool, state: Path, run_id: str,
+                 requested_sha: str | None = None, resume_intent: Mapping[str, Any] | None = None) -> None:
+    ensure_git_root(repo_root)
+    ensure_clean(repo_root)
+    candidate = _candidate_sha(repo_root)
+    if requested_sha and requested_sha != candidate:
+        reject("resume SHA 与当前候选不一致")
+    branch, remote = config["mainBranch"], config.get("remote", "origin")
+    if _git_output(repo_root, "branch", "--show-current") == branch:
+        reject("land 必须从任务分支或 detached 候选运行")
+    unresolved = [value for _, value in _intents_for_candidate(state, candidate) if value["phase"] != "settled"]
+    if unresolved and resume_intent is None:
+        reject("候选存在未决意图；必须按原 runId 对账恢复")
+    if resume_intent is not None:
+        if resume_intent not in unresolved or any(value != resume_intent and value["phase"] != "prepared" for value in unresolved):
+            reject("其他尝试的写入状态未知；禁止重新写入")
+    mode = config["delivery"]["mode"]
+    if mode == "builtin" and config["delivery"]["pushPolicy"] == "confirm" and not confirm:
+        reject("builtin land 需要 --confirm")
+    base = _fetch_remote(repo_root, remote, branch)
+    _ensure_candidate_descends(repo_root, base, candidate)
+    approval = _require_control(repo_root, config, candidate, base)
+    if resume_intent and (resume_intent["base"] != base or resume_intent["remote"] != remote or resume_intent["mainBranch"] != branch):
+        reject("恢复意图的远端或基线已变化")
+    governance = _run_governance(repo_root, config)
+    if mode == "builtin":
+        _run_builtin_checks(repo_root, config, candidate=candidate)
+    if _candidate_sha(repo_root) != candidate:
+        reject("候选在检查期间发生变化")
+    ensure_clean(repo_root)
+    if _remote_oid(repo_root, remote, branch) != base:
+        reject("远端主线在检查期间发生变化")
+    if _require_control(repo_root, config, candidate, base) != approval:
+        reject("检查期间受信控制授权发生变化")
+    if resume_intent:
+        intent = dict(resume_intent)
+    else:
+        intent = {"version": 2, "candidate": candidate, "runId": run_id, "base": base, "remote": remote,
+                  "mainBranch": branch, "mode": mode, "phase": "prepared", "governance": governance,
+                  "controlManifestSha256": approval["manifestSha256"],
+                  "controlChanges": approval["controlChanges"], "taskId": approval["taskId"]}
+    intent_path = _attempt_dir(state, candidate, intent["runId"]) / "intent.json"
+    _write_json(intent_path, intent)
+    if mode == "external":
+        intent["landReceipt"] = str(_attempt_dir(state, candidate, intent["runId"]) / "land.adapter.json")
+    intent["phase"] = "dispatching"
+    _write_json(intent_path, intent)
+    receipt_path = log_path = None
+    if mode == "builtin":
+        result = _run_git(repo_root, ["push", "--no-force", remote, f"{candidate}:refs/heads/{branch}"], check=False)
+        code = result.returncode
+    else:
+        code, receipt_path, log_path = _run_external(repo_root, config, state, stage="land", candidate=candidate,
+                                                      base=base, run_id=intent["runId"], allow_failure=True, label="land")
+    try:
+        observed = _fetch_remote(repo_root, remote, branch)
+        included = _run_git(repo_root, ["merge-base", "--is-ancestor", candidate, observed], check=False).returncode == 0
+    except DeliveryError:
+        _write_json(intent_path, {**intent, "phase": "unknown", "executionExitCode": code,
+                                  "adapterReceipt": str(receipt_path) if receipt_path else None})
+        raise
+    if not included:
+        _write_json(intent_path, {**intent, "phase": "unknown", "executionExitCode": code, "remoteHead": observed,
+                                  "adapterReceipt": str(receipt_path) if receipt_path else None})
+        reject("远端未证明包含候选；保留未知意图")
+    adapter = None
+    if receipt_path:
+        try:
+            adapter = _adapter_receipt(receipt_path, candidate=candidate, base=base, run_id=intent["runId"], stage="land")
+        except DeliveryError:
+            adapter = None
+    try:
+        if _candidate_sha(repo_root) != candidate:
+            reject("候选在交付期间发生变化")
+        ensure_clean(repo_root)
+        if _require_control(repo_root, config, candidate, base) != approval:
+            reject("交付期间受信控制授权发生变化")
+    except DeliveryError:
+        code = code or -3
+    complete = _landed_receipt(state, intent, observed, governance, adapter, receipt_path, log_path, code)
+    print(json.dumps({"base": base, "candidate": candidate, "remoteHead": observed, "runId": intent["runId"],
+                      "landingResult": "landed", "requiredFollowup": adapter.get("requiredFollowup", []) if adapter else ([] if mode == "builtin" else ["unknown"]),
+                      "followupResult": adapter.get("followupResult", "not-required") if adapter else ("not-required" if mode == "builtin" else "unknown"),
+                      "status": "landed"}, sort_keys=True))
+    if not complete:
+        reject("远端已包含候选，但正式门禁或后置义务未获完整证明")
+
+
+def perform_resume(repo_root: Path, config: Mapping[str, Any], candidate: str, requested_run: str | None,
+                   confirm: bool, state: Path) -> None:
+    ensure_git_root(repo_root)
+    ensure_clean(repo_root)
+    if _candidate_sha(repo_root) != candidate:
+        reject("resume 必须使用原候选和干净工作树")
+    intents = _intents_for_candidate(state, candidate)
+    if requested_run is not None:
+        if not re.fullmatch(r"[0-9a-f]{32}", requested_run):
+            reject("resume 需要合法 runId")
+        intents = [(path, intent) for path, intent in intents if intent["runId"] == requested_run]
+    else:
+        unresolved = [(path, intent) for path, intent in intents if intent["phase"] != "settled"]
+        intents = unresolved or intents
+    if len(intents) != 1:
+        reject("resume 必须匹配唯一持久意图；多条尝试需 --run-id")
+    path, intent = intents[0]
+    if intent["remote"] != config.get("remote", "origin") or intent["mainBranch"] != config["mainBranch"] or intent["mode"] != config["delivery"]["mode"]:
+        reject("resume 配置与原意图不一致")
+    _require_control(repo_root, config, candidate, intent["base"])
+    observed = _fetch_remote(repo_root, intent["remote"], intent["mainBranch"])
+    included = _run_git(repo_root, ["merge-base", "--is-ancestor", candidate, observed], check=False).returncode == 0
+    if included:
+        if intent["mode"] == "builtin":
+            _landed_receipt(state, intent, observed)
+            print(json.dumps({"candidate": candidate, "runId": intent["runId"], "remoteHead": observed,
+                              "landingResult": "landed", "status": "landed"}, sort_keys=True))
+            return
+        adapter_path = intent.get("landReceipt")
+        if not isinstance(adapter_path, str):
+            _landed_receipt(state, intent, observed, execution_exit=-1)
+            reject("远端已包含候选，但缺少后置义务证明；不得重复推送")
+        attempt = _attempt_dir(state, candidate, intent["runId"])
+        adapter_file = Path(adapter_path)
+        if adapter_file.parent != attempt:
+            _landed_receipt(state, intent, observed, execution_exit=-1)
+            reject("external 回执路径不属于原尝试")
+        try:
+            adapter = _adapter_receipt(adapter_file, candidate=candidate, base=intent["base"], run_id=intent["runId"], stage="land")
+        except DeliveryError:
+            adapter = None
+        if not adapter or adapter["gateResult"] != "passed":
+            _landed_receipt(state, intent, observed, execution_exit=-1)
+            reject("远端已包含候选，但正式门禁结果未知；不得重复推送")
+        if adapter.get("requiredFollowup", []) and adapter.get("followupResult") != "passed":
+            code, followup_path, log_path = _run_external(repo_root, config, state, stage="followup", candidate=candidate,
+                                                          base=intent["base"], run_id=intent["runId"], allow_failure=True)
+            followup_adapter = _adapter_receipt(followup_path, candidate=candidate, base=intent["base"],
+                                                run_id=intent["runId"], stage="followup")
+            observed = _fetch_remote(repo_root, intent["remote"], intent["mainBranch"])
+            if _run_git(repo_root, ["merge-base", "--is-ancestor", candidate, observed], check=False).returncode != 0:
+                reject("恢复后远端未证明包含候选")
+            complete = _landed_receipt(state, intent, observed, adapter=followup_adapter,
+                                       adapter_path=followup_path, log_path=log_path, execution_exit=code)
+            if not complete:
+                reject("远端已合入，但后置对齐仍未完成")
+        else:
+            _landed_receipt(state, intent, observed, adapter=adapter, adapter_path=adapter_file)
+        print(json.dumps({"candidate": candidate, "runId": intent["runId"], "remoteHead": observed,
+                          "landingResult": "landed", "status": "landed"}, sort_keys=True))
+        return
+    if intent["phase"] != "prepared":
+        reject("写入结果仍未知；禁止自动重试或绕过意图")
+    if _candidate_sha(repo_root) != candidate:
+        reject("resume 必须使用原候选")
+    perform_land(repo_root, config, confirm, state, intent["runId"], candidate, intent)
+
+
+def _close_delivery_proof(repo_root: Path, config: Mapping[str, Any], state: Path, candidate: str) -> None:
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate):
+        reject("close 需要完整候选 SHA")
+    intents = _intents_for_candidate(state, candidate)
+    if not intents or any(value["phase"] != "settled" for _, value in intents):
+        reject("交付意图缺失或远端/后置状态仍未解决")
+    digest = hashlib.sha256((_active_snapshot(repo_root) / "MANIFEST.sha256").read_bytes()).hexdigest()
+    for path, intent in intents:
+        receipt_path = path.parent / "landed.json"
+        if not receipt_path.exists() and not receipt_path.is_symlink():
+            continue
+        receipt = _read_control_json(receipt_path)
+        required = receipt.get("requiredFollowup")
+        governance = receipt.get("governance")
+        if (receipt.get("candidate") != candidate or receipt.get("runId") != intent["runId"]
+                or receipt.get("base") != intent["base"] or receipt.get("status") != "landed"
+                or receipt.get("landingResult") != "landed" or receipt.get("gateResult") != "passed"
+                or receipt.get("remote") != config.get("remote", "origin") or receipt.get("mainBranch") != config["mainBranch"]
+                or receipt.get("controlManifestSha256") != digest or receipt.get("executionExitCode") != 0
+                or not isinstance(receipt.get("remoteHead"), str) or not re.fullmatch(r"[0-9a-f]{40}", receipt["remoteHead"])
+                or not isinstance(required, list) or any(not isinstance(item, str) or not item for item in required)
+                or receipt.get("followupResult") not in (("passed",) if required else ("passed", "not-required"))):
+            continue
+        if config["governance"]["mode"] == "aoci" and (not isinstance(governance, dict) or
+                any(not isinstance(governance.get(key), str) or not governance[key] for key in ("cliPath", "cliVersion", "agent"))):
+            continue
+        return
+    reject("缺少绑定候选、正式门禁、合入和后置义务的机器证明")
+
+
+def _canonical_directory_argument(value: str, label: str, *, allow_missing_final: bool = False) -> Path:
+    if not os.path.isabs(value) or os.path.normpath(value) != value or "\x00" in value:
+        reject(f"{label}必须是规范绝对路径")
+    supplied = Path(value)
+    current = Path(supplied.anchor)
+    final_missing = False
+    for part in supplied.parts[1:]:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if allow_missing_final and current == supplied:
+                final_missing = True
+                break
+            reject(f"{label}不存在")
+        if stat.S_ISLNK(info.st_mode):
+            if not _darwin_root_alias_is_allowed(current, info):
+                reject(f"{label}不得经过符号链接")
+        elif current != supplied and not stat.S_ISDIR(info.st_mode):
+            reject(f"{label}的祖先不是目录")
+    if final_missing:
+        return Path(os.path.realpath(supplied))
+    try:
+        info = supplied.lstat()
+    except OSError:
+        reject(f"{label}不可读取")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        reject(f"{label}必须是物理目录")
+    return Path(os.path.realpath(supplied))
+
+
+def _close_target(repo_root: Path, value: str) -> Path:
+    target = _canonical_directory_argument(value, "close 工作树", allow_missing_final=True)
+    if target.parent != Path(os.path.realpath(repo_root)) / ".worktrees":
+        reject("close 只接受主 checkout 下的直接任务工作树")
+    return target
+
+
+def _worktree_records(repo_root: Path) -> list[dict[str, str]]:
+    output = _run_git(repo_root, ["worktree", "list", "--porcelain", "-z"]).stdout
+    records: list[dict[str, str]] = []
+    for block in output.split("\0\0"):
+        if not block:
+            continue
+        record: dict[str, str] = {}
+        for field in block.split("\0"):
+            key, _, value = field.partition(" ")
+            if not key or key in record:
+                reject("Git 工作树清单格式无效")
+            record[key] = value
+        if "worktree" not in record:
+            reject("Git 工作树清单缺少路径")
+        records.append(record)
+    return records
+
+
+def _branch_tip(repo_root: Path, branch: str) -> str | None:
+    result = _run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"], check=False)
+    if result.returncode == 1 and not result.stdout:
+        return None
+    value = result.stdout.strip()
+    if result.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", value):
+        reject("无法核对任务分支")
+    return value
+
+
+def _close_git_clean(repo_root: Path, label: str) -> None:
+    flags = _run_git(repo_root, ["ls-files", "-v", "-z"]).stdout.split("\0")
+    if any(not item.startswith("H ") for item in flags if item):
+        reject(f"{label} 索引含隐藏改动标记")
+    if _run_git(repo_root, ["-c", "core.fileMode=true", "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"]).stdout:
+        reject(f"{label} 含未提交改动或文件模式变化")
+    if _run_git(repo_root, ["ls-files", "--others", "--exclude-standard", "-z"]).stdout:
+        reject(f"{label} 存在未跟踪对象")
+
+
+def _close_main(repo_root: Path, config: Mapping[str, Any], branch: str, candidate: str) -> None:
+    ensure_git_root(repo_root)
+    if os.path.realpath(os.getcwd()) != os.path.realpath(repo_root):
+        reject("close 必须从主 checkout 根目录执行")
+    git_dir = _git_output(repo_root, "rev-parse", "--absolute-git-dir")
+    common_dir = _git_output(repo_root, "rev-parse", "--git-common-dir")
+    if not os.path.isabs(common_dir):
+        common_dir = str(repo_root / common_dir)
+    if os.path.realpath(git_dir) != os.path.realpath(common_dir):
+        reject("close 必须使用主 checkout 的标准层")
+    if not branch or branch.startswith("-") or branch == config["mainBranch"]:
+        reject("close 需要独立任务分支")
+    if _run_git(repo_root, ["check-ref-format", f"refs/heads/{branch}"], check=False).returncode != 0:
+        reject("任务分支名无效")
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate):
+        reject("close 需要完整候选 SHA")
+    if _git_output(repo_root, "branch", "--show-current") != config["mainBranch"]:
+        reject("主 checkout 未检出配置的主线")
+    ensure_gitignore(repo_root, config)
+    _close_git_clean(repo_root, "主 checkout")
+    remote = _remote_ref(repo_root, config["mainBranch"], config.get("remote", "origin"))
+    if _candidate_sha(repo_root) != remote:
+        reject("主 checkout 尚未对齐已获取的 origin 主线")
+    if _run_git(repo_root, ["merge-base", "--is-ancestor", candidate, remote], check=False).returncode != 0:
+        reject("任务候选尚未合入已获取的 origin 主线")
+
+
+def _root_scan(repo_root: Path, target: Path) -> dict[str, Any]:
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", str(_repo_ops_dir() / "scan-root-empty.py"), str(target)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30, check=False,
+        )
+        value = json.loads(result.stdout)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        reject("根层扫描不可用")
+    if result.returncode != 0 or result.stderr or not isinstance(value, dict) or value.get("errors") != [] or not isinstance(value.get("candidates"), list):
+        reject("根层扫描未完整通过")
+    scanned_root = value.get("root")
+    if not isinstance(scanned_root, str) or not os.path.isabs(scanned_root) or os.path.realpath(scanned_root) != os.path.realpath(target):
+        reject("根层扫描目标身份不符")
+    return value
+
+
+def _linux_mounts() -> list[tuple[str, str]]:
+    try:
+        lines = Path("/proc/self/mountinfo").read_bytes().splitlines()
+    except OSError:
+        reject("无法核验工作树挂载")
+    if not lines:
+        reject("工作树挂载清单为空")
+    mounts = []
+    for line in lines:
+        parts = line.split(b" ")
+        if len(parts) < 10 or b" - " not in line or not re.fullmatch(rb"[0-9]+:[0-9]+", parts[2]):
+            reject("工作树挂载清单格式无效")
+        mount = re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match.group(1), 8)]), parts[4])
+        path = os.path.realpath(os.fsdecode(mount))
+        if not os.path.isabs(path):
+            reject("工作树挂载身份无法核验")
+        mounts.append((path, parts[2].decode("ascii")))
+    return mounts
+
+
+def _close_mounts(target: Path) -> None:
+    if sys.platform != "linux":
+        return
+    try:
+        if any(os.path.commonpath((str(target), path)) == str(target) for path, _ in _linux_mounts()):
+            reject("任务工作树内存在挂载")
+    except ValueError:
+        reject("工作树挂载身份无法核验")
+
+
+def _unrelated_lsof_warnings(target: Path, stderr: bytes) -> bool:
+    if not stderr:
+        return True
+    if sys.platform != "linux":
+        return False
+    mounts = _linux_mounts()
+    target_info = target.stat()
+    device = f"{os.major(target_info.st_dev)}:{os.minor(target_info.st_dev)}"
+    found = False
+    for line in stderr.splitlines():
+        if not line.strip():
+            continue
+        if line.strip() == b"Output information may be incomplete." and found:
+            continue
+        match = re.fullmatch(rb"lsof: WARNING: can't stat\(\) [^\r\n]+? file system (/.+)", line)
+        if not match:
+            return False
+        warning_path = os.path.realpath(os.fsdecode(match.group(1)))
+        try:
+            common = os.path.commonpath((str(target), warning_path))
+            same_path = [dev for path, dev in mounts if path == warning_path]
+            nested = [dev for path, dev in mounts if os.path.commonpath((path, warning_path)) == warning_path]
+        except ValueError:
+            return False
+        if common in {str(target), warning_path} or not same_path or device in same_path or device in nested:
+            return False
+        found = True
+    return found
+
+
+def _close_tree(repo_root: Path, target: Path, branch: str, candidate: str) -> tuple[int, int, int, int]:
+    info = target.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        reject("任务工作树不是当前用户拥有的物理目录")
+    matches = [record for record in _worktree_records(repo_root) if os.path.realpath(record["worktree"]) == str(target)]
+    if len(matches) != 1 or matches[0].get("HEAD") != candidate or matches[0].get("branch") != f"refs/heads/{branch}" or "locked" in matches[0] or "prunable" in matches[0]:
+        reject("任务工作树登记、分支或候选身份不符")
+    if _branch_tip(repo_root, branch) != candidate or _candidate_sha(target) != candidate or _git_output(target, "branch", "--show-current") != branch:
+        reject("任务分支或 HEAD 已变化")
+    metadata = (target / ".git").lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_nlink != 1:
+        reject("任务工作树 Git 元数据身份不符")
+    target_common = _git_output(target, "rev-parse", "--git-common-dir")
+    main_common = _git_output(repo_root, "rev-parse", "--git-common-dir")
+    if os.path.realpath(target / target_common) != os.path.realpath(repo_root / main_common):
+        reject("任务工作树不属于当前 Git 仓库")
+    relative = target.relative_to(Path(os.path.realpath(repo_root))).as_posix()
+    if _run_git(repo_root, ["check-ignore", "--quiet", "--no-index", "--", relative], check=False).returncode != 0:
+        reject("任务工作树未被主 checkout 忽略")
+    _close_git_clean(target, "任务工作树")
+    if _run_git(target, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).stdout:
+        reject("任务工作树存在未处理的 Git 忽略对象")
+    entries = _run_git(target, ["ls-files", "--stage", "-z"]).stdout.split("\0")
+    gitlinks: set[str] = set()
+    for entry in entries:
+        if not entry.startswith("160000 "):
+            continue
+        metadata_text, separator, name = entry.partition("\t")
+        if not separator or not re.fullmatch(r"160000 [0-9a-f]{40} 0", metadata_text) or not name or name.startswith("/") or any(part in {"", ".", ".."} for part in name.split("/")):
+            reject("任务工作树子模块登记无效")
+        gitlinks.add(name)
+    _close_mounts(target)
+    pending = [target]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as iterator:
+            children = list(iterator)
+        if not children:
+            reject("任务工作树存在未分类的空目录")
+        for child in children:
+            child_info = child.stat(follow_symlinks=False)
+            if child_info.st_uid != os.getuid():
+                reject("任务工作树含非当前用户所有的对象")
+            if stat.S_ISDIR(child_info.st_mode):
+                if child_info.st_dev != info.st_dev or os.path.ismount(child.path):
+                    reject("任务工作树内存在挂载")
+                relative_child = Path(child.path).relative_to(target).as_posix()
+                if relative_child in gitlinks:
+                    with os.scandir(child.path) as iterator:
+                        if next(iterator, None) is not None:
+                            reject("任务工作树含已初始化的子模块")
+                else:
+                    pending.append(Path(child.path))
+            elif stat.S_ISREG(child_info.st_mode):
+                if child_info.st_nlink != 1:
+                    reject("任务工作树含硬链接对象")
+            elif not stat.S_ISLNK(child_info.st_mode):
+                reject("任务工作树含未分类的特殊对象")
+    _root_scan(repo_root, target)
+    return info.st_dev, info.st_ino, metadata.st_dev, metadata.st_ino
+
+
+def _shared_ssh_specs(values: Sequence[str]) -> dict[int, tuple[str, str]]:
+    result: dict[int, tuple[str, str]] = {}
+    for value in values:
+        pid_text, separator, remainder = value.partition("=")
+        started, second, socket_path = remainder.partition("=")
+        started = " ".join(started.split())
+        if not separator or not second or not re.fullmatch(r"[1-9][0-9]{0,9}", pid_text) or not started or len(started) > 80:
+            reject("共享 SSH 身份须使用 PID=ps-lstart=socket绝对路径")
+        if socket_path == "/" or not os.path.isabs(socket_path) or os.path.normpath(socket_path) != socket_path or "\x00" in socket_path:
+            reject("共享 SSH socket 必须是规范绝对路径")
+        pid = int(pid_text)
+        if pid in result:
+            reject("共享 SSH PID 不得重复")
+        result[pid] = started, socket_path
+    return result
+
+
+def _ps_field(pid: int, field: str) -> str:
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", f"{field}="], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env={**os.environ, "LC_ALL": "C"}, timeout=10, check=False,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        reject("无法核验共享 SSH 进程")
+    value = result.stdout.strip()
+    if result.returncode != 0 or result.stderr or not value or "\n" in value:
+        reject("共享 SSH 进程身份不可用")
+    return value
+
+
+def _ssh_identity(target: Path, pid: int, expected_start: str, socket_path: str) -> tuple[str, int, int]:
+    current = Path("/")
+    for part in Path(socket_path).parts[1:]:
+        current /= part
+        try:
+            socket_info = current.lstat()
+        except OSError:
+            reject("共享 SSH 控制 socket 不可核验")
+        if stat.S_ISLNK(socket_info.st_mode) and not _darwin_root_alias_is_allowed(current, socket_info):
+            reject("共享 SSH 控制 socket 不得经过符号链接")
+    try:
+        if os.path.commonpath((str(target), os.path.realpath(socket_path))) == str(target):
+            reject("共享 SSH 控制 socket 不得位于任务工作树内")
+    except ValueError:
+        reject("共享 SSH 控制 socket 身份不符")
+    if not stat.S_ISSOCK(socket_info.st_mode) or socket_info.st_uid != os.getuid():
+        reject("共享 SSH 控制 socket 身份不符")
+    uid = _ps_field(pid, "uid")
+    started = " ".join(_ps_field(pid, "lstart").split())
+    if uid != str(os.getuid()) or started != expected_start:
+        reject("共享 SSH 进程身份或启动时间不符")
+    try:
+        check = subprocess.run(
+            ["ssh", "-F", "/dev/null", "-S", socket_path, "-O", "check", "localhost"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={**os.environ, "LC_ALL": "C"}, timeout=10, check=False,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        reject("共享 SSH 控制连接检查不可用")
+    stdout, stderr = check.stdout.strip(), check.stderr.strip()
+    match = re.fullmatch(r"Master running \(pid=([0-9]+)\)", stdout or stderr)
+    if check.returncode != 0 or (stdout and stderr) or not match or int(match.group(1)) != pid:
+        reject("共享 SSH 控制连接与 PID 不匹配")
+    after = os.lstat(socket_path)
+    if not stat.S_ISSOCK(after.st_mode) or (after.st_dev, after.st_ino, after.st_uid) != (socket_info.st_dev, socket_info.st_ino, socket_info.st_uid) or _ps_field(pid, "uid") != uid or " ".join(_ps_field(pid, "lstart").split()) != started:
+        reject("共享 SSH 控制连接身份已变化")
+    return started, socket_info.st_dev, socket_info.st_ino
+
+
+def _open_handles(target: Path) -> list[tuple[int, str, str, str]]:
+    try:
+        result = subprocess.run(
+            ["lsof", "+w", "-nP", "-F0pcfn", "+D", str(target)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=60, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        reject("工作树进程和句柄检查不可用")
+    # lsof may return 1 for unopened +D entries even while reporting handles.
+    if result.returncode not in {0, 1} or (result.returncode == 0 and not result.stdout) or not _unrelated_lsof_warnings(target, result.stderr):
+        reject("工作树进程和句柄检查未完整通过")
+    handles: list[tuple[int, str, str, str]] = []
+    pid: int | None = None
+    command = ""
+    descriptor: str | None = None
+    for raw in result.stdout.split(b"\0"):
+        raw = raw.lstrip(b"\n")
+        if not raw:
+            continue
+        tag, value = raw[:1], os.fsdecode(raw[1:])
+        if tag == b"p" and value.isdecimal() and descriptor is None:
+            pid, command = int(value), ""
+        elif tag == b"c" and pid is not None and descriptor is None:
+            command = value
+        elif tag == b"f" and pid is not None and command and descriptor is None:
+            descriptor = value
+        elif tag == b"n" and pid is not None and descriptor is not None:
+            handles.append((pid, command, descriptor, value))
+            descriptor = None
+        else:
+            reject("工作树进程和句柄输出不完整")
+    if descriptor is not None or (result.stdout and not handles):
+        reject("工作树进程和句柄输出不完整")
+    return handles
+
+
+def _close_handles(target: Path, shared: Mapping[int, tuple[str, str]]) -> dict[int, tuple[str, int, int]]:
+    handles = _open_handles(target)
+    found: set[int] = set()
+    for pid, command, descriptor, name in handles:
+        if pid not in shared or command != "ssh" or descriptor != "cwd":
+            reject(f"工作树仍被进程占用（PID {pid}）")
+        try:
+            actual = os.path.realpath(name)
+            info = os.stat(name)
+            inside = os.path.commonpath((str(target), actual)) == str(target)
+        except (OSError, ValueError):
+            reject("共享 SSH 当前目录无法核验")
+        if not inside or not stat.S_ISDIR(info.st_mode):
+            reject("共享 SSH 当前目录身份不符")
+        found.add(pid)
+    if found != set(shared):
+        reject("共享 SSH 占用清单已变化")
+    return {pid: _ssh_identity(target, pid, *shared[pid]) for pid in shared}
+
+
+def _close_intent(path: Path) -> dict[str, Any] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077:
+        reject("close 恢复记录身份不安全")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_pairs)
+    except (OSError, UnicodeError, json.JSONDecodeError, DuplicateKeyError):
+        reject("close 恢复记录不可读取")
+    keys = {"version", "status", "worktree", "branch", "candidate", "device", "inode", "metadataDevice", "metadataInode"}
+    if not isinstance(value, dict) or set(value) != keys:
+        reject("close 恢复记录格式无效")
+    if type(value["version"]) is not int or value["version"] != 1 or not isinstance(value["status"], str) or value["status"] not in {"prepared", "closed"}:
+        reject("close 恢复记录格式无效")
+    if any(not isinstance(value[key], str) or not value[key] for key in ("worktree", "branch", "candidate")) or any(type(value[key]) is not int or value[key] < 0 for key in ("device", "inode", "metadataDevice", "metadataInode")):
+        reject("close 恢复记录格式无效")
+    return value
+
+
+def _store_close_intent(path: Path, previous: Mapping[str, Any] | None, value: Mapping[str, Any]) -> None:
+    if not hasattr(os, "O_NOFOLLOW"):
+        reject("close 恢复记录缺少安全文件接口")
+    temporary = path.with_name(f".{path.name}-{os.getpid()}-{time.time_ns()}")
+    fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    info = os.fstat(fd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _close_intent(path) != previous:
+            reject("close 恢复记录发生并发变化")
+        os.replace(temporary, path)
+        directory = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            current = temporary.lstat()
+            if (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino):
+                temporary.unlink()
+        except FileNotFoundError:
+            pass
+    if _close_intent(path) != value:
+        reject("close 恢复记录回读不一致")
+
+
+def perform_close(repo_root: Path, config: Mapping[str, Any], worktree: str, branch: str, candidate: str, reviewed: bool, shared_values: Sequence[str], state: Path, run_id: str) -> None:
+    if not reviewed:
+        reject("close 需要确认已核对归属、持久会话和外部依赖")
+    target = _close_target(repo_root, worktree)
+    shared = _shared_ssh_specs(shared_values)
+    _close_main(repo_root, config, branch, candidate)
+    _close_delivery_proof(repo_root, config, state, candidate)
+    state_info = state.lstat()
+    if state_info.st_uid != os.getuid():
+        reject("close 状态目录所有者不符")
+    intent_dir = state / "close-intents"
+    _ensure_owned_dir(intent_dir)
+    intent_key = hashlib.sha256((str(target) + "\0" + branch + "\0" + candidate).encode("utf-8")).hexdigest()
+    intent_path = intent_dir / f"{intent_key}.json"
+    prior = _close_intent(intent_path)
+    matches = bool(prior and prior["worktree"] == str(target) and prior["branch"] == branch and prior["candidate"] == candidate)
+    if prior and prior["status"] == "prepared" and not matches:
+        reject("另一项 close 尚待按原身份恢复")
+    _root_scan(repo_root, repo_root)
+    if target.exists() or target.is_symlink():
+        identity = _close_tree(repo_root, target, branch, candidate)
+        if prior and prior["status"] == "prepared" and (prior["device"], prior["inode"], prior["metadataDevice"], prior["metadataInode"]) != identity:
+            reject("待恢复工作树身份已变化")
+        observed = _close_handles(target, shared)
+        intent = {"version": 1, "status": "prepared", "worktree": str(target), "branch": branch, "candidate": candidate, "device": identity[0], "inode": identity[1], "metadataDevice": identity[2], "metadataInode": identity[3]}
+        _store_close_intent(intent_path, prior, intent)
+        _close_main(repo_root, config, branch, candidate)
+        if _close_tree(repo_root, target, branch, candidate) != identity or _close_handles(target, shared) != observed:
+            reject("删除前工作树或共享连接身份已变化")
+        result = _run_git(repo_root, ["worktree", "remove", "--", str(target)], check=False)
+        if result.returncode != 0:
+            reject("工作树移除失败；保留原身份恢复记录")
+    else:
+        if not matches:
+            reject("工作树缺失且没有同身份 close 恢复记录")
+        intent = dict(prior)
+    if target.exists() or target.is_symlink() or any(os.path.realpath(record["worktree"]) == str(target) for record in _worktree_records(repo_root)):
+        reject("工作树路径或登记仍存在；保留恢复记录")
+    _close_main(repo_root, config, branch, candidate)
+    tip = _branch_tip(repo_root, branch)
+    if tip is not None:
+        if tip != candidate or any(record.get("branch") == f"refs/heads/{branch}" for record in _worktree_records(repo_root)):
+            reject("任务分支身份已变化或仍被工作树使用")
+        result = _run_git(repo_root, ["branch", "-d", "--", branch], check=False)
+        if result.returncode != 0:
+            reject("任务分支删除失败；保留原身份恢复记录")
+    if _branch_tip(repo_root, branch) is not None or target.exists() or target.is_symlink() or any(os.path.realpath(record["worktree"]) == str(target) for record in _worktree_records(repo_root)):
+        reject("close 后置状态未收口")
+    _close_git_clean(repo_root, "主 checkout")
+    scan = _root_scan(repo_root, repo_root)
+    closed = {**intent, "status": "closed"}
+    _store_close_intent(intent_path, intent, closed)
+    record_success(state, candidate=candidate, status="closed", mode="close", run_id=run_id)
+    print(json.dumps({"branch": branch, "candidate": candidate, "rootCandidates": len(scan["candidates"]), "status": "closed", "worktree": str(target)}, ensure_ascii=False, sort_keys=True))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="仓库自持协作标准层入口")
+    parser.add_argument("--repo", help=argparse.SUPPRESS)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("doctor", help="只读校验标准层、配置、Git 和卫生规则")
+    authorize = sub.add_parser("authorize-task", help=argparse.SUPPRESS)
+    authorize.add_argument("--task-id", required=True)
+    authorize.add_argument("--control-path", action="append", default=[])
+    authorize.add_argument("--attest-user-intent", action="store_true")
+    commit = sub.add_parser("commit", help="按显式文件列表创建候选提交")
+    commit.add_argument("-m", "--message", required=True)
+    commit.add_argument("--attest-owned", action="store_true", help="确认列出的已跟踪修改均由本任务从干净基线产生")
+    commit.add_argument("--files", nargs="+", required=True)
+    commit.add_argument("--wait-timeout", type=int, default=0, help="等待仓库交付锁的秒数（默认 0 立即拒绝）")
+    check = sub.add_parser("check", help="运行治理与项目声明的候选检查")
+    check.add_argument("--wait-timeout", type=int, default=0, help="等待仓库交付锁的秒数（默认 0 立即拒绝）")
+    land = sub.add_parser("land", help="按配置的信道合入主线")
+    land.add_argument("--confirm", action="store_true", help="确认 builtin pushPolicy=confirm")
+    land.add_argument("--wait-timeout", type=int, default=0, help="等待仓库交付锁的秒数（默认 0 立即拒绝）")
+    resume = sub.add_parser("resume", help="恢复同一完整 SHA 的未决交付")
+    resume.add_argument("sha", nargs="?")
+    resume.add_argument("--sha", dest="sha_option")
+    resume.add_argument("--confirm", action="store_true")
+    resume.add_argument("--run-id", help="指定原交付尝试的 runId")
+    resume.add_argument("--wait-timeout", type=int, default=0, help="等待仓库交付锁的秒数（默认 0 立即拒绝）")
+    close = sub.add_parser("close", help="核验并收尾已合入的本任务工作树和分支")
+    close.add_argument("--worktree", required=True, help="主 checkout 下任务工作树的规范绝对路径")
+    close.add_argument("--branch", required=True, help="已合入的精确任务分支")
+    close.add_argument("--sha", required=True, help="任务分支 tip 的完整提交 SHA")
+    close.add_argument("--attest-reviewed", action="store_true", help="确认已核对所有权、持久会话及外部依赖")
+    close.add_argument("--shared-ssh", action="append", default=[], metavar="PID=PS_LSTART=SOCKET", help="已确认不依赖工作树的共享 SSH ControlMaster 身份")
+    close.add_argument("--wait-timeout", type=int, default=0, help="等待仓库交付锁的秒数（默认 0 立即拒绝）")
+    sub.add_parser("secret-scan", help=argparse.SUPPRESS)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    repo_ops = verify_standard_layer()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "secret-scan":
+        root = _repo_root(repo_ops)
+        ensure_git_root(root)
+        _secret_scan(root)
+        print(json.dumps({"status": "passed"}, sort_keys=True))
+        return 0
+    root = _repo_root(repo_ops)
+    try:
+        if args.repo:
+            root = _canonical_directory_argument(args.repo, "受信入口仓库根")
+            if _active_snapshot(root) != repo_ops:
+                reject("不是已激活的候选外受信快照")
+        elif args.command == "authorize-task":
+            reject("任务规则意图只能由候选外受信入口登记")
+        elif args.command in ("commit", "check", "land", "resume", "close"):
+            snapshot = _active_snapshot(root)
+            if repo_ops != snapshot:
+                if args.command == "close":
+                    common = _repo_identity(root)[0]
+                    if os.path.realpath(str(repo_ops.parent)) != os.path.realpath(str(common.parent)):
+                        reject("正式门禁须从候选外受信快照运行")
+                else:
+                    reject("正式门禁须从候选外受信快照运行")
+        if args.command == "doctor":
+            perform_doctor(root)
+            return 0
+        with operation_lock(root, wait_timeout=getattr(args, "wait_timeout", 0)) as state:
+            run_id = _new_run_id()
+            try:
+                if (verify_standard_layer() != repo_ops or
+                        (args.repo and _active_snapshot(root) != repo_ops) or
+                        (not args.repo and os.path.realpath(_repo_root(repo_ops)) != os.path.realpath(root))):
+                    reject("取得锁后标准层身份已变化")
+                config = load_config(root)
+                if args.command == "authorize-task":
+                    _authorize_task(root, args.task_id, args.control_path, args.attest_user_intent)
+                elif args.command == "commit":
+                    perform_commit(root, config, args.message, args.files, args.attest_owned, state, run_id)
+                elif args.command == "check":
+                    perform_check(root, config, state, run_id)
+                elif args.command == "land":
+                    perform_land(root, config, args.confirm, state, run_id)
+                elif args.command == "resume":
+                    sha = args.sha_option or args.sha
+                    if not sha or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                        reject("resume 需要完整候选 SHA")
+                    perform_resume(root, config, sha, args.run_id, args.confirm, state)
+                elif args.command == "close":
+                    perform_close(root, config, args.worktree, args.branch, args.sha, args.attest_reviewed, args.shared_ssh, state, run_id)
+                else:
+                    reject("未知子命令")
+            except (DeliveryError, OSError, UnicodeError) as error:
+                candidate = "unknown"
+                with contextlib.suppress(DeliveryError, OSError, UnicodeError):
+                    candidate = _candidate_sha(root)
+                try:
+                    record_failure(state, candidate=candidate, run_id=run_id, stage=args.command,
+                                   message=str(error) if isinstance(error, DeliveryError) else "文件系统操作失败")
+                except (DeliveryError, OSError, UnicodeError):
+                    print("repo-ops 警告：无法保存失败回执，必须保留现场", file=sys.stderr)
+                raise
+        return 0
+    except DeliveryError as error:
+        print(f"repo-ops 拒绝：{error}", file=sys.stderr)
+        return 1
+    except (OSError, UnicodeError):
+        print("repo-ops 拒绝：文件系统操作失败", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

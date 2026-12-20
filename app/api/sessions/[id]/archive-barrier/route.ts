@@ -43,7 +43,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       return NextResponse.json({ error: "Archive intent is unavailable" }, { status: 409 });
     }
     if (id !== intent.sessionId) {
-      const parent = await resolveSessionPath(intent.sessionId, { archived: false });
+      const parent = await resolveSessionPath(intent.sessionId);
       if (!parent || ![...readSessionArchiveMembers(parent, intent.sessionId).values()].includes(id)) {
         return NextResponse.json({ error: "Session is not in the archive bundle" }, { status: 409 });
       }

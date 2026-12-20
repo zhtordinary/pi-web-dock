@@ -18,7 +18,7 @@ console.log(JSON.stringify({ fixtureHome: home, purpose: "plugin model settings 
 try {
   await mkdir(project, { recursive: true }); await mkdir(sessions, { recursive: true }); await mkdir(artifacts);
   const packages = [];
-  for (const name of ["pi-prompt-suggester", "session-recap-title"]) {
+  for (const name of ["pi-prompt-suggester", "pi-session-recap-title"]) {
     const source = await realpath(join(userInfo().homedir, ".pi/agent/packages", name)), destination = join(home, "packages", name);
     await cp(source, destination, { recursive: true, filter: async (path) => {
       const name = basename(path).toLowerCase();
@@ -68,7 +68,7 @@ try {
   const skillAnalysisResponse = await fetch(`${base}/api/plugin-models`, { method: "PUT", headers: { "content-type": "application/json", origin: base },
     body: JSON.stringify({ id: skillAnalysis.id, revision: skillAnalysis.revision, model: { provider: "fixture-provider", modelId: "fixture-model" } }) });
   if (!skillAnalysisResponse.ok) throw new Error(`Could not save skill analysis model: ${await skillAnalysisResponse.text()}`);
-  for (const [id, label] of [["session-recap-title", "Recap"], ["pi-prompt-suggester", "Suggester"]]) {
+  for (const [id, label] of [["pi-session-recap-title", "Recap"], ["pi-prompt-suggester", "Suggester"]]) {
     const row = available.rows.find(item => item.id === id);
     if (row?.label !== label) throw new Error(`Installed plugin was not discovered: ${JSON.stringify(available)}`);
     const response = await fetch(`${base}/api/plugin-models`, { method: "PUT", headers: { "content-type": "application/json", origin: base },
@@ -87,7 +87,12 @@ try {
   await context.addInitScript(() => localStorage.setItem("pi-locale", "zh-CN"));
   const page = await context.newPage(); page.setDefaultTimeout(30000);
   await page.goto(`${base}/?session=${id}`, { waitUntil: "domcontentloaded", timeout: 120000 });
-  await page.getByRole("button", { name: /^(模型|显示侧边栏)$/ }).first().waitFor();
+  try {
+    await page.getByRole("button", { name: /^(模型|显示侧边栏)$/ }).first().waitFor();
+  } catch (error) {
+    console.error(JSON.stringify({ browserDebug: "plugin-model-settings", url: page.url(), title: await page.title().catch(() => ""), body: (await page.locator("body").innerText().catch(() => "")).slice(0, 4000), serverLog }));
+    throw error;
+  }
   await checkCompactionModelSettings(page, artifacts);
   await context.close();
   const qaRoot = join(userInfo().homedir, ".local/share/pi-web-reader/qa");

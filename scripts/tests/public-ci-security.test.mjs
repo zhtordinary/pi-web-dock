@@ -5,14 +5,15 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { load } from "js-yaml";
 
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const workflows = fileURLToPath(new URL("../../.github/workflows/", import.meta.url));
 
 function checkWindowsFullTestCommand(workflow) {
   const windowsPackage = workflow.jobs?.["package-windows"];
   assert.ok(windowsPackage, "Windows package job must exist");
   assert.equal(windowsPackage["continue-on-error"], undefined, "Windows packaging failures must fail CI");
-  const testCommands = windowsPackage.steps.filter((step) => typeof step.run === "string" && step.run.startsWith("npm test")).map((step) => step.run);
-  assert.deepEqual(testCommands, ["npm test -- --test-reporter=tap"], "Windows must run the complete suite with live TAP output");
+  const testCommands = windowsPackage.steps.filter((step) => typeof step.run === "string" && step.run.startsWith("npm run test:all")).map((step) => step.run);
+  assert.deepEqual(testCommands, ["npm run test:all -- --test-reporter=tap"], "Windows must run the complete suite with live TAP output");
   assert.doesNotMatch(testCommands[0], /--test-(?:name-pattern|only|skip-pattern|force-exit)(?:=|\b)/, "Windows test command must not skip tests or force exit");
 }
 
@@ -60,6 +61,13 @@ test("every PR workflow uses hosted runners without persistent credentials or sh
   for (const output of ["package tarball sha256:", "package tarball npm integrity:", "package tarball file count:"]) {
     assert.match(smoke, new RegExp(output), `package smoke must print ${output}`);
   }
+  const packageJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+  assert.equal(packageJson.scripts.prepack, "node scripts/prepare-npm-build.mjs");
+  assert.ok(packageJson.files.includes("scripts/prepare-npm-build.mjs"));
+  assert.ok(packageJson.files.includes("!.next/diagnostics"));
+  assert.ok(packageJson.files.includes("!.next/trace"));
+  assert.ok(packageJson.files.includes("!.next/trace-build"));
+  assert.ok(packageJson.files.includes("!.next/types"));
 });
 
 test("the guard rejects privileged triggers, persistent credentials and shared caches", () => {
@@ -79,10 +87,10 @@ test("the guard rejects privileged triggers, persistent credentials and shared c
     assert.throws(() => checkPullRequestWorkflow(candidate));
   }
   const windowsCommandCases = [
-    (workflow) => { workflow.jobs["package-windows"].steps.find((step) => step.run === "npm test -- --test-reporter=tap").run = "npm test -- --test-name-pattern=one"; },
-    (workflow) => { workflow.jobs["package-windows"].steps.find((step) => step.run === "npm test -- --test-reporter=tap").run = "npm test -- --test-only"; },
-    (workflow) => { workflow.jobs["package-windows"].steps.find((step) => step.run === "npm test -- --test-reporter=tap").run = "npm test -- --test-skip-pattern=one"; },
-    (workflow) => { workflow.jobs["package-windows"].steps.find((step) => step.run === "npm test -- --test-reporter=tap").run = "npm test -- --test-force-exit"; },
+    (workflow) => { workflow.jobs["package-windows"].steps.find((step) => step.run === "npm run test:all -- --test-reporter=tap").run = "npm run test:all -- --test-name-pattern=one"; },
+    (workflow) => { workflow.jobs["package-windows"].steps.find((step) => step.run === "npm run test:all -- --test-reporter=tap").run = "npm run test:all -- --test-only"; },
+    (workflow) => { workflow.jobs["package-windows"].steps.find((step) => step.run === "npm run test:all -- --test-reporter=tap").run = "npm run test:all -- --test-skip-pattern=one"; },
+    (workflow) => { workflow.jobs["package-windows"].steps.find((step) => step.run === "npm run test:all -- --test-reporter=tap").run = "npm run test:all -- --test-force-exit"; },
     (workflow) => { workflow.jobs["package-windows"]["continue-on-error"] = true; },
   ];
   for (const mutate of windowsCommandCases) {

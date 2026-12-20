@@ -9,6 +9,7 @@ import { createGrammarToolInputProperties } from "@earendil-works/pi-ai/api/cons
 import { getDeclaredTools, normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { resolveHttpProxyUrlForTarget } from "@earendil-works/pi-ai/utils/node-http-proxy";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { normalizePromptCacheKey } from "./prompt-cache-lineage";
 
 const PROVIDER = "CPA GPT";
 const COMPRESSION_THRESHOLD = 64 * 1024;
@@ -179,13 +180,18 @@ export class CpaResponsesTransport {
       if (request.method !== "POST" || request.url !== endpoint.href || request.headers.has("content-encoding")) return baseFetch(request);
       const text = await request.text();
       const body: Payload = JSON.parse(text);
-      const full = new Request(request, { body: text });
+      const promptCacheKey = normalizePromptCacheKey(body.prompt_cache_key);
+      const headers = new Headers(request.headers);
+      if (promptCacheKey && /^[\x21-\x7e]+$/.test(promptCacheKey) && headers.get("session-id") !== promptCacheKey) {
+        headers.set("session-id", promptCacheKey);
+      }
+      const full = new Request(request, { headers, body: text });
       if (httpOnly || !Array.isArray(body.input) || body.stream !== true || body.background === true || body.previous_response_id !== undefined) {
         return this.http(baseFetch, full, text);
       }
       let acquired: { channel: Channel; reused: boolean; persistent: boolean };
       try {
-        acquired = await this.acquire(endpoint, request.headers, model, options, request.signal);
+        acquired = await this.acquire(endpoint, full.headers, model, options, request.signal);
       } catch (error) {
         if (request.signal.aborted) throw error;
         httpOnly = true; // Handshake failed before any response.create was sent.

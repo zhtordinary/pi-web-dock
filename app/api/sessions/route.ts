@@ -23,8 +23,9 @@ import type { SessionInfo } from "@/lib/types";
 import { applySubprojectAssignments } from "@/lib/subproject-state";
 import { startServerPerf } from "@/lib/perf";
 import { localDeviceId } from "@/lib/activity-peers";
-import { listArchiveIntents } from "@/lib/session-archive-intent";
+import { listSessionMoveIntents } from "@/lib/session-archive-intent";
 import { pendingArchiveSessionIds } from "@/lib/session-archive-visibility";
+import { compactSessionListInfo } from "@/lib/session-list-payload";
 
 export const dynamic = "force-dynamic";
 
@@ -32,8 +33,9 @@ function filterDefaultSessions(sessions: SessionInfo[]): SessionInfo[] {
   const categoryState = readSessionCategoryState();
   const favoriteIds = new Set(readFavoriteState().sessions);
   const hiddenIds = new Set(selectHiddenSessions(sessions).map((session) => session.id));
-  const pendingIds = pendingArchiveSessionIds(listArchiveIntents(localDeviceId()), sessions);
+  const pendingIds = pendingArchiveSessionIds(listSessionMoveIntents(localDeviceId()), sessions);
   return sessions.filter((session) => !pendingIds.has(session.id) && matchesSessionStorageScope("normal", {
+    archived: session.archived,
     category: sessionCategoryFromState(categoryState, session.id),
     favorite: favoriteIds.has(session.id),
     hidden: hiddenIds.has(session.id),
@@ -54,9 +56,14 @@ export async function GET(req: Request) {
       // An explicit deep link already identifies the session. Resolve only that
       // file's bounded header/leading bytes instead of scanning every active and
       // archived session before ChatWindow can mount its history window.
+      const includeHidden = searchParams.get("includeHidden") === "1";
       const match = await readSessionInfoReadOnly(requestedSessionId);
-      const visible = filterHiddenSessions(match ? [match] : []);
-      return NextResponse.json({ sessions: applySubprojectAssignments(visible) }, { headers: { "Cache-Control": "no-store" } });
+      const transient = !match && includeHidden
+        ? getRpcSessionInfos({ excludeRemovedFiles: true }).find((session) => session.id === requestedSessionId && session.transient)
+        : undefined;
+      const matches = match ? [match] : transient ? await attachSessionProjectInfo([transient]) : [];
+      const sessions = includeHidden ? matches : filterHiddenSessions(matches);
+      return NextResponse.json({ sessions: applySubprojectAssignments(sessions) }, { headers: { "Cache-Control": "no-store" } });
     }
 
     if (archivedOnly) {
@@ -64,7 +71,7 @@ export async function GET(req: Request) {
       return NextResponse.json(
         {
           archiveIntentProtocol: 1,
-          sessions: applySubprojectAssignments(filterDefaultSessions(sessions)),
+          sessions: applySubprojectAssignments(filterDefaultSessions(sessions)).map(compactSessionListInfo),
           runningSessionIds: getRunningRpcSessionIds(),
           sessionListVersion: getSessionListVersion(),
         },

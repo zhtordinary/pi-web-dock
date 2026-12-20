@@ -111,7 +111,10 @@ export function SessionHoverPreview({ sessionId, version = "", deviceId, peer, i
   const [anchorMetaText, setAnchorMetaText] = useState<string | null>(null);
   const tabsId = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const initialScrollKeyRef = useRef<string | null>(null);
+  const followScrollRef = useRef(false);
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
   const updatePositionRef = useRef<(() => void) | null>(null);
 
@@ -128,12 +131,13 @@ export function SessionHoverPreview({ sessionId, version = "", deviceId, peer, i
   const details = useSessionDetails({ sessionId, sessionPath: session?.path, version, peer, deviceId, loadPreview: visible, loadUserQuestions: visible });
   const preview = details.preview;
   const userQuestions = details.userQuestions;
+  const questionError = visible && details.userQuestionsState === "error";
   // Activity refreshes recreate this object; reseed only when the recap itself changes.
   const initialRecapSignature = initialRecap ? JSON.stringify(initialRecap) : "";
   const seedRecap = useMemo(() => initialRecapSignature ? JSON.parse(initialRecapSignature) as SessionRecapSummary : undefined, [initialRecapSignature]);
   const data = useMemo(() => preview ?? (seedRecap ? { recap: seedRecap } : null), [seedRecap, preview]);
   const loading = visible && preview === undefined;
-  const questionLoading = visible && userQuestions === undefined;
+  const questionLoading = visible && userQuestions === undefined && !questionError;
 
   const sessionTitleText = useMemo(() => {
     if (activityItem) {
@@ -154,7 +158,7 @@ export function SessionHoverPreview({ sessionId, version = "", deviceId, peer, i
 
   const displayQuestions = useMemo(() => {
     if (!userQuestions) return [];
-    return [...userQuestions].reverse().map((q) => formatUserQuestion(q, 10)).filter(Boolean);
+    return userQuestions.map((q) => formatUserQuestion(q, 10)).filter(Boolean);
   }, [userQuestions]);
 
   useEffect(() => setMounted(true), []);
@@ -190,6 +194,22 @@ export function SessionHoverPreview({ sessionId, version = "", deviceId, peer, i
     };
   }, [anchorRef, onDismiss, onMouseLeave, visible]);
   useEffect(() => {
+    if (!visible) return;
+    const sidebar = anchorRef.current?.closest<HTMLElement>("#session-sidebar");
+    if (!sidebar) return;
+    const activitySidebar = anchorRef.current?.closest<HTMLElement>("[data-session-activity-sidebar-visible]");
+
+    const dismissIfClosed = () => {
+      if (sidebar.classList.contains("sidebar-closed")) onDismiss();
+      else if (activitySidebar?.dataset.sessionActivitySidebarVisible === "false") onDismiss();
+    };
+    dismissIfClosed();
+    const observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(dismissIfClosed);
+    observer?.observe(sidebar, { attributes: true, attributeFilter: ["class"] });
+    if (activitySidebar) observer?.observe(activitySidebar, { attributes: true, attributeFilter: ["data-session-activity-sidebar-visible"] });
+    return () => observer?.disconnect();
+  }, [anchorRef, onDismiss, visible]);
+  useEffect(() => {
     if (!seedRecap) return;
     seedSessionDetails({ sessionId, version, peer, deviceId }, { preview: { recap: seedRecap } });
   }, [deviceId, seedRecap, peer, sessionId, version]);
@@ -205,6 +225,24 @@ export function SessionHoverPreview({ sessionId, version = "", deviceId, peer, i
   useEffect(() => {
     if (!visible) setActiveTab("questions");
   }, [visible]);
+  const scrollViewKey = `${peer ?? deviceId ?? "local"}:${sessionId}:${activeTab}`;
+  useLayoutEffect(() => {
+    if (!visible) {
+      initialScrollKeyRef.current = null;
+      followScrollRef.current = false;
+      return;
+    }
+    if (!mounted || loading || questionLoading) return;
+    const body = bodyRef.current;
+    if (!body) return;
+    if (initialScrollKeyRef.current !== scrollViewKey) {
+      if (body.scrollHeight > body.clientHeight) body.scrollTop = body.scrollHeight;
+      initialScrollKeyRef.current = scrollViewKey;
+      followScrollRef.current = true;
+    } else if (followScrollRef.current) {
+      body.scrollTop = body.scrollHeight;
+    }
+  }, [data, displayQuestions, loading, mounted, position?.height, questionLoading, scrollViewKey, visible]);
 
   useLayoutEffect(() => {
     if (!visible || !mounted) return;
@@ -321,16 +359,17 @@ export function SessionHoverPreview({ sessionId, version = "", deviceId, peer, i
     border: "1px solid rgba(255,255,255,0.13)",
     borderRadius: 15,
     background: "rgba(24,24,27,0.94)",
-    boxShadow: "0 18px 50px rgba(0,0,0,0.32), 0 2px 8px rgba(0,0,0,0.22)",
-    backdropFilter: "blur(14px)",
-    WebkitBackdropFilter: "blur(14px)",
     color: "rgba(255,255,255,0.92)",
     fontSize: 12,
     lineHeight: 1.55,
   };
 
   return createPortal(
-    <div ref={setPanelRef} role="dialog" aria-label={t("sessionActivity.previewSections")} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()} onMouseEnter={onMouseEnter} onMouseLeave={onMouseLeave} style={panelStyle}>
+    <div ref={setPanelRef} role="dialog" aria-label={t("sessionActivity.previewSections")} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()} onMouseEnter={onMouseEnter} onMouseLeave={(event) => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      if (event.clientX < rect.left && event.clientY >= rect.top && event.clientY < rect.bottom) onMouseLeave();
+      else onDismiss();
+    }} style={panelStyle}>
       <div data-session-hover-header style={{ flexShrink: 0, marginBottom: 2 }}>
         <div
           data-session-hover-title
@@ -382,14 +421,37 @@ export function SessionHoverPreview({ sessionId, version = "", deviceId, peer, i
           })}
         </div>
       </div>
-      <div id={`${tabsId}-panel`} role="tabpanel" aria-labelledby={`${tabsId}-tab-${activeTab}`} tabIndex={0} data-session-hover-body style={{ flex: "1 1 auto", overflowY: "auto", minHeight: 0, paddingTop: 10 }}>
+      <div
+        ref={bodyRef}
+        id={`${tabsId}-panel`}
+        role="tabpanel"
+        aria-labelledby={`${tabsId}-tab-${activeTab}`}
+        tabIndex={0}
+        data-session-hover-body
+        onScroll={(event) => {
+          const body = event.currentTarget;
+          followScrollRef.current = body.scrollTop + body.clientHeight >= body.scrollHeight;
+        }}
+        style={{ flex: "1 1 auto", overflowY: "auto", minHeight: 0, paddingTop: 10 }}
+      >
         {activeTab === "questions" && (
-          questionLoading ? (
+          questionError ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, color: "rgba(255,255,255,0.58)", fontSize: 11 }}>
+              <span>{t("sessionActivity.questionLoadFailed")}</span>
+              <button
+                type="button"
+                onClick={(event) => { event.stopPropagation(); onInteraction?.(); void details.retryUserQuestions(); }}
+                style={{ border: 0, padding: 0, background: "transparent", color: "#60a5fa", cursor: "pointer", font: "inherit", fontSize: 11 }}
+              >
+                {t("sessionActivity.retryQuestionLoad")}
+              </button>
+            </div>
+          ) : questionLoading ? (
             <div style={{ color: "rgba(255,255,255,0.58)", fontSize: 11 }}>{t("sessionActivity.loading")}</div>
           ) : displayQuestions.length ? (
-            <div style={{ display: "grid", gap: 6 }}>
+            <div style={{ display: "grid", gap: 0 }}>
               {displayQuestions.map((question, index) => (
-                <div key={index} style={{ display: "flex", alignItems: "flex-start", gap: 6, minWidth: 0, fontSize: 12, lineHeight: 1.45 }}>
+                <div key={index} style={{ display: "flex", alignItems: "flex-start", gap: 6, minWidth: 0, padding: index === 0 ? "0 0 8px" : "8px 0", borderTop: index > 0 ? "1px solid rgba(255,255,255,0.1)" : undefined, fontSize: 12, lineHeight: 1.45 }}>
                   <svg
                     data-session-hover-question-icon="heroicons-chat-bubble-oval-left-ellipsis"
                     aria-hidden="true"

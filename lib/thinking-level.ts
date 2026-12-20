@@ -37,3 +37,12 @@ export function resolveDefaultThinkingLevel(
   if (fallbackPin) return fallbackPin as SupportedThinkingLevel;
   return maxSupportedThinkingLevel(levels);
 }
+
+/** Select the nearest supported level above the requested one, then below it. */
+export function clampThinkingLevel(level: SupportedThinkingLevel, supported: readonly string[]): SupportedThinkingLevel {
+  if (supported.includes(level)) return level;
+  const index = THINKING_LEVEL_ORDER.indexOf(level);
+  return THINKING_LEVEL_ORDER.slice(index + 1).find((candidate) => supported.includes(candidate))
+    ?? [...THINKING_LEVEL_ORDER].slice(0, index).reverse().find((candidate) => supported.includes(candidate))
+    ?? "off";
+}

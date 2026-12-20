@@ -25,6 +25,11 @@ export function isReadOnlySelection(tools: readonly string[] | undefined): boole
   return tools !== undefined && tools.length > 0 && !tools.some((name) => WRITE_CAPABLE_TOOLS.has(name));
 }
 
+/** Whether a tool can write files or execute commands. */
+export function isWriteCapableTool(name: string): boolean {
+  return WRITE_CAPABLE_TOOLS.has(name);
+}
+
 /** A tool the MCP extension registered, or one named like an MCP tool by another MCP extension. */
 export function isMcpTool(tool: Pick<ToolInfo, "name" | "sourceInfo">): boolean {
   return tool.sourceInfo?.path === MCP_EXTENSION_PATH || tool.name.startsWith(MCP_TOOL_PREFIX);

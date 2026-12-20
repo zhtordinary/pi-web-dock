@@ -17,11 +17,13 @@ const jiti = createJiti(import.meta.url, {
 });
 await installEnglishTestLocale(jiti);
 const en = testTranslator("en");
-const { ChatInput, ModelErrorBanner, ModelScopeWarningBanner, canRestoreUserMessage, filterModelOptions, filterModelOptionsByProvider, getSlashCommandTrigger, buildSlashCommandValue, buildSlashCommandSelectionValue, buildCustomPromptValue, getCustomPromptsFromResponse, resolveSlashFavoriteLoad, filterSlashCommandsByTab, getSlashTabCounts, sortSlashCommandItems, getSlashCommandFavoriteKey, getSlashCommandDetails, normalizeSlashFavoriteKeys, mergeSlashFavoriteKeysIntoCategories, reorderSlashFavoritesByDrop, isAsciiSlashKey, isSlashCommandInsertionPoint, getUpwardMenuMaxHeight, SlashCommandDetailsDialog, getUserMessageText, getUserMessageDraftImages, getDefaultGenOptions, getSessionGenOptions, insertAtSelection, getEditorSuggestionSuffix, getMarkdownListContinuation, appendTermsToDraft, stripTrailingTerms, createDraftPromptRequestController, canRunBuiltinSlashCommandWhileStreaming, offersBuiltinSlashCommandWhileStreaming, submitsSlashCommandOnEnter, canClearBuiltinCommandInput, hasStreamingMessagePayload, withQuoteContext } = await jiti.import("./ChatInput.tsx");
+const { ChatInput, ModelErrorBanner, ModelScopeWarningBanner, canRestoreUserMessage, filterModelOptions, filterModelOptionsByProvider, getSlashCommandTrigger, buildSlashCommandValue, buildSlashCommandSelectionValue, leadingSkillCommandNames, buildCustomPromptValue, getCustomPromptsFromResponse, resolveSlashFavoriteLoad, filterSlashCommandsByTab, getSlashTabCounts, sortSlashCommandItems, getSlashCommandFavoriteKey, getSlashCommandDetails, normalizeSlashFavoriteKeys, mergeSlashFavoriteKeysIntoCategories, reorderSlashFavoritesByDrop, isAsciiSlashKey, isSlashCommandInsertionPoint, getUpwardMenuMaxHeight, SlashCommandDetailsDialog, getUserMessageText, getUserMessageDraftImages, getDefaultGenOptions, getSessionGenOptions, insertAtSelection, getEditorSuggestionSuffix, getMarkdownListContinuation, appendTermsToDraft, stripTrailingTerms, createDraftPromptRequestController, canRunBuiltinSlashCommandWhileStreaming, offersBuiltinSlashCommandWhileStreaming, submitsSlashCommandOnEnter, canClearBuiltinCommandInput, hasStreamingMessagePayload, withQuoteContext } = await jiti.import("./ChatInput.tsx");
+const { isSlashDetailInteractionTarget } = await jiti.import("./SlashCommandDetailsSurface.tsx");
+const { ChatResponseSpeed } = await jiti.import("./ChatResponseSpeed.tsx");
 const { getMarkdownListContinuation: getMarkdownListEdit } = await jiti.import("../lib/markdown-list-continuation.ts");
 const { isBareMcpCommand } = await jiti.import("../lib/mcp-command.ts");
-const { buildAtInsertText, extractAtQuery } = await jiti.import("../lib/file-fuzzy.ts");
-const { clearDraft, getDraft, mergeRestoredSubmissionDraft, mergeRestoredSubmissionText, rekeyDraft, sameDraftKey, sessionDraftKey, setDraft } = await jiti.import("@/lib/draft-store");
+const { buildAtInsertText, extractAtQuery, parseExplicitPathQuery } = await jiti.import("../lib/file-fuzzy.ts");
+const { clearDraft, getDraft, getDraftPersistenceIssue, mergeRestoredSubmissionDraft, mergeRestoredSubmissionText, rekeyDraft, sameDraftKey, samePromptDraft, sameSubmittedDraft, releaseSubmittedDraft, sessionDraftKey, setDraft } = await jiti.import("@/lib/draft-store");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 const chatInputSource = await readFile(new URL("./ChatInput.tsx", import.meta.url), "utf8");
 const draftPromptSource = await readFile(new URL("./chat-input-draft-prompts.ts", import.meta.url), "utf8");
@@ -148,6 +150,8 @@ test("continues Markdown ordered lists when inserting a newline", () => {
   assert.equal(getMarkdownListContinuation("1. first\n9. next", 16, 16), "\n10. ");
   assert.equal(getMarkdownListContinuation("1. first\nrest", 8, 8), "\n2. ");
   assert.match(chatInputSource, /e\.key === "Enter" && e\.shiftKey && !isComposing[\s\S]*insertNewline\(\)/);
+  assert.match(chatInputSource, /getMarkdownListIndentEdit/);
+  assert.match(chatInputSource, /e\.key === "Tab" && !isComposing/);
 });
 
 test("offers a composer button for the Shift+Enter newline action", () => {
@@ -181,6 +185,22 @@ test("retries slash resources after the session resource list is reset while the
   assert.match(chatWindowSourceForTest, /slashCommandsReloadKey=\{slashCommandsReloadKey\}/);
   assert.match(useAgentSessionSourceForTest, /const \[slashCommandsReloadKey, setSlashCommandsReloadKey\] = useState\(0\);/);
   assert.match(useAgentSessionSourceForTest, /setSlashCommandsReloadKey\(\(value\) => value \+ 1\);/);
+});
+
+test("returns caret arrows to prose when a typed slash query has no matches", () => {
+  assert.match(chatInputSource, /A typed query with no result is prose/);
+  assert.match(chatInputSource, /displayedSlashCommands\.length === 0/);
+  assert.match(chatInputSource, /\["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"\]\.includes\(e\.key\)/);
+});
+
+test("moves slash commands horizontally only at search-field boundaries", () => {
+  const start = chatInputSource.indexOf("const handleSlashSearchKeyDown");
+  const end = chatInputSource.indexOf("const acceptEditorSuggestion", start);
+  const handler = chatInputSource.slice(start, end);
+  assert.match(handler, /const input = event\.currentTarget, horizontalBoundary = input\.selectionStart === input\.selectionEnd/);
+  assert.match(handler, /input\.value\.length === 0 \|\| input\.selectionStart === 0 \|\| input\.selectionEnd === input\.value\.length/);
+  assert.match(handler, /horizontalBoundary && \(event\.key === "ArrowLeft" \|\| event\.key === "ArrowRight"\)/);
+  assert.match(handler, /getNextSlashIndex\(event\.key === "ArrowUp" \? "up" : event\.key === "ArrowLeft" \? "left" : "right"\)/);
 });
 
 test("opens the slash command panel directly without changing composer text or selection", () => {
@@ -434,9 +454,9 @@ test("offers insert terms beside the extracted terminology", () => {
 
 test("keeps response speeds as a compact control above the reasoning choices", () => {
   assert.match(chatInputSource, /showFastModeSetting && fastMode && onFastModeChange/);
-  assert.match(chatInputSource, /<ChatResponseSpeed status=\{fastMode\} onChange=/);
+  assert.match(chatInputSource, /<ChatResponseSpeedMenu status=\{fastMode\} model=\{model\}/);
   assert.doesNotMatch(chatInputSource, /chat-fast-mode/);
-  const speedMenuStart = chatInputSource.indexOf("<ChatResponseSpeed ");
+  const speedMenuStart = chatInputSource.indexOf("<ChatResponseSpeedMenu ");
   const thinkingChoicesStart = chatInputSource.indexOf("{getThinkingChoices(availableThinkingLevels)");
   assert.ok(speedMenuStart >= 0 && speedMenuStart < thinkingChoicesStart, "speed control stays at the top of the menu");
   assert.doesNotMatch(chatInputSource, /\["default", "standard", "fast"\]/);
@@ -456,13 +476,13 @@ test("keeps reasoning and Fast mode available from the combined settings menu wh
   assert.match(chatInputSource, /showFastModeSetting && fastMode && onFastModeChange/);
   assert.match(chatInputSource, /onThinkingLevelChange &&/);
   assert.match(chatInputSource, /mobileControlsVisible \? "flex" : "none"/);
-  assert.match(chatInputSource, /showLabel=\{!isMobile \|\| controlsMenuOpen \|\| isStreaming\}/);
+  assert.match(chatInputSource, /showLabel=\{!isMobile \|\| mobileControlsVisible\}/);
   assert.match(chatInputSource, /setThinkingDropdownOpen\(false\);/);
   assert.doesNotMatch(chatInputSource, /setFastModeDropdownOpen/);
 });
 
 test("keeps mobile editable controls at iOS-safe size and expanded controls in flow", () => {
-  assert.match(chatInputSource, /const mobileControlsVisible = isMobile && \(controlsMenuOpen \|\| isStreaming \|\| canStop\);/);
+  assert.match(chatInputSource, /const mobileControlsVisible = isMobile && \(controlsMenuOpen \|\| isStreaming \|\| canStop \|\| isCompacting\);/);
   assert.match(chatInputSource, /fontSize: isMobile \? 16 : 14/);
   assert.match(chatInputSource, /fontSize: isMobile \? 16 : 11/);
   assert.match(chatInputSource, /gridColumn: "1 \/ -1", gridRow: 2/);
@@ -558,10 +578,10 @@ test("keeps terminology tools visible while the assistant is running", () => {
   }
 });
 
-test("hides composer scrollbars without disabling long-message scrolling", () => {
+test("hides composer scrollbars without exposing a horizontal or vertical textarea scrollbar", () => {
   assert.match(chatInputSource, /className="chat-input-textarea"/);
   assert.match(chatInputSource, /overflowX: "hidden"/);
-  assert.match(chatInputSource, /overflowY: "auto"/);
+  assert.match(chatInputSource, /overflowY: "hidden"/);
   assert.match(globalsCssSource, /\.chat-input-textarea \{[\s\S]*scrollbar-width: none/);
   assert.match(globalsCssSource, /\.chat-input-textarea::\-webkit-scrollbar \{[\s\S]*display: none/);
 });
@@ -589,6 +609,25 @@ test("triggers slash commands at either draft boundary and normalizes command to
   const typedBeforeDraft = getSlashCommandTrigger("/co已有文字", 3);
   assert.deepEqual(typedBeforeDraft, { placement: "start", query: "co", draft: "已有文字" });
   assert.equal(buildSlashCommandValue("compact", typedBeforeDraft), "/compact 已有文字");
+});
+
+test("reopens slash search after a Skill draft and appends a second Skill", () => {
+  const draft = "/skill:first existing task/";
+  const trigger = getSlashCommandTrigger(draft, draft.length, ["skill:first", "skill:second"]);
+  assert.deepEqual(trigger, { placement: "end", query: "", draft: "/skill:first existing task" });
+  const second = { name: "skill:second", description: "", source: "skill" };
+  assert.equal(
+    buildSlashCommandSelectionValue(second, trigger),
+    "/skill:first /skill:second existing task",
+  );
+  assert.deepEqual(
+    leadingSkillCommandNames("/skill:first /skill:second existing task", ["first", "second"]),
+    ["first", "second"],
+  );
+  assert.deepEqual(
+    leadingSkillCommandNames("/skill:first /skill:unknown existing task", ["first", "second"]),
+    ["first"],
+  );
 });
 
 test("filters slash commands by category and preserves configured custom-prompt order", () => {
@@ -731,6 +770,7 @@ test("only treats slash insertion at command boundaries as a command trigger", (
   assert.equal(isSlashCommandInsertionPoint("draft", 5, 5), true);
   assert.equal(isSlashCommandInsertionPoint("draft", 2, 3), false);
   assert.equal(isSlashCommandInsertionPoint("/compact", 8, 8), false);
+  assert.equal(isSlashCommandInsertionPoint("/skill:first task", 17, 17), true);
 });
 
 test("ends the slash command trigger at the first whitespace", () => {
@@ -782,13 +822,13 @@ test("generation-option writes do not block ordinary prompt admission", async ()
   await sending;
 });
 
-test("every submitted prompt clears the composer before admission settles", async () => {
-  for (const [result, expectedClears] of [
-    [{ status: "confirmed" }, 1],
-    [{ status: "rejected", reason: "server-rejected" }, 1],
-    [{ status: "unknown", reason: "transport" }, 1],
-    [{ status: "early-return", reason: "busy" }, 1],
-    [false, 1],
+test("only a durable submission clears the composer before admission settles", async () => {
+  for (const [result, durable, expectedClears] of [
+    [{ status: "confirmed" }, true, 1],
+    [{ status: "rejected", reason: "server-rejected" }, true, 1],
+    [{ status: "unknown", reason: "transport" }, true, 1],
+    [{ status: "early-return", reason: "busy" }, false, 0],
+    [false, false, 0],
   ]) {
     const images = [], quotes = [];
     let clears = 0;
@@ -800,7 +840,7 @@ test("every submitted prompt clears the composer before admission settles", asyn
       builtinCommandPendingRef: { current: false }, draftAnalysis: { status: "idle" },
       draftAnalysisQuestionRef: { current: null }, draftRewrite: { status: "idle" },
       offersBuiltinSlashCommandWhileStreaming, runBuiltinCommand: async () => false,
-      clearInput: () => { clears += 1; }, onSend: async () => result,
+      clearInput: () => { clears += 1; }, onSend: async (_message, _images, _analysis, _draft, onDurable) => { if (durable) onDurable(); return result; },
     });
     await handleSend();
     assert.equal(clears, expectedClears, JSON.stringify(result));
@@ -809,7 +849,7 @@ test("every submitted prompt clears the composer before admission settles", asyn
 
 test("admission confirmation does not clear a changed composer a second time", async () => {
   for (const mode of ["detached", "switched", "promoted"]) {
-    const images = [], quotes = [], mounted = { current: true }, key = { current: "new:/fixture:instance:1" };
+    const images = [], quotes = [], mounted = { current: true }, key = { current: "new:/fixture" };
     let resolve, notifyStarted, clears = 0;
     const response = new Promise(done => { resolve = done; });
     const started = new Promise(done => { notifyStarted = done; });
@@ -819,7 +859,7 @@ test("admission confirmation does not clear a changed composer a second time", a
       isStreaming: false, statePending: false, builtinCommandPendingRef: { current: false },
       draftAnalysis: { status: "idle" }, draftAnalysisQuestionRef: { current: null }, draftRewrite: { status: "idle" },
       offersBuiltinSlashCommandWhileStreaming, runBuiltinCommand: async () => false,
-      composerMountedRef: mounted, draftKeyRef: key, clearInput: () => { clears++; }, onSend: () => { notifyStarted(); return response; },
+      composerMountedRef: mounted, draftKeyRef: key, clearInput: () => { clears++; }, onSend: (_message, _images, _analysis, _draft, onDurable) => { onDurable(); notifyStarted(); return response; },
     });
     const pending = handleSend();
     await started;
@@ -845,7 +885,7 @@ test("a delayed submission detaches its quotes together with text and images", a
     onAudioUnlock() {}, isStreaming: false, statePending: false, builtinCommandPendingRef: { current: false },
     draftAnalysis: { status: "idle" }, draftAnalysisQuestionRef: { current: null }, draftRewrite: { status: "idle" },
     offersBuiltinSlashCommandWhileStreaming, runBuiltinCommand: async () => false,
-    clearInput() {}, onSend: () => response.promise,
+    clearInput() {}, onSend: (_message, _images, _analysis, _draft, onDurable) => { onDurable(); return response.promise; },
   });
   const pending = handleSend();
   await nextTurn();
@@ -868,7 +908,7 @@ test("a late submission outcome never clears newer quote drafts", async () => {
       onAudioUnlock() {}, isStreaming: false, statePending: false, builtinCommandPendingRef: { current: false },
       draftAnalysis: { status: "idle" }, draftAnalysisQuestionRef: { current: null }, draftRewrite: { status: "idle" },
       offersBuiltinSlashCommandWhileStreaming, runBuiltinCommand: async () => false,
-      clearInput() {}, onSend: async () => { visibleQuotes = nextQuotes; quotesRef.current = nextQuotes; return result; },
+      clearInput() {}, onSend: async (_message, _images, _analysis, _draft, onDurable) => { onDurable(); visibleQuotes = nextQuotes; quotesRef.current = nextQuotes; return result; },
     });
     await handleSend();
     assert.equal(visibleQuotes, nextQuotes, result.status);
@@ -896,7 +936,7 @@ test("rejected quote drafts merge into the owning composer without formatting or
     let value = original.value, quotes = original.quotes, images = [], saved;
     const context = {
       draftKeyRef: { current: currentKey }, valueRef: { current: value }, attachedImagesRef: { current: [] }, quotesRef: { current: quotes },
-      getDraft: () => original, setDraft: (_key, draft) => { saved = draft; }, sameDraftKey, imageToDraftImage: image => image,
+      getDraft: () => original, setDraft: (_key, draft) => { saved = draft; }, sameDraftKey, sameSubmittedDraft, pendingSentIntentRef: { current: null }, imageToDraftImage: image => image,
       mergeRestoredSubmissionDraft, mergeRestoredSubmissionText, draftImagesToAttachedImages: images => images,
       setValue: update => { value = typeof update === "function" ? update(value) : update; },
       setQuotes: update => { quotes = typeof update === "function" ? update(quotes) : update; },
@@ -911,6 +951,31 @@ test("rejected quote drafts merge into the owning composer without formatting or
     assert.equal(value, detached ? "new text" : saved.value);
     assert.deepEqual(quotes, detached ? [newerQuote] : [newerQuote, submittedQuote]);
     assert.equal(JSON.stringify(images), JSON.stringify(detached ? [] : submittedImages));
+  }
+});
+
+test("a rejected submission does not merge into later edits with the same intent", () => {
+  const source = ts.createSourceFile("ChatInput.tsx", chatInputSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let method;
+  function visit(node) {
+    if (ts.isMethodDeclaration(node) && node.name.getText(source) === "restoreSubmission") method = node;
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  assert.ok(method);
+  const script = new Script(ts.transpileModule(`({${method.getText(source)}}).restoreSubmission`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText);
+  for (const detached of [false, true]) {
+    const currentKey = sessionDraftKey("current"), targetKey = detached ? sessionDraftKey("other") : currentKey;
+    const newer = { value: "edited while sending", images: [], quotes: [], intentId: "same-intent" };
+    let writes = 0;
+    script.runInNewContext({
+      draftKeyRef: { current: currentKey }, draftIntentRef: { current: "same-intent" }, pendingSentIntentRef: { current: null },
+      valueRef: { current: newer.value }, attachedImagesRef: { current: [] }, quotesRef: { current: [] },
+      getDraft: () => newer, setDraft: () => { writes += 1; }, sameDraftKey, samePromptDraft, sameSubmittedDraft, pendingSentIntentRef: { current: null },
+    })("submitted input", [], targetKey, [], "same-intent");
+    assert.equal(writes, 0, detached ? "detached" : "current");
   }
 });
 
@@ -959,18 +1024,30 @@ test("does not render an empty model error", () => {
   assert.equal(renderToStaticMarkup(React.createElement(ModelErrorBanner, { error: null })), "");
 });
 
-test("long queues scroll their rows without moving Recall or the composer", () => {
-  const steering = Array.from({ length: 20 }, (_, index) => ({ itemId: `s-${index}`, text: `message-${index}`, hasImages: index === 0 }));
+test("long queues scroll their rows with per-message recall controls", () => {
+  const steering = Array.from({ length: 20 }, (_, index) => ({ itemId: `s-${index}`, role: "user", text: `message-${index}`, hasImages: index === 0 }));
   const html = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(ChatInput, {
-    onSend() {}, onAbort() {}, onRecallQueue() {}, isStreaming: true,
-    queuedMessages: { steering, followUp: [{ itemId: "f-0", text: "last-followup", hasImages: false }] },
+    onSend() {}, onAbort() {}, onRecallQueuedItem() {}, isStreaming: true,
+    queuedMessages: { steering, followUp: [{ itemId: "f-0", role: "user", text: "last-followup", hasImages: false }] },
   })));
   const list = html.indexOf('role="region"');
   assert.ok(list >= 0, "queued messages have a keyboard-accessible scrolling region");
   assert.match(html.slice(list, list + 300), /max-height:min\(180px.*overflow-y:auto/);
-  assert.match(html.slice(0, list), /Recall/);
+  assert.match(html.slice(list), /Recall/);
+  assert.doesNotMatch(html.slice(0, list), /Recall/);
   assert.ok(html.indexOf("last-followup", list) < html.indexOf("chat-input-textarea", list));
   assert.equal([...html.matchAll(/title="message-\d+"/g)].length, 20);
+});
+
+test("peer queue rows point to the sender session and expose no recall control", () => {
+  const html = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(ChatInput, {
+    onSend() {}, onAbort() {}, onRecallQueuedItem() { throw new Error("peer messages must not be recalled"); },
+    onOpenRelatedSession() {}, isStreaming: true,
+    queuedMessages: { steering: [], followUp: [{ itemId: "peer-1", role: "custom", customType: "pi-web:session-peer", text: "peer work", hasImages: false, source: { deviceId: "device-b", deviceName: "MacBook", sessionId: "source-session", title: "Source task", url: "https://air.test" } }] },
+  })));
+  assert.match(html, /data-queued-source-session="source-session"/);
+  assert.match(html, /Open source session/);
+  assert.doesNotMatch(html, /Recall/);
 });
 
 test("keeps image attachment controls enabled for queued streaming messages", () => {
@@ -1176,7 +1253,7 @@ function chatInputCallback(name, context) {
   }
   return new Script(ts.transpileModule(findCallback(source).getText(source), {
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
-  }).outputText).runInNewContext({ composerMountedRef: { current: true }, draftKeyRef: { current: undefined }, draftIntentRef: { current: "draft-intent" },
+  }).outputText).runInNewContext({ composerMountedRef: { current: true }, draftKeyRef: { current: undefined }, draftIntentRef: { current: "draft-intent" }, pendingSentIntentRef: { current: null }, submittingIntentRef: { current: null }, setSubmittingIntent: () => {}, statePending: false, builtinCommandPendingRef: { current: false }, samePromptDraft, sameSubmittedDraft, releaseSubmittedDraft, getDraftPersistenceIssue: getDraftPersistenceIssue ?? (() => undefined),
     imageToDraftImage: ({ data, mimeType }) => ({ data, mimeType }), setDraft: () => true, setQuotes: () => {}, removePendingPrompt: async () => {},
     sameDraftKey, sessionDraftKey, remotePeer: undefined, ...context });
 }
@@ -1318,6 +1395,20 @@ test("keeps @ file completion and Escape cancellation local to the composer", ()
   assert.match(chatInputSource, /atMenuOpen && atQuery !== null && !isComposing/);
   assert.match(chatInputSource, /const before = value\.slice\(0, atQuery\.start\)/);
   assert.match(chatInputSource, /const newPos = before\.length \+ insert\.cursorOffset/);
+});
+
+test("routes explicit @ paths through the guarded direct-child request", () => {
+  assert.deepEqual(parseExplicitPathQuery("~\\"), {
+    raw: "~\\",
+    prefix: "~\\",
+    segment: "",
+    kind: "home",
+    separator: "\\",
+  });
+  assert.match(chatInputSource, /const explicitAtPath = atQueryText !== null && isExplicitPathLikeQuery\(atQueryText\)/);
+  assert.match(chatInputSource, /!explicitAtPath && atQueryText !== null && fileIndex/);
+  assert.match(chatInputSource, /atQueryText\s*&& \(explicitAtPath \|\|/);
+  assert.match(chatInputSource, /fileIndexRequestPath\(fetchCwd, query, hideGitIgnored\)/);
 });
 
 test("routes @ file completion through the per-project Git visibility setting", () => {
@@ -1625,7 +1716,29 @@ test("streaming model reasoning and Fast settings remain enabled until a configu
   assert.doesNotMatch(html, /aria-label="Change tool preset"/);
 });
 
-test("the response speed menu offers and selects Ultrafast only for compatible models", async () => {
+test("response speed reflects the effective model default and explicit selection", () => {
+  const base = { enabled: false, supported: true, ultrafastSupported: true, defaultMode: "fast" };
+  for (const [mode, selected] of [
+    ["standard", 0], ["fast", 1], ["ultrafast", 1], ["default", 1],
+  ]) {
+    const html = renderToStaticMarkup(React.createElement(I18nProvider, { initialLocale: "en" },
+      React.createElement(ChatResponseSpeed, { status: { ...base, mode }, onChange() {} })
+    ));
+    const buttons = [...JSDOM.fragment(html).querySelectorAll('[role="group"] button')];
+    assert.deepEqual(buttons.map(button => button.getAttribute("aria-pressed")), buttons.map((_, index) => String(index === selected)));
+    for (const [index, button] of buttons.entries()) {
+      const style = button.getAttribute("style");
+      const color = style.match(/(?:^|;)color:([^;]+)/)?.[1];
+      const expected = index === 0 ? (index === selected ? "var(--text)" : "var(--text-muted)")
+        : "var(--warning, #f59e0b)";
+      assert.equal(color, expected, `${mode}: ${button.textContent}`);
+      assert.match(style, index === selected ? /background:var\(--bg-selected\)/ : /background:transparent/);
+    }
+    assert.equal(buttons[1].querySelector("svg")?.getAttribute("stroke"), "currentColor");
+  }
+});
+
+test("the response speed menu provides only Standard and Fast", async () => {
   const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://reader.test/" });
   dom.window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   const globals = { window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
@@ -1649,24 +1762,18 @@ test("the response speed menu offers and selects Ultrafast only for compatible m
     const compatible = { mode: "default", enabled: false, supported: true, ultrafastSupported: true, defaultMode: "standard" };
     await render(compatible);
     await click(container.querySelector(`button${selector}`));
-    assert.deepEqual(labels(), ["Standard", "Fast", "Ultrafast"]);
-    assert.match(container.querySelector(`[id="${group().getAttribute("aria-describedby")}"]`).textContent, /eligible account/);
-    await click(speeds()[2]);
-    assert.deepEqual(modes, ["ultrafast"]);
+    assert.deepEqual(labels(), ["Standard", "Fast"]);
+    await click(speeds()[1]);
+    assert.deepEqual(modes, ["fast"]);
     await render({ ...compatible, mode: "ultrafast" });
     await click(container.querySelector(`button${selector}`));
-    assert.equal(speeds()[2].getAttribute("aria-pressed"), "true");
+    assert.equal(speeds()[1].getAttribute("aria-pressed"), "true");
     await click(speeds()[0]);
-    assert.deepEqual(modes, ["ultrafast", "standard"]);
+    assert.deepEqual(modes, ["fast", "standard"]);
     await render({ ...compatible, mode: "standard" });
     await click(container.querySelector(`button${selector}`));
-    const reset = [...container.querySelectorAll("button")].find(button => button.textContent.trim() === en("chat.fastModeUseModelDefault"));
-    await click(reset);
-    assert.deepEqual(modes, ["ultrafast", "standard", "default"]);
-    await render({ ...compatible, ultrafastSupported: false });
-    await click(container.querySelector(`button${selector}`));
-    assert.deepEqual(labels(), ["Standard", "Fast"]);
-    assert.doesNotMatch(container.textContent, /eligible account/);
+    assert.equal([...container.querySelectorAll("button")].some(button => button.textContent.trim() === en("chat.fastModeUseModelDefault")), false);
+    assert.deepEqual(modes, ["fast", "standard"]);
   } finally {
     await React.act(async () => root.unmount());
     dom.window.close();
@@ -1688,7 +1795,8 @@ test("user draft injection focuses committed value and explicitly selects its fi
 test("keeps the final line visible when a max-height draft receives a newline", () => {
   assert.match(chatInputSource, /const CHAT_INPUT_MAX_HEIGHT = 200/);
   assert.match(chatInputSource, /function resizeChatInput\(textarea: HTMLTextAreaElement, keepCaretVisible = false\)/);
-  assert.match(chatInputSource, /textarea\.style\.height = `\$\{Math\.min\(textarea\.scrollHeight, CHAT_INPUT_MAX_HEIGHT\)\}px`/);
+  assert.match(chatInputSource, /textarea\.style\.height = `\$\{Math\.min\(textarea\.scrollHeight, chatInputMaxHeight\(textarea\)\)\}px`/);
+  assert.match(chatInputSource, /maxHeight: isMobile \? 200 : "max\(200px, calc\(var\(--app-viewport-height, 100dvh\) \* 0\.3\)\)"/);
   assert.match(chatInputSource, /if \(keepCaretVisible && textarea\.selectionStart === textarea\.value\.length\)\s*\{[\s\S]*?textarea\.scrollTop = textarea\.scrollHeight/);
   assert.match(chatInputSource, /resizeChatInput\(ta, ta\.selectionStart === ta\.value\.length\)/);
   assert.match(chatInputSource, /resizeChatInput\(currentTextarea, cursor >= currentTextarea\.value\.length\)/);
@@ -1749,7 +1857,28 @@ test("custom prompt details expose an edit action and preserve prompt fields", (
   assert.match(slashDetailsSurfaceSource, /CUSTOM_PROMPTS_CHANGED_EVENT/);
 });
 
+test("keeps prompt editor clicks inside the slash detail outside-click boundary", () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>");
+  const dialog = dom.window.document.createElement("div");
+  const dialogChild = dom.window.document.createElement("button");
+  const editor = dom.window.document.createElement("div");
+  editor.dataset.customPromptEditor = "";
+  const editorChild = dom.window.document.createElement("textarea");
+  const outside = dom.window.document.createElement("div");
+  dialog.append(dialogChild);
+  editor.append(editorChild);
+  dom.window.document.body.append(dialog, editor, outside);
+
+  assert.equal(isSlashDetailInteractionTarget(dialog, dialog), true);
+  assert.equal(isSlashDetailInteractionTarget(dialogChild, dialog), true);
+  assert.equal(isSlashDetailInteractionTarget(editorChild, dialog), true);
+  assert.equal(isSlashDetailInteractionTarget(outside, dialog), false);
+  dom.window.close();
+});
+
 test("custom prompt editor closes cleanly or asks how to handle unsaved edits", () => {
+  assert.match(chatInputSource, /!isSlashDetailInteractionTarget\(e\.target, slashDetailDialogRef\.current\)/);
+  assert.match(slashDetailsSurfaceSource, /onMouseDown=\{\(event\) => event\.stopPropagation\(\)\}/);
   assert.match(slashDetailsSurfaceSource, /data-custom-prompt-editor/);
   assert.match(slashDetailsSurfaceSource, /event\.target === event\.currentTarget\) requestClose\(\)/);
   assert.match(slashDetailsSurfaceSource, /const hasChanges = formTitle !== initialValue\.title[\s\S]*formContent !== initialValue\.content/);
@@ -2029,6 +2158,23 @@ test("queues selected conversation without typed text", () => {
   assert.deepEqual(Array.from(clearedQuotes), []);
 });
 
+test("queued admission keeps quotes when the draft cannot be cleared", async () => {
+  const quotes = [{ id: "quote-1", text: "quoted" }], images = [];
+  const quotesRef = { current: quotes };
+  let visibleQuotes = quotes;
+  const context = {
+    value: "question", valueRef: { current: "question" }, attachedImages: images, attachedImagesRef: { current: images },
+    quotes, quotesRef, setQuotes: value => { visibleQuotes = value; }, hasStreamingMessagePayload, withQuoteContext,
+    formatQuoteItemsToMarkdown: () => "> quoted", t: en, onAudioUnlock() {},
+    clearInput: () => false, onBuiltinCommand: null, onPromptWithStreamingBehavior: null,
+    onSteer: async () => true, onFollowUp() {},
+  };
+  chatInputCallback("sendQueued", context)("steer");
+  await nextTurn();
+  assert.equal(visibleQuotes, quotes);
+  assert.equal(quotesRef.current, quotes);
+});
+
 test("queued admission removes only the sent quotes, preserving edits and other sessions", async () => {
   for (const outcome of ["accepted", "rejected", "switched"]) {
     const submitted = { id: "old", text: "sent" }, newer = { id: "new", text: "new" };
@@ -2055,6 +2201,75 @@ test("queued admission removes only the sent quotes, preserving edits and other 
   }
 });
 
+test("keeps the submitted draft until admission and preserves it on rejection", async () => {
+  for (const status of ["confirmed", "rejected", "unknown"]) {
+    const response = deferred();
+    const images = [];
+    const quotes = [];
+    let clears = 0;
+    const context = {
+      value: "submitted", valueRef: { current: "submitted" }, attachedImages: images, attachedImagesRef: { current: images },
+      quotes, quotesRef: { current: quotes }, draftKeyRef: { current: "new:/durable-admission" },
+      draftIntentRef: { current: "intent" }, composerMountedRef: { current: true },
+      statePending: false, builtinCommandPendingRef: { current: false }, isStreaming: false,
+      runBuiltinCommand: async () => false, withQuoteContext, onAudioUnlock() {},
+      draftAnalysis: { status: "idle" }, draftRewrite: { status: "idle" }, setDraft: () => true,
+      getDraftPersistenceIssue: () => undefined, samePromptDraft, sameSubmittedDraft, releaseSubmittedDraft, clearInput: () => { clears += 1; },
+      onSend: () => response.promise, t: en,
+    };
+    const sending = chatInputCallback("handleSend", context)();
+    await Promise.resolve();
+    assert.equal(clears, 0, "the draft remains until the submission is admitted");
+    response.resolve({ status });
+    await sending;
+    assert.equal(clears, status === "confirmed" ? 1 : 0, status);
+  }
+});
+
+test("a submitted draft does not reappear after a same-intent storage conflict", async (t) => {
+  const previous = globalThis.localStorage;
+  const key = "new:/submitted-metadata-conflict";
+  const storageKey = `pi-web-draft:${key}`;
+  const values = new Map();
+  globalThis.localStorage = {
+    getItem: name => values.get(name) ?? null,
+    setItem: (name, value) => values.set(name, String(value)),
+    removeItem: name => values.delete(name),
+  };
+  t.after(() => {
+    clearDraft(key);
+    if (previous === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previous;
+  });
+  const value = "already submitted";
+  const intentId = "submitted-intent";
+  assert.equal(setDraft(key, { value, images: [], intentId }), true);
+  values.set(storageKey, JSON.stringify({ value, images: [], intentId, autoCompactionEnabled: true }));
+
+  let visible = value;
+  let dispatched = 0;
+  const valueRef = { current: value };
+  const draftKeyRef = { current: key };
+  const draftIntentRef = { current: intentId };
+  const clearInput = chatInputCallback("clearInput", {
+    crypto: { randomUUID: () => "next-intent" }, draftIntentRef, valueRef, draftKey: key, draftKeyRef,
+    setValue: next => { visible = next; }, setSlashMenuOpenedByButton() {}, setSlashCaret() {},
+    resetDraftPromptTools() {}, setAtQuery() {}, setHistoryMenuOpen() {},
+    clearDraft, clearImages() {}, textareaRef: { current: null },
+  });
+  const send = chatInputCallback("handleSend", {
+    value, valueRef, attachedImages: [], attachedImagesRef: { current: [] }, quotes: [], quotesRef: { current: [] },
+    draftKeyRef, draftIntentRef, statePending: false, builtinCommandPendingRef: { current: false },
+    isStreaming: false, runBuiltinCommand: async () => false, withQuoteContext, onAudioUnlock() {},
+    draftAnalysis: { status: "idle" }, draftRewrite: { status: "idle" }, setDraft, getDraftPersistenceIssue, samePromptDraft, sameSubmittedDraft, releaseSubmittedDraft, clearInput,
+    onSend: async () => { dispatched += 1; return { status: "confirmed", sessionId: "fixture" }; }, t: en,
+  });
+  await send();
+  const durable = JSON.parse(values.get(storageKey) ?? "null");
+  if (dispatched === 0) assert.equal(visible, value, "an unsafe submission remains editable");
+  else assert.ok(!durable || durable.intentId !== intentId || durable.value !== value, "confirmed text must not be restored as a new draft");
+});
+
 test("queues a message with only an attached image", () => {
   const images = [{ data: "AQID", mimeType: "image/png" }];
   const quotes = [];
@@ -2075,4 +2290,141 @@ test("queues a message with only an attached image", () => {
   chatInputCallback("sendQueued", context)("followup");
   assert.deepEqual(sent, ["", images]);
   assert.equal(cleared, 1);
+});
+
+test("a repeated click while the first queued message awaits admission is ignored", async () => {
+  const images = [], quotes = [], response = deferred(), sent = [];
+  const context = {
+    value: "question", valueRef: { current: "question" }, attachedImages: images, attachedImagesRef: { current: images },
+    quotes, quotesRef: { current: quotes }, hasStreamingMessagePayload, withQuoteContext, onAudioUnlock() {},
+    submittingIntentRef: { current: null }, setSubmittingIntent() {},
+    clearInput() {}, onBuiltinCommand: null, onPromptWithStreamingBehavior: null,
+    onSteer: (...args) => { sent.push(args); return response.promise; }, onFollowUp() {},
+  };
+  const sendQueued = chatInputCallback("sendQueued", context);
+  sendQueued("steer"); sendQueued("steer"); sendQueued("steer");
+  assert.equal(sent.length, 1);
+  response.resolve(true);
+  await nextTurn();
+  assert.equal(context.submittingIntentRef.current, null);
+  sendQueued("steer");
+  assert.equal(sent.length, 2);
+});
+
+test("handleSend ignores a repeated click for the same draft until the send settles", async () => {
+  const response = deferred(), sent = [], states = [];
+  const handleSend = chatInputCallback("handleSend", {
+    value: "hello", attachedImages: [], quotes: [], valueRef: { current: "hello" }, attachedImagesRef: { current: [] }, quotesRef: { current: [] },
+    draftAnalysis: { status: "idle" }, draftRewrite: { status: "idle" }, isStreaming: false, statePending: false,
+    builtinCommandPendingRef: { current: false }, onAudioUnlock() {}, runBuiltinCommand: async () => false,
+    offersBuiltinSlashCommandWhileStreaming, withQuoteContext, formatQuoteItemsToMarkdown: () => "", t: en, clearInput: () => true,
+    setSubmittingIntent: (value) => states.push(value),
+    onSend: (...args) => { sent.push(args); return response.promise; },
+  });
+  const first = handleSend();
+  await nextTurn();
+  await handleSend();
+  assert.equal(sent.length, 1);
+  response.resolve({ status: "unknown", reason: "transport" });
+  await first;
+  assert.deepEqual(states, ["draft-intent", null]);
+});
+
+test("streaming queue ignores the same draft while idle handleSend awaits admission and clears stale /mcp queues", async () => {
+  const response = deferred(), sent = [], queued = [];
+  const shared = {
+    value: "hello", attachedImages: [], quotes: [], valueRef: { current: "hello" }, attachedImagesRef: { current: [] }, quotesRef: { current: [] },
+    draftKeyRef: { current: sessionDraftKey("s") }, draftIntentRef: { current: "draft-intent" },
+    submittingIntentRef: { current: null }, setSubmittingIntent() {},
+    statePending: false, builtinCommandPendingRef: { current: false }, onAudioUnlock() {},
+    hasStreamingMessagePayload, offersBuiltinSlashCommandWhileStreaming, canRunBuiltinSlashCommandWhileStreaming, isBareMcpCommand,
+    withQuoteContext, formatQuoteItemsToMarkdown: () => "", t: en, clearInput: () => true,
+    draftAnalysis: { status: "idle" }, draftRewrite: { status: "idle" }, isStreaming: false,
+    runBuiltinCommand: async () => false,
+    onSend: (...args) => { sent.push(args); return response.promise; },
+    onBuiltinCommand: null, onPromptWithStreamingBehavior: null,
+    onSteer: (...args) => { queued.push(args); return true; }, onFollowUp() {},
+  };
+  const first = chatInputCallback("handleSend", shared)();
+  await nextTurn();
+  chatInputCallback("sendQueued", { ...shared, isStreaming: true })("steer");
+  assert.equal(sent.length, 1);
+  assert.equal(queued.length, 0);
+  response.resolve({ status: "rejected", reason: "busy" });
+  await first;
+
+  const mcpCheck = deferred(), mcpQueued = [];
+  const mcpContext = {
+    ...shared, value: "/mcp", valueRef: { current: "/mcp" }, draftIntentRef: { current: "mcp-intent" },
+    submittingIntentRef: { current: null }, onBuiltinCommand: () => true,
+    runBuiltinCommand: () => mcpCheck.promise,
+    onPromptWithStreamingBehavior: (...args) => mcpQueued.push(args),
+  };
+  chatInputCallback("sendQueued", mcpContext)("steer");
+  mcpContext.draftIntentRef.current = "newer-intent";
+  mcpCheck.resolve(false);
+  await nextTurn();
+  assert.equal(mcpQueued.length, 0);
+});
+
+test("ChatInput disables repeated sends and streaming queue clicks while a submission is in flight", async () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://reader.test/" });
+  dom.window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  const globals = { window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
+    Node: dom.window.Node, Element: dom.window.Element, HTMLElement: dom.window.HTMLElement,
+    CustomEvent: dom.window.CustomEvent, requestAnimationFrame: cb => setTimeout(cb, 0),
+    cancelAnimationFrame: id => clearTimeout(id), IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, value });
+  const container = dom.window.document.getElementById("root");
+  const root = createRoot(container);
+  const inputRef = React.createRef();
+  let steerDeferred = deferred(), idleDeferred = deferred(), idleDurable = null;
+  const steerCalls = [], idleCalls = [];
+  const render = (props = {}) => React.act(async () => root.render(React.createElement(I18nProvider, { initialLocale: "en" },
+    React.createElement(ChatInput, {
+      ref: inputRef, onSend: (...args) => { idleCalls.push(args); idleDurable = args[4]; return idleDeferred.promise; },
+      onAbort() {}, onSteer: (...args) => { steerCalls.push(args); return steerDeferred.promise; },
+      onFollowUp: async () => true, isStreaming: false, ...props,
+    })
+  )));
+  try {
+    await render({ isStreaming: true });
+    await React.act(async () => { inputRef.current.insertIfEmpty("queued prompt"); });
+    const textarea = () => container.querySelector("textarea");
+    const steerBtn = () => [...container.querySelectorAll("button")].find(b => b.textContent.includes(en("chat.steer")));
+    assert.equal(textarea().value, "queued prompt");
+    assert.equal(steerBtn().disabled, false);
+    await React.act(async () => {
+      steerBtn().click(); steerBtn().click(); steerBtn().click();
+      textarea().dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    assert.equal(steerCalls.length, 1);
+    assert.equal(steerBtn().disabled, true);
+    assert.equal(steerBtn().style.cursor, "not-allowed");
+    await React.act(async () => { steerDeferred.resolve(true); await nextTurn(); });
+    assert.equal(textarea().value, "");
+
+    await render({ isStreaming: false });
+    await React.act(async () => { inputRef.current.insertIfEmpty("idle prompt"); });
+    const sendBtn = () => container.querySelector(`button[aria-label="${en("chat.send")}"]`);
+    assert.equal(sendBtn().disabled, false);
+    await React.act(async () => { sendBtn().click(); sendBtn().click(); });
+    assert.equal(idleCalls.length, 1);
+    assert.equal(sendBtn().disabled, true);
+    assert.equal(sendBtn().style.cursor, "not-allowed");
+    await render({ isStreaming: true });
+    assert.equal(steerBtn().disabled, true);
+    await React.act(async () => { steerBtn().click(); });
+    assert.equal(steerCalls.length, 1);
+    await React.act(async () => { idleDurable(); idleDeferred.resolve({ status: "confirmed", sessionId: "s" }); await nextTurn(); });
+    assert.equal(textarea().value, "");
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
 });

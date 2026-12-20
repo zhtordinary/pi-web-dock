@@ -24,6 +24,14 @@ export function getInitialNavigation(
   };
 }
 
+/** Remove only the cwd query parameter while preserving embed/sidebar parameters. */
+export function withoutCwdParameter(search: string): string {
+  const params = new URLSearchParams(search);
+  if (!params.has("cwd")) return search.replace(/^\?/, "");
+  params.delete("cwd");
+  return params.toString();
+}
+
 export function withTabOpen(
   navigation: InitialNavigation,
   tabOpen: TabOpen | null,

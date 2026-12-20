@@ -20,6 +20,15 @@ after(async () => {
 });
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
 let disposed = 0;
+let temporaryReads = 0;
+let sharedReads = 0;
+const models = [
+  { provider: "fixture", id: "compress", name: "Fixture compressor", contextWindow: 128000, reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null, low: null, medium: null, xhigh: "high", max: "max" } },
+  { provider: "fixture", id: "other", name: "Fixture other", contextWindow: 64000, reasoning: false },
+  { provider: "virtual", id: "route", name: "Virtual route", api: "pi-virtual" },
+];
+const runtime = { getAvailable: async () => models };
 const mocks = {
   "@earendil-works/pi-coding-agent": {
     getAgentDir: () => root,
@@ -28,13 +37,13 @@ const mocks = {
     } }) },
   },
   "@earendil-works/pi-ai": await import("@earendil-works/pi-ai"),
-  "@/lib/model-runtime": { createModelRuntimeWithExtensions: async () => ({ getAvailable: async () => [
-    { provider: "fixture", id: "compress", name: "Fixture compressor", contextWindow: 128000, reasoning: true,
-      thinkingLevelMap: { off: null, minimal: null, low: null, medium: null, xhigh: "high", max: "max" } },
-    { provider: "fixture", id: "other", name: "Fixture other", contextWindow: 64000, reasoning: false },
-    { provider: "virtual", id: "route", name: "Virtual route", api: "pi-virtual" },
-  ] }), disposeModelRuntime: () => { disposed++; } },
+  "@/lib/model-runtime": {
+    createModelRuntimeWithExtensions: async () => { temporaryReads++; return runtime; },
+    getModelRuntimeWithExtensions: async () => { sharedReads++; return runtime; },
+    disposeModelRuntime: () => { disposed++; },
+  },
   "@/lib/compaction-model": await jiti.import("../../../lib/compaction-model.ts"),
+  "@/lib/model-retry": await jiti.import("../../../lib/model-retry.ts"),
   "@/lib/fast-mode": await jiti.import("../../../lib/fast-mode.ts"),
   "@/lib/model-scope": await jiti.import("../../../lib/model-scope.ts"),
   "@/lib/model-visibility": await jiti.import("../../../lib/model-visibility.ts"),
@@ -68,7 +77,28 @@ test("lists configured physical models, saves and clears only the Reader prefere
   response = await PUT(request({ model: null }));
   assert.equal(response.status, 200);
   assert.deepEqual(JSON.parse(await readFile(join(root, "settings.json"), "utf8")), document);
-  assert.equal(disposed, 2);
+  assert.equal(disposed, 1);
+});
+
+test("compression reads use the refreshed shared runtime without disposing it", async () => {
+  const before = { sharedReads, temporaryReads, disposed };
+  const first = await GET(new Request("http://localhost/api/compaction-model"));
+  const second = await GET(new Request("http://localhost/api/compaction-model"));
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  assert.equal(sharedReads - before.sharedReads, 2);
+  assert.equal(temporaryReads, before.temporaryReads);
+  assert.equal(disposed, before.disposed);
+});
+
+test("compression retry count is persisted and bounded", async () => {
+  let response = await PUT(request({ maxRetries: 3 }));
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).maxRetries, 3);
+  const snapshot = await GET(new Request("http://localhost/api/compaction-model"));
+  assert.equal((await snapshot.json()).maxRetries, 3);
+  assert.equal((await PUT(request({ maxRetries: 6 }))).status, 400);
+  assert.equal((await PUT(request({ maxRetries: 1 }))).status, 200);
 });
 
 test("enabledModels removes disabled models from the plugin and compaction choices", async () => {

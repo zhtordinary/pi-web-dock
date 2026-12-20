@@ -24,7 +24,14 @@ function notifyArchiveIntents(): void {
 
 import type { ArchiveIntentAction } from "./session-activity-types";
 
+export type SessionMoveDestination = "archive" | "delete";
 export type ArchiveIntentPhase = "waiting" | "moving" | "verifying" | "blocked" | "completed" | "cancelled";
+
+export interface SessionMoveReparentChange {
+  path: string;
+  originalContent: string;
+  nextContent: string;
+}
 
 export interface ArchiveIntentMember {
   id: string;
@@ -39,6 +46,10 @@ export interface ArchiveIntentManifest {
   targetPath: string;
   members: ArchiveIntentMember[];
   trees: Array<{ sourcePath: string; targetPath: string; sourceSha256: string; targetSha256: string }>;
+  /** Old records omit this and are active-session → archived-session moves. */
+  destination?: SessionMoveDestination;
+  /** Direct children that stay in place while a deleted parent is moved. */
+  reparentedChildren?: SessionMoveReparentChange[];
 }
 
 export interface ArchiveInitialRuntime {
@@ -61,6 +72,9 @@ export interface ArchiveIntent {
   operationId: string;
   deviceId: string;
   sessionId: string;
+  destination: SessionMoveDestination;
+  /** The delete admission may own the first transcript write during shutdown. */
+  allowReaderOwnedRecentWrite?: boolean;
   phase: ArchiveIntentPhase;
   revision: number;
   owner: { pid: number; startToken: string; instanceId: string };
@@ -116,7 +130,14 @@ const STRUCTURAL_BLOCKED_REASONS = new Set([
 
 export function isStructuralBlockedReason(reason: string | undefined): boolean {
   if (!reason) return false;
-  return STRUCTURAL_BLOCKED_REASONS.has(reason) || reason.startsWith("archive_recovery_failed:");
+  return STRUCTURAL_BLOCKED_REASONS.has(reason)
+    || reason.startsWith("archive_recovery_failed:")
+    || reason.startsWith("delete_")
+    || reason.startsWith("delete_recovery_failed:");
+}
+
+export function sessionMoveDestination(intent: Pick<ArchiveIntent, "destination">): SessionMoveDestination {
+  return intent.destination ?? "archive";
 }
 
 export function archiveIntentAllowedActionsFor(intent: Pick<ArchiveIntent, "phase" | "manifest">): ArchiveIntentAction[] {
@@ -125,11 +146,12 @@ export function archiveIntentAllowedActionsFor(intent: Pick<ArchiveIntent, "phas
   return [];
 }
 
-export function projectArchiveIntent(intent: ArchiveIntent) {
+export function projectSessionMoveIntent(intent: ArchiveIntent) {
   return {
     operationId: intent.operationId,
     sessionId: intent.sessionId,
     deviceId: intent.deviceId,
+    operation: sessionMoveDestination(intent),
     phase: intent.phase,
     revision: intent.revision,
     createdAt: intent.createdAt,
@@ -149,7 +171,10 @@ function validateBackgroundWork(work: ArchiveBackgroundWork): void {
   }
 }
 
-function validateManifest(manifest: ArchiveIntentManifest, sessionId: string): void {
+// Admission is bounded, while already-persisted manifests must remain recoverable.
+const MAX_SESSION_REPARENT_CONTENT_BYTES = 16 * 1024 * 1024;
+
+function validateManifest(manifest: ArchiveIntentManifest, sessionId: string, admission: boolean): void {
   const path = (value: unknown) => typeof value === "string" && value.length <= 4_096 && !value.includes("\0") && isAbsolute(value);
   if (!manifest || !path(manifest.sourcePath) || !path(manifest.targetPath) || manifest.sourcePath === manifest.targetPath
     || !Array.isArray(manifest.members) || manifest.members.length === 0 || manifest.members.length > 10_000
@@ -175,6 +200,21 @@ function validateManifest(manifest: ArchiveIntentManifest, sessionId: string): v
       || sources.has(tree.sourcePath) || targets.has(tree.targetPath)) throw new Error("Invalid archive bundle tree");
     sources.add(tree.sourcePath); targets.add(tree.targetPath);
   }
+  if (manifest.destination !== undefined && !["archive", "delete"].includes(manifest.destination)) {
+    throw new Error("Invalid session move destination");
+  }
+  if (manifest.reparentedChildren !== undefined) {
+    if (!Array.isArray(manifest.reparentedChildren) || manifest.reparentedChildren.length > 10_000) {
+      throw new Error("Invalid session reparent changes");
+    }
+    for (const change of manifest.reparentedChildren) {
+      if (!change || !path(change.path) || typeof change.originalContent !== "string" || typeof change.nextContent !== "string"
+        || (admission && (Buffer.byteLength(change.originalContent, "utf8") > MAX_SESSION_REPARENT_CONTENT_BYTES
+          || Buffer.byteLength(change.nextContent, "utf8") > MAX_SESSION_REPARENT_CONTENT_BYTES))) {
+        throw new Error("Invalid session reparent change");
+      }
+    }
+  }
 }
 
 function initialize(db: DatabaseSync): void {
@@ -194,14 +234,16 @@ function hasTable(db: DatabaseSync): boolean {
 function decode(row: Record<string, unknown> | undefined): ArchiveIntent | null {
   if (!row) return null;
   const value = JSON.parse(String(row.json)) as ArchiveIntent;
+  const destination = value && value.destination ? value.destination : "archive";
   if (!value || value.version !== 1 || value.operationId !== row.operation_id || value.deviceId !== row.device_id
     || value.sessionId !== row.session_id || value.phase !== row.phase || value.revision !== row.revision
+    || !["archive", "delete"].includes(destination) || (value.allowReaderOwnedRecentWrite !== undefined && typeof value.allowReaderOwnedRecentWrite !== "boolean")
     || !Object.hasOwn(transitions, value.phase) || !Number.isSafeInteger(value.revision) || value.revision < 1
     || !value.owner || !Number.isSafeInteger(value.owner.pid) || value.owner.pid < 1
     || typeof value.owner.startToken !== "string" || !value.owner.startToken || typeof value.owner.instanceId !== "string" || !value.owner.instanceId
     || typeof value.createdAt !== "string" || typeof value.updatedAt !== "string"
     || (value.reason !== undefined && (typeof value.reason !== "string" || value.reason.length > 2_000))) {
-    throw new Error("Archive intent store contains an invalid record");
+    throw new Error("Session move intent store contains an invalid record");
   }
   validateIdentity(value.operationId, "operation ID");
   validateIdentity(value.deviceId, "device ID");
@@ -216,9 +258,9 @@ function decode(row: Record<string, unknown> | undefined): ArchiveIntent | null 
       if (review.backgroundWork) validateBackgroundWork(review.backgroundWork);
     }
   }
-  if (value.manifest) validateManifest(value.manifest, value.sessionId);
-  if (["moving", "verifying", "completed"].includes(value.phase) && !value.manifest) throw new Error("Archive bundle manifest is missing");
-  return value;
+  if (value.manifest) validateManifest(value.manifest, value.sessionId, false);
+  if (["moving", "verifying", "completed"].includes(value.phase) && !value.manifest) throw new Error("Session move manifest is missing");
+  return { ...value, destination };
 }
 
 function byOperation(db: DatabaseSync, operationId: string): ArchiveIntent | null {
@@ -237,12 +279,14 @@ function write(db: DatabaseSync, intent: ArchiveIntent): void {
 }
 
 /** One accepted archive per physical device/session, including after client reload. */
-export async function reserveArchiveIntent(input: Pick<ArchiveIntent, "operationId" | "deviceId" | "sessionId" | "initialRuntimes"> & { reason?: string }): Promise<{ intent: ArchiveIntent; created: boolean }> {
+export async function reserveArchiveIntent(input: Pick<ArchiveIntent, "operationId" | "deviceId" | "sessionId" | "initialRuntimes"> & { reason?: string; destination?: SessionMoveDestination; allowReaderOwnedRecentWrite?: boolean }): Promise<{ intent: ArchiveIntent; created: boolean }> {
   validateIdentity(input.operationId, "operation ID");
   validateIdentity(input.deviceId, "device ID");
   validateIdentity(input.sessionId, "session ID");
   validateInitialRuntimes(input.initialRuntimes);
-  if (input.reason !== undefined && (!input.reason || input.reason.length > 2_000)) throw new Error("Invalid archive admission reason");
+  const destination = input.destination ?? "archive";
+  if (!["archive", "delete"].includes(destination)) throw new Error("Invalid session move destination");
+  if (input.reason !== undefined && (!input.reason || input.reason.length > 2_000)) throw new Error("Invalid session move admission reason");
   const result = await withArchiveReceiptStore((db) => {
     initialize(db);
     const existing = byOperation(db, input.operationId);
@@ -256,7 +300,8 @@ export async function reserveArchiveIntent(input: Pick<ArchiveIntent, "operation
     const startToken = startIdentity(process.pid);
     if (typeof startToken !== "string" || !startToken || startToken.endsWith(":")) throw new Error("Archive owner identity is unavailable");
     const intent: ArchiveIntent = {
-      version: 1, operationId: input.operationId, deviceId: input.deviceId, sessionId: input.sessionId,
+      version: 1, operationId: input.operationId, deviceId: input.deviceId, sessionId: input.sessionId, destination,
+      ...(input.allowReaderOwnedRecentWrite ? { allowReaderOwnedRecentWrite: true } : {}),
       phase: "waiting", revision: 1, owner: { pid: process.pid, startToken, instanceId },
       initialRuntimes: input.initialRuntimes, ...(input.reason ? { reason: input.reason } : {}), createdAt: now, updatedAt: now,
     };
@@ -284,7 +329,7 @@ export function readArchiveIntent(operationId: string, deviceId: string): Archiv
   }, null);
 }
 
-export function listArchiveIntents(deviceId: string): ArchiveIntent[] {
+export function listSessionMoveIntents(deviceId: string): ArchiveIntent[] {
   validateIdentity(deviceId, "device ID");
   return readArchiveReceiptStore((db) => {
     if (!hasTable(db)) return [];
@@ -361,11 +406,6 @@ export async function reopenBlockedArchiveIntent(input: { deviceId: string; oper
   return next;
 }
 
-/** Compatibility alias for legacy review callers; adopts without requiring manual-review regexes. */
-export async function adoptArchiveIntentAfterReview(input: { deviceId: string; operationId: string; expectedRevision: number }): Promise<ArchiveIntent | null> {
-  return reopenBlockedArchiveIntent({ ...input, reason: "archive_manual_review_confirmed" });
-}
-
 /** CAS prevents a stale cancellation or worker from replacing a newer archive phase. */
 export async function transitionArchiveIntent(input: {
   deviceId: string;
@@ -389,7 +429,10 @@ export async function transitionArchiveIntent(input: {
     if (!previous || previous.deviceId !== input.deviceId || previous.revision !== input.expectedRevision) return null;
     if (!transitions[previous.phase].includes(input.phase)) throw new Error("Invalid archive phase transition");
     const manifest = input.manifest ?? previous.manifest;
-    if (manifest) validateManifest(manifest, previous.sessionId);
+    if (manifest) {
+      validateManifest(manifest, previous.sessionId, Boolean(input.manifest));
+      if ((manifest.destination ?? "archive") !== sessionMoveDestination(previous)) throw new Error("Session move destination cannot change");
+    }
     if (previous.manifest && input.manifest && JSON.stringify(previous.manifest) !== JSON.stringify(input.manifest)) {
       throw new Error("Archive bundle manifest cannot change after admission");
     }

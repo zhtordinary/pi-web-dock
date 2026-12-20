@@ -10,6 +10,9 @@ import {
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { takeGraphemes, truncateGraphemes } from "./text-truncate.ts";
+
+export const SESSION_TITLE_SOURCE_CUSTOM_TYPE = "pi-web:session-title-source";
 
 const TITLE_TIMEOUT_MS = 90_000;
 const TITLE_MAX_TOKENS = 256;
@@ -131,8 +134,7 @@ function textOf(content: unknown): string {
 }
 
 function clip(text: string, max: number): string {
-  const characters = Array.from(text);
-  return characters.length <= max ? text : `${characters.slice(0, max).join("")}…`;
+  return truncateGraphemes(text, max, { ellipsis: "…" });
 }
 
 /**
@@ -244,10 +246,7 @@ export function parseGeneratedSessionTitle(raw: string): string {
     throw new Error("The model did not return a usable session title");
   }
 
-  const characters = Array.from(value);
-  if (characters.length > MAX_TITLE_LENGTH) {
-    value = characters.slice(0, MAX_TITLE_LENGTH).join("").trim();
-  }
+  value = takeGraphemes(value, MAX_TITLE_LENGTH).trim();
   return value;
 }
 

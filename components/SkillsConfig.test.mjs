@@ -14,6 +14,7 @@ const {
   getSkillAdviceConflict,
   getSkillListBadge,
   getSkillChecklistItems,
+  getDuplicateSkillNames,
   isSkillsPanelRequestCurrent,
   skillEffectiveUseState,
   isSkillVisible,
@@ -23,6 +24,18 @@ test("skill scope badges localize global and use the shared neutral background",
   const source = await readFile(new URL("./SkillsConfig.tsx", import.meta.url), "utf8");
   assert.match(source, /t\("skills\.scope\.global"\)/);
   assert.match(source, /<ConfigScopeTag scope=\{label\}>\{displayLabel\}<\/ConfigScopeTag>/);
+});
+
+test("marks same-name Skills so different Package sources stay distinguishable", () => {
+  assert.deepEqual(
+    [...getDuplicateSkillNames([
+      { name: "prototype" },
+      { name: "review" },
+      { name: "prototype" },
+    ])].sort(),
+    ["prototype"],
+  );
+  assert.deepEqual([...getDuplicateSkillNames([{ name: "prototype" }])], []);
 });
 
 test("maps plugin skill group status for the visual indicator", () => {
@@ -402,6 +415,32 @@ test("diagnoses collision and error diagnostics", () => {
   assert.equal(collisionDiag.code, "collision");
   assert.equal(collisionDiag.runtimeLoaded, false);
   assert.match(collisionDiag.diagnosticRule, /winnerPath: \/higher\/demo\/SKILL\.md/);
+
+  const enabledLoser = getSkillRuntimeDiagnosis({
+    ...skill,
+    resourceEnabled: true,
+  }, {
+    viewScope: "global",
+    skills: [
+      { filePath: "/higher/demo/SKILL.md", resourceEnabled: false },
+      { filePath: "/skills/demo/SKILL.md", resourceEnabled: true },
+    ],
+    diagnostics: [
+      {
+        type: "collision",
+        message: 'name "demo" collision',
+        collision: {
+          name: "demo",
+          winnerPath: "/higher/demo/SKILL.md",
+          loserPath: "/skills/demo/SKILL.md",
+        },
+      },
+    ],
+  });
+  assert.equal(enabledLoser.code, "fully-enabled");
+  assert.equal(enabledLoser.runtimeLoaded, true);
+  assert.equal(enabledLoser.promptIncluded, true);
+  assert.equal(enabledLoser.commandUsable, true);
 
   const errorDiag = getSkillRuntimeDiagnosis(skill, {
     viewScope: "global",

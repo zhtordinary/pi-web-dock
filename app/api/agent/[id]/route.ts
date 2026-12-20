@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { readQueueRecallResult, replayQueueRecall, acknowledgeQueueRecall, type QueueRecallIdentity } from "@/lib/queue-recall-store";
 import { resolveSessionPath, resolveSessionPathAtPath, SessionPathSelectionError } from "@/lib/session-reader";
-import { forkPersistedSessionFromFile, startRpcSession, getRpcSession, setRpcSessionTools, assertRpcSessionRuntimeBinding } from "@/lib/rpc-manager";
+import { evictStaleRpcSession, forkPersistedSessionFromFile, startRpcSession, getRpcSession, setRpcSessionTools, assertRpcSessionRuntimeBinding } from "@/lib/rpc-manager";
 import { validateSessionToolSelection } from "@/lib/session-tool-selection";
 import { validateAgentImages } from "@/lib/image-attachments";
 import { parseFastModeSelection } from "@/lib/fast-mode";
@@ -87,6 +87,9 @@ export async function POST(
       throw new Error("toolNames must be an array of strings");
     }
     const toolNames = requestedToolNames as string[] | undefined;
+    // A write must not branch from a wrapper whose file was advanced by the
+    // CLI. Read-only get_* commands keep their live wrapper.
+    if (typeof evictStaleRpcSession === "function") evictStaleRpcSession(id, body.type);
     const requestedStrictToolAllowlist = body.strictToolAllowlist;
     if (requestedStrictToolAllowlist !== undefined && typeof requestedStrictToolAllowlist !== "boolean") {
       throw new Error("strictToolAllowlist must be boolean");
@@ -131,8 +134,8 @@ export async function POST(
     }
 
     // Recall retries read their committed result even after runtime eviction.
-    // They must never rehydrate a session or clear a newly created queue.
-    if (body.type === "clear_queue" && typeof body.queueRecallOperationId === "string") {
+    // They must never rehydrate a session or mutate a newly created queue.
+    if (["clear_queue", "recall_queue_item"].includes(body.type) && typeof body.queueRecallOperationId === "string") {
       const replay = readQueueRecallResult(id, body.queueRecallOperationId, body.expectedQueueIdentity as QueueRecallIdentity);
       if (replay) return NextResponse.json({ success: true, data: existing?.isAlive()
         ? await existing.send(Object.fromEntries(Object.entries(body).filter(([key]) => key !== "sessionPath")))
@@ -258,9 +261,9 @@ export async function POST(
     return NextResponse.json({
       ...(missingCwd ? cwdMissingBody(missingCwd) : { error: redactLiveValue(error instanceof Error ? error.message : String(error)) }),
       ...(commandType === "extension_ui_response" && error && typeof error === "object" && "code" in error ? { code: String(error.code), accepted: false } : {}),
-      ...(commandType === "clear_queue" && error && typeof error === "object" && "code" in error ? {
+      ...(["clear_queue", "recall_queue_item"].includes(commandType ?? "") && error && typeof error === "object" && "code" in error ? {
         code: String(error.code),
-        ...(["queue_revision_conflict", "queue_admission_pending", "queue_identity_unavailable", "invalid_queue_recall_operation", "queue_contains_non_user_messages", "queue_recall_store_full"].includes(String(error.code)) ? { accepted: false } : {}),
+        ...(["queue_revision_conflict", "queue_admission_pending", "queue_identity_unavailable", "invalid_queue_recall_operation", "queue_recall_store_full", "queue_item_not_found", "queue_item_not_user"].includes(String(error.code)) ? { accepted: false } : {}),
       } : {}),
       ...(commandType === "prompt" && !promptAccepted
         ? definitePromptRejection

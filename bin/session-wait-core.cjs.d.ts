@@ -61,6 +61,7 @@ declare const core: {
   applyEvent(root: string, channel: string, event: JsonRecord): CoreResult;
   transitionWait(root: string, channel: string, waitId: string, action: string, reason?: string, actor?: JsonRecord): CoreResult;
   getStatus(root: string, channel: string, filter?: JsonRecord): SessionWaitStatus;
+  getStatusFromState(root: string, state: JsonRecord, filter?: JsonRecord): SessionWaitStatus;
   projectState(state: JsonRecord): SessionWaitStatus;
   claimOutbox(root: string, channel: string, id: string, status?: string): CoreResult;
   claimOutboxForDelivery(root: string, channel: string, id: string, options?: { localUiRequestDelivery?: boolean; driver?: "reader" | "worker" }): ClaimResult;
@@ -98,6 +99,7 @@ declare const core: {
   spawnStructuredTask(root: string, channel: string, taskId: string): { task: CoreResult; child: import("node:child_process").ChildProcess | null };
   saveCheckpoint(root: string, channel: string, input: JsonRecord): CoreResult;
   getCheckpoint(root: string, channel: string, input: string | JsonRecord, owner?: JsonRecord): CoreResult;
+  getCheckpointFromState(state: JsonRecord, input: string | JsonRecord, owner?: JsonRecord): CoreResult;
   resumeCheckpoint(root: string, channel: string, input: string | JsonRecord, owner?: JsonRecord): CoreResult;
   pairPeer(root: string, channel: string, input: JsonRecord): CoreResult;
   revokePeer(root: string, channel: string, deviceId: string): CoreResult;

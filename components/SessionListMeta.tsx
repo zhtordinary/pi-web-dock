@@ -4,6 +4,7 @@ import type { CSSProperties } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { sessionModelLabel, sessionModelValue } from "@/lib/session-display";
 import type { SessionInfo } from "@/lib/types";
+import { useWorktreeAssociationLabel } from "./WorktreeSessionBuckets";
 
 export function formatSessionListRelativeTime(dateStr: string): string {
   const date = new Date(dateStr);
@@ -57,6 +58,7 @@ interface SessionListMetaProps {
 
 export function SessionListMeta({ session, isRunning = false, isUnread = false, className, style }: SessionListMetaProps) {
   const { t } = useI18n();
+  const worktreeAssociationLabel = useWorktreeAssociationLabel(session.id);
   const isSubagent = session.relation?.kind === "subagent";
   const modelValue = isSubagent ? sessionModelValue(session) : undefined;
   const modelLabel = isSubagent ? sessionModelLabel(modelValue) ?? t("sidebar.subagentModelPending") : undefined;
@@ -65,6 +67,7 @@ export function SessionListMeta({ session, isRunning = false, isUnread = false, 
       {isRunning ? <RunningSessionIndicator /> : isUnread ? <UnreadSessionIndicator /> : <span title={session.modified}>{formatSessionListRelativeTime(session.modified)}</span>}
       {modelLabel && <span title={modelValue ?? modelLabel} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{modelLabel}</span>}
       <span>{t("sidebar.messagesCount", { count: session.messageCount })}</span>
+      {worktreeAssociationLabel && <span>{worktreeAssociationLabel}</span>}
       {session.worktreeBranch && (
         <span title={`Worktree: ${session.cwd}`} style={{ display: "flex", alignItems: "center", gap: 3, color: "var(--accent)", minWidth: 0, overflow: "hidden" }}>
           <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>

@@ -1092,10 +1092,9 @@ function validateUiSnapshot(body, sessionId) {
   for (const request of body.requests) {
     if (!isRecord(request) || !safeIdentity(request.id) || ids.has(request.id)
       || request.runtimeGeneration !== body.runtimeGeneration
-      || !["select", "confirm", "input", "editor", "custom"].includes(request.method)
+      || !["select", "confirm", "input", "editor"].includes(request.method)
       || !isRecord(request.responseSchema)
-      || request.responseSchema.kind !== (request.method === "custom" ? "custom" : request.method === "select" ? "select" : request.method === "confirm" ? "confirm" : "text")
-      || (request.method === "custom" && request.responseSchema.supported !== false)
+      || request.responseSchema.kind !== (request.method === "select" ? "select" : request.method === "confirm" ? "confirm" : "text")
       || typeof request.responseSchema.allowFreeText !== "boolean"
       || (request.method === "select" && (!Array.isArray(request.responseSchema.options)
         || request.responseSchema.options.some((option) => typeof option !== "string")))) {

@@ -9,6 +9,7 @@ import { getRpcSession } from "@/lib/rpc-manager";
 import { invalidateSessionListCache, resolveSessionPathReadOnly, readSessionHeader } from "@/lib/session-reader";
 import { invalidateSessionReadCache } from "@/lib/session-read-cache";
 import { listWorktrees, resolveProject } from "@/lib/worktree";
+import { verifyRegisteredWorktreeIdentity } from "@/lib/worktree-managed";
 
 function normalizePath(value: string): string {
   const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -42,9 +43,14 @@ export async function POST(req: Request) {
     const relation = parseRelation(body.relation);
     const project = await resolveProject(cwd);
     const worktrees = await listWorktrees(cwd);
-    const registeredWorktree = worktrees.find((item) => pathMatches(item.path, worktreePath));
-    if (!registeredWorktree) {
-      return NextResponse.json({ error: "worktreePath is not a registered worktree of this project" }, { status: 400 });
+    let registeredPath: string;
+    let worktreeIdentity: { dev: number; ino: number };
+    try {
+      const verified = verifyRegisteredWorktreeIdentity(worktreePath, worktrees.map((item) => item.path));
+      registeredPath = verified.path;
+      worktreeIdentity = verified.identity;
+    } catch (error) {
+      return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400 });
     }
 
     const sessionPath = await resolveSessionPathReadOnly(sessionId);
@@ -58,8 +64,9 @@ export async function POST(req: Request) {
 
     const binding = {
       projectRoot: normalizePath(project.projectRoot),
-      worktreePath: normalizePath(registeredWorktree.path),
+      worktreePath: normalizePath(registeredPath),
       relation,
+      worktreeIdentity,
     } as const;
     const live = getRpcSession(sessionId);
     let appended = false;

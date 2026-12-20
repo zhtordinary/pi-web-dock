@@ -55,8 +55,9 @@ export function BatchContinueButton({ onContinued }: BatchContinueButtonProps) {
 
   const refreshContinuableSessions = useCallback(async (force = false) => {
     try {
+      // Completion view returns one active inventory across all storage scopes.
       const data = await fetchSessionActivity<SessionActivityResponse>(
-        "/api/session-runs?scope=all",
+        "/api/session-runs?scope=all&view=completion",
         { force },
       );
       if (data?.device?.id) setLocalDeviceId(data.device.id);

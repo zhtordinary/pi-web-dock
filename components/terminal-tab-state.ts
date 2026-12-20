@@ -21,10 +21,9 @@ export function restoreTerminalTabs(raw: string | null): { tabs: TerminalTab[]; 
     for (const tab of Array.isArray(saved?.tabs) ? saved.tabs : []) {
       const peer = typeof tab?.peer === "string" && tab.peer.trim() ? tab.peer.trim() : undefined;
       const cwd = typeof tab?.cwd === "string" ? tab.cwd.trim() : "";
-      const sameWorkspace = (existing: TerminalTab) => existing.cwd === cwd && existing.peer === peer;
       if (tab && typeof tab.id === "string" && /^[a-f0-9]{32}$/.test(tab.id)
         && cwd
-        && !tabs.some((existing) => existing.id === tab.id || sameWorkspace(existing))) {
+        && !tabs.some((existing) => existing.id === tab.id)) {
         tabs.push({ id: tab.id, cwd, ...(peer ? { peer } : {}), restored: true });
       }
     }

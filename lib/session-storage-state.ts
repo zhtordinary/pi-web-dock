@@ -5,7 +5,7 @@ import { SESSION_STORAGE_FILES } from "./session-storage-files.ts";
 import { withStateFilesTransaction } from "./state-file-transaction.ts";
 import { emitActivityEvent } from "./activity-events.ts";
 
-const CATEGORIES = ["to_discuss", "to_revise", "completed"] as const;
+const CATEGORIES = ["to_discuss", "to_revise", "to_verify", "completed"] as const;
 
 type StorageState = { favorites: FavoriteState; categories: SessionCategoryState };
 type Change = { apply: () => void; rollback: () => void };

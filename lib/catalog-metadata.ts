@@ -19,6 +19,6 @@ export function readCatalogMetadata(deviceId: string, readers: {
   }
   const hidden = read<HiddenState | null>("hidden", readers.hidden, null);
   return { hidden, favorites: read("favorites", readers.favorites, {sessions:[]}),
-    categories: read("categories", readers.categories, {to_discuss:[],to_revise:[],completed:[]}),
+    categories: read("categories", readers.categories, {to_discuss:[],to_revise:[],to_verify:[],completed:[]}),
     viewed: read("viewed", readers.viewed, {}), warnings };
 }

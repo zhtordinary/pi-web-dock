@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { execFile } from "child_process";
 import { promisify } from "util";
+import { homedir } from "os";
 import fs from "fs";
 import path from "path";
 import { isWindowsAbsolutePath } from "@/lib/paths";
-import { hasParentDirectorySegment } from "@/lib/path-security";
-import { buildEntriesFromFiles, filterFileEntries, type FileIndexEntry } from "@/lib/file-fuzzy";
+import { hasParentDirectorySegment, hasWindowsStreamSegment } from "@/lib/path-security";
+import { buildEntriesFromFiles, filterFileEntries, isExplicitPathLikeQuery, parseExplicitPathQuery, type ExplicitPathQuery, type FileIndexEntry } from "@/lib/file-fuzzy";
 import { isAlwaysHiddenPath, isHiddenOutsideGit } from "@/lib/file-tree-visibility";
-import { projectGitEnvironment } from "@/lib/git-environment";
+import { readOnlyGitEnvironment } from "@/lib/git-environment";
 
 const execFileAsync = promisify(execFile);
 
@@ -20,6 +21,9 @@ const MAX_WALK_DIRECTORIES = 2_000;
 const MAX_WALK_MS = 1_500;
 const MAX_WALK_DEPTH = 8;
 const MAX_QUERY_LENGTH = 500;
+const MAX_EXPLICIT_PATH_LENGTH = 4096;
+const MAX_DIRECT_MATCHES = 200;
+const CONTROL_CHARACTER_RE = /[\u0000-\u001f\u007f]/;
 const CACHE_TTL_MS = 10_000;
 const CACHE_MAX_ENTRIES = 20;
 
@@ -55,7 +59,7 @@ async function listWithGit(cwd: string, hideGitIgnored: boolean): Promise<FileLi
     const { stdout } = await execFileAsync(
       "git",
       ["-C", cwd, "-c", "core.fsmonitor=false", "ls-files", "--cached", "--others", ...ignoreArgs, "-z"],
-      { timeout: 10_000, maxBuffer: 64 * 1024 * 1024, env: projectGitEnvironment() },
+      { timeout: 10_000, maxBuffer: 64 * 1024 * 1024, env: readOnlyGitEnvironment() },
     );
     const all = [...new Set(stdout.split("\0").filter((file) => file && !isAlwaysHiddenPath(file)))];
     if (all.length > GIT_HARD_CAP) {
@@ -105,6 +109,64 @@ async function listWithWalk(cwd: string): Promise<FileListing> {
   return { files, hardTruncated: truncated };
 }
 
+function explicitPathParent(cwd: string, query: ExplicitPathQuery): string {
+  const prefix = query.prefix || ".";
+  if (query.kind === "home") {
+    if (prefix === "~") return homedir();
+    return path.resolve(homedir(), prefix.slice(2).replaceAll("\\", "/"));
+  }
+  if (query.kind === "windows" || query.kind === "unc") {
+    return path.win32.resolve(prefix.replaceAll("/", "\\"));
+  }
+  return path.resolve(cwd, prefix);
+}
+
+function explicitDisplayPath(query: ExplicitPathQuery, name: string): string {
+  if (query.prefix === "~") return `~/${name}`;
+  if (query.prefix.endsWith("/") || query.prefix.endsWith("\\")) return `${query.prefix}${name}`;
+  return `${query.prefix}${query.separator}${name}`;
+}
+
+/**
+ * List exactly one directory for an explicit path query. This deliberately
+ * bypasses the recursive project index; every returned path keeps the user's
+ * prefix so the next completion can continue from the same location.
+ */
+function listExplicitPathMatches(cwd: string, rawQuery: string, limit: number): FileIndexEntry[] {
+  if (rawQuery.length > MAX_EXPLICIT_PATH_LENGTH || CONTROL_CHARACTER_RE.test(rawQuery)) return [];
+  const parsed = parseExplicitPathQuery(rawQuery);
+  if (!parsed || hasWindowsStreamSegment(rawQuery)) return [];
+  let parent: string;
+  try {
+    parent = explicitPathParent(cwd, parsed);
+    const parentStat = fs.statSync(parent);
+    if (!parentStat.isDirectory()) return [];
+  } catch {
+    return [];
+  }
+
+  const caseInsensitive = parsed.kind === "windows" || parsed.kind === "unc" || process.platform === "win32";
+  const wanted = caseInsensitive ? parsed.segment.toLowerCase() : parsed.segment;
+  try {
+    const entries = fs.readdirSync(parent, { withFileTypes: true });
+    const matches: FileIndexEntry[] = [];
+    for (const entry of entries) {
+      if (isAlwaysHiddenPath(entry.name)) continue;
+      const candidate = caseInsensitive ? entry.name.toLowerCase() : entry.name;
+      if (!candidate.startsWith(wanted)) continue;
+      let isDir = entry.isDirectory();
+      if (!isDir && entry.isSymbolicLink()) {
+        try { isDir = fs.statSync(path.join(parent, entry.name)).isDirectory(); } catch { /* dangling link */ }
+      }
+      matches.push({ path: explicitDisplayPath(parsed, entry.name), isDir });
+    }
+    matches.sort((left, right) => left.path.localeCompare(right.path));
+    return matches.slice(0, Math.min(MAX_DIRECT_MATCHES, Math.max(1, limit)));
+  } catch {
+    return [];
+  }
+}
+
 // GET /api/file-index?cwd=/abs/path[&q=query][&hideGitIgnored=1]
 // Without q: { files: string[] (relative to cwd, capped at MAX_FILES),
 // truncated: boolean } — the client-side index for local filtering.
@@ -114,10 +176,12 @@ async function listWithWalk(cwd: string): Promise<FileListing> {
 export async function GET(req: NextRequest) {
   try {
     const cwd = req.nextUrl.searchParams.get("cwd")?.trim() ?? "";
-    if (!cwd || (!cwd.startsWith("/") && !isWindowsAbsolutePath(cwd)) || hasParentDirectorySegment(cwd)) {
+    if (!cwd || cwd.length > MAX_EXPLICIT_PATH_LENGTH || CONTROL_CHARACTER_RE.test(cwd)
+      || (!cwd.startsWith("/") && !isWindowsAbsolutePath(cwd)) || hasParentDirectorySegment(cwd)) {
       return NextResponse.json({ error: "cwd must be an absolute path" }, { status: 400 });
     }
-    const query = req.nextUrl.searchParams.get("q")?.slice(0, MAX_QUERY_LENGTH) ?? "";
+    const rawQuery = req.nextUrl.searchParams.get("q") ?? "";
+    const query = rawQuery.slice(0, MAX_QUERY_LENGTH);
     const limitParam = Number.parseInt(req.nextUrl.searchParams.get("limit") ?? "", 10);
     const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(limitParam, 200) : undefined;
 
@@ -129,6 +193,9 @@ export async function GET(req: NextRequest) {
     }
     if (!stat.isDirectory()) {
       return NextResponse.json({ error: "Not a directory" }, { status: 400 });
+    }
+    if (isExplicitPathLikeQuery(rawQuery)) {
+      return NextResponse.json({ matches: listExplicitPathMatches(cwd, rawQuery, limit ?? 20) });
     }
     const hideGitIgnored = req.nextUrl.searchParams.get("hideGitIgnored") === "1";
     const cacheKey = `${cwd}\0${hideGitIgnored ? "hide-ignored" : "show-ignored"}`;
@@ -158,7 +225,7 @@ export async function GET(req: NextRequest) {
       files: files.slice(0, MAX_FILES),
       truncated: hardTruncated || files.length > MAX_FILES,
     });
-  } catch (error) {
-    return NextResponse.json({ error: String(error) }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Unable to index files" }, { status: 500 });
   }
 }

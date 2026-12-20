@@ -6,6 +6,13 @@ const os = require("node:os");
 const forwardedSignals = ["SIGINT", "SIGTERM"];
 const shutdownTimeoutMs = 5_000;
 
+/** Drop writes after the parent terminal or launcher closes its output. */
+function ignoreClosedOutput(streams = [process.stdout, process.stderr]) {
+  for (const stream of streams) {
+    if (stream && typeof stream.on === "function") stream.on("error", () => {});
+  }
+}
+
 function getSignalExitCode(signal) {
   const signalNumber = signal ? os.constants.signals[signal] : undefined;
   return typeof signalNumber === "number" ? 128 + signalNumber : 1;
@@ -78,4 +85,4 @@ function wireChildProcessLifecycle(
   });
 }
 
-module.exports = { wireChildProcessLifecycle };
+module.exports = { ignoreClosedOutput, wireChildProcessLifecycle };

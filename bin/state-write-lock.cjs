@@ -47,6 +47,34 @@ function assertNoLegacyStateWriterLock(file) {
 const heldLockPaths = globalThis.__piStateWriteLockPaths ??= new Set();
 const waitCell = new Int32Array(new SharedArrayBuffer(4));
 
+function stateLockConflict(cause) {
+  return Object.assign(new Error("state lock conflict"), { code: "ELOCKED", ...(cause ? { cause } : {}) });
+}
+
+/**
+ * A failed teardown can close SQLite while its process-local marker survives.
+ * Probe the kernel lock before treating that marker as a live same-thread owner;
+ * a real holder still returns SQLITE_BUSY and remains protected.
+ */
+function clearStaleLocalMarker(lockPath) {
+  if (!heldLockPaths.has(lockPath)) return;
+  let probe;
+  let acquired = false;
+  try {
+    probe = new DatabaseSync(path.toNamespacedPath(lockPath));
+    probe.exec("PRAGMA busy_timeout=0");
+    probe.exec("BEGIN IMMEDIATE");
+    acquired = true;
+    probe.exec("ROLLBACK");
+  } catch (error) {
+    if (error.errcode === 5 || error.errcode === 6) throw stateLockConflict(error);
+    throw error;
+  } finally {
+    try { probe?.close(); } catch { /* preserve the lock probe result */ }
+  }
+  if (acquired) heldLockPaths.delete(lockPath);
+}
+
 /** waitMs bounds the wait for another thread or process's holder; 0 is try-lock.
  * A holder on this same thread can never release during a synchronous wait,
  * so re-entry is rejected at once instead of waiting.
@@ -56,7 +84,7 @@ function acquireStateWriteLock(file, waitMs = 0) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const identity = resolveStateWriteLockIdentity(file);
   const lockPath = `${identity}.writer.sqlite`;
-  if (heldLockPaths.has(lockPath)) throw Object.assign(new Error("state lock conflict"), { code: "ELOCKED" });
+  clearStaleLocalMarker(lockPath);
   let db;
   try {
     // SQLite must also open its journal beside long Windows database paths.

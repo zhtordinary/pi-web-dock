@@ -201,7 +201,7 @@ function cacheSnapshot(key: string, snapshot: SessionReadSnapshot, parsed: Parse
  * Every branch-derived read (user questions, recap, todos, compaction, cost)
  * then answers from the same line the transcript already renders.
  */
-function resolveEffectiveLeafId(
+export function resolveEffectiveLeafId(
   rawLeafId: string | null,
   entries: readonly SessionEntry[],
 ): string | null {

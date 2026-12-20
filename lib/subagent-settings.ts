@@ -9,15 +9,27 @@ export interface SubagentModelOverride {
   fastMode?: FastModeSelection;
 }
 
+export interface SubagentRetrySettings {
+  enabled: boolean;
+  maxRetries: number;
+}
+
 export interface SubagentSettings {
   builtInEnabled: boolean;
   /** Built-in profiles switched off, in the spelling the file uses. */
   disabledBuiltIns: string[];
   modelOverrides: Record<string, SubagentModelOverride>;
+  retry: SubagentRetrySettings;
   maxConcurrent: number;
   /** User-defined display order keys, retained across profile discovery changes. */
   profileOrder: string[];
 }
+
+export const DEFAULT_SUBAGENT_RETRY_ENABLED = true;
+export const DEFAULT_SUBAGENT_MAX_RETRIES = 5;
+export const MAX_SUBAGENT_RETRIES = 20;
+export const SUBAGENT_RETRY_BASE_DELAY_MS = 2_000;
+export const SUBAGENT_RETRY_MAX_AGENT_DELAY_MS = 60_000;
 
 type StoredSubagentSettings = Record<string, unknown> & {
   version?: unknown;
@@ -25,6 +37,7 @@ type StoredSubagentSettings = Record<string, unknown> & {
   disabledBuiltIns?: unknown;
   modelOverrides?: unknown;
   maxConcurrent?: unknown;
+  retry?: unknown;
   profileOrder?: unknown;
 };
 
@@ -37,6 +50,26 @@ function readMaxConcurrent(value: unknown): number {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_SUBAGENT_MAX_CONCURRENT
     ? value
     : DEFAULT_SUBAGENT_MAX_CONCURRENT;
+}
+
+function readRetrySettings(value: unknown): SubagentRetrySettings {
+  if (!isRecord(value)) {
+    return { enabled: DEFAULT_SUBAGENT_RETRY_ENABLED, maxRetries: DEFAULT_SUBAGENT_MAX_RETRIES };
+  }
+  return {
+    enabled: typeof value.enabled === "boolean" ? value.enabled : DEFAULT_SUBAGENT_RETRY_ENABLED,
+    maxRetries: typeof value.maxRetries === "number" && Number.isInteger(value.maxRetries)
+      && value.maxRetries >= 0 && value.maxRetries <= MAX_SUBAGENT_RETRIES
+      ? value.maxRetries
+      : DEFAULT_SUBAGENT_MAX_RETRIES,
+  };
+}
+
+function validateRetryCount(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_SUBAGENT_RETRIES) {
+    throw new Error(`maxRetries must be an integer between 0 and ${MAX_SUBAGENT_RETRIES}`);
+  }
+  return value;
 }
 
 function readProfileOrder(value: unknown): string[] {
@@ -122,9 +155,10 @@ function settingsValue(
   maxConcurrent: number,
   disabledBuiltIns: string[],
   modelOverrides: Record<string, SubagentModelOverride>,
+  retry: SubagentRetrySettings,
   profileOrder: string[],
 ): SubagentSettings {
-  const value = { builtInEnabled, disabledBuiltIns, modelOverrides };
+  const value = { builtInEnabled, disabledBuiltIns, modelOverrides, retry };
   Object.defineProperties(value, {
     maxConcurrent: {
       value: maxConcurrent,
@@ -154,6 +188,7 @@ function projectSettings(stored: StoredSubagentSettings): SubagentSettings {
     readMaxConcurrent(stored.maxConcurrent),
     readDisabledBuiltIns(stored.disabledBuiltIns),
     readModelOverrides(stored.modelOverrides),
+    readRetrySettings(stored.retry),
     readProfileOrder(stored.profileOrder),
   );
 }
@@ -168,7 +203,7 @@ export function inspectSubagentSettings(settingsPath = getSubagentSettingsPath()
 }
 
 export type SubagentSettingsMutation =
-  | { operation: "patch"; changes: { builtInEnabled?: boolean; maxConcurrent?: number; profileOrder?: string[] } }
+  | { operation: "patch"; changes: { builtInEnabled?: boolean; maxConcurrent?: number; retry?: Partial<SubagentRetrySettings>; profileOrder?: string[] } }
   | { operation: "set_profile_enabled"; changes: { name: string; enabled: boolean } }
   | { operation: "set_profile_override"; changes: { name: string; model?: string | null; thinking?: string | null; fastMode?: FastModeSelection | null } };
 
@@ -179,13 +214,22 @@ export function mutateSubagentSettings(
 ) {
   const result = mutateResourceDocument(settingsPath, expectedRevision, (stored) => {
     if (mutation.operation === "patch") {
-      const { builtInEnabled, maxConcurrent, profileOrder } = mutation.changes;
+      const { builtInEnabled, maxConcurrent, retry, profileOrder } = mutation.changes;
       if (builtInEnabled !== undefined) stored.builtInEnabled = builtInEnabled;
       if (maxConcurrent !== undefined) {
         if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > MAX_SUBAGENT_MAX_CONCURRENT) {
           throw new Error(`maxConcurrent must be an integer between 1 and ${MAX_SUBAGENT_MAX_CONCURRENT}`);
         }
         stored.maxConcurrent = maxConcurrent;
+      }
+      if (retry !== undefined) {
+        const current = isRecord(stored.retry) ? { ...stored.retry } : {};
+        if (retry.enabled !== undefined) {
+          if (typeof retry.enabled !== "boolean") throw new Error("retry.enabled must be a boolean");
+          current.enabled = retry.enabled;
+        }
+        if (retry.maxRetries !== undefined) current.maxRetries = validateRetryCount(retry.maxRetries);
+        stored.retry = current;
       }
       if (profileOrder !== undefined) {
         const normalized = validateSubagentProfileOrder(profileOrder);
@@ -301,7 +345,7 @@ export function writeBuiltInSubagentsEnabled(
   settingsPath = getSubagentSettingsPath(),
 ): SubagentSettings {
   const result = mutateSubagentSettings({ operation: "patch", changes: { builtInEnabled: enabled } }, undefined, settingsPath);
-  return settingsValue(result.value.builtInEnabled, result.value.maxConcurrent, result.value.disabledBuiltIns, result.value.modelOverrides, result.value.profileOrder);
+  return settingsValue(result.value.builtInEnabled, result.value.maxConcurrent, result.value.disabledBuiltIns, result.value.modelOverrides, result.value.retry, result.value.profileOrder);
 }
 
 /** Minimal edit of the stored list: names this call did not touch are left as authored. */
@@ -311,7 +355,7 @@ export function writeDisabledBuiltInSubagent(
   settingsPath = getSubagentSettingsPath(),
 ): SubagentSettings {
   const result = mutateSubagentSettings({ operation: "set_profile_enabled", changes: { name, enabled: !disabled } }, undefined, settingsPath);
-  return settingsValue(result.value.builtInEnabled, result.value.maxConcurrent, result.value.disabledBuiltIns, result.value.modelOverrides, result.value.profileOrder);
+  return settingsValue(result.value.builtInEnabled, result.value.maxConcurrent, result.value.disabledBuiltIns, result.value.modelOverrides, result.value.retry, result.value.profileOrder);
 }
 
 export function writeSubagentMaxConcurrent(
@@ -319,7 +363,38 @@ export function writeSubagentMaxConcurrent(
   settingsPath = getSubagentSettingsPath(),
 ): SubagentSettings {
   const result = mutateSubagentSettings({ operation: "patch", changes: { maxConcurrent } }, undefined, settingsPath);
-  return settingsValue(result.value.builtInEnabled, result.value.maxConcurrent, result.value.disabledBuiltIns, result.value.modelOverrides, result.value.profileOrder);
+  return settingsValue(result.value.builtInEnabled, result.value.maxConcurrent, result.value.disabledBuiltIns, result.value.modelOverrides, result.value.retry, result.value.profileOrder);
+}
+
+export function writeSubagentRetrySettings(
+  retry: Partial<SubagentRetrySettings>,
+  settingsPath = getSubagentSettingsPath(),
+): SubagentSettings {
+  const result = mutateSubagentSettings({ operation: "patch", changes: { retry } }, undefined, settingsPath);
+  return settingsValue(result.value.builtInEnabled, result.value.maxConcurrent, result.value.disabledBuiltIns, result.value.modelOverrides, result.value.retry, result.value.profileOrder);
+}
+
+export function applySubagentRetrySettings(
+  settingsManager: {
+    applyOverrides: (overrides: {
+      retry: {
+        enabled: boolean;
+        maxRetries: number;
+        baseDelayMs: number;
+        maxAgentDelayMs: number;
+      };
+    }) => void;
+  },
+  retry: SubagentRetrySettings,
+): void {
+  settingsManager.applyOverrides({
+    retry: {
+      enabled: retry.enabled,
+      maxRetries: retry.maxRetries,
+      baseDelayMs: SUBAGENT_RETRY_BASE_DELAY_MS,
+      maxAgentDelayMs: SUBAGENT_RETRY_MAX_AGENT_DELAY_MS,
+    },
+  });
 }
 
 export function writeSubagentProfileOrder(
@@ -327,7 +402,7 @@ export function writeSubagentProfileOrder(
   settingsPath = getSubagentSettingsPath(),
 ): SubagentSettings {
   const result = mutateSubagentSettings({ operation: "patch", changes: { profileOrder } }, undefined, settingsPath);
-  return settingsValue(result.value.builtInEnabled, result.value.maxConcurrent, result.value.disabledBuiltIns, result.value.modelOverrides, result.value.profileOrder);
+  return settingsValue(result.value.builtInEnabled, result.value.maxConcurrent, result.value.disabledBuiltIns, result.value.modelOverrides, result.value.retry, result.value.profileOrder);
 }
 
 export function readSubagentProfileOrder(

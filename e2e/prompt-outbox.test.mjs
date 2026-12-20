@@ -12,7 +12,7 @@ const { chromium } = await import("playwright");
 const compile = async (path) => ts.transpileModule(await readFile(new URL(path, import.meta.url), "utf8"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
-const scripts = await Promise.all(["../lib/prompt-outbox.ts", "../lib/agent-client.ts", "../lib/prompt-submission.ts", "../lib/image-attachments.ts"].map(compile));
+const scripts = await Promise.all(["../lib/prompt-outbox.ts", "../lib/agent-client.ts", "../lib/prompt-submission.ts", "../lib/image-attachments.ts", "../lib/draft-store.ts"].map(compile));
 const receipts = new Map(), calls = [], sent = [];
 const json = (response, value, status = 200) => { response.writeHead(status, { "Content-Type": "application/json" }); response.end(JSON.stringify(value)); };
 const server = createServer(async (request, response) => {
@@ -58,7 +58,9 @@ try {
       return exports;
     };
     const fileApi = { apiPathForPeer: (peer, path) => peer ? `/api/remote/${path}?peer=${encodeURIComponent(peer)}` : `/api/${path}` };
-    const outbox = make(sources[0], { "./image-attachments": make(sources[3]) });
+    const imageAttachments = make(sources[3]);
+    const draftStore = make(sources[4], { "./image-attachments": imageAttachments });
+    const outbox = make(sources[0], { "./image-attachments": imageAttachments, "./draft-store": draftStore });
     const client = make(sources[1], { "./file-api.ts": fileApi, "./missing-cwd.ts": { missingCwdFromBody: () => null } });
     const submission = make(sources[2], { "./agent-client": client, "./file-api": fileApi, "./prompt-outbox": outbox });
     window.fixtureOutbox = { ...outbox, ...submission };
@@ -76,6 +78,17 @@ try {
     request.onerror = () => reject(request.error);
   }));
   await loadModules();
+  const intentGate = await page.evaluate(() => {
+    const key = "new:/fixture";
+    const old = { draftKey: key, draftIntentId: "old-intent" };
+    return {
+      empty: window.fixtureOutbox.pendingPromptMatchesDraft(old, key, null),
+      newer: window.fixtureOutbox.pendingPromptMatchesDraft(old, key, { value: "new", images: [], intentId: "new-intent" }),
+      same: window.fixtureOutbox.pendingPromptMatchesDraft(old, key, { value: "old", images: [], intentId: "old-intent" }),
+      explicitEmpty: window.fixtureOutbox.pendingPromptMatchesDraft(old, key, null, { allowEmptyCurrentDraft: true }),
+    };
+  });
+  assert.deepEqual(intentGate, { empty: false, newer: false, same: true, explicitEmpty: true });
   const migrated = await page.evaluate(() => window.fixtureOutbox.listPendingPromptSummaries());
   assert.equal(migrated[0].id, "legacy");
   assert.equal(migrated[0].preview, "migrated");
@@ -138,7 +151,13 @@ try {
   const stopped = record("submission-7", "stopped", { cancelRequested: true });
   await page.evaluate((value) => window.fixtureOutbox.savePendingPrompt(value), stopped);
   assert.equal((await page.evaluate(() => window.fixtureOutbox.submitSavedPrompt("submission-7"))).status, "rejected");
+  const stoppedSummary = (await page.evaluate(() => window.fixtureOutbox.listPendingPromptSummaries())).find(item => item.id === "submission-7");
+  assert.equal(stoppedSummary.cancelRequested, true, "cancellation remains distinguishable from a transport failure");
   assert.equal(calls.filter(item => item.message === "stopped").length, 0);
+  const terminal = record("submission-9", "terminal", { phase: "rejected", error: "denied" });
+  await page.evaluate((value) => window.fixtureOutbox.savePendingPrompt(value), terminal);
+  assert.equal(await page.evaluate(() => window.fixtureOutbox.removeRejectedPendingPrompt("submission-9")), true);
+  assert.equal(await page.evaluate(() => window.fixtureOutbox.readPendingPrompt("submission-9")), undefined);
   const retried = { ...stopped, id: "submission-8", cancelRequested: false, command: { ...stopped.command, clientMessageId: "submission-8" } };
   assert.equal((await page.evaluate(value => window.fixtureOutbox.reservePendingPrompt(value), retried)).id, "submission-8");
   assert.equal(await page.evaluate(() => window.fixtureOutbox.readPendingPrompt("submission-7")), undefined);

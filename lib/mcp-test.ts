@@ -14,6 +14,7 @@ import { guardedCredentialStore, mcpOAuthUrl, mcpSignInKey, mcpSignOutCount, mcp
 import { recordMcpStatus } from "./mcp-status";
 import { createPiWebMcpTransportFactory, resolvedConfigValues } from "./mcp-transport";
 import { getModelRuntimeWithExtensions } from "./model-runtime";
+import { takeLastGraphemes, truncateGraphemes } from "./text-truncate.ts";
 import type {
   McpClient,
   McpOAuthCredentialStore,
@@ -137,7 +138,7 @@ function aborted(signal: AbortSignal): Promise<void> {
 }
 
 function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  return truncateGraphemes(text, Math.max(0, max - 1), { ellipsis: "…" });
 }
 
 /** The start of a message, masked and then shortened. */
@@ -147,7 +148,7 @@ function headOf(text: string, redact: (text: string) => string, max: number): st
 
 /** The end of a stderr tail, masked and then shortened. */
 function tailOf(text: string, redact: (text: string) => string, max: number): string {
-  return redact(text.slice(-REDACT_WINDOW_CHARS)).slice(-max);
+  return takeLastGraphemes(redact(takeLastGraphemes(text, REDACT_WINDOW_CHARS)), max);
 }
 
 /** A status's `error`, as a test and a session's MCP host record it: masked, then its start. */

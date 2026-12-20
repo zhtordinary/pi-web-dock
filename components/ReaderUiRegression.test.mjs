@@ -62,7 +62,7 @@ test("generation and activity selectors use one floating checked-menu pattern", 
   assert.match(chatInput, /aria-label=\{ariaLabel\}[\s\S]*aria-haspopup="listbox"[\s\S]*aria-expanded=\{open\}/);
   assert.match(chatInput, /renderTrigger=\{\(\{ triggerRef, open, disabled, onToggle \}\)/);
   assert.doesNotMatch(chatInput, /announceReaderMenuOpen\("chat-fast-mode"\)/);
-  assert.match(chatInput, /<ChatResponseSpeed status=\{fastMode\}/);
+  assert.match(chatInput, /<ChatResponseSpeedMenu status=\{fastMode\}/);
   assert.match(chatResponseSpeed, /aria-pressed=\{active\}/);
   assert.match(chatResponseSpeed, /disabled=\{disabled\}/);
   assert.match(chatInput, /role="listbox"\s+aria-label=\{t\("chat\.changeModel"\)\}/);
@@ -91,7 +91,21 @@ test("pending archive entry explains automatic continuation and blocked states t
   assert.match(activityPanel, /archivePending\.pendingSubtitle/);
   assert.match(activityPanel, /archivePending\.blockedSubtitle/);
   assert.match(activityPanel, /archivePending\.openPending/);
-  assert.match(activityPanel, /filters\.archiveView === "active" && visibleArchiveIntents\.length > 0/);
+  assert.match(activityPanel, /state\.archiveView === "archived" && visibleArchiveIntents\.length > 0/);
+  const panelMain = activityPanel.slice(activityPanel.indexOf("export function SessionActivityPanel"), activityPanel.indexOf("export function SessionActivitySidebar"));
+  const sidebar = activityPanel.slice(activityPanel.indexOf("export function SessionActivitySidebar"));
+  assert.match(sidebar, /activity\.hasCurrentSnapshot && visibleArchiveIntents\.length > 0 && \(/);
+  assert.match(sidebar, /filters\.archiveView === "archived" \?/);
+  assert.match(activityPanel, /const activityArchiveFooterStyle: React\.CSSProperties = \{[\s\S]*flex: "0 1 auto"[\s\S]*maxHeight: "50%"[\s\S]*overflowY: "auto"/);
+  assert.ok(
+    panelMain.indexOf('data-archive-pending-footer="panel"') > panelMain.indexOf('data-session-activity-list="panel"'),
+    "活动面板提示区域应位于独立会话列表之后",
+  );
+  assert.ok(
+    sidebar.indexOf('data-archive-pending-footer="sidebar"') > sidebar.indexOf('data-session-activity-list="sidebar"'),
+    "侧栏提示区域应位于独立会话列表之后",
+  );
+  assert.match(sidebar, /activity\.hasCurrentSnapshot && visibleArchiveIntents\.length > 0 && \([\s\S]*data-archive-pending-footer="sidebar"/);
 });
 
 test("project groups expose Git navigation while the top toolbar keeps its Git button", async () => {
@@ -365,11 +379,11 @@ test("archived sessions resolve and restore like active ones", () => {
   // Fix B: the ?session= shell restore resolves the explicit id directly,
   // including archived links, without scanning every active/archived session.
   assert.match(appShell, /loadLocalSession\(initialSessionId\)/);
-  assert.match(appShell, /`\/api\/sessions\?sessionId=\$\{encodeURIComponent\(sessionId\)\}`/);
+  assert.match(appShell, /`\/api\/sessions\?sessionId=\$\{encodeURIComponent\(sessionId\)\}&includeHidden=1`/);
   // Collection links must restore the same active/archived dataset that was
   // visible before refresh, including favorites and hidden sessions.
   assert.match(appShell, /const collectionArchiveQuery = params\.get\("view"\) === "archived"[\s\S]*?"&archived=1"/);
-  assert.match(appShell, /`\/api\/session-runs\?scope=\$\{hiddenScope \? "hidden" : "favorites"\}\$\{collectionArchiveQuery\}`/);
+  assert.match(appShell, /`\/api\/session-runs\?scope=\$\{collectionArchiveQuery \? "all" : currentScopeName \?\? "all"\}\$\{collectionArchiveQuery\}`/);
   // Aggregate monitor links also fall back when local session moves to archive.
   assert.match(appShell, /loadLocalSession\(sessionParam\)/);
 });
@@ -412,7 +426,7 @@ test("search uses one compact control across Reader surfaces", () => {
     assert.match(styleDeclaration[1], /(?:^|,)\s*fontSize:\s*11\s*(?=,|$)/);
   }
   assert.equal((activityPanel.match(/optionFontSize=\{11\}/g) ?? []).length, 2);
-  assert.match(chatInput, /const mobileControlsVisible = isMobile && \(controlsMenuOpen \|\| isStreaming \|\| canStop\);/);
+  assert.match(chatInput, /const mobileControlsVisible = isMobile && \(controlsMenuOpen \|\| isStreaming \|\| canStop \|\| isCompacting\);/);
   assert.match(chatInput, /gridColumn: "1 \/ -1", gridRow: 2/);
   assert.match(chatInput, /position: "static",[\s\S]*width: "100%",[\s\S]*flexWrap: "wrap"/);
 });
@@ -436,8 +450,7 @@ test("empty project groups stay visible and own path removal", () => {
   assert.match(activityPanel, /if \(\(filters\.group === "project" \|\| filters\.group === "worktree"\)\)/);
   assert.match(activityPanel, /if \(!grouped\.has\(key\)\) grouped\.set\(key, \[\]\)/);
   assert.match(activityPanel, /canDeleteProject = Boolean\([\s\S]*groupProject\?\.saved && groupDeviceId\)/);
-  assert.match(activityPanel, /onDelete=\{state\.group === "project" && canDeleteProject && groupProject/);
-  assert.match(activityPanel, /onDelete=\{filters\.group === "project" && canDeleteProject && groupProject/);
+  assert.match(activityPanel, /onDelete=\{canDeleteProject && groupProject/);
   assert.doesNotMatch(activityPanel, /onContextMenu: \(event: React\.MouseEvent<HTMLDivElement>\)/);
   assert.match(activityPanel, /onSessionDeleted\?: \(sessionId: string\) => void/);
   assert.match(activityPanel, /onSessionDeleted\?\.\(item\.session\.id\)/);
@@ -660,6 +673,11 @@ test("project groups expose path actions and reveal on the owning device", () =>
   assert.match(revealRoute, /AbortSignal\.timeout\(10_000\)/);
 });
 
+test("project and worktree group headers expose the Git graph action", () => {
+  assert.match(activityPanel, /\(state\.group === "project" \|\| state\.group === "worktree"\)[\s\S]*?title=\{t\("worktreeGraph\.open"\)\}/);
+  assert.match(activityPanel, /\(filters\.group === "project" \|\| filters\.group === "worktree"\)[\s\S]*?title=\{t\("worktreeGraph\.open"\)\}/);
+});
+
 test("project path context menu fits its action labels", () => {
   assert.match(activityPanel, /const projectContextMenuStyle[\s\S]*?width: "max-content"/);
   assert.match(activityPanel, /const projectContextMenuItemStyle[\s\S]*?width: "max-content"/);
@@ -824,10 +842,14 @@ test("activity panel uses status metadata as its second row", () => {
   assert.doesNotMatch(row, /questionPreview|lastUserMessage/);
 });
 
-test("activity panel session rows expose right-click context menu and inline edit button", () => {
-  assert.match(activityPanel, /<Pencil size=\{12\}/, "session rows expose inline rename button");
+test("activity panel session rows keep rename in the context menu only", () => {
+  const panelRow = activityPanel.slice(activityPanel.indexOf("function SessionActivityRow("), activityPanel.indexOf("function SessionActivitySidebarRow("));
+  const sidebarRow = activityPanel.slice(activityPanel.indexOf("function SessionActivitySidebarRow("), activityPanel.indexOf("function ActivitySearchHitRow("));
+  assert.doesNotMatch(panelRow, /<Pencil size=\{12\}/, "main rows must not expose inline rename");
+  assert.doesNotMatch(sidebarRow, /<Pencil size=\{12\}/, "sidebar/search rows must not expose inline rename");
   assert.match(activityPanel, /onContextMenu/, "session rows handle context menu");
   assert.match(activityPanel, /<SessionContextMenu/, "session rows render SessionContextMenu");
+  assert.match(sessionContextMenu, /onRename\(\)/, "context menu keeps the rename action");
 });
 
 test("cache hit keeps its dot separator even when cost is absent", () => {
@@ -907,15 +929,13 @@ test("state surfaces use SSE with bounded foreground fallbacks", () => {
   assert.doesNotMatch(agentSession, /waitForBashSettlement/);
 });
 
-test("keyboard menus recover after IME or focus interruption", () => {
+test("standard extension dialog keyboard controls remain explicit", () => {
   assert.match(chatInput, /window\.addEventListener\("blur", resetComposition\)/);
   assert.match(chatInput, /window\.addEventListener\("focus", restoreMenuFocus\)/);
   assert.match(chatInput, /onBlur=\{\(\) => \{[\s\S]*?isComposingRef\.current = false/);
-  assert.match(chatWindow, /window\.addEventListener\("keydown", handleGlobalKeyDown, true\)/);
-  assert.match(chatWindow, /window\.addEventListener\("blur", resetComposition\)/);
-  assert.match(chatWindow, /editorRef\.current\?\.focus\(\)/);
+  assert.match(chatWindow, /handleExtensionDialogEscape/);
+  assert.match(chatWindow, /handleExtensionDialogInputKeyDown/);
   assert.match(chatWindow, /const \[selectedIndex, setSelectedIndex\]/);
-  assert.match(chatWindow, /event\.key === "ArrowDown" \|\| event\.key === "ArrowUp"/);
   assert.match(chatWindow, /optionRefs\.current\[next\]\?\.focus\(\)/);
 });
 
@@ -932,7 +952,8 @@ test("archive mutations cannot wait forever on stale runtime or peer state", () 
 });
 
 test("archive refreshes bypass stale session and activity snapshots", () => {
-  assert.match(sessionSidebar, /showArchived \? `\/api\/sessions\?archived=1\$\{force \? "&force=1" : ""\}`/);
+  assert.match(sessionSidebar, /params\.set\("archived", "1"\)/);
+  assert.match(sessionSidebar, /params\.set\("force", "1"\)/);
   assert.equal((sessionSidebar.match(/onSessionArchived=\{\(id\) => \{ onSessionDeleted\?\.\(id\); loadSessions\(false, true\); \}\}/g) ?? []).length, 1); // one shared virtual renderer covers flat, subproject, and worktree paths
   assert.match(sessionReader, /function listArchivedSessions\(options: SessionListOptions[\s\S]*return listSessionInventory\(true, options\)/);
   assert.equal((activityPanel.match(/onChanged=\{\(\) => void activity\.refresh\(item\.device\.id, true\)\}/g) ?? []).length, 2);
@@ -959,10 +980,57 @@ test("archive rows leave only after the move is confirmed", () => {
     const archiveStart = row.indexOf("const archive = async");
     const removeStart = row.indexOf("const remove = async", archiveStart);
     const archiveSource = row.slice(archiveStart, removeStart);
+    assert.doesNotMatch(archiveSource, /confirmSessionLifecycleScope|window\.confirm/);
+    assert.match(archiveSource, /fetch\(`\/api\/sessions\/\$\{encodeURIComponent\(item\.session\.id\)\}\/archive`/);
+    assert.match(archiveSource, /onRemoteMutate!\(item\.device, item\.session\.archived \? "unarchive" : "archive"/);
     assert.doesNotMatch(archiveSource, /setBusy\(true\);\s*onRemoved\?\.\(item\.session\.id\)/);
     assert.match(archiveSource, /if \(ok === false\) throw new Error[\s\S]*?onRemoved\?\.\(item\.session\.id\)/);
+    const deleteStart = row.indexOf("const requestDelete = ");
+    assert.ok(deleteStart > removeStart);
+    const requestDelete = row.slice(deleteStart, deleteStart + 500);
+    assert.doesNotMatch(requestDelete, /confirmSessionLifecycleScope|window\.confirm/);
+    assert.match(requestDelete, /setConfirmDelete\(true\)/);
   }
 });
+
+test("activity archive and restore submit locally or remotely without confirmation", async () => {
+  const rowStart = activityPanel.indexOf("function SessionActivityRow(");
+  const sidebarStart = activityPanel.indexOf("function SessionActivitySidebarRow(", rowStart);
+  for (const row of [activityPanel.slice(rowStart, sidebarStart), activityPanel.slice(sidebarStart)]) {
+    const start = row.indexOf("const archive = async");
+    const end = row.indexOf("const remove = async", start);
+    assert.ok(start >= 0 && end > start);
+    const script = ts.transpileModule(`${row.slice(start, end)}\nglobalThis.runArchive = archive;`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    for (const archived of [false, true]) for (const canMutate of [true, false]) {
+      const requests = [], busyStates = [], errors = [], removed = [];
+      let confirmations = 0, changed = 0;
+      const context = {
+        item: { session: { id: "session/id", archived }, device: { id: "peer" } },
+        canMutate, canMutateAny: true, busy: false, lifecycleManagedByParent: false, archiveBlockedByActivity: false,
+        setArchiveError: (value) => errors.push(value), setBusy: (value) => busyStates.push(value),
+        confirmSessionLifecycleScope: async () => { confirmations += 1; return false; },
+        fetch: async (url, init) => { requests.push({ url, method: init.method, body: JSON.parse(init.body) }); return { ok: true }; },
+        assertSessionMutationOk: async (response) => assert.equal(response.ok, true),
+        onRemoteMutate: async (device, action, id) => { requests.push({ device: device.id, action, id }); return true; },
+        clearSessionActivityCache: () => {}, onRemoved: (id) => removed.push(id), onSessionDeleted: () => {},
+        onChanged: () => { changed += 1; }, t: (key) => key, Error,
+      };
+      vm.runInNewContext(script, context);
+      await context.runArchive();
+      assert.equal(confirmations, 0);
+      assert.deepEqual(requests, [canMutate
+        ? { url: "/api/sessions/session%2Fid/archive", method: "POST", body: { archived: !archived } }
+        : { device: "peer", action: archived ? "unarchive" : "archive", id: "session/id" }]);
+      assert.deepEqual(busyStates, [true, false]);
+      assert.deepEqual(errors, [null]);
+      assert.deepEqual(removed, ["session/id"]);
+      assert.equal(changed, 1);
+    }
+  }
+});
+
 test("archive rejections stay visible and retryable", () => {
   assert.match(sessionSidebar, /assertSessionMutationOk\(res\)/);
   assert.match(sessionSidebar, /const \[archiveError, setArchiveError\]/);
@@ -1076,9 +1144,13 @@ test("composer labels use unattended mode without conflating it with request ret
   assert.match(chatInput, /aria-label=\{t\(stopping \? "chat\.stoppingAllLabel" : "chat\.stopAllLabel"\)\}/);
 });
 
-test("mobile recovery actions size to their content instead of filling the control row", () => {
-  const compactActionStyles = chatInput.match(/padding: isMobile \? "8px 10px" : "8px 14px",\s*height: isMobile \? "auto" : controlHeight,/g) ?? [];
-  assert.equal(compactActionStyles.length, 2, "unattended and stop actions should use content height on mobile");
+test("mobile recovery actions share the composer control height", () => {
+  const recoveryActionStyles = chatInput.match(/padding: isMobile \? "0 10px" : "8px 14px",\s*height: controlHeight,/g) ?? [];
+  assert.equal(recoveryActionStyles.length, 2, "unattended and stop actions should align with the other mobile controls");
+  assert.match(chatInput, /const mobileControlsVisible = isMobile && \(controlsMenuOpen \|\| isStreaming \|\| canStop \|\| isCompacting\)/);
+  assert.match(chatInput, /\(!isMobile \|\| mobileControlsVisible\) && <span style=\{\{ whiteSpace: "nowrap" \}\}>\{t\("chat\.compact"\)\}<\/span>/);
+  assert.match(chatInput, /\(!isMobile \|\| mobileControlsVisible\) && <span style=\{\{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" \}\}>\{runtimeSettingsRead\?\.status === "error"/);
+  assert.match(chatInput, /width: isMobile && !mobileControlsVisible \? 44 : "auto"/);
 });
 
 test("unattended mode uses one switch and keeps only actionable recovery feedback", async () => {
@@ -1091,9 +1163,12 @@ test("unattended mode uses one switch and keeps only actionable recovery feedbac
   assert.doesNotMatch(chatInput, /ChatInputAutoRetryButton|onAutoRetryChange|autoRetryEnabled/);
   assert.doesNotMatch(recovery, /ChatInputAutoRetryButton|autoRetryOn|autoRetryOff/);
   assert.doesNotMatch(chatWindow, /onStopContinue=\{stopAutoRetry\}/);
-  assert.match(agentSession, /const stopAutoRetry = useCallback[\s\S]*?stopAutoRetryLocal\(\)[\s\S]*?flushPendingUnattended\(sid\)/);
-  assert.match(useContinueController, /const stopAutoRetry = useCallback/);
-  assert.match(useContinueController, /setUnattended\(false\)/);
+  const stopSource = agentSession.slice(agentSession.indexOf("const stopAutoRetry = useCallback"), agentSession.indexOf("const handleThinkingLevelChange", agentSession.indexOf("const stopAutoRetry = useCallback")));
+  assert.match(stopSource, /stopAutoRetryLocal\(\)/);
+  assert.doesNotMatch(stopSource, /pendingUnattendedRef\.current = false|flushPendingUnattended/);
+  const continueStopSource = useContinueController.slice(useContinueController.indexOf("const stopAutoRetry = useCallback"), useContinueController.indexOf("// Manual recovery", useContinueController.indexOf("const stopAutoRetry = useCallback")));
+  assert.match(continueStopSource, /const stopAutoRetry = useCallback/);
+  assert.doesNotMatch(continueStopSource, /setUnattended\(false\)/);
   assert.doesNotMatch(useContinueController, /stopContinue/);
 });
 test("countdown intervals always clear the previous one (no orphan flicker)", () => {
@@ -1138,15 +1213,15 @@ test("session lists nest forks and injected-context sessions with distinct marke
   assert.match(activityPanel, /const guideBorder = "1px solid color-mix\(in srgb, var\(--text-dim\) 28%, transparent\)"/);
   assert.doesNotMatch(activityPanel, /const armTop/);
   assert.doesNotMatch(activityPanel, /background: isSidebar \? "var\(--bg-panel\)"/);
-  assert.match(activityPanel, /forked=\{Boolean\(item\.session\.parentSessionId\)\}/);
+  assert.match(activityPanel, /forked=\{Boolean\(item\.session\.parentSessionId \|\| item\.session\.relation\?\.kind === "fork"\)\}/);
   assert.match(activityPanel, /contextInjected=\{Boolean\(item\.session\.contextSourceSessionId\)\}/);
   assert.match(activityPanel, /contextInjected=\{Boolean\(hit\.contextSourceSessionId\)\}/);
-  assert.match(activityPanel, /sessionActivity\.forkedSession/);
+  assert.match(activityPanel, /forkOriginLabelKey\(item\.session\.relation\)/);
   assert.match(activityPanel, /sessionActivity\.contextInjectedSession/);
   assert.match(activityPanel, /buildSessionLineageTree\(visibleItems, state\.sort\)/);
   assert.match(sessionSidebar, /lineageParentId\(s\)/);
   assert.match(sessionSidebar, /session\.contextSourceSessionId && \(\n/);
-  assert.match(sessionSidebar, /session\.parentSessionId \|\| \(!session\.contextSourceSessionId && depth > 0\)/);
+  assert.match(sessionSidebar, /session\.parentSessionId \|\| session\.relation\?\.kind === "fork" \|\| \(!session\.contextSourceSessionId && depth > 0\)/);
   assert.match(zhCN, /"sessionActivity\.forkedSession"/);
   assert.match(zhCN, /"sessionActivity\.contextInjectedSession"/);
   assert.match(zhCN, /"sessionActivity\.expandBranch"/);
@@ -1193,11 +1268,14 @@ test("favorites page mirrors aggregate controls and supports archive/delete", ()
   assert.match(activityPanel, /onUnfavorite=\{\(\) => activity\.setFavorite\(hit\.id, false, hit\.device\?\.id\)\}/);
 });
 
-test("session hover actions keep inline edit and move collections/subprojects to context menu", () => {
+test("session hover actions keep lifecycle controls while rename stays in context menu", () => {
+  const panelRow = activityPanel.slice(activityPanel.indexOf("function SessionActivityRow("), activityPanel.indexOf("function SessionActivitySidebarRow("));
+  const sidebarRow = activityPanel.slice(activityPanel.indexOf("function SessionActivitySidebarRow("), activityPanel.indexOf("function ActivitySearchHitRow("));
   assert.match(activityPanel, /const \[contextMenuPoint, setContextMenuPoint\] = useState/);
-  assert.match(activityPanel, /<Pencil size=\{12\}/);
+  assert.doesNotMatch(panelRow, /<Pencil size=\{12\}/);
+  assert.doesNotMatch(sidebarRow, /<Pencil size=\{12\}/);
   assert.match(activityPanel, /data-session-id=\{item\.session\.id\}/);
-  assert.match(activityPanel, /setName\(item\.session\.name \?\? \"\"\); setEditing\(true\);/);
+  assert.match(activityPanel, /onRename=\{\(\) => \{ setName\(item\.session\.name \?\? \"\"\); setEditing\(true\); \}\}/);
   assert.match(activityPanel, /item\.session\.archived \? t\("sessionActivity\.restore"\) : t\("sessionActivity\.archive"\)/);
   assert.match(activityPanel, /t\("sessionActivity\.delete"\)/);
 });
@@ -1281,13 +1359,13 @@ test("hidden page entry: distinct shelf/action icons, grouped options, session-c
   assert.match(activityPanel, /activityScope !== "all"[\s\S]{0,400}"&scope=all"/);
   assert.match(activityPanel, /{!headerOnly && \(/);
   // 进隐藏页 = 聚合总览（monitor off）；点会话才进聚合完整视图。
-  assert.match(appShell, /if \(\(aggregateWorkspaceActive \|\| hiddenView \|\| favoritesView \|\| isMobileViewport\(\) \|\| aggregateDeviceScope\) && !embeddedReaderMode\) \{/);
+  assert.match(appShell, /if \(\(Boolean\(navigation\) \|\| aggregateWorkspaceActive \|\| collectionScope === "hidden" \|\| collectionScope === "favorites" \|\| isMobileViewport\(\) \|\| aggregateDeviceScope\) && !embeddedReaderMode\) \{/);
   // 搜索路由：scope=hidden 只返回隐藏会话（selectHiddenSessions 与 filterHiddenSessions 互逆）。
 
   assert.match(appShell, /next\.set\("scope", collectionScope\)/);
   assert.match(appShell, /if \(collectionScope && !sessionParam\)/);
   assert.match(appShell, /params\.get\("scope"\) === "hidden" \|\| params\.get\("scope"\) === "favorites"/);
-  assert.match(appShell, /\/api\/session-runs\?scope=\$\{hiddenScope \? "hidden" : "favorites"\}/);
+  assert.match(appShell, /\/api\/session-runs\?scope=\$\{collectionArchiveQuery \? "all" : currentScopeName \?\? "all"\}\$\{collectionArchiveQuery\}/);
   // 项目隐藏必须传纯 projectKey（组合键含设备 id，与过滤端 isHidden 的 key 不匹配会静默失效）。
   assert.match(activityPanel, /setHidden\("project", project\.projectKey, hidden, project\.deviceId\)/);
 
@@ -1581,7 +1659,7 @@ test("big activity panel shows all devices in shell, local in embedded pages; cr
 test("all-device activity clicks keep aggregate shell scope", () => {
   assert.match(appShell, /const aggregateDeviceScope = deviceFilter === undefined \|\| deviceFilter === "all"/);
   assert.match(appShell, /setEmbeddedScopeAll\(aggregateDeviceScope\)/);
-  assert.match(appShell, /aggregateWorkspaceActive \|\| hiddenView \|\| favoritesView \|\| isMobileViewport\(\) \|\| aggregateDeviceScope/);
+  assert.match(appShell, /Boolean\(navigation\) \|\| aggregateWorkspaceActive \|\| collectionScope === "hidden" \|\| collectionScope === "favorites" \|\| isMobileViewport\(\) \|\| aggregateDeviceScope/);
 });
 
 test("same-device ready iframes open sessions in place with a reload fallback", () => {
@@ -1592,6 +1670,19 @@ test("same-device ready iframes open sessions in place with a reload fallback", 
   assert.ok(appShell.includes("data?.type !== EMBEDDED_OPEN_SESSION_REQUEST_EVENT"));
   assert.ok(appShell.includes("handleSelectSession(session, false"));
   assert.ok(appShell.includes("fallbackToEmbeddedSession"));
+});
+
+test("activity local navigation performs one URL transition", () => {
+  const start = appShell.indexOf("const handleOpenActivitySession");
+  const end = appShell.indexOf("const handleRemoteSessionCreated", start);
+  assert.ok(start >= 0 && end > start);
+  const open = appShell.slice(start, end);
+  assert.match(open, /handleSelectSession\(item\.session, true, searchTerm, true\);/);
+  assert.doesNotMatch(open, /handleSelectSession\(item\.session, true, searchTerm, true\);\s*router\.replace\(/);
+  assert.match(open, /const commitActivityUrl = \(\) =>/);
+  assert.match(open, /window\.history\.replaceState\(/);
+  assert.match(appShell, /skipUrlUpdate = false/);
+  assert.match(appShell, /if \(!skipUrlUpdate && \(!isRestore \|\|/);
 });
 
 test("resource toolbar owner follows embedded workspace shape", () => {
@@ -1983,6 +2074,16 @@ test("remoteSession ChatWindow receives restoreMessage and chatInputRef", () => 
   assert.match(appShell, /restoreMessage=\{pendingRestoreMessage\}/);
   assert.match(appShell, /onRestoreMessageApplied=\{handleRestoreMessageApplied\}/);
   assert.match(appShell, /chatInputRef=\{chatInputRef\}/);
+});
+
+test("a rejected composer restore does not consume the pending restore message", () => {
+  const restoreEffect = chatWindow.slice(
+    chatWindow.indexOf("  useEffect(() => {\n    if (!restoreMessage || !chatInputRef) return;"),
+    chatWindow.indexOf("  useEffect(() => {\n    if (!isNew || !newSessionPrefill", chatWindow.indexOf("  useEffect(() => {\n    if (!restoreMessage || !chatInputRef) return;")),
+  );
+  assert.match(restoreEffect, /const applied = chatInputRef\.current\?\.replaceMessage\(restoreMessage\) === true;/);
+  assert.match(restoreEffect, /if \(applied\) onRestoreMessageApplied\?\.\(\);/);
+  assert.match(appShell, /if \(!pendingRestoreMessage\) completeTalkMapGhostConversion\(session\.id, sourceDraftKey\);/);
 });
 
 test("reader-mode sidebar follows resizable width and has a collapse toggle", () => {

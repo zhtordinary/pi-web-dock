@@ -77,6 +77,8 @@ test("FavoritesConfig defines canonical controls and subcategory management", ()
   // Event synchronization
   assert.ok(source.includes("SLASH_FAVORITES_CHANGED_EVENT"), "exports and listens to favorite changed event");
   assert.ok(source.includes("favoritesLoadRevisionRef"), "ignores stale favorite reloads");
+  assert.match(source, /import \{ takeGraphemes \} from "@\/lib\/text-truncate"/);
+  assert.match(source, /p\.content \? takeGraphemes\(p\.content, 160\)/, "custom prompt previews use grapheme-safe truncation");
   assert.match(source, /detail\?\.categories/, "applies pushed favorite state without waiting for a reload");
 
   const initialize = source.indexOf('JSON.stringify({ type: "initialize_runtime" })');

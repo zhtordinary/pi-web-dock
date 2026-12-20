@@ -22,12 +22,31 @@ process.env.USERPROFILE = root;
 process.env.PI_CODING_AGENT_DIR = agentDir;
 process.env.PI_OFFLINE = "1";
 const jiti = createJiti(import.meta.url, { alias: { "@": process.cwd() }, interopDefault: true });
-const { PUT } = await jiti.import("./route.ts");
+const { GET, PUT } = await jiti.import("./route.ts");
 after(async () => {
   for (const [key, value] of previous) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
   await rm(root, { recursive: true, force: true });
+});
+
+test("the view distinguishes HTTP import from static plugin-style providers", async () => {
+  const document = JSON.parse(fixtureModels);
+  document.providers.bridge = { baseUrl: "agy-bridge://fixture", api: "openai-completions", apiKey: "fixture-not-a-credential", models: [{ id: "one" }] };
+  await writeFile(modelsPath, JSON.stringify(document));
+  try {
+    const response = await GET(new Request(`http://localhost/api/models/enabled?cwd=${encodeURIComponent(cwd)}`));
+    assert.equal(response.status, 200);
+    const view = await response.json();
+    const http = view.providers.find((provider) => provider.id === "fixture");
+    const bridge = view.providers.find((provider) => provider.id === "bridge");
+    assert.equal(http.modelImportSupported, true);
+    assert.equal(http.catalogRefreshSupported, false);
+    assert.equal(bridge.modelImportSupported, false);
+    assert.equal(bridge.catalogRefreshSupported, false);
+  } finally {
+    await writeFile(modelsPath, fixtureModels);
+  }
 });
 
 test("unrestricted model disable writes a negated pattern without creating a partial scope", async () => {

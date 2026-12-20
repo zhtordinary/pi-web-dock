@@ -6,6 +6,8 @@
  * Matching is delegated to the SDK via `enabled-models-runtime.ts`.
  */
 
+import type { ResponseSpeed } from "./fast-mode";
+
 /** How one configured pattern resolves against the available models. */
 export interface PatternResolution {
   /** The pattern exactly as stored in settings. */
@@ -48,9 +50,15 @@ export interface EnabledModelsModelView {
   /** `provider/modelId`, the reference used by every edit. */
   ref: string;
   enabled: boolean;
+  api?: string;
   /** Thinking level pinned by a `:level` pattern; read-only in pi-web. */
   thinkingPin?: string;
+  thinkingLevels?: string[];
+  defaultThinkingLevel?: string;
   contextWindow?: number;
+  fastModeSupported?: boolean;
+  ultrafastSupported?: boolean;
+  responseSpeedDefault?: ResponseSpeed;
 }
 
 export interface EnabledModelsProviderView {
@@ -63,6 +71,9 @@ export interface EnabledModelsProviderView {
    * where a model can simply be deleted, so they are switched as a whole.
    */
   kind: "builtin" | "custom";
+  /** Absent when an older remote peer does not report these capabilities. */
+  modelImportSupported?: boolean;
+  catalogRefreshSupported?: boolean;
   enabledCount: number;
   models: EnabledModelsModelView[];
 }

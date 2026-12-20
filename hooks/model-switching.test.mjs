@@ -5,6 +5,8 @@ import vm from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
 import { CONFIGURED_TOOL_PRESET, getPresetFromToolNames } from "../lib/tool-presets.ts";
 
+const normalizeFastModeSelection = mode => mode === "fast" ? "fast" : mode === "ultrafast" ? "ultrafast" : "standard";
+
 const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
 const loadSessionSource = source.slice(
   source.indexOf("const loadSession = useCallback"),
@@ -24,11 +26,11 @@ function createReloadHarness() {
   let model = { provider: "test", modelId: "previously-confirmed" };
   const ctx = {
     useCallback: fn => fn, URLSearchParams, encodeURIComponent, AbortSignal,
-    CONFIGURED_TOOL_PRESET, getPresetFromToolNames,
+    CONFIGURED_TOOL_PRESET, getPresetFromToolNames, normalizeFastModeSelection,
     apiPath: path => path,
     sessionHookMountedRef: { current: true }, sessionIdRef: { current: "one" }, sessionPathRef: { current: undefined },
     remotePeerRef: { current: null }, branchScopeRef: { current: "local:one" },
-    sessionLoadGenerationRef: { current: 0 }, pendingSessionLoadRef: { current: null },
+    sessionLoadGenerationRef: { current: 0 }, pendingSessionLoadRef: { current: null }, loadSessionRef: { current: null },
     blockingLoadOwnerRef: { current: null }, stateRunRevisionRef: { current: 0 },
     currentAgentRunIdRef: { current: null }, transcriptMutationRevisionRef: { current: 0 },
     sessionViewValidationPendingRef: { current: false }, sessionToolsPinnedRef: { current: false },
@@ -112,11 +114,16 @@ test("a setting change preserves the streaming transcript and reconciles failure
   assert.match(updateSource, /runtimeSettingsRevisionRef/);
 });
 
-test("model switches keep per-model defaults for new drafts and use server-confirmed thinking", () => {
+test("model switches let the server apply defaults and confirm thinking", () => {
+  assert.doesNotMatch(switchSource, /const modelDefaultSpeed = modelList/);
+  assert.match(switchSource, /fastModeOverrideRef\.current = null/);
+  assert.match(switchSource, /setFastModeSelection\("default"\)/);
+  assert.doesNotMatch(switchSource, /type: "set_model", provider, modelId, fastMode:/);
   assert.match(switchSource, /resolveDefaultThinkingLevel\(modelThinkingLevels/);
   assert.match(switchSource, /modelThinkingLevelDefaults\[.*provider/);
   assert.match(switchSource, /modelThinkingLevelPins\[.*provider/);
-  assert.match(switchSource, /thinkingLevelOverrideRef\.current = asConcreteThinkingLevel\(level\)/);
+  assert.match(switchSource, /thinkingLevelOverrideRef\.current = null/);
+  assert.doesNotMatch(switchSource, /thinkingLevelOverrideRef\.current = asConcreteThinkingLevel\(level\)/);
   assert.match(switchSource, /setThinkingLevel\(result.thinkingLevel\)/);
 });
 

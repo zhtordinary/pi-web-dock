@@ -15,7 +15,9 @@ export type SessionMutationReceipt = {
   status: "not_found" | "accepted" | "running" | "completed" | "failed" | "unknown" | "conflict";
   httpStatus?: number;
   error?: string;
+  operation?: "archive" | "delete";
   archivePhase?: import("./session-archive-intent").ArchiveIntentPhase;
+  movePhase?: import("./session-archive-intent").ArchiveIntentPhase;
 };
 
 export function validateSessionMutationCommand(value: unknown): SessionMutationCommand {
@@ -53,18 +55,21 @@ export function isSessionMutationReceipt(value: unknown, command: SessionMutatio
   const result = value as SessionMutationReceipt;
   if (result.operationId !== command.operationId || result.deviceId !== command.deviceId || result.sessionId !== command.sessionId
     || !["not_found", "accepted", "running", "completed", "failed", "unknown", "conflict"].includes(result.status)) return false;
-  if (result.archivePhase === undefined) return true;
-  if (command.op !== "archive") return false;
-  return (["waiting", "moving", "verifying"].includes(result.archivePhase) && ["accepted", "running"].includes(result.status))
-    || (result.archivePhase === "blocked" && result.status === "unknown")
-    || (result.archivePhase === "completed" && result.status === "completed")
-    || (result.archivePhase === "cancelled" && result.status === "failed");
+  const phase = result.archivePhase ?? result.movePhase;
+  if (phase === undefined) return true;
+  if (result.archivePhase !== undefined && command.op !== "archive") return false;
+  if (result.movePhase !== undefined && !["archive", "delete"].includes(command.op)) return false;
+  return (["waiting", "moving", "verifying"].includes(phase) && ["accepted", "running"].includes(result.status))
+    || (phase === "blocked" && result.status === "unknown")
+    || (phase === "completed" && result.status === "completed")
+    || (phase === "cancelled" && result.status === "failed");
 }
 
 export function sessionMutationRequest(command: SessionMutationCommand, origin: string): Request {
   const isArchive = command.op === "archive" || command.op === "unarchive";
   const url = new URL(`/api/sessions/${encodeURIComponent(command.sessionId)}${isArchive ? "/archive" : ""}`, origin);
   if (command.force) url.searchParams.set("force", "1");
+  if (command.op === "delete") url.searchParams.set("operationId", command.operationId);
   const body = command.op === "rename" ? { name: command.name } : command.op === "archive" ? { archived: true, operationId: command.operationId }
     : command.op === "unarchive" ? { archived: false } : undefined;
   return new Request(url, { method: command.op === "delete" ? "DELETE" : command.op === "rename" ? "PATCH" : "POST",

@@ -80,13 +80,18 @@ self.addEventListener("push", (event) => {
   const deviceId = typeof payload.deviceId === "string" && payload.deviceId.trim() ? payload.deviceId.trim() : null;
   const sessionId = typeof payload.sessionId === "string" && payload.sessionId.trim() ? payload.sessionId.trim() : null;
   const runId = typeof payload.runId === "string" && payload.runId.trim() ? payload.runId.trim() : null;
-  const tag = deviceId && sessionId && runId
-    ? `pi-session-complete:${encodeURIComponent(deviceId)}:${encodeURIComponent(sessionId)}:${encodeURIComponent(runId)}`
-    : null;
-  event.waitUntil(showPushNotification(title, body, url, tag, { deviceId, sessionId, runId }));
+  const requestId = typeof payload.requestId === "string" && payload.requestId.trim() ? payload.requestId.trim() : null;
+  const awaiting = Boolean(deviceId && sessionId && requestId);
+  const tag = awaiting
+    ? `pi-session-awaiting:${encodeURIComponent(deviceId)}:${encodeURIComponent(sessionId)}:${encodeURIComponent(requestId)}`
+    : deviceId && sessionId && runId
+      ? `pi-session-complete:${encodeURIComponent(deviceId)}:${encodeURIComponent(sessionId)}:${encodeURIComponent(runId)}`
+      : null;
+  const identity = awaiting ? { deviceId, sessionId, requestId } : { deviceId, sessionId, runId };
+  event.waitUntil(showPushNotification(title, body, url, tag, identity, awaiting));
 });
 
-async function showPushNotification(title, body, url, tag, identity) {
+async function showPushNotification(title, body, url, tag, identity, silentDedup = false) {
   const shownAt = Date.now();
   const data = {
     url: typeof url === "string" && url ? url : "/",
@@ -95,7 +100,7 @@ async function showPushNotification(title, body, url, tag, identity) {
   };
   if (!tag) return self.registration.showNotification(title, { body, data });
 
-  const renotify = !(await hasRecentNotification(tag, shownAt, identity));
+  const renotify = silentDedup ? false : !(await hasRecentNotification(tag, shownAt, identity));
   return self.registration.showNotification(title, { body, data, tag, renotify });
 }
 

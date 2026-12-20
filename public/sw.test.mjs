@@ -137,6 +137,35 @@ test("push always shows a notification, even when a window is visible", async ()
   }]);
 });
 
+test("waiting-answer pushes carry request identity and never renotify", async () => {
+  const event = dispatchPush({
+    title: "Input needed", body: "Waiting for your answer.", url: "/?session=s&device=d&request=r",
+    deviceId: "d", sessionId: "s", requestId: "r",
+  }, []);
+  await event.pending;
+  assert.equal(event.shown.length, 1);
+  assert.equal(event.shown[0].options.tag, "pi-session-awaiting:d:s:r");
+  assert.equal(event.shown[0].options.renotify, false);
+  assert.equal(event.shown[0].options.data.requestId, "r");
+});
+
+test("duplicate waiting-answer pushes stay silent for the same request", async () => {
+  const payload = {
+    title: "Input needed", body: "Waiting for your answer.", url: "/?session=s&device=d&request=r",
+    deviceId: "d", sessionId: "s", requestId: "r",
+  };
+  const event = dispatchPush(payload, [], existingNotifications([
+    {
+      tag: "pi-session-awaiting:d:s:r",
+      data: { deviceId: "d", sessionId: "s", requestId: "r", shownAt: Date.now() - 100 },
+    },
+  ]));
+  await event.pending;
+  assert.equal(event.shown.length, 1);
+  assert.equal(event.shown[0].options.tag, "pi-session-awaiting:d:s:r");
+  assert.equal(event.shown[0].options.renotify, false);
+});
+
 const completionPush = {
   title: "Session complete",
   body: "Task finished.",

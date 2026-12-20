@@ -23,6 +23,7 @@ import { slashFavoriteCategoryLabel } from "@/lib/slash-display";
 import { ReaderFloatingSelect } from "./ReaderFloatingSelect";
 import { SlashCommandDetailsSurface } from "./SlashCommandDetailsSurface";
 import { encodeFilePathForApi } from "@/lib/file-paths";
+import { takeGraphemes } from "@/lib/text-truncate";
 
 export const SLASH_FAVORITES_CHANGED_EVENT = "pi-web:slash-command-favorites-changed";
 
@@ -182,7 +183,7 @@ export function FavoritesConfig({
           list.push({
             key: `customPrompt:${p.id}`,
             name: `/${p.title}`,
-            description: p.description || p.content?.slice(0, 160) || "",
+            description: p.description || (p.content ? takeGraphemes(p.content, 160) : ""),
             content: p.content || "",
             source: "customPrompt",
           });
@@ -1320,7 +1321,6 @@ export function FavoritesConfig({
                                   ariaLabel={t("favorites.moveTo")}
                                   title={t("favorites.moveTo")}
                                   placement="below"
-                                  align="end"
                                   triggerStyle={{
                                     fontSize: 11,
                                     padding: "1px 6px",

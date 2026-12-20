@@ -6,11 +6,26 @@ import test from "node:test";
 
 const appShellSource = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
 const resourceSource = await readFile(new URL("./SessionInfoResourcePanel.tsx", import.meta.url), "utf8");
+const systemPanelSource = await readFile(new URL("./SystemPromptPanel.tsx", import.meta.url), "utf8");
+const inspectorSource = await readFile(new URL("./SystemPromptInspector.tsx", import.meta.url), "utf8");
 const topBarSource = await readFile(new URL("./SessionTopBarStats.tsx", import.meta.url), "utf8");
 const worktreeSource = await readFile(new URL("./app-shell-worktree.tsx", import.meta.url), "utf8");
 const source = appShellSource;
 const themeSource = await readFile(new URL("../lib/theme.ts", import.meta.url), "utf8");
 
+
+test("keeps a new-session draft key stable for one workspace", () => {
+  const start = source.indexOf("function buildNewSessionDraftKey");
+  const end = source.indexOf("function buildNewSessionPrefill", start);
+  assert.ok(start >= 0 && end > start);
+  const keySource = source.slice(start, end)
+    .replace(/:\s*(?:string|number)(?:\s*\|\s*null)?/g, "")
+    .replace(/([A-Za-z_$][\w$]*)\?/g, "$1");
+  const buildNewSessionDraftKey = runInNewContext(`(() => { ${keySource}; return buildNewSessionDraftKey; })()`, {});
+  assert.equal(buildNewSessionDraftKey("/repo", null, 1), buildNewSessionDraftKey("/repo", null, 2));
+  assert.equal(buildNewSessionDraftKey("/repo", "subproject", 3), buildNewSessionDraftKey("/repo", "subproject", 4));
+  assert.notEqual(buildNewSessionDraftKey("/repo", null, 1), buildNewSessionDraftKey("/other", null, 1));
+});
 
 test("pre-hydration theme source covers official palettes and blocked storage", () => {
   for (const theme of ["light", "dark", "mist", "rose", "pine", "auto"]) {
@@ -65,7 +80,7 @@ test("shows available partial session costs as conservative lower bounds", () =>
   const costSource = `${source}\n${resourceSource}\n${topBarSource}`;
   assert.ok(costSource.includes('costStatus === "partial"'));
   assert.ok(costSource.includes('`≥$${(Math.floor(cost * 100) / 100).toFixed(2)}`'));
-  assert.ok(costSource.includes('`≥$${(Math.floor(amount * 10_000) / 10_000).toFixed(4)}`'));
+  assert.ok(costSource.includes("formatCostLowerBound(amount)"));
   assert.ok(costSource.includes("missingPriceModels.join(", ")"));
 });
 
@@ -217,6 +232,14 @@ test("top activity panel primes its position before the active render", () => {
   assert.match(source, /\{activeTopPanel && topPanelPos && typeof document !== "undefined" && createPortal\([\s\S]{0,220}position: "fixed"/);
 });
 
+test("system loading and inspection share a stable surface while session stats open without a flash", () => {
+  assert.match(source, /const SystemPromptLoading = \(\) => \{[\s\S]*?t\("system\.loading"\)/);
+  assert.match(source, /activeTopPanel === "system"[\s\S]*?<div style=\{\{ height: "min\(680px, 78vh\)", background: "var\(--bg-panel\)"/);
+  assert.match(systemPanelSource, /height: 100%;/);
+  assert.match(inspectorSource, /height: "100%", maxHeight: "100%"/);
+  assert.doesNotMatch(source, /session-info-pop\s*\{|session-info-light-wash|session-info-popover::after/);
+});
+
 test("branch panel uses the shared top-panel host", () => {
   assert.match(worktreeSource, /import \{ BranchNavigator, BranchNavigatorPanel \} from "\.\/BranchNavigator";/);
   assert.match(worktreeSource, /<BranchNavigator /);
@@ -294,6 +317,21 @@ test("new session actions close an open Talk Map", () => {
   assert.match(source.slice(activityStart, activityEnd), /closeTalkMap\(\)/);
   assert.match(source.slice(activityStart, activityEnd), /closeWorktreeGraph\(\)/);
   assert.match(worktreeSource, /onNewSession=\{onTalkMapNewSession\}/);
+});
+
+test("worktree session navigation adopts the target storage scope before opening it", () => {
+  const start = source.indexOf("const handleOpenActivitySession");
+  const end = source.indexOf("const handleOpenWorktreeSession", start);
+  assert.ok(start >= 0 && end > start);
+  const open = source.slice(start, end);
+  assert.match(open, /navigation\?: SessionNavigationMembership/);
+  assert.match(open, /resolveSessionNavigationScope\(currentCollectionScope, navigation\)/);
+  assert.match(open, /updateSharedFilters\(\{ device: deviceFilter \?\? item\.device\.id, archiveView: targetMembership\.archived \? "archived" : "active", project: \[\], status: "all", days: "all" \}\)/);
+  assert.match(open, /setHiddenView\(targetScope === "hidden"\)/);
+  assert.match(open, /setToDiscussView\(targetScope === "to_discuss"\)/);
+  assert.match(open, /setToVerifyView\(targetScope === "to_verify"\)/);
+  assert.match(open, /setCompletedView\(targetScope === "completed"\)/);
+  assert.match(open, /Boolean\(navigation\)/);
 });
 
 test("same-device activity navigation updates the outer selection before iframe acknowledgement", () => {
@@ -376,7 +414,7 @@ test("aggregate remote navigation clears the previous embedded Reader owner", ()
   const end = source.indexOf("const handleRemoteSessionCreated", start);
   assert.ok(start >= 0 && end > start);
   const open = source.slice(start, end);
-  const aggregate = open.indexOf("if ((aggregateWorkspaceActive || hiddenView || favoritesView || isMobileViewport() || aggregateDeviceScope) && !embeddedReaderMode)");
+  const aggregate = open.indexOf("if ((Boolean(navigation) || aggregateWorkspaceActive || collectionScope === \"hidden\" || collectionScope === \"favorites\" || isMobileViewport() || aggregateDeviceScope) && !embeddedReaderMode)");
   assert.ok(aggregate >= 0);
   const branch = open.slice(aggregate, open.indexOf("    if (fallbackToEmbeddedSession()", aggregate));
   assert.ok(branch.indexOf("clearEmbeddedReaderOwner();") < branch.indexOf("selectRemoteActivitySession(item, searchTerm)"));
@@ -452,13 +490,15 @@ test("session info omits cumulative token total row", () => {
   assert.doesNotMatch(source, /总计.*累计/);
 });
 
-test("refreshes full session statistics when opening the top-bar panel", () => {
-  assert.match(source, /sessionStatsRefreshRef = useRef/);
-  assert.match(source, /const handleSessionStatsButtonClick = useCallback\(\(\) => \{[\s\S]*?activeTopPanelRef\.current !== "session"[\s\S]*?sessionStatsRefreshRef\.current\?\.\(\)[\s\S]*?refreshTopBarSessionMetadata\(\)[\s\S]*?toggleTopPanel\("session"\)/);
+test("opening the top-bar session panel does not invalidate its rendered statistics", () => {
+  const handler = source.slice(source.indexOf("const handleSessionStatsButtonClick"), source.indexOf("// Called by ChatWindow when a new session"));
+  assert.match(handler, /toggleTopPanel\("session"\)/);
+  assert.doesNotMatch(handler, /refreshSessionCost|refreshTopBarSessionMetadata|sessionStatsRefreshRef/);
+  assert.doesNotMatch(source, /activeTopPanelRef/);
+  assert.doesNotMatch(source, /sessionStatsRefreshRef/);
   assert.match(topBarSource, /onClick=\{onOpen\}/);
   assert.match(source, /onOpen=\{handleSessionStatsButtonClick\}/);
   assert.match(source, /const refreshTopBarSessionMetadata = useCallback/);
-  assert.match(source, /sessionStatsRefreshRef=\{sessionStatsRefreshRef\}/);
 });
 
 test("keeps top-bar live data bound to the active local or remote session", () => {

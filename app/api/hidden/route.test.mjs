@@ -25,12 +25,12 @@ function compile(source, dependencies) {
   }, loaded, loaded.exports);
   return loaded.exports;
 }
-let scans = 0;
+let targetedReads = 0;
+let targetedReadIds = [];
 let activeSessions = [];
 let archivedSessions = [];
 let runtimeSessions = [];
-let failScan = false;
-const scanOptions = [];
+let failTargetedRead = false;
 const { POST, DELETE } = compile(await readFile(new URL("./route.ts", import.meta.url), "utf8"), {
   "next/server": { NextResponse: { json: Response.json } },
   "@/lib/hidden-state": hidden,
@@ -39,11 +39,15 @@ const { POST, DELETE } = compile(await readFile(new URL("./route.ts", import.met
   "@/lib/session-storage-state": storageState,
   "@/lib/activity-peers": { localDeviceId: () => "local", readActivityConfig: () => ({}) },
   "@/lib/session-reader": {
-    listAllSessions: async (options) => { scans += 1; scanOptions.push(options); if (failScan) throw new Error("scan failed"); return activeSessions; },
-    listArchivedSessions: async (options) => { scans += 1; scanOptions.push(options); return archivedSessions; },
+    readSessionInfoReadOnly: async (id) => {
+      targetedReads += 1;
+      targetedReadIds.push(id);
+      if (failTargetedRead) throw new Error("targeted read failed");
+      return [...activeSessions, ...archivedSessions].find((session) => session.id === id) ?? null;
+    },
     attachSessionProjectInfo: async (sessions) => sessions,
   },
-  "@/lib/rpc-manager": { getRpcSessionInfos: () => runtimeSessions },
+  "@/lib/rpc-manager": { getRpcSessionInfos: ({ sessionId } = {}) => runtimeSessions.filter((session) => !sessionId || session.id === sessionId) },
   "@/lib/project-identity": { projectIdentityKey },
 });
 const filters = compile(await readFile(new URL("../../../lib/hidden-filter.ts", import.meta.url), "utf8"), {
@@ -58,12 +62,12 @@ const restore = (id) => DELETE(new Request(
 ));
 
 test.beforeEach(async () => {
-  scans = 0;
+  targetedReads = 0;
+  targetedReadIds = [];
   activeSessions = [];
   archivedSessions = [];
   runtimeSessions = [];
-  failScan = false;
-  scanOptions.length = 0;
+  failTargetedRead = false;
   await Promise.all([process.env.PI_WEB_HIDDEN_FILE, process.env.PI_WEB_FAVORITES_FILE, process.env.PI_WEB_SESSION_CATEGORIES_FILE].map(file => rm(file, { force: true })));
 });
 test.after(() => rm(directory, { recursive: true, force: true }));
@@ -82,13 +86,13 @@ test("restoring a project restores all its sessions while preserving favorites a
   assert.deepEqual(filters.filterHiddenSessions(items), []);
   assert.deepEqual(filters.selectHiddenSessions(items), items);
   assert.deepEqual(await Promise.all(files.map(file => readFile(file, "utf8"))), before);
-  assert.equal(scans, 0, "project visibility does not enumerate or rewrite child sessions");
+  assert.equal(targetedReads, 0, "project visibility does not enumerate or rewrite child sessions");
 
   assert.equal((await restore("/project")).status, 200);
   assert.deepEqual(filters.filterHiddenSessions(items), items);
   assert.deepEqual(filters.selectHiddenSessions(items), []);
-  assert.equal(scans, 2);
-  assert.deepEqual(scanOptions, [{ readOnly: true }, { readOnly: true }]);
+  assert.equal(targetedReads, 1);
+  assert.deepEqual(targetedReadIds, ["private"]);
   assert.deepEqual(await Promise.all(files.map(file => readFile(file, "utf8"))), before);
   assert.equal(sessionStorageScopeFor({ hidden: false, favorite: favorites.isFavorite("favorite") }), "favorites");
   assert.equal(categories.sessionCategory("discuss"), "to_discuss");
@@ -140,7 +144,7 @@ test("scan failure leaves the project and all child hides unchanged", async () =
   hidden.setHidden("project", "/project", true);
   hidden.setHidden("session", "private", true);
   const before = hidden.readHiddenState();
-  failScan = true;
+  failTargetedRead = true;
   assert.equal((await restore("/project")).status, 500);
   assert.deepEqual(hidden.readHiddenState(), before);
 });

@@ -206,14 +206,22 @@ export function clearProjectHidden(projectKey: string, sessions: Iterable<{ id: 
  * - 会话显式可见 → 覆盖继承自项目的隐藏；
  * - 设备被隐藏 → 其全部会话/项目视为隐藏；
  * - 项目 key 被隐藏 → 该项目全部会话视为隐藏。
+ * - 已归档会话不属于收纳视图 → 不继承设备/项目/会话隐藏。
  * 判定使用数据所属设备的清单；同一路径在其他设备上的可见性独立。
  * 新会话没有显式可见例外，默认继承项目隐藏。
  */
-export function isHidden(deviceId: string, sessionId: string | undefined, projectKey: string | undefined): boolean {
-  return isHiddenInState(load(), deviceId, sessionId, projectKey);
+export function isHidden(deviceId: string, sessionId: string | undefined, projectKey: string | undefined, archived = false): boolean {
+  return isHiddenInState(load(), deviceId, sessionId, projectKey, archived);
 }
 
-export function isHiddenInState(state: HiddenState, deviceId: string, sessionId: string | undefined, projectKey: string | undefined): boolean {
+export function isHiddenInState(
+  state: HiddenState,
+  deviceId: string,
+  sessionId: string | undefined,
+  projectKey: string | undefined,
+  archived = false,
+): boolean {
+  if (archived) return false;
   if (state.devices.includes(deviceId)) return true;
   if (sessionId && state.sessions.includes(sessionId)) return true;
   if (projectKey) {

@@ -7,29 +7,33 @@ import {
 } from "./session-history";
 import type { HistorySearchOptions } from "./session-history-types";
 import { entryToUiMessage } from "./session-reader";
-import { decodeBoundedSessionImage, readBase64ImageBlock } from "./session-history-media";
+import {
+  decodeBoundedSessionImage,
+  HISTORY_IMAGE_CACHE_CONTROL,
+  readBase64ImageBlock,
+} from "./session-history-media";
 import { TOOL_RESULT_IMAGE_MIMES } from "./tool-result-images";
 
 export type HistoryProjectionLoader = (sessionId: string, leafId?: string | null, request?: import("./session-history-types").HistoryRequest) => Promise<HistoryProjection>;
 type RouteContext = { params: Promise<{ id: string }> };
-const HEADERS = { "Cache-Control": "private, no-store" };
+const NO_STORE_HEADERS = { "Cache-Control": "private, no-store" };
 
 export function historyReadFailure(error: unknown): Response {
   if (error instanceof HistoryReadError) {
     return Response.json({ error: error.message, code: error.code, revision: error.revision }, {
-      status: error.status, headers: HEADERS,
+      status: error.status, headers: NO_STORE_HEADERS,
     });
   }
   if (error instanceof Error && "code" in error) {
-    if (error.code === "ENOENT") return Response.json({ error: "Session not found", code: "history_session_not_found" }, { status: 404, headers: HEADERS });
+    if (error.code === "ENOENT") return Response.json({ error: "Session not found", code: "history_session_not_found" }, { status: 404, headers: NO_STORE_HEADERS });
     if (error.code === "session_inventory_changed" || error.code === "session_path_conflict" || error.code === "session_path_selection_changed") {
-      return Response.json({ error: "Session identity changed while loading history", code: "history_session_identity_changed" }, { status: 409, headers: HEADERS });
+      return Response.json({ error: "Session identity changed while loading history", code: "history_session_identity_changed" }, { status: 409, headers: NO_STORE_HEADERS });
     }
     if (error.code === "session_inventory_unavailable") {
-      return Response.json({ error: "Session identity is unavailable", code: "history_session_identity_unavailable" }, { status: 503, headers: HEADERS });
+      return Response.json({ error: "Session identity is unavailable", code: "history_session_identity_unavailable" }, { status: 503, headers: NO_STORE_HEADERS });
     }
   }
-  return Response.json({ error: "Unable to read session history", code: "history_read_failed" }, { status: 500, headers: HEADERS });
+  return Response.json({ error: "Unable to read session history", code: "history_read_failed" }, { status: 500, headers: NO_STORE_HEADERS });
 }
 
 function assertNotCancelled(request: Request): void {
@@ -45,7 +49,7 @@ export function createHistoryGet(load: HistoryProjectionLoader) {
       const { id } = await context.params;
       const projection = await load(id, options.leafId, options);
       assertNotCancelled(request);
-      return Response.json(readHistoryPage(projection, options), { headers: HEADERS });
+      return Response.json(readHistoryPage(projection, options), { headers: NO_STORE_HEADERS });
     } catch (error) {
       return historyReadFailure(error);
     }
@@ -79,7 +83,8 @@ export function createHistoryImageGet(load: HistoryProjectionLoader) {
       const body = new ArrayBuffer(bytes.byteLength);
       new Uint8Array(body).set(bytes);
       return new Response(body, { headers: {
-        ...HEADERS, "Content-Type": image.mime, "Content-Length": String(bytes.byteLength),
+        "Cache-Control": HISTORY_IMAGE_CACHE_CONTROL,
+        "Content-Type": image.mime, "Content-Length": String(bytes.byteLength),
         "X-Content-Type-Options": "nosniff",
       } });
     } catch (error) {
@@ -98,7 +103,7 @@ export function createSessionSearchGet(load: HistoryProjectionLoader) {
       const options = parseHistoryRequest(url.searchParams);
       if (options.mode !== "search") throw new HistoryReadError(400, "history_invalid_request", "Search mode is required");
       if (options.q.trim().length < 2) {
-        return Response.json({ total: 0, contentTotal: 0, snippets: [] }, { headers: HEADERS });
+        return Response.json({ total: 0, contentTotal: 0, snippets: [] }, { headers: NO_STORE_HEADERS });
       }
       const { id } = await context.params;
       const projection = await load(id, options.leafId, options);
@@ -108,7 +113,7 @@ export function createSessionSearchGet(load: HistoryProjectionLoader) {
         total: page.total, contentTotal: page.total,
         snippets: page.matches.map((match) => `${match.before}${match.match}${match.after}`),
         revision: page.revision, leafId: page.leafId,
-      }, { headers: HEADERS });
+      }, { headers: NO_STORE_HEADERS });
     } catch (error) {
       return historyReadFailure(error);
     }

@@ -838,20 +838,17 @@ test("accepted draft promotion preserves the in-flight reply until the next delt
       source.emit({ type: "agent_start", runId: "promotion-run" });
       source.emit({ type: "message_start", message: { role: "assistant", content: [{ type: "text", text: "before" }], timestamp: 3, provider: "fixture", model: "fixture-model" } });
       source.emit({ type: "extension_ui_request", id: "pending-dialog", method: "confirm", title: "Permission", message: "Continue?" });
-      source.emit({ type: "extension_ui_request", id: "pending-custom", method: "custom", title: "Custom UI" });
       source.emit({ type: "tool_execution_update", toolCallId: "tool-before-promotion", toolName: "bash", partialResult: { content: [{ type: "text", text: "working" }] } });
       await tick();
     });
     assert.equal(container.querySelector("[data-live-reply]").textContent, "before");
     assert.equal(current.agent.extensionDialog?.id, "pending-dialog");
-    assert.equal(current.agent.extensionCustomUi?.id, "pending-custom");
     assert.equal(current.agent.activeToolResults.get("tool-before-promotion")?.content[0]?.text, "working");
     const liveStore = current.agent.streamingStore;
     await React.act(async () => { resolvePrompt(response({ success: true, accepted: true, outcome: "accepted" })); await bounded(send, "promotion prompt confirmation"); await tick(); });
     assert.equal(current.promoted, true, "the production promotion callback must run");
     assert.strictEqual(current.agent.streamingStore, liveStore, "promotion must retain the running message's store");
     assert.equal(current.agent.extensionDialog?.id, "pending-dialog", "promotion must preserve an already received blocking dialog");
-    assert.equal(current.agent.extensionCustomUi?.id, "pending-custom", "promotion must preserve custom UI");
     assert.equal(current.agent.activeToolResults.get("tool-before-promotion")?.content[0]?.text, "working", "promotion must preserve active tool output");
     await React.act(async () => {
       source.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: " after" } });
@@ -936,7 +933,7 @@ test("the mounted composer detaches a quote during delayed admission and keeps a
   store.setDraft(key, { value: "follow up", images: [], quotes: [quote] });
   let resolve, sent;
   const pending = new Promise(done => { resolve = done; });
-  const onSend = (message, images, analysis, draft) => { sent = { message, images, draft }; return pending; };
+  const onSend = (message, images, analysis, draft, onDurable) => { sent = { message, images, draft }; onDurable?.(); return pending; };
   const container = document.body.appendChild(document.createElement("div"));
   const render = () => React.createElement(I18nProvider, { initialLocale: "en" }, React.createElement(ChatInput, {
     ref: inputRef, draftKey: key, onSend, onAbort() {}, isStreaming: false,
@@ -1393,6 +1390,62 @@ test("question analysis polls query-encoded remote entry and job IDs", async () 
   } finally {
     await React.act(async () => { root.unmount(); await tick(); });
     globalThis.fetch = previousFetch;
+    restoreDom();
+  }
+});
+
+test("the real chat mounts the inline questionnaire for an active original RPC request", async () => {
+  const restoreDom = installDom();
+  const previousFetch = globalThis.fetch;
+  const previousEventSource = globalThis.EventSource;
+  const previousWindowEventSource = window.EventSource;
+  globalThis.EventSource = ControlledEventSource;
+  window.EventSource = ControlledEventSource;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes(`/sessions/${SESSION_ID}/history?`)) return response(historyPage);
+    if (url.endsWith(`/sessions/${SESSION_ID}/state`)) return response(idleState);
+    if (url.includes(`/sessions/${SESSION_ID}?`)) return response(metadata);
+    if (url.includes(`/agent/${SESSION_ID}`) && init?.method === "POST") return response({ success: true, data: [] });
+    if (url.includes(`/agent/${SESSION_ID}`)) return response({ running: false, state: idleState.state });
+    if (url.includes("/models")) return response({ models: [] });
+    return response({});
+  };
+  const { ChatWindow } = await jiti.import("./ChatWindow.tsx");
+  const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+  const container = document.createElement("div"); document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(I18nProvider, { initialLocale: "en" }, React.createElement(ChatWindow, {
+        session, sessionRunning: false, newSessionCwd: null, newSessionDraftKey: null, onOpenFile() {},
+      })));
+      await tick(); await tick();
+    });
+    await waitFor(() => container.querySelector(`[data-entry-id="${HISTORY_ASSISTANT_ID}"]`), "history did not mount");
+    const source = ControlledEventSource.instances.at(-1);
+    const questions = [{ header: "Account", question: "Which account?", options: [
+      { label: "Work", description: "Work account" }, { label: "Personal", description: "Personal account" },
+    ] }];
+    const message = { role: "assistant", content: [{ type: "toolCall", id: "question-tool", name: "ask_user_question", arguments: { questions } }], timestamp: 3, provider: "fixture", model: "fixture-model", stopReason: "toolUse" };
+    await React.act(async () => {
+      source.emit({ type: "agent_start", runId: "question-run" });
+      source.emit({ type: "extension_ui_request", id: "question-request", runtimeGeneration: "gen-1", toolCallId: "question-tool", toolName: "ask_user_question", method: "select", title: "[Account] Which account?", options: ["1. Work — Work account", "2. Personal — Personal account", "3. Type something."] });
+      await tick(); await tick();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null, "a request-first questionnaire must not flash the generic dialog");
+    await React.act(async () => {
+      source.emit({ type: "message_end", message, entryId: "question-entry" });
+      source.emit({ type: "tool_execution_start", toolCallId: "question-tool", toolName: "ask_user_question" });
+      await tick(); await tick();
+    });
+    assert.ok(container.querySelector('section[aria-label="Questionnaire"]'), "the real chat should render the inline questionnaire");
+    assert.equal(container.querySelector('[role="dialog"]'), null, "the questionnaire must not block the chat with a modal");
+  } finally {
+    await React.act(async () => { root.unmount(); await tick(); });
+    globalThis.fetch = previousFetch;
+    globalThis.EventSource = previousEventSource;
+    window.EventSource = previousWindowEventSource;
     restoreDom();
   }
 });

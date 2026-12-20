@@ -22,7 +22,7 @@ test("every open-file viewer exposes a manual refresh control", () => {
   assert.match(source, /const \[refreshRevision, setRefreshRevision\] = useState\(0\)/);
   assert.match(source, /refreshRevision=\{refreshRevision\} onRefresh=\{requestRefresh\}/);
   assert.match(source, /<RefreshButton onClick=\{onRefresh\} disabled=\{isEditing\} \/>/);
-  assert.match(source, /\[filePath, fetchContent, refreshRevision, sourceSessionId\]/);
+  assert.match(source, /\[filePath, fetchContent, refreshRevision, requestedInitialDisplayMode, sourceSessionId\]/);
 });
 
 test("large source previews bypass the per-line syntax highlighter", () => {

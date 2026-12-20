@@ -13,6 +13,10 @@ export type { ResponseSpeed, FastModeSelection, FastModeStatus, FastModeModelLik
 
 export const FAST_MODE_CUSTOM_TYPE = "pi-web:fast-mode";
 
+export function normalizeFastModeSelection(mode: FastModeSelection | undefined): FastModeSelection {
+  return mode === "standard" || mode === "fast" || mode === "ultrafast" ? mode : "default";
+}
+
 export function readSessionFastMode(entries: readonly unknown[]): FastModeSelection {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
@@ -23,20 +27,20 @@ export function readSessionFastMode(entries: readonly unknown[]): FastModeSelect
     const data = candidate.data as { version?: unknown; mode?: unknown };
     if (data.version !== 1) continue;
     const mode = parseFastModeSelection(data.mode);
-    if (mode) return mode;
+    if (mode) return normalizeFastModeSelection(mode);
   }
   return "default";
 }
 
 export function appendSessionFastMode(sessionManager: SessionManager, mode: FastModeSelection): void {
-  sessionManager.appendCustomEntry(FAST_MODE_CUSTOM_TYPE, { version: 1, mode });
+  sessionManager.appendCustomEntry(FAST_MODE_CUSTOM_TYPE, { version: 1, mode: normalizeFastModeSelection(mode) });
 }
 
 export function installFastModePayloadHook(agent: Pick<Agent, "onPayload">, state: { mode: FastModeSelection }): void {
   const previous = agent.onPayload;
   // Use the adapter's actual request model, not the model currently selected in the session.
   agent.onPayload = async (payload, model) => {
-    const { mode } = state;
+    const mode = normalizeFastModeSelection(state.mode);
     const transformed = await previous?.(payload, model);
     return applyFastModeToPayload(transformed === undefined ? payload : transformed, mode, model);
   };

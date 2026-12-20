@@ -43,7 +43,10 @@ export function waitReadiness(wait: { status?: unknown; condition?: unknown; tar
   if (wait.status === "blocked") return { driver, status: "blocked", reason: "wait_blocked", nextAction: "inspect_or_resume" };
   if (facts.peerReason) return { driver, status: "blocked", reason: facts.peerReason, nextAction: "check_peer_pairing_and_scope" };
   if (driver === "worker" && !facts.workerHealthy) return { driver, status: "pending", reason: "worker_unavailable", nextAction: "configure_worker_with_explicit_authorization" };
-  return { driver, status: "ready", reason: driver === "reader" ? "reader_lifecycle_driven" : "worker_driven", nextAction: "wait_for_bound_condition" };
+  const reason = !facts.externalTask && (wait.condition === "task_completed" || wait.condition === "acceptance_passed")
+    ? "explicit_result_required"
+    : driver === "reader" ? "reader_lifecycle_driven" : "worker_driven";
+  return { driver, status: "ready", reason, nextAction: "wait_for_bound_condition" };
 }
 export function evidenceSourceKey(result: unknown): string {
   const source = result && typeof result === "object" ? (result as { evidenceSource?: unknown }).evidenceSource : undefined;

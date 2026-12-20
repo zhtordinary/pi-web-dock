@@ -1,11 +1,8 @@
 "use client";
-import { registerAbortHandler } from "@/hooks/useKeyboardShortcuts";
 import { ChevronDown, ChevronUp, CornerDownLeft, X, GitFork, Trash2 } from "lucide-react";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { AgentMessage, AssistantContentBlock, AssistantMessage, BashExecutionMessage, BlockingExtensionUiRequest, ExtensionUiRequest, SessionInfo, SessionTreeNode, ToolResultMessage, UserMessage } from "@/lib/types";
-import { normalizeCustomPanelLines, parseAnsiLine, stripAnsi, TUI_CURSOR_MARKER } from "@/lib/ansi";
-import { asBracketedPaste, toTerminalKeyData } from "@/lib/terminal-input";
 import { copyText } from "@/lib/clipboard";
 import { countToolCallBlocks, getAssistantErrorMessage, getDisplayableAssistantBlocks, hasAssistantAnswer, splitFinalAssistantBlocks, splitLiveTailItems } from "@/lib/message-display";
 import { summarizeTurnUsage, type TurnUsage } from "@/lib/turn-usage";
@@ -22,10 +19,13 @@ import { buildActivePath, findLatestLeafId, formatSideBranchTitle, type BranchLe
 import { isHiddenRelation } from "@/lib/session-family";
 import { SIDEKICK_RIGHT_PANEL_TARGET_ID, SidekickDrawer } from "./SidekickDrawer";
 import { ChatInput, type ChatInputHandle } from "./ChatInput";
+import { useInlineQuestionnaire } from "./InlineQuestionnaire";
+import { findInlineQuestionnaire } from "@/lib/inline-questionnaire";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { sessionDraftKey } from "@/lib/draft-store";
+import { takeGraphemes, takeLastGraphemes, truncateGraphemes } from "@/lib/text-truncate";
 import { ChatMinimap, useMessageRefs } from "./ChatMinimap";
-import { ExtensionStatusBar } from "./ExtensionStatusBar";
+import { ExtensionHeader, ExtensionStatusBar } from "./ExtensionStatusBar";
 import { NoticeShelf } from "./NoticeShelf";
 import { useI18n } from "@/hooks/useI18n";
 import { phaseLabel } from "@/lib/chat-phase-label";
@@ -88,6 +88,7 @@ interface Props {
   newSessionDraftKey: string | null;
   onAgentEnd?: (serverRunId?: string) => void;
   onAgentError?: (serverUnattended?: boolean, serverRunId?: string) => void;
+  onSessionInfoChanged?: () => void;
   onAttentionNeeded?: (request: BlockingExtensionUiRequest) => void;
   onSessionCreated?: (session: SessionInfo, sourceDraftKey: string) => void;
   background?: boolean;
@@ -111,7 +112,6 @@ interface Props {
   onSystemPromptLoaderChange?: (loader: (() => Promise<void>) | null) => void;
   onSessionStatsChange?: (stats: SessionStatsInfo | null) => void;
   onSessionStatsPanelOpen?: () => void;
-  sessionStatsRefreshRef?: { current: (() => Promise<void>) | null };
   onContextUsageChange?: (usage: { percent: number | null; contextWindow: number; tokens: number | null } | null) => void;
   onOpenFile?: (filePath: string) => void;
   /** Optional QA probe for counting production component renders. */
@@ -430,8 +430,8 @@ function findQuoteHighlights(container: HTMLElement, quotes: QuoteContextItem[])
     const lines = cleanText.split("\n").map((l) => l.trim()).filter(Boolean);
     const firstLine = lines[0] || cleanText;
     const lastLine = lines[lines.length - 1] || cleanText;
-    const startSnippet = (quote.startSnippet || (firstLine.length > 25 ? firstLine.slice(0, 25).trim() : firstLine)).trim();
-    const endSnippet = (quote.endSnippet || (lastLine.length > 25 ? lastLine.slice(-25).trim() : lastLine)).trim();
+    const startSnippet = (quote.startSnippet || takeGraphemes(firstLine, 25).trim()).trim();
+    const endSnippet = (quote.endSnippet || takeLastGraphemes(lastLine, 25).trim()).trim();
 
     for (const root of rootsToSearch) {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -588,7 +588,7 @@ function findQuoteHighlights(container: HTMLElement, quotes: QuoteContextItem[])
   return highlights;
 }
 
-export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, newSessionPrefill, newSessionDraftKey, onAgentEnd, onAgentError, onAttentionNeeded, onSessionCreated, onSessionForked, restoreMessage, onRestoreMessageApplied, modelsRefreshKey, chatInputRef, onChatInputReady, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onRuntimeInspectionChange, onSystemPromptLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, sessionStatsRefreshRef, onOpenSettings, onContextUsageChange, onOpenFile, renderProbe, background = false, panel = false, initialPrompt, onInitialPromptConsumed, onSessionReady, highlightTerm = null, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, canPlaySound: canPlaySoundProp = () => false, unlockAudio, remotePeer, deviceName, statusSoundOwner = "chat", suppressStatusSounds = false, sidekickOpen, sidekickRightPanelOpen = false, onToggleSidekick, onCloseSidekickRightPanel, onSidekickCountChange, quoteSelectionEnabled: quoteSelectionEnabledProp, onSelectionToolbarChange }: Props) {
+export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, newSessionPrefill, newSessionDraftKey, onAgentEnd, onAgentError, onSessionInfoChanged, onAttentionNeeded, onSessionCreated, onSessionForked, restoreMessage, onRestoreMessageApplied, modelsRefreshKey, chatInputRef, onChatInputReady, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onRuntimeInspectionChange, onSystemPromptLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenSettings, onContextUsageChange, onOpenFile, onOpenRelatedSession, renderProbe, background = false, panel = false, initialPrompt, onInitialPromptConsumed, onSessionReady, highlightTerm = null, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, canPlaySound: canPlaySoundProp = () => false, unlockAudio, remotePeer, deviceName, statusSoundOwner = "chat", suppressStatusSounds = false, sidekickOpen, sidekickRightPanelOpen = false, onToggleSidekick, onCloseSidekickRightPanel, onSidekickCountChange, quoteSelectionEnabled: quoteSelectionEnabledProp, onSelectionToolbarChange }: Props) {
   renderProbe?.("ChatWindow");
   const { t } = useI18n();
   useChatAppearance();
@@ -679,7 +679,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     imageGenerationCosts,
     compactionCosts, compactionContexts,
     slashCommands, slashCommandsLoading, slashCommandsReloadKey, queuedMessages,
-    notices, addNotice, setNoticesHovered, dismissNotices, promptRecoveries, promptRecoveryError, retryPromptRecovery, dismissPromptRecoveryErrors, extensionDialog, waitingExtensionDialogCount, extensionCustomUi, waitingExtensionCustomUiCount, extensionStatuses, extensionWidgets, editorSuggestion, respondToExtensionUi, sendExtensionCustomInput, closeExtensionCustomUi,
+    notices, addNotice, setNoticesHovered, dismissNotices, promptRecoveries, promptRecoveryError, retryPromptRecovery, restorePromptRecovery, checkPromptRecovery, dismissPromptRecoveryErrors, extensionDialog, waitingExtensionDialogCount, extensionStatuses, extensionWidgets, extensionHeader, extensionFooter, editorSuggestion, respondToExtensionUi,
     isAutoModelSelection,
     defaultModel, savedDefaultThinkingLevel, editEntryId, cancelEdit,
     activeToolResults,
@@ -687,17 +687,17 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     isNew,
     sessionIdRef, scrollContainerRef,
     lastUserMsgRef, promptAnchorActive,
-    handleSend: handleSessionSend, handleFork, forkIntoCwd, handleNavigate, handleLeafChange: handleSessionLeafChange, handleModelChange, ensureSession,
+    handleSend: handleSessionSend, handleAbort: handleSessionAbort, handleFork, forkIntoCwd, handleNavigate, handleLeafChange: handleSessionLeafChange, handleModelChange, ensureSession,
     handleEditContent: handleSessionEditContent, restoreLegacyHistoryEdit, handleSetDefaultModel, handleSetDefaultThinkingLevel,
     handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction, handleAutoCompactionChange,
-    handleRecallQueue,
+    handleRecallItem,
     handleBuiltinSlashCommand,
     handleToolPresetChange, handleThinkingLevelChange, loadSlashCommands, requestArgumentCompletions, argumentCompletionScope, getArgumentCompletionScope, scrollUserMsgToTop,
     showScrollToBottom, scrollToBottom, scrollToMessage,
     follow, setFollow, viewport,
   } = useAgentSession({
-    session, sessionRunning, background, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, newSessionDraftKey, onAgentEnd: wrappedOnAgentEnd, onAgentError: wrappedOnAgentError, onAttentionNeeded, onSessionCreated, onSessionReady: background ? onSessionReady : undefined, onSessionForked,
-    modelsRefreshKey, chatInputRef, onSystemPromptChange, onSystemToolsChange, onRuntimeInspectionChange, onSystemPromptLoaderChange, onSessionStatsPanelOpen, sessionStatsRefreshRef,
+    session, sessionRunning, background, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, newSessionDraftKey, onAgentEnd: wrappedOnAgentEnd, onAgentError: wrappedOnAgentError, onSessionInfoChanged, onAttentionNeeded, onSessionCreated, onSessionReady: background ? onSessionReady : undefined, onSessionForked,
+    modelsRefreshKey, chatInputRef, onSystemPromptChange, onSystemToolsChange, onRuntimeInspectionChange, onSystemPromptLoaderChange, onSessionStatsPanelOpen,
     remotePeer, onOpenSettings,
     onRetryContinueStarted: ({ sessionId, peer, entryId }) => {
       const scope = retryDisplayScope(sessionId, peer);
@@ -709,7 +709,8 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   });
 
   const sessionIdForAbnormal = session?.id ?? null;
-  const executionScope = `${remotePeer ?? "local"}:${sessionIdForAbnormal ?? ""}`;
+  const executionSessionId = session?.id ?? sessionIdRef.current ?? null;
+  const executionScope = `${remotePeer ?? "local"}:${executionSessionId ?? ""}`;
   const [stopSettledScope, setStopSettledScope] = useState<string | null>(null);
 
   const composerDraftKey = useMemo(
@@ -795,8 +796,8 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   useEffect(() => {
     if (!restoreMessage || !chatInputRef) return;
     const frame = requestAnimationFrame(() => {
-      chatInputRef.current?.replaceMessage(restoreMessage);
-      onRestoreMessageApplied?.();
+      const applied = chatInputRef.current?.replaceMessage(restoreMessage) === true;
+      if (applied) onRestoreMessageApplied?.();
     });
     return () => cancelAnimationFrame(frame);
   }, [chatInputRef, onRestoreMessageApplied, restoreMessage]);
@@ -834,6 +835,9 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       || isStreaming
       || isCompacting
   );
+  // The extension dialog owns Esc while it waits for the user; the host Stop
+  // action remains available separately.
+  const extensionUiWaiting = Boolean(extensionDialog);
   // The shell's sessionRunning flag is an activity snapshot and can lag after
   // an aborted request. Branch navigation is protected by the runtime itself,
   // so use the hook-owned execution state once bootstrap has settled.
@@ -925,7 +929,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
           for (let i = messages.length - 1; i >= 0; i -= 1) {
             const text = getUserInputText(messages[i]);
             if (text) {
-              updatedTitle = t("chat.sideTabTitleFromText", { text: text.slice(0, 14) });
+              updatedTitle = t("chat.sideTabTitleFromText", { text: takeGraphemes(text, 14) });
               break;
             }
           }
@@ -961,7 +965,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       }
 
       const title = t("chat.sideTabTitleNumbered", { index: sideTabs.length + 1 });
-      const anchorSnippet = previewText ? (previewText.trim().length > 25 ? previewText.trim().slice(0, 25) + "..." : previewText.trim()) : undefined;
+      const anchorSnippet = previewText ? truncateGraphemes(previewText.trim(), 25, { ellipsis: "..." }) : undefined;
       const newTab: SideBranchTab = {
         tabId: `side-${Date.now()}`,
         title,
@@ -1011,12 +1015,12 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       }, isCurrent, intent);
       if (!isCurrent()) return;
       if (!handleSessionEditContent(original, entryId, resetToRoot)) {
-        addNotice({ type: "error", message: "The complete message could not be restored; the draft and branch were kept unchanged" });
+        addNotice({ type: "error", message: t("chat.inPageForkNeedsEmptyComposer") });
       }
     } catch (error) {
       if (isCurrent()) addNotice({ type: "error", message: error instanceof Error ? error.message : String(error) });
     }
-  }, [addNotice, handleSessionEditContent]);
+  }, [addNotice, handleSessionEditContent, t]);
 
   const handleBranchLeafChange = useCallback(async (leafId: string | null): Promise<boolean> => {
     if (branchSwitchBusy || !session?.id || !leafId) return false;
@@ -1132,12 +1136,19 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   }, [hasCurrentTurnAssistantOutput, latestUserMessageKey]);
 
   const handleAbortSession = useCallback(async () => {
-    if (!sessionIdForAbnormal || stoppingExecution) return;
+    if (stoppingExecution) return;
     const scope = executionScopeRef.current;
     stopAutoRetry();
     setStoppingExecution(true);
     try {
-      const response = await globalThis.fetch(apiPathForPeer(remotePeer, `sessions/${encodeURIComponent(sessionIdForAbnormal)}/stop`), {
+      // Mark the transient submission as stopped before using the same
+      // session-wide endpoint as an already-promoted session. This prevents a
+      // prompt still in flight from starting after Stop, while the endpoint
+      // also covers queued and background execution once an id exists.
+      if (!sessionIdForAbnormal) await handleSessionAbort();
+      const stopSessionId = sessionIdForAbnormal ?? sessionIdRef.current;
+      if (!stopSessionId) return;
+      const response = await globalThis.fetch(apiPathForPeer(remotePeer, `sessions/${encodeURIComponent(stopSessionId)}/stop`), {
         method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
       });
       const result = await response.json() as { stopped?: boolean; queuedCount?: number; errors?: string[]; error?: string };
@@ -1155,7 +1166,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       clearSessionActivityCache(activityUrl);
       if (executionScopeRef.current === scope) setStoppingExecution(false);
     }
-  }, [activityUrl, addNotice, latestUserMessageKey, remotePeer, sessionIdForAbnormal, stopAutoRetry, stoppingExecution, t]);
+  }, [activityUrl, addNotice, handleSessionAbort, latestUserMessageKey, remotePeer, sessionIdForAbnormal, sessionIdRef, stopAutoRetry, stoppingExecution, t]);
 
   const prevSessionBusyRef = useRef(sessionBusy);
   useEffect(() => {
@@ -1222,10 +1233,9 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   const dialogMountAtRef = useRef<number | null>(null);
   const initialDialogIdsRef = useRef<Set<string> | null>(null);
   if (initialDialogIdsRef.current === null) {
-    initialDialogIdsRef.current = new Set([
-      extensionDialog?.id,
-      extensionCustomUi?.id,
-    ].filter((id): id is string => typeof id === "string"));
+    initialDialogIdsRef.current = new Set(
+      [extensionDialog?.id].filter((id): id is string => typeof id === "string"),
+    );
   }
   useEffect(() => {
     if (!ownsStatusSounds) return;
@@ -1244,29 +1254,6 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     if (session && wasSessionDialogRecentlyInteracted(session.id)) return;
     tryPlaySoundRequest(waitSoundRequestId(extensionDialog.id), playWaitSoundRef.current, () => canPlayLocalSound("wait"));
   }, [canPlayLocalSound, extensionDialog, ownsStatusSounds, session, waitSoundRetry]);
-
-  useEffect(() => {
-    if (!ownsStatusSounds) return;
-    if (dialogMountAtRef.current === null) dialogMountAtRef.current = Date.now();
-    if (
-      !extensionCustomUi
-      || (extensionCustomUi as ExtensionCustomRequest & { replay?: unknown }).replay === true
-      || initialDialogIdsRef.current?.has(extensionCustomUi.id)
-    ) return;
-    const remaining = 3000 - (Date.now() - dialogMountAtRef.current);
-    if (remaining > 0) {
-      const timer = window.setTimeout(() => setWaitSoundRetry((value) => value + 1), remaining);
-      return () => window.clearTimeout(timer);
-    }
-    if (session && wasSessionDialogRecentlyInteracted(session.id)) return;
-    tryPlaySoundRequest(waitSoundRequestId(extensionCustomUi.id), playWaitSoundRef.current, () => canPlayLocalSound("wait"));
-  }, [canPlayLocalSound, extensionCustomUi, ownsStatusSounds, session, waitSoundRetry]);
-
-  // Register the abort handler for the global Esc shortcut
-  useEffect(() => {
-    if (background) return;
-    registerAbortHandler(canStopExecution ? handleAbortSession : null);
-  }, [background, canStopExecution, handleAbortSession]);
 
   const [openedProcessEntryId, setOpenedProcessEntryId] = useState<string | null>(null);
   const [processReadStates, setProcessReadStates] = useState<Record<string, { loading: boolean; error: string | null }>>({});
@@ -1379,7 +1366,12 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
 
   const scrollSessionSearchMatch = useCallback((target: HTMLElement | Range) => {
     const container = scrollContainerRef.current;
-    if (container) scrollSessionSearchTarget(target, container, scrollToMessage);
+    if (!container) return;
+    scrollSessionSearchTarget(target, container, (element, offset) => {
+      const process = element.closest("[data-process-details]");
+      const header = process?.querySelector<HTMLElement>("[data-process-header]");
+      scrollToMessage(element, offset + (header?.offsetHeight ?? 0));
+    });
   }, [scrollToMessage, scrollContainerRef]);
 
   const jumpToSearchMatch = useCallback(async (match: HistorySearchMatch, index: number, query: string) => {
@@ -1743,6 +1735,28 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
 
   const isEmptyNew = isNew && messages.length === 0 && !isStreaming && !sessionBusy;
   useScrollbarVisibility(scrollContainerRef, Boolean(session?.id) || !isEmptyNew);
+  const chatRootRef = useRef<HTMLDivElement | null>(null);
+  const transcriptShown = !loading && !error && !isEmptyNew;
+  useLayoutEffect(() => {
+    const root = chatRootRef.current;
+    const container = scrollContainerRef.current;
+    if (!transcriptShown || !root || !container || typeof ResizeObserver === "undefined") return;
+    let width: string | null = null;
+    const observer = new ResizeObserver(([entry]) => {
+      const border = entry?.borderBoxSize?.[0]?.inlineSize;
+      const content = entry?.contentBoxSize?.[0]?.inlineSize;
+      if (!border || content === undefined) return;
+      const next = `${Math.max(0, border - content)}px`;
+      if (next === width) return;
+      width = next;
+      root.style.setProperty("--chat-scrollbar", next);
+    });
+    observer.observe(container);
+    return () => {
+      observer.disconnect();
+      root.style.removeProperty("--chat-scrollbar");
+    };
+  }, [scrollContainerRef, transcriptShown]);
   const projectPath = session?.projectRoot ?? session?.cwd ?? newSessionCwd;
   const projectName = projectPath ? getFileName(projectPath) || projectPath : null;
   const hasStreamingContent = Boolean(atLiveTail && hasStoreStreamingContent);
@@ -1760,7 +1774,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       promptAnchorUpdateRef.current = null;
       promptAnchorSpacerHeightRef.current = 0;
       promptAnchorAdjustmentDoneRef.current = false;
-      if (spacer) spacer.style.height = "";
+      if (spacer && !viewport.hasOpeningAnchor) spacer.style.height = "";
       return;
     }
 
@@ -1983,8 +1997,8 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
     const firstLine = lines[0] || text;
     const lastLine = lines[lines.length - 1] || text;
-    const startSnippet = (firstLine.length > 25 ? firstLine.slice(0, 25).trim() : firstLine).trim();
-    const endSnippet = (lastLine.length > 25 ? lastLine.slice(-25).trim() : lastLine).trim();
+    const startSnippet = takeGraphemes(firstLine, 25).trim();
+    const endSnippet = takeLastGraphemes(lastLine, 25).trim();
     const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
     const scrollContainerTop = scrollContainerRef.current?.getBoundingClientRect().top ?? 0;
     const visibleTop = Math.max(window.visualViewport?.offsetTop ?? 0, scrollContainerTop);
@@ -2194,8 +2208,8 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
         const lines = textToQuote.split("\n").map((l) => l.trim()).filter(Boolean);
         const firstLine = lines[0] || textToQuote;
         const lastLine = lines[lines.length - 1] || textToQuote;
-        const startSnippet = (firstLine.length > 25 ? firstLine.slice(0, 25).trim() : firstLine).trim();
-        const endSnippet = (lastLine.length > 25 ? lastLine.slice(-25).trim() : lastLine).trim();
+        const startSnippet = takeGraphemes(firstLine, 25).trim();
+        const endSnippet = takeLastGraphemes(lastLine, 25).trim();
         setAnnotationModal({
           isOpen: true,
           mode: "create",
@@ -2280,6 +2294,12 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     [promptRecoveries],
   );
 
+  const activeQuestionnaireTool = extensionDialog?.toolName
+    ? extensionDialog.toolName === "ask_user_question" && typeof extensionDialog.toolCallId === "string" ? extensionDialog.toolCallId : null
+    : agentPhase?.kind === "running_tools" && agentPhase.tools.length === 1 && agentPhase.tools[0].name === "ask_user_question" ? agentPhase.tools[0].id : null;
+  const questionnaire = useMemo(() => activeQuestionnaireTool ? findInlineQuestionnaire(messages, activeQuestionnaireTool) : null, [messages, activeQuestionnaireTool]);
+  const inlineQuestionnaire = useInlineQuestionnaire({ questionnaire, request: extensionDialog, activeToolId: activeQuestionnaireTool, respond: respondToExtensionUi, onInteraction: () => markSessionDialogInteracted(session?.id), waitingCount: waitingExtensionDialogCount, scope: `${remotePeer ?? "local"}:${session?.id ?? ""}` });
+
   const chatInputElement = (
     <ChatInput
       ref={chatInputRef}
@@ -2343,7 +2363,8 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       onUnattendedChange={toggleUnattended}
       queuedMessages={queuedMessages}
       inputHistory={inputHistory}
-      onRecallQueue={handleRecallQueue}
+      onRecallQueuedItem={handleRecallItem}
+      onOpenRelatedSession={onOpenRelatedSession}
       slashCommands={slashCommands}
       slashCommandsLoading={slashCommandsLoading}
       slashCommandsReloadKey={slashCommandsReloadKey}
@@ -2351,7 +2372,8 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
       onGetArgumentCompletions={requestArgumentCompletions}
       argumentCompletionScope={argumentCompletionScope}
       getArgumentCompletionScope={getArgumentCompletionScope}
-      extensionUiOpen={Boolean(extensionDialog || extensionCustomUi)}
+      extensionUiOpen={Boolean(extensionDialog)}
+      extensionUiWaiting={extensionUiWaiting}
       onBuiltinCommand={handleBuiltinSlashCommand}
       soundEnabled={soundEnabled}
       onSoundToggle={onSoundToggle}
@@ -2363,9 +2385,41 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     />
   );
 
+  const promptRecoveryElement = (promptRecoveryError || actionablePromptRecoveries.length > 0) ? (
+    <div
+      style={{
+        boxSizing: "border-box",
+        width: "100%",
+        minWidth: 0,
+        padding: "6px 16px",
+        paddingRight: `calc(${isMobile ? 16 : 52}px + var(--chat-scrollbar, 0px))`,
+        color: "var(--text-muted)",
+        fontSize: 12,
+        flexShrink: 0,
+      }}
+    >
+      <div style={{ width: "100%", minWidth: 0, maxWidth: isEmptyNew ? "100%" : "var(--chat-content-max-width, 90%)", margin: "0 auto" }}>
+        {promptRecoveryError && <div role="alert">{promptRecoveryError} <button type="button" onClick={dismissPromptRecoveryErrors}>{t("chat.close")}</button></div>}
+        {actionablePromptRecoveries.map((entry) => (
+          <div key={entry.id} role="status" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            {entry.phase === "rejected" && <span>{t("chat.promptRejectedSaved")}</span>}
+            {entry.preview && <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 280 }}>{entry.preview}</span>}
+            {entry.error && entry.phase !== "rejected" && <span role="alert">{entry.error}</span>}
+            {entry.needsAssignment && <span>{t("chat.promptSubprojectNeedsReview")}</span>}
+            {entry.phase === "rejected" && <button type="button" onClick={() => void restorePromptRecovery(entry.id)}>{t("chat.promptRestoreSaved")}</button>}
+            {entry.needsAssignment && <button type="button" onClick={() => void retryPromptRecovery(entry.id)}>{t("chat.promptCheckAssignment")}</button>}
+            {entry.foreign && entry.phase !== "rejected" && !entry.needsAssignment && <button type="button" onClick={() => void checkPromptRecovery(entry.id)}>{t("chat.promptCheckSaved")}</button>}
+            {entry.foreign && entry.phase === "saved" && <button type="button" onClick={() => void retryPromptRecovery(entry.id)}>{t("chat.promptSendSaved")}</button>}
+            {entry.error && entry.phase !== "rejected" && <button type="button" onClick={() => void retryPromptRecovery(entry.id)}>{t("chat.promptRetrySaved")}</button>}
+          </div>
+        ))}
+      </div>
+    </div>
+  ) : null;
 
   return (
     <div
+      ref={chatRootRef}
       className="chat-content relative flex h-full min-w-0 flex-col overflow-hidden"
       style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
       onDragEnter={handleDragEnter}
@@ -2405,7 +2459,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
         </div>
       )}
 
-      {extensionDialog && (
+      {extensionDialog && !inlineQuestionnaire.suppressDialog && (
         <ExtensionDialog
           key={extensionDialog.id}
           request={extensionDialog}
@@ -2415,16 +2469,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
         />
       )}
 
-      {extensionCustomUi && (
-        <ExtensionCustomPanel
-          key={extensionCustomUi.id}
-          request={extensionCustomUi}
-          waitingCount={waitingExtensionCustomUiCount}
-          onInteraction={() => markSessionDialogInteracted(session?.id)}
-          onInput={sendExtensionCustomInput}
-          onClose={closeExtensionCustomUi}
-        />
-      )}
+      <ExtensionHeader lines={extensionHeader} />
 
       {sessionSearchOpen && !isEmptyNew && (
         <div role="search" aria-label={t("chat.findInSession")} style={{ position: "absolute", top: 10, right: isMobile ? 10 : 52, zIndex: 70, display: "flex", alignItems: "center", gap: 6, maxWidth: "calc(100% - 20px)", padding: 6, border: "1px solid var(--border)", borderRadius: 6, background: "var(--bg-panel)", boxShadow: "0 8px 22px rgba(0,0,0,0.18)" }}>
@@ -2523,7 +2568,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
             top: 12,
             bottom: 12,
             left: 0,
-            right: isMobile ? 0 : CHAT_MINIMAP_WIDTH,
+            right: `calc(${isMobile ? 0 : CHAT_MINIMAP_WIDTH}px + var(--chat-scrollbar, 0px))`,
             zIndex: 40,
             display: "flex",
             justifyContent: "center",
@@ -2853,6 +2898,10 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
                       rendered.push(renderMessage(segment.index, { attachRef: false, keyPrefix: "session-control" }));
                       continue;
                     }
+                    if (segment.kind === "questionnaire") {
+                      rendered.push(renderMessage(segment.index, { attachRef: false, keyPrefix: "questionnaire" }));
+                      continue;
+                    }
 
                     const processRefIdx = !processRefAssigned
                       ? segment.items
@@ -2990,7 +3039,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
               />
             )}
 
-            <div ref={promptAnchorSpacerRef} aria-hidden="true" />
+            <div ref={promptAnchorSpacerRef} data-chat-opening-spacer aria-hidden="true" />
             </div>
             {(quoteHighlights.length > 0 || sessionSearchRanges.length > 0) && (
               <TranscriptHighlights hostRef={highlightHostRef} contentRef={messageContentRef} quotes={quoteHighlights}
@@ -3022,22 +3071,10 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
 
       </>
       )}
-      {(promptRecoveryError || actionablePromptRecoveries.length > 0) && (
-        <div className="chat-content" style={{ padding: "6px 16px", color: "var(--text-muted)", fontSize: 12 }}>
-          {promptRecoveryError && <div role="alert">{promptRecoveryError} <button type="button" onClick={dismissPromptRecoveryErrors}>{t("chat.close")}</button></div>}
-          {actionablePromptRecoveries.map((entry) => (
-            <div key={entry.id} role="status" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              {entry.phase === "rejected" && <span>{t("chat.promptRejectedSaved")}</span>}
-              {entry.preview && <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 280 }}>{entry.preview}</span>}
-              {entry.error && <span role="alert">{entry.error}</span>}
-              {entry.needsAssignment && <span>{t("chat.promptSubprojectNeedsReview")}</span>}
-              {(entry.phase === "rejected" || entry.foreign || entry.needsAssignment) && <button type="button" onClick={() => void retryPromptRecovery(entry.id)}>{t(entry.foreign ? "chat.promptOpenSaved" : entry.needsAssignment ? "chat.promptCheckAssignment" : "chat.promptRestoreSaved")}</button>}
-            </div>
-          ))}
-        </div>
-      )}
+      {!isEmptyNew && promptRecoveryElement}
       <div className={isEmptyNew ? `new-session-container flex flex-1 flex-col items-center overflow-y-auto px-4 ${composerMenuOpen ? "justify-end pb-4 pt-2" : "justify-center py-8"}` : "relative"}>
         <div style={isEmptyNew ? { width: "100%", maxWidth: "var(--chat-content-max-width, 90%)" } : undefined}>
+          {isEmptyNew && promptRecoveryElement}
           {isEmptyNew && (
             <div
               className="new-session-brand mb-3"
@@ -3089,7 +3126,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
               position: "absolute",
               bottom: "100%",
               left: 0,
-              right: isMobile ? 0 : CHAT_MINIMAP_WIDTH,
+              right: `calc(${isMobile ? 0 : CHAT_MINIMAP_WIDTH}px + var(--chat-scrollbar, 0px))`,
               display: "flex",
               justifyContent: "center",
               paddingBottom: 10,
@@ -3114,8 +3151,34 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
             </button>
           </div>
         )}
+        {inlineQuestionnaire.element && (
+          <div
+            style={{
+              boxSizing: "border-box",
+              width: "100%",
+              minWidth: 0,
+              paddingLeft: CHAT_COLUMN_PADDING,
+              paddingRight: `calc(${isMobile ? CHAT_COLUMN_PADDING : CHAT_COLUMN_PADDING + CHAT_MINIMAP_WIDTH}px + var(--chat-scrollbar, 0px))`,
+            }}
+          >
+            <div
+              style={{
+                width: "100%",
+                minWidth: 0,
+                maxWidth: isEmptyNew ? "100%" : "var(--chat-content-max-width, 90%)",
+                margin: "0 auto",
+              }}
+            >
+              {inlineQuestionnaire.element}
+            </div>
+          </div>
+        )}
         {chatInputElement}
-        <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} sessionId={session?.id} remotePeer={remotePeer} />
+        {extensionFooter !== null ? (
+          <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} footer={extensionFooter} sessionId={session?.id} remotePeer={remotePeer} />
+        ) : (
+          <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} sessionId={session?.id} remotePeer={remotePeer} />
+        )}
         {forkPickerOpen && (
           <DirectoryPicker
             busy={forkPickerBusy}
@@ -3321,159 +3384,6 @@ function getExtensionDialogSummary(request: ExtensionDialogRequest): string | un
     return firstLine?.trim();
   }
   return undefined;
-}
-
-type ExtensionCustomRequest = Extract<ExtensionUiRequest, { method: "custom" }>;
-
-type CustomEditorCursor = { line: number; column: number };
-type CustomEditorSnapshot = {
-  bounds: { start: number; end: number };
-  text: string;
-  cursor: CustomEditorCursor;
-};
-
-function renderAnsiSegments(line: string, keyPrefix: string, cursorTextOffset?: number): ReactNode[] {
-  const nodes: ReactNode[] = [];
-  let remainingCursorOffset = cursorTextOffset;
-  const renderSegment = (text: string, style: React.CSSProperties, key: string) => {
-    if (!text) return;
-    nodes.push(Object.keys(style).length > 0
-      ? <span key={key} style={style}>{text}</span>
-      : text);
-  };
-
-  parseAnsiLine(line).forEach((segment, index) => {
-    if (remainingCursorOffset === undefined) {
-      renderSegment(segment.text, segment.style, `${keyPrefix}-${index}`);
-      return;
-    }
-
-    if (remainingCursorOffset <= segment.text.length) {
-      renderSegment(segment.text.slice(0, remainingCursorOffset), segment.style, `${keyPrefix}-${index}-before`);
-      nodes.push(<span key={`${keyPrefix}-cursor`} className="extension-custom-caret" aria-hidden="true" />);
-      renderSegment(segment.text.slice(remainingCursorOffset), segment.style, `${keyPrefix}-${index}-after`);
-      remainingCursorOffset = undefined;
-      return;
-    }
-
-    renderSegment(segment.text, segment.style, `${keyPrefix}-${index}`);
-    remainingCursorOffset -= segment.text.length;
-  });
-
-  if (remainingCursorOffset !== undefined) {
-    nodes.push(<span key={`${keyPrefix}-cursor`} className="extension-custom-caret" aria-hidden="true" />);
-  }
-  return nodes;
-}
-
-function renderAnsiLine(line: string, keyPrefix: string): ReactNode[] {
-  const cursorIndex = line.indexOf(TUI_CURSOR_MARKER);
-  if (cursorIndex < 0) return renderAnsiSegments(line, keyPrefix);
-  const lineWithoutCursor = line.slice(0, cursorIndex) + line.slice(cursorIndex + TUI_CURSOR_MARKER.length);
-  return renderAnsiSegments(lineWithoutCursor, keyPrefix, stripAnsi(line.slice(0, cursorIndex)).length);
-}
-
-function countGraphemes(text: string): number {
-  if (typeof Intl.Segmenter === "function") {
-    return Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)).length;
-  }
-  return Array.from(text).length;
-}
-
-function getCustomEditorSnapshot(lines: string[]): CustomEditorSnapshot | null {
-  const cursorLine = lines.findIndex((line) => line.includes(TUI_CURSOR_MARKER));
-  let bounds: { start: number; end: number };
-  let editorCursorLine: number;
-  if (cursorLine >= 0) {
-    bounds = findCustomEditorLineBounds(lines, cursorLine);
-    editorCursorLine = cursorLine;
-  } else {
-    const responseLabelLine = lines.findIndex((line) => stripAnsi(line).trim().toLowerCase() === "custom response");
-    const editorTopRule = responseLabelLine >= 0
-      ? lines.findIndex((line, index) => index > responseLabelLine && isCustomEditorRule(line))
-      : -1;
-    const editorBottomRule = editorTopRule >= 0
-      ? lines.findIndex((line, index) => index > editorTopRule && isCustomEditorRule(line))
-      : -1;
-    if (editorTopRule < 0 || editorBottomRule <= editorTopRule + 1) return null;
-    bounds = { start: editorTopRule + 1, end: editorBottomRule - 1 };
-    editorCursorLine = bounds.end;
-  }
-  const editorLines = lines.slice(bounds.start, bounds.end + 1);
-  const markerIndex = lines[editorCursorLine]?.indexOf(TUI_CURSOR_MARKER) ?? -1;
-  const cursorPrefix = markerIndex >= 0
-    ? stripAnsi(lines[editorCursorLine]?.slice(0, markerIndex) ?? "")
-    : stripAnsi(editorLines[editorLines.length - 1] ?? "");
-  return {
-    bounds,
-    text: editorLines.map(stripAnsi).join("\n"),
-    cursor: {
-      line: editorCursorLine - bounds.start,
-      column: cursorPrefix.length,
-    },
-  };
-}
-
-function getTextCursor(text: string, offset: number): CustomEditorCursor {
-  const clampedOffset = Math.max(0, Math.min(text.length, Math.trunc(offset)));
-  const before = text.slice(0, clampedOffset);
-  const lastNewline = before.lastIndexOf("\n");
-  return {
-    line: (before.match(/\n/g)?.length ?? 0),
-    column: lastNewline >= 0 ? before.length - lastNewline - 1 : before.length,
-  };
-}
-
-function getTextEdit(previousText: string, nextText: string): { start: number; end: number; inserted: string } {
-  let start = 0;
-  while (start < previousText.length && start < nextText.length && previousText[start] === nextText[start]) start += 1;
-
-  let suffix = 0;
-  while (
-    suffix < previousText.length - start
-    && suffix < nextText.length - start
-    && previousText[previousText.length - suffix - 1] === nextText[nextText.length - suffix - 1]
-  ) suffix += 1;
-
-  return {
-    start,
-    end: previousText.length - suffix,
-    inserted: nextText.slice(start, nextText.length - suffix),
-  };
-}
-
-function isCustomEditorRule(line: string): boolean {
-  const plain = stripAnsi(line).trim();
-  return plain.length >= 3 && /^[-─━═]+$/.test(plain);
-}
-
-function findCustomEditorLineBounds(lines: string[], cursorLine: number): { start: number; end: number } {
-  let start = cursorLine;
-  while (start > 0 && !isCustomEditorRule(lines[start - 1] ?? "")) start -= 1;
-  let end = cursorLine;
-  while (end + 1 < lines.length && !isCustomEditorRule(lines[end + 1] ?? "")) end += 1;
-  return {
-    start: start > 0 ? start : cursorLine,
-    end: end + 1 < lines.length ? end : cursorLine,
-  };
-}
-
-function getTextOffset(text: string, cursor: CustomEditorCursor): number {
-  const lines = text.split("\n");
-  const beforeLines = lines.slice(0, Math.max(0, cursor.line));
-  const line = lines[cursor.line] ?? "";
-  return beforeLines.reduce((offset, value) => offset + value.length + 1, 0)
-    + Math.min(Math.max(0, cursor.column), line.length);
-}
-
-function renderAnsiLineRange(lines: string[], start: number, end: number, keyPrefix: string): ReactNode[] {
-  if (start > end) return [];
-  const nodes: ReactNode[] = [];
-  for (let index = start; index <= end; index += 1) {
-    nodes.push(<Fragment key={`${keyPrefix}-${index}`}>{renderAnsiLine(lines[index] ?? "", `${keyPrefix}-line-${index}`)}</Fragment>);
-    if (index < end) nodes.push("\n");
-  }
-  return nodes;
 }
 
 interface ExtensionDialogPreviewSection {
@@ -3750,7 +3660,7 @@ function ExtensionDialog({
         }}
       >
         <div
-          className="extension-custom-header"
+          className="extension-dialog-header"
           style={{
             flex: "0 0 auto",
             display: "flex",
@@ -3764,7 +3674,7 @@ function ExtensionDialog({
           }}
         >
           <div
-            className="extension-custom-header-title"
+            className="extension-dialog-header-title"
             style={{
               display: "flex",
               alignItems: "center",
@@ -3796,7 +3706,7 @@ function ExtensionDialog({
             <ExtensionWaitingCount count={waitingCount} />
             {countdown}
           </div>
-          <div className="extension-custom-header-actions" style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+          <div className="extension-dialog-header-actions" style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
             <button
               type="button"
               className="config-close-button"
@@ -4123,614 +4033,6 @@ function ExtensionDialog({
         </div>
       </div>
       )}
-    </div>
-  );
-}
-
-function ExtensionCustomPanel({
-  request,
-  waitingCount,
-  onInteraction,
-  onInput,
-  onClose,
-}: {
-  request: ExtensionCustomRequest;
-  waitingCount: number;
-  onInteraction: () => void;
-  onInput: (request: ExtensionCustomRequest, data: string) => void | Promise<void>;
-  onClose: (request: ExtensionCustomRequest) => void | Promise<void>;
-}) {
-  const { t } = useI18n();
-  const editorRef = useRef<HTMLTextAreaElement>(null);
-  const terminalInputRef = useRef<HTMLTextAreaElement>(null);
-  const composingRef = useRef(false);
-  const compositionBaseTextRef = useRef<string | null>(null);
-  const selectedTextRef = useRef("");
-  const preRef = useRef<HTMLPreElement>(null);
-  const [copied, setCopied] = useState(false);
-  const bodyLines = normalizeCustomPanelLines(request.lines);
-  const editorSnapshot = getCustomEditorSnapshot(bodyLines);
-  const hasEditorSnapshot = editorSnapshot !== null;
-  const editorSnapshotRef = useRef<CustomEditorSnapshot | null>(editorSnapshot);
-  const bodyLinesRef = useRef(bodyLines);
-  editorSnapshotRef.current = editorSnapshot;
-  bodyLinesRef.current = bodyLines;
-  const [editorText, setEditorText] = useState(() => editorSnapshot?.text ?? "");
-  const editorTextRef = useRef(editorSnapshot?.text ?? "");
-  const queuedCursorRef = useRef<CustomEditorCursor>(editorSnapshot?.cursor ?? { line: 0, column: 0 });
-  const restoreSelectionRef = useRef<{ start: number; end: number } | null>(null);
-  const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
-
-  const enqueueInput = useCallback((operation: () => void | Promise<void>) => {
-    const task = inputQueueRef.current.then(operation);
-    inputQueueRef.current = task.then(() => undefined, () => undefined);
-    void task.catch(() => undefined);
-  }, []);
-
-  const sendInput = useCallback((data: string) => {
-    enqueueInput(() => onInput(request, data));
-  }, [enqueueInput, onInput, request]);
-
-  const sendTerminalKey = useCallback(async (key: string) => {
-    const data = toTerminalKeyData({ key, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false });
-    if (data) await onInput(request, data);
-  }, [onInput, request]);
-
-  const pressTerminalKey = useCallback((key: "ArrowUp" | "ArrowDown" | "Enter" | "Escape") => {
-    const data = toTerminalKeyData({ key, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false });
-    if (data) sendInput(data);
-  }, [sendInput]);
-
-  const moveTerminalCursor = useCallback(async (
-    from: CustomEditorCursor,
-    target: CustomEditorCursor,
-    text: string,
-  ) => {
-    await sendTerminalKey("Home");
-    const verticalKey = target.line < from.line ? "ArrowUp" : "ArrowDown";
-    for (let index = 0; index < Math.min(200, Math.abs(target.line - from.line)); index += 1) {
-      await sendTerminalKey(verticalKey);
-    }
-    await sendTerminalKey("Home");
-    const targetLine = text.split("\n")[target.line] ?? "";
-    const targetColumn = Math.min(Math.max(0, target.column), targetLine.length);
-    for (let index = 0; index < Math.min(2000, countGraphemes(targetLine.slice(0, targetColumn))); index += 1) {
-      await sendTerminalKey("ArrowRight");
-    }
-  }, [sendTerminalKey]);
-
-  const commitEditorChange = useCallback((previousText: string, nextText: string, nextSelectionStart: number) => {
-    const edit = getTextEdit(previousText, nextText);
-    if (edit.start === edit.end && !edit.inserted) return;
-
-    const fromCursor = queuedCursorRef.current;
-    const editCursor = getTextCursor(previousText, edit.start);
-    const nextCursor = getTextCursor(nextText, nextSelectionStart);
-    queuedCursorRef.current = nextCursor;
-    enqueueInput(async () => {
-      await moveTerminalCursor(fromCursor, editCursor, previousText);
-      for (let index = 0; index < countGraphemes(previousText.slice(edit.start, edit.end)); index += 1) {
-        await sendTerminalKey("Delete");
-      }
-      if (edit.inserted) await onInput(request, asBracketedPaste(edit.inserted));
-    });
-  }, [enqueueInput, moveTerminalCursor, onInput, request, sendTerminalKey]);
-
-  const submitEditor = useCallback(() => {
-    const text = editorTextRef.current;
-    const selectionStart = editorRef.current?.selectionStart ?? text.length;
-    const targetCursor = getTextCursor(text, selectionStart);
-    const fromCursor = queuedCursorRef.current;
-    queuedCursorRef.current = targetCursor;
-    enqueueInput(async () => {
-      await moveTerminalCursor(fromCursor, targetCursor, text);
-      await onInput(request, "\r");
-    });
-  }, [enqueueInput, moveTerminalCursor, onInput, request]);
-
-  const insertNativeText = useCallback((text: string) => {
-    const editor = editorRef.current;
-    if (!editor) return;
-    const previousText = editorTextRef.current;
-    const start = editor.selectionStart ?? previousText.length;
-    const end = editor.selectionEnd ?? start;
-    const nextText = previousText.slice(0, start) + text + previousText.slice(end);
-    const nextSelectionStart = start + text.length;
-    editorTextRef.current = nextText;
-    setEditorText(nextText);
-    restoreSelectionRef.current = { start: nextSelectionStart, end: nextSelectionStart };
-    commitEditorChange(previousText, nextText, nextSelectionStart);
-  }, [commitEditorChange]);
-
-  const handleEditorChange = useCallback((event: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const nextText = event.currentTarget.value;
-    const previousText = editorTextRef.current;
-    const nextSelectionStart = event.currentTarget.selectionStart ?? nextText.length;
-    const nextSelectionEnd = event.currentTarget.selectionEnd ?? nextSelectionStart;
-    editorTextRef.current = nextText;
-    setEditorText(nextText);
-    restoreSelectionRef.current = { start: nextSelectionStart, end: nextSelectionEnd };
-    if (composingRef.current || compositionBaseTextRef.current !== null) return;
-    commitEditorChange(previousText, nextText, nextSelectionStart);
-  }, [commitEditorChange]);
-
-
-  const flushComposition = useCallback(() => {
-    const previousText = compositionBaseTextRef.current;
-    const editor = editorRef.current;
-    if (previousText === null || !editor) return;
-    compositionBaseTextRef.current = null;
-    const nextText = editor.value;
-    const nextSelectionStart = editor.selectionStart ?? nextText.length;
-    commitEditorChange(previousText, nextText, nextSelectionStart);
-  }, [commitEditorChange]);
-
-  const restoreInputFocus = useCallback(() => {
-    window.setTimeout(() => {
-      if (editorSnapshotRef.current) {
-        editorRef.current?.focus();
-      } else {
-        terminalInputRef.current?.focus();
-      }
-    }, 0);
-  }, []);
-
-  const getSelectedPanelText = useCallback(() => {
-    const selection = window.getSelection();
-    if (!selection || selection.isCollapsed || !selection.anchorNode || !preRef.current?.contains(selection.anchorNode)) {
-      return "";
-    }
-    return selection.toString();
-  }, []);
-
-  const getPanelText = useCallback(() => {
-    const snapshot = editorSnapshotRef.current;
-    const lines = bodyLinesRef.current;
-    if (!snapshot) return lines.map(stripAnsi).join("\n");
-    const { start, end } = snapshot.bounds;
-    return [
-      ...lines.slice(0, start).map(stripAnsi),
-      editorTextRef.current,
-      ...lines.slice(end + 1).map(stripAnsi),
-    ].join("\n");
-  }, []);
-
-  const copyContent = useCallback((text?: string) => {
-    void copyText(text ?? getPanelText()).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }).catch(() => {}).finally(restoreInputFocus);
-  }, [getPanelText, restoreInputFocus]);
-
-  const handleEditorKeyDown = useCallback((event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (composingRef.current || event.nativeEvent.isComposing) return;
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      event.stopPropagation();
-      submitEditor();
-      return;
-    }
-    if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === "j") {
-      event.preventDefault();
-      event.stopPropagation();
-      insertNativeText("\n");
-      return;
-    }
-    if (event.key === "Tab" || event.key === "Escape") {
-      const data = toTerminalKeyData(event);
-      if (!data) return;
-      event.preventDefault();
-      event.stopPropagation();
-      sendInput(data);
-      return;
-    }
-    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "c") {
-      const editor = editorRef.current;
-      const hasNativeSelection = Boolean(editor && editor.selectionStart !== editor.selectionEnd);
-      if (hasNativeSelection) return;
-      const selectedText = selectedTextRef.current || getSelectedPanelText();
-      if (selectedText) {
-        event.preventDefault();
-        event.stopPropagation();
-        copyContent(selectedText);
-        selectedTextRef.current = "";
-      } else if (event.ctrlKey && !event.metaKey) {
-        event.preventDefault();
-        event.stopPropagation();
-        sendInput("\x03");
-      }
-    }
-  }, [copyContent, getSelectedPanelText, insertNativeText, sendInput, submitEditor]);
-
-  useEffect(() => {
-    const nextEditorSnapshot = editorSnapshotRef.current;
-    const nextEditorText = nextEditorSnapshot?.text ?? "";
-    editorTextRef.current = nextEditorText;
-    setEditorText(nextEditorText);
-    queuedCursorRef.current = nextEditorSnapshot?.cursor ?? { line: 0, column: 0 };
-    restoreSelectionRef.current = null;
-    const editor = editorRef.current;
-    if (editor) {
-      editor.focus();
-      const cursorOffset = nextEditorSnapshot ? getTextOffset(nextEditorSnapshot.text, nextEditorSnapshot.cursor) : editorTextRef.current.length;
-      editor.setSelectionRange(cursorOffset, cursorOffset);
-    } else {
-      terminalInputRef.current?.focus();
-    }
-    const resetComposition = () => {
-      composingRef.current = false;
-      compositionBaseTextRef.current = null;
-    };
-    const restoreActiveFocus = () => {
-      if (document.visibilityState !== "visible") return;
-      requestAnimationFrame(() => {
-        if (editorSnapshotRef.current) {
-          editorRef.current?.focus();
-        } else {
-          terminalInputRef.current?.focus();
-        }
-      });
-    };
-    const handleVisibilityChange = () => {
-      if (document.visibilityState !== "visible") resetComposition();
-      else restoreActiveFocus();
-    };
-    window.addEventListener("blur", resetComposition);
-    window.addEventListener("focus", restoreActiveFocus);
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () => {
-      window.removeEventListener("blur", resetComposition);
-      window.removeEventListener("focus", restoreActiveFocus);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-    };
-  }, [request.id, hasEditorSnapshot]);
-
-  useLayoutEffect(() => {
-    const editor = editorRef.current;
-    if (!editor) return;
-    editor.style.height = "auto";
-    editor.style.height = `${Math.min(Math.max(editor.scrollHeight, 42), 320)}px`;
-    const selection = restoreSelectionRef.current;
-    if (selection && document.activeElement === editor) {
-      editor.setSelectionRange(selection.start, selection.end);
-      restoreSelectionRef.current = null;
-    }
-  }, [editorText]);
-
-  // The native editor or hidden terminal input remains the normal input target. If a long-lived
-  // page lets focus move to the document or a button, keep navigation and confirmation keys
-  // working without requiring a full refresh to restore that focus.
-  useEffect(() => {
-    const handleGlobalKeyDown = (event: KeyboardEvent) => {
-      const activeInput = editorSnapshotRef.current ? editorRef.current : terminalInputRef.current;
-      if (event.defaultPrevented || event.isComposing || event.target === activeInput) return;
-      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
-      const allowedKeys = editorSnapshotRef.current
-        ? new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", "Escape", "Tab"])
-        : new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", "Escape", "Tab", "Enter"]);
-      if (!allowedKeys.has(event.key)) return;
-      let data = toTerminalKeyData(event);
-      if (!data && !editorSnapshotRef.current && !event.metaKey && !event.ctrlKey && !event.altKey) {
-        if (event.key === " " || /^[0-9a-zA-Z]$/.test(event.key)) {
-          data = event.key;
-        }
-      }
-      if (!data) return;
-      event.preventDefault();
-      event.stopPropagation();
-      activeInput?.focus();
-      sendInput(data);
-    };
-    window.addEventListener("keydown", handleGlobalKeyDown, true);
-    return () => window.removeEventListener("keydown", handleGlobalKeyDown, true);
-  }, [sendInput]);
-
-  return (
-    <div
-      onPointerDownCapture={onInteraction}
-      onKeyDownCapture={onInteraction}
-      style={{
-        position: "absolute",
-        inset: 0,
-        zIndex: 95,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: 20,
-        background: "rgba(0,0,0,0.18)",
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        onClick={(event) => {
-          const target = event.target;
-          if (target instanceof Element && target.closest("button")) return;
-          if (target instanceof Node && (preRef.current?.contains(target) || editorRef.current?.contains(target) || terminalInputRef.current?.contains(target))) return;
-          // Keep read-only panel selection intact while returning keyboard focus to the editor.
-          const selection = window.getSelection();
-          const range =
-            selection && selection.rangeCount > 0 && !selection.isCollapsed
-              ? selection.getRangeAt(0).cloneRange()
-              : null;
-          if (range && preRef.current?.contains(range.commonAncestorContainer)) return;
-          restoreInputFocus();
-        }}
-        style={{
-          position: "relative",
-          width: "min(920px, 100%)",
-          maxHeight: "min(760px, calc(100vh - 40px))",
-          border: "1px solid var(--border)",
-          borderRadius: 8,
-          background: "var(--bg)",
-          boxShadow: "0 20px 60px rgba(0,0,0,0.28)",
-          overflow: "hidden",
-          outline: "none",
-        }}
-      >
-        {!editorSnapshot && (
-          <textarea
-            ref={terminalInputRef}
-            className="extension-custom-terminal-input"
-            aria-label={t("chat.extensionInput")}
-            autoCapitalize="off"
-            autoComplete="off"
-            autoCorrect="off"
-            spellCheck={false}
-            onKeyDown={(event) => {
-              if (composingRef.current || event.nativeEvent.isComposing) return;
-              if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "c") {
-                const selectedText = selectedTextRef.current || getSelectedPanelText();
-                if (selectedText) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  copyContent(selectedText);
-                  selectedTextRef.current = "";
-                  return;
-                }
-              }
-              const data = toTerminalKeyData(event);
-              if (!data) return;
-              event.preventDefault();
-              event.stopPropagation();
-              sendInput(data);
-            }}
-            onInput={(event) => {
-              if (composingRef.current || event.nativeEvent.isComposing) return;
-              const text = event.currentTarget.value;
-              event.currentTarget.value = "";
-              if (text) sendInput(text);
-            }}
-            onCompositionStart={() => {
-              composingRef.current = true;
-            }}
-            onBlur={() => {
-              composingRef.current = false;
-            }}
-            onCompositionEnd={(event) => {
-              composingRef.current = false;
-              const input = event.currentTarget;
-              queueMicrotask(() => {
-                const text = input.value;
-                input.value = "";
-                if (text) sendInput(text);
-              });
-            }}
-            onPaste={(event) => {
-              event.preventDefault();
-              const text = event.clipboardData.getData("text");
-              if (text) sendInput(asBracketedPaste(text));
-            }}
-            style={{
-              position: "absolute",
-              width: 1,
-              height: 1,
-              padding: 0,
-              border: 0,
-              opacity: 0,
-              clipPath: "inset(50%)",
-            }}
-          />
-        )}
-        <div className="extension-custom-header" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "10px 12px", borderBottom: "1px solid var(--border)" }}>
-          <div className="extension-custom-header-title" style={{ minWidth: 0, color: "var(--text)", fontSize: 13, fontWeight: 650 }}>{t("chat.extensionPanel")}</div>
-          <div className="extension-custom-header-actions" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <ExtensionWaitingCount count={waitingCount} />
-            <div role="group" aria-label={t("chat.extensionNavigation")} style={{ display: "flex", alignItems: "center", gap: 4 }}>
-              {!editorSnapshot && (
-                <>
-                  <button
-                    type="button"
-                    className="extension-custom-control"
-                    onClick={() => pressTerminalKey("ArrowUp")}
-                    title={t("chat.extensionMoveUp")}
-                    aria-label={t("chat.extensionMoveUp")}
-                  >
-                    <ChevronUp size={16} strokeWidth={1.9} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className="extension-custom-control"
-                    onClick={() => pressTerminalKey("ArrowDown")}
-                    title={t("chat.extensionMoveDown")}
-                    aria-label={t("chat.extensionMoveDown")}
-                  >
-                    <ChevronDown size={16} strokeWidth={1.9} aria-hidden="true" />
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                className="extension-custom-control"
-                onClick={editorSnapshot ? submitEditor : () => pressTerminalKey("Enter")}
-                title={editorSnapshot ? t("chat.submit") : t("chat.extensionConfirm")}
-                aria-label={editorSnapshot ? t("chat.submit") : t("chat.extensionConfirm")}
-                style={{ borderColor: "var(--accent)", background: "var(--accent)", color: "#fff" }}
-              >
-                <CornerDownLeft size={16} strokeWidth={1.9} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="extension-custom-control"
-                onClick={() => pressTerminalKey("Escape")}
-                title={t("chat.extensionEscape")}
-                aria-label={t("chat.extensionEscape")}
-              >
-                Esc
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={() => copyContent()}
-              title={copied ? t("i18n.copied") : t("i18n.copy")}
-              aria-label={copied ? t("i18n.copied") : t("i18n.copy")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 4,
-                padding: "5px 8px",
-                borderRadius: 6,
-                border: "1px solid var(--border)",
-                background: "var(--bg-panel)",
-                color: copied ? "var(--accent)" : "var(--text-muted)",
-                cursor: "pointer",
-                fontSize: 12,
-              }}
-            >
-              {copied ? (
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <polyline points="20 6 9 17 4 12" />
-                </svg>
-              ) : (
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                </svg>
-              )}
-              {copied ? t("i18n.copied") : t("i18n.copy")}
-            </button>
-            <button
-              onClick={() => onClose(request)}
-              style={{
-                padding: "5px 9px",
-                borderRadius: 6,
-                border: "1px solid var(--border)",
-                background: "var(--bg-panel)",
-                color: "var(--text-muted)",
-                cursor: "pointer",
-                fontSize: 12,
-              }}
-            >
-               {t("chat.close")}
-            </button>
-          </div>
-        </div>
-        <pre
-          ref={preRef}
-          onClick={(event) => {
-            const target = event.target;
-            if (target instanceof Node && (editorRef.current?.contains(target) || terminalInputRef.current?.contains(target))) return;
-            if (target instanceof Element && target.closest("button")) return;
-            const selection = window.getSelection();
-            if (selection && !selection.isCollapsed && preRef.current?.contains(selection.anchorNode)) return;
-            restoreInputFocus();
-          }}
-          onMouseUp={(event) => {
-            if (event.button !== 0 || (event.target instanceof Node && (editorRef.current?.contains(event.target) || terminalInputRef.current?.contains(event.target)))) return;
-            window.setTimeout(() => {
-              selectedTextRef.current = getSelectedPanelText();
-              const selection = window.getSelection();
-              const range =
-                selection && selection.rangeCount > 0 && !selection.isCollapsed
-                  ? selection.getRangeAt(0).cloneRange()
-                  : null;
-              // Focusing native editor clears a document selection. Leave selected
-              // panel text untouched; only restore focus after an ordinary click.
-              if (!range || !preRef.current?.contains(range.commonAncestorContainer)) restoreInputFocus();
-            }, 0);
-          }}
-          style={{
-            margin: 0,
-            padding: 14,
-            maxHeight: "calc(min(760px, 100vh - 40px) - 48px)",
-            overflow: "auto",
-            background: "var(--bg-panel)",
-            color: "var(--text)",
-            fontFamily: "var(--font-mono)",
-            fontSize: 13,
-            lineHeight: 1.45,
-            whiteSpace: "pre",
-            userSelect: "text",
-            WebkitUserSelect: "text",
-            cursor: "text",
-          }}
-        >
-          {editorSnapshot ? (
-            <>
-              {renderAnsiLineRange(bodyLines, 0, editorSnapshot.bounds.start - 1, "custom-before")}
-              {editorSnapshot.bounds.start > 0 ? "\n" : null}
-              <textarea
-                ref={editorRef}
-                className="extension-custom-editor"
-                aria-label={t("chat.extensionInput")}
-                aria-multiline="true"
-                value={editorText}
-                rows={Math.max(1, Math.min(12, editorText.split("\n").length))}
-                autoCapitalize="off"
-                autoComplete="off"
-                autoCorrect="off"
-                spellCheck={false}
-                onKeyDown={handleEditorKeyDown}
-                onChange={handleEditorChange}
-                onCompositionStart={() => {
-                  composingRef.current = true;
-                  compositionBaseTextRef.current = editorTextRef.current;
-                }}
-                onCompositionEnd={() => {
-                  composingRef.current = false;
-                  window.setTimeout(flushComposition, 0);
-                }}
-                onBlur={() => {
-                  if (!composingRef.current) return;
-                  composingRef.current = false;
-                  flushComposition();
-                }}
-                style={{
-                  display: "block",
-                  width: "100%",
-                  minHeight: 42,
-                  maxHeight: 320,
-                  margin: 0,
-                  padding: "8px 10px",
-                  boxSizing: "border-box",
-                  resize: "vertical",
-                  overflow: "auto",
-                  border: "1px solid color-mix(in srgb, var(--accent) 55%, var(--border))",
-                  borderRadius: 5,
-                  outline: "none",
-                  background: "var(--bg)",
-                  color: "var(--text)",
-                  font: "inherit",
-                  lineHeight: "inherit",
-                  whiteSpace: "pre-wrap",
-                  caretColor: "var(--accent)",
-                  userSelect: "text",
-                  WebkitUserSelect: "text",
-                }}
-              />
-              {editorSnapshot.bounds.end < bodyLines.length - 1 ? "\n" : null}
-              {renderAnsiLineRange(bodyLines, editorSnapshot.bounds.end + 1, bodyLines.length - 1, "custom-after")}
-            </>
-          ) : (
-            (bodyLines.length ? bodyLines : [""]).map((line, index, allLines) => (
-              <Fragment key={index}>
-                {renderAnsiLine(line, `line-${index}`)}
-                {index < allLines.length - 1 ? "\n" : null}
-              </Fragment>
-            ))
-          )}
-        </pre>
-      </div>
     </div>
   );
 }

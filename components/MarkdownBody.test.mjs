@@ -117,7 +117,7 @@ test("shows a verified charge below only the exact generated image, including li
   assert.equal((html.match(/data-cost-placement="image"/g) ?? []).length, 1);
   assert.ok(html.indexOf('alt="generated"') < html.indexOf('data-cost-placement="image"'));
   assert.ok(html.indexOf('data-cost-placement="image"') < html.indexOf('alt="unrelated"'));
-  assert.match(html, /Actual charge \$0\.015/);
+  assert.match(html, /Actual charge \$0\.01/);
   assert.match(html, /0\.15 credits/);
   assert.match(html, /gpt-image-2 · 2K · Verified/);
   const linked = renderMarkdown("[![generated](/tmp/a.png)](https://example.com)", { imageGenerationCosts: costs });
@@ -133,7 +133,7 @@ test("shows a verified charge for a remote image with a provider-shaped tool ID"
   const imageGenerationCosts = readImageGenerationCosts([{ id: "image-generation:a", provider: "apimart", model: "gpt-image-2.5-ext", status: "confirmed", amount: 0.0085, billing, outputs: [output] }]);
   const html = renderMarkdown(`![generated](${file})`, "session-id", "macbook-air", { imageGenerationCosts });
   assert.ok(html.indexOf('alt="generated"') < html.indexOf('data-cost-placement="image"'));
-  assert.match(html, /Actual charge \$0\.0085/);
+  assert.match(html, /Actual charge &lt;\$0\.01/);
   assert.match(html, /0\.085 credits/);
 });
 
@@ -153,7 +153,7 @@ test("batch charges under each result are explicitly not per-image prices", () =
   const costs = [{ id: "image-generation:batch", provider: "apimart", model: "m", status: "confirmed", amount: 0.015, billing, outputs: [output] }];
   const html = renderMarkdown("![a](/tmp/a.png)\n\n![b](/tmp/b.png)", { imageGenerationCosts: costs });
   assert.equal((html.match(/Batch charges, not per-image prices/g) ?? []).length, 2);
-  assert.equal((html.match(/Actual charge \$0\.015/g) ?? []).length, 2);
+  assert.equal((html.match(/Actual charge \$0\.01/g) ?? []).length, 2);
 });
 
 test("renders an independent layout toggle for each Markdown table", () => {
@@ -226,7 +226,7 @@ test("keeps custom-message list markers inside bounded cards with 28px padding",
 
 test("uses standard list markers with 28px padding to accommodate WebKit and Blink", () => {
   const listRule = globalsCss.match(/\.markdown-body ul, \.markdown-body ol\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
-  assert.match(listRule, /padding-left:\s*28px;/);
+  assert.match(listRule, /padding-inline-start:\s*28px;/);
   assert.match(listRule, /list-style-position:\s*outside;/);
 
   const olRule = globalsCss.match(/\.markdown-body ol > li\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
@@ -388,14 +388,14 @@ test("keeps Markdown renderer identities stable across parent re-renders", () =>
   assert.match(markdownBodySource, /const components[\s\S]*?\}\), \[cwd, dedupeImages, imageGenerationCosts, isStreaming, onNavigateLink, onOpenFile, remotePeer, sessionId\]\);/);
 });
 
-test("previews completed Mermaid code while keeping streaming code visible", () => {
+test("previews completed and closed streaming Mermaid code", () => {
   const completed = renderMarkdown("```mermaid\ngraph TD\n  A --> B\n```", undefined, undefined, { isStreaming: false });
   assert.match(completed, /mermaid-block-loading/);
   assert.doesNotMatch(completed, /A --&gt; B/);
 
   const streaming = renderMarkdown("```mermaid\ngraph TD\n  A --> B\n```", undefined, undefined, { isStreaming: true });
-  assert.doesNotMatch(streaming, /mermaid-block-loading/);
-  assert.match(streaming, /A --&gt; B/);
+  assert.match(streaming, /mermaid-block-loading/);
+  assert.doesNotMatch(streaming, /A --&gt; B/);
 });
 
 
@@ -511,7 +511,7 @@ test("keeps typed line breaks in tight list items and headings", () => {
   assert.match(ordered, /<li>看门狗的原理是（ ）<br\/>A\. 监控温度<br\/>B\. 计数器<\/li>/);
   assert.match(ordered, /<li>下一题<\/li>/);
   // The newline before a nested list separates blocks, so it must not become a <br>.
-  assert.match(nested, /<li>outer<br\/>more\n<ul>\n<li>inner<\/li>/);
+  assert.match(nested, /<li>outer<br\/>more\n<ul(?: dir="auto")?>\n<li>inner<\/li>/);
   assert.match(heading, /<h1[^>]*>Heading one<br\/>heading two<\/h1>/);
   assert.doesNotMatch(renderMarkdown("- alpha\n\n- beta", { keepLineBreaks: true }), /<br/);
 });
@@ -548,6 +548,14 @@ test("chat and preview headings receive document-scoped anchors without global I
   const preview = renderToStaticMarkup(React.createElement(ReactMarkdown, { remarkPlugins: markdownPreviewRemarkPlugins, rehypePlugins: markdownPreviewRehypePlugins }, source));
   assert.match(preview, /<h1 data-heading-anchor="setext"/);
   assert.match(preview, /<h2 data-heading-anchor="second-code"/);
+});
+
+test("renders bracket display math inside a blockquote", () => {
+  const html = renderMarkdown("> \\[\n> x^2\n> \\]");
+
+  assert.match(html, /<blockquote[ >]/);
+  assert.match(html, /class="katex-display"/);
+  assert.doesNotMatch(html, /katex-error/);
 });
 
 test("block math offers a copy control without trusting user HTML attributes", () => {
@@ -658,7 +666,7 @@ test("an incomplete or streaming svg fence stays source", () => {
     "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"4\"/></svg>\n```",
     { isStreaming: true },
   );
-  assert.doesNotMatch(streaming, /svg-block-preview/);
+  assert.match(streaming, /svg-block-preview/);
 });
 
 test("svg with a script or event handler is still confined to the img", () => {

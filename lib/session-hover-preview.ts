@@ -1,4 +1,4 @@
-import { readSessionRecap, type SessionRecapSummary } from "./session-recap.ts";
+import { applySessionRecapEntry, type SessionRecapSummary } from "./session-recap.ts";
 import { isContinuationPrompt, isSubagentWakeText, SUBAGENT_WAKE_PREFIXES, textContent } from "./user-question.ts";
 import { skillExpansionToCommand } from "./slash-display.ts";
 
@@ -146,7 +146,7 @@ export function buildSessionHoverPreview(entries: Iterable<unknown>): SessionHov
     const entry = asRecord(rawEntry);
     if (!entry) continue;
 
-    recap = readSessionRecap(entry) ?? recap;
+    recap = applySessionRecapEntry(recap, entry);
 
     if (entry.type !== "message") continue;
     const message = asRecord(entry.message);

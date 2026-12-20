@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const source = await readFile(new URL("./SessionActivityPanel.tsx", import.meta.url), "utf8");
+const appShellSource = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
 const previewSource = await readFile(new URL("./SessionHoverPreview.tsx", import.meta.url), "utf8");
 const sidebarComponentSource = await readFile(new URL("./SessionSidebar.tsx", import.meta.url), "utf8");
 const activityMetaSource = await readFile(new URL("./SessionActivityMeta.tsx", import.meta.url), "utf8");
@@ -13,6 +14,7 @@ test("hover preview exists only on activity sidebar rows and seeds recap/device"
   assert.doesNotMatch(activitySource, /<SessionHoverPreview/);
   assert.equal((sidebarSource.match(/<SessionHoverPreview/g) ?? []).length, 1);
   assert.match(sidebarSource, /initialRecap=\{item\.lastRecap\}/);
+  assert.match(sidebarSource, /session=\{item\.session\}/);
   assert.match(sidebarSource, /activityItem=\{item\}/);
   assert.match(sidebarSource, /activitySort=\{sort\}/);
   assert.match(sidebarSource, /activityFormatTime=\{formatTime\}/);
@@ -32,6 +34,26 @@ test("coarse pointers and hover keep row actions visible with context menu suppo
   assert.match(source, /onOpenTalkMapForSession/);
   assert.match(source, /archive/);
   assert.match(source, /remove/);
+});
+
+test("right-clicking a session dismisses its hover preview before opening the context menu", () => {
+  assert.match(source, /const openContextMenu = useCallback\(\(x: number, y: number\) => \{\s*hover\.dismiss\(\);[\s\S]*?setContextMenuPoint\(\{ x, y \}\);/);
+  for (const row of [activitySource, sidebarSource]) {
+    assert.match(row, /onContextMenu=\{\(event\) => \{[\s\S]*?openContextMenu\(event\.clientX, event\.clientY\);/);
+  }
+});
+
+test("touch session rows use a long press instead of selecting text", () => {
+  assert.match(source, /const SESSION_CONTEXT_MENU_LONG_PRESS_MS = 500/);
+  assert.match(source, /event\.pointerType !== "touch"/);
+  assert.match(source, /Math\.hypot\(event\.clientX - gesture\.startX, event\.clientY - gesture\.startY\) >= SESSION_CONTEXT_MENU_MOVE_THRESHOLD/);
+  assert.match(source, /canStartSessionSubprojectPointerDrag\(event\.target\)/);
+  for (const row of [activitySource, sidebarSource]) {
+    assert.match(row, /longPress\.onPointerDown\(event\)/);
+    assert.match(row, /longPress\.wasTriggered\(event\.pointerId\)/);
+    assert.match(row, /userSelect: "none"/);
+    assert.match(row, /WebkitUserSelect: "none"/);
+  }
 });
 
 test("hover preview keeps its frame and uses accessible question, recap, and todo tabs", () => {
@@ -74,9 +96,16 @@ test("hover preview keeps its frame and uses accessible question, recap, and tod
   assert.match(previewSource, /sessionActivity\.previewSections/);
   assert.match(previewSource, /sessionActivity\.noTodos/);
   assert.match(previewSource, /loadUserQuestions: visible/);
+  assert.match(previewSource, /userQuestionsState === "error"/);
+  assert.match(previewSource, /details\.retryUserQuestions\(\)/);
+  assert.match(previewSource, /sessionActivity\.questionLoadFailed/);
+  assert.match(previewSource, /sessionActivity\.retryQuestionLoad/);
   assert.match(previewSource, /sessionActivity\.userQuestion/);
   assert.match(previewSource, /sessionActivity\.recap/);
   assert.match(previewSource, /displayQuestions\.map/);
+  assert.match(previewSource, /display: "grid", gap: 0/);
+  assert.match(previewSource, /padding: index === 0 \? "0 0 8px" : "8px 0"/);
+  assert.match(previewSource, /borderTop: index > 0 \? "1px solid rgba\(255,255,255,0\.1\)" : undefined/);
   assert.match(previewSource, /data-session-hover-question-icon="heroicons-chat-bubble-oval-left-ellipsis"/);
   assert.match(previewSource, /<path d="M8\.625 12a\.375/);
   assert.match(previewSource, /<svg[\s\S]*?viewBox="0 0 24 24"[\s\S]*?strokeWidth=\{1\.5\}/);
@@ -85,9 +114,22 @@ test("hover preview keeps its frame and uses accessible question, recap, and tod
   assert.doesNotMatch(previewSource, /expandQuestions|collapseQuestions|session-hover-questions-expand/);
   assert.match(previewSource, /data-session-hover-title/);
   assert.match(previewSource, /height: position\.height/);
+  assert.doesNotMatch(previewSource, /background: "rgba\(24,24,27,0\.94\)",\s*boxShadow:/);
+  assert.doesNotMatch(previewSource, /backdropFilter|WebkitBackdropFilter/);
   assert.match(previewSource, /minHeight: 28/);
   assert.match(previewSource, /formatUserQuestion\(q, 10\)/);
   assert.match(previewSource, /stripHiddenUserQuestion/);
+  assert.match(previewSource, /return userQuestions\.map/);
+  assert.doesNotMatch(previewSource, /\[\.\.\.userQuestions\]\.reverse\(\)/);
+  assert.match(previewSource, /const bodyRef = useRef<HTMLDivElement \| null>\(null\)/);
+  assert.match(previewSource, /const initialScrollKeyRef = useRef<string \| null>\(null\)/);
+  assert.match(previewSource, /const followScrollRef = useRef\(false\)/);
+  assert.match(previewSource, /const scrollViewKey = `\$\{peer \?\? deviceId \?\? "local"\}:\$\{sessionId\}:\$\{activeTab\}`/);
+  assert.match(previewSource, /if \(!visible\) \{\s*initialScrollKeyRef\.current = null;\s*followScrollRef\.current = false;\s*return;/);
+  assert.match(previewSource, /if \(initialScrollKeyRef\.current !== scrollViewKey\)/);
+  assert.match(previewSource, /else if \(followScrollRef\.current\) \{\s*body\.scrollTop = body\.scrollHeight;/);
+  assert.match(previewSource, /onScroll=\{\(event\) => \{\s*const body = event\.currentTarget;\s*followScrollRef\.current = body\.scrollTop \+ body\.clientHeight >= body\.scrollHeight;/);
+  assert.match(previewSource, /<div[\s\S]*?ref=\{bodyRef\}[\s\S]*?data-session-hover-body/);
   assert.match(previewSource, /flexDirection: "column-reverse"/);
   assert.match(previewSource, /maxHeight: "calc\(1\.45em \* 10\)"/);
 });
@@ -108,6 +150,21 @@ test("hover preview dismisses on outside interaction and every caller wires dism
   assert.equal((source.match(/onDismiss=\{hover\.dismiss\}/g) ?? []).length, 1);
   assert.equal((sidebarComponentSource.match(/<SessionHoverPreview/g) ?? []).length, 2);
   assert.equal((sidebarComponentSource.match(/onDismiss=\{hover\.dismiss\}/g) ?? []).length, 2);
+});
+
+test("hover preview dismisses when its owning sidebar closes", () => {
+  assert.match(previewSource, /const sidebar = anchorRef\.current\?\.closest<HTMLElement>\("#session-sidebar"\)/);
+  assert.match(previewSource, /const dismissIfClosed = \(\) => \{\s*if \(sidebar\.classList\.contains\("sidebar-closed"\)\) onDismiss\(\);/);
+  assert.match(previewSource, /new MutationObserver\(dismissIfClosed\)/);
+  assert.match(previewSource, /attributeFilter: \["class"\]/);
+  assert.match(previewSource, /return \(\) => observer\?\.disconnect\(\);/);
+});
+
+test("hover preview dismisses when the activity sidebar is hidden for Explorer", () => {
+  assert.match(appShellSource, /data-session-activity-sidebar-visible=\{activitySidebarContainerVisible \? "true" : "false"\}/);
+  assert.match(previewSource, /const activitySidebar = anchorRef\.current\?\.closest<HTMLElement>\("\[data-session-activity-sidebar-visible\]"\)/);
+  assert.match(previewSource, /activitySidebar\?\.dataset\.sessionActivitySidebarVisible === "false"/);
+  assert.match(previewSource, /attributeFilter: \["data-session-activity-sidebar-visible"\]/);
 });
 
 test("activity metadata puts status last with readable separator spacing", () => {

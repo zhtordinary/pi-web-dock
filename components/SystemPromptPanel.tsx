@@ -26,11 +26,10 @@ export function SystemPromptPanel({ loading, prompt, translate }: Props) {
       <style>{`
         .system-prompt-panel {
           display: flex;
-          height: min(600px, 75dvh);
-          min-height: 220px;
+          height: 100%;
+          min-height: 0;
           flex-direction: column;
           background: var(--bg-panel);
-          border-bottom: 1px solid var(--border);
         }
         .system-prompt-scroll {
           min-height: 0;

@@ -4,6 +4,16 @@ export const DEFAULT_OUTPUT_DIR = "fixture-output";
 export const OPENAI_IMAGE_MODELS = ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"];
 export const GEN_OPTION_KEYS = { size: "genSize", resolution: "genResolution", quality: "genQuality", version: "genVersion" };
 export function genProviderModels() { return ["fixture-model"]; }
+// Contract stand-in only: looks the key up, never becomes production rate rules.
+export function genPublicPricingFallback(
+  config: { publicPricing?: Record<string, unknown> } | undefined,
+  provider: string,
+  model: string,
+) {
+  const pricing = config?.publicPricing;
+  if (!pricing || !provider || !model) return undefined;
+  return pricing[`${provider}/${model}`] ?? pricing[model];
+}
 export function generationPanelCapabilities() { return { "fixture-model": { resolutions: [], note: "fixture-v1" } }; }
 export function generationSessionConfig() { return {}; }
 export function resolveEffectiveConfig() { throw new Error("Test fixture does not implement production configuration."); }

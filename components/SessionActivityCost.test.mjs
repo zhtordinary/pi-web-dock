@@ -42,6 +42,7 @@ for (const file of ["SessionActivityMeta.tsx", "SessionActivityPanel.tsx"]) {
         return slots[index];
       },
       useMemo(fn) { return fn(); },
+      useCallback(fn) { return fn; },
       useSyncExternalStore(_subscribe, read) { return read(); },
       useEffect(fn, deps) {
         const index = cursor++;

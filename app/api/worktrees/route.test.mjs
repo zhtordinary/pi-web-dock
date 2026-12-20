@@ -2,15 +2,33 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { createJiti } from "jiti";
 
 const execFileAsync = promisify(execFile);
+const suiteRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), "pi-web-worktree-sessions-")));
+process.env.HOME = suiteRoot;
+process.env.PI_CODING_AGENT_DIR = path.join(suiteRoot, "agent");
+process.env.PI_WEB_HIDDEN_FILE = path.join(suiteRoot, "hidden.json");
+process.env.PI_WEB_FAVORITES_FILE = path.join(suiteRoot, "favorites.json");
+process.env.PI_WEB_SESSION_CATEGORIES_FILE = path.join(suiteRoot, "categories.json");
+process.env.PI_WEB_SUBPROJECTS_FILE = path.join(suiteRoot, "subprojects.json");
+process.env.PI_WEB_SESSION_ACTIVITY_CONFIG = JSON.stringify({ device: { id: "worktree-fixture", name: "Fixture" }, peers: [] });
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
 const { GET, POST, PATCH, DELETE } = await jiti.import("./route.ts");
+const { WorktreeAssociationRegistry } = await jiti.import("@/lib/worktree-associations");
+const { closeWorktreeAssociationRuntime } = await jiti.import("@/lib/worktree-association-runtime");
+const { emitActivityEvent, subscribeActivityEvents } = await jiti.import("@/lib/activity-events");
+test.after(async () => {
+  await closeWorktreeAssociationRuntime();
+  await rm(suiteRoot, { recursive: true, force: true });
+});
+const { getPiSessionRoots } = await jiti.import("@/lib/session-archive");
+const { AgentSessionWrapper } = await jiti.import("@/lib/rpc-manager");
+const { GET: getSessions } = await jiti.import("@/app/api/sessions/route");
 
 async function git(cwd, args) {
   await execFileAsync("git", ["-C", cwd, ...args]);
@@ -55,6 +73,8 @@ test("GET /api/worktrees supports basic, graph, and inspect queries", async (t) 
   assert.equal(data1.isTopLevel, true);
   assert.equal(data1.worktrees.length, 2);
   assert.equal(data1.graph, undefined);
+  assert.equal(data1.associatedSessions, undefined);
+  assert.ok(data1.worktrees.every((worktree) => worktree.associatedSessions === undefined));
 
   const nested = path.join(linked, "nested");
   await mkdir(nested);
@@ -63,10 +83,23 @@ test("GET /api/worktrees supports basic, graph, and inspect queries", async (t) 
 
   // 2. Query with graph=1
   const req2 = new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1&refresh=1&sessionCwd=${encodeURIComponent(nested)}`);
-  const res2 = await GET(req2);
+  const traceFile = path.join(tempRoot, "git-trace.jsonl");
+  const previousTrace = process.env.GIT_TRACE2_EVENT;
+  process.env.GIT_TRACE2_EVENT = traceFile;
+  let res2;
+  try { res2 = await GET(req2); } finally {
+    if (previousTrace === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = previousTrace;
+  }
+  const gitStarts = (await readFile(traceFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line))
+    .filter((entry) => entry.event === "start" && entry.argv?.includes("worktree") && entry.argv?.includes("list"));
+  assert.equal(gitStarts.length, 1, "one graph request reads the worktree inventory once");
   assert.equal(res2.status, 200);
   const data2 = await res2.json();
   assert.ok(data2.graph);
+  assert.equal(data2.associatedSessions, undefined);
+  assert.ok(data2.worktrees.every((worktree) => worktree.associatedSessions === undefined));
+  assert.ok(data2.graph.worktrees.every((worktree) => Array.isArray(worktree.associatedSessions)));
   assert.equal(data2.sessionWorktreePath, linked);
   assert.equal(data2.graph.totalWorktrees, 2);
   assert.equal(data2.graph.targetBranch, "main");
@@ -150,7 +183,8 @@ test("POST, PATCH and DELETE /api/worktrees manage plain Git worktrees and keep 
   assert.equal(renamed.status, 200);
   assert.deepEqual(await renamed.json(), { path: worktree.path, branch: "side-ask" });
   const listed = await (await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}`))).json();
-  assert.deepEqual(listed.worktrees.find((row) => row.path === worktree.path), { path: worktree.path, branch: "side-ask", isMain: false });
+  const listedWorktree = listed.worktrees.find((row) => row.path === worktree.path);
+  assert.deepEqual(listedWorktree, { path: worktree.path, branch: "side-ask", isMain: false });
 
   const mainRename = await PATCH(jsonRequest("PATCH", { cwd: repo, path: repo, branch: "trunk" }));
   assert.equal(mainRename.status, 400);
@@ -242,4 +276,255 @@ test("worktree mutations require JSON and an existing directory", async () => {
   assert.equal((await POST(plain)).status, 415);
   assert.equal((await DELETE(jsonRequest("DELETE", { path: "/tmp/x" }))).status, 400);
   assert.equal((await PATCH(jsonRequest("PATCH", { cwd: "/definitely/not/allowed", path: "/x", branch: "y" }))).status, 400);
+});
+
+test("GET associates hidden, categorized and archived sessions until their files are removed", async (t) => {
+  const repo = path.join(suiteRoot, "visibility-repo");
+  const linked = path.join(repo, ".worktrees", "task");
+  await execFileAsync("git", ["init", "-b", "main", repo]);
+  await git(repo, ["config", "user.name", "Route Test"]);
+  await git(repo, ["config", "user.email", "route-test@example.invalid"]);
+  await writeFile(path.join(repo, "README.md"), "# fixture\n");
+  await git(repo, ["add", "README.md"]);
+  await git(repo, ["commit", "-m", "initial"]);
+  await mkdir(path.dirname(linked), { recursive: true });
+  await git(repo, ["worktree", "add", "-b", "task", linked]);
+
+  const identity = await stat(linked);
+  const roots = getPiSessionRoots();
+  const makeSession = async (id, root, cwd = linked, bind = false) => {
+    const directory = path.join(root, "project");
+    await mkdir(directory, { recursive: true });
+    const file = path.join(directory, `${id}.jsonl`);
+    const entries = [
+      { type: "session", version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd },
+      { type: "message", id: `${id}-user`, parentId: null, timestamp: "2026-01-01T00:00:01.000Z", message: { role: "user", content: id } },
+      ...(bind ? [{ type: "custom", id: `${id}-binding`, parentId: `${id}-user`, timestamp: "2026-01-01T00:00:02.000Z", customType: "pi-web:worktree-binding", data: {
+        version: 1, action: "bind", relation: "creator", projectRoot: repo, worktreePath: linked,
+        worktreeIdentity: { dev: identity.dev, ino: identity.ino },
+      } }] : []),
+    ];
+    await writeFile(file, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    return file;
+  };
+  const projectHiddenFile = await makeSession("project-hidden", roots.sessionsDir, repo, true);
+  await makeSession("session-hidden", roots.sessionsDir, repo, true);
+  await makeSession("favorite", roots.sessionsDir);
+  await makeSession("completed", roots.sessionsDir);
+  await makeSession("archived-hidden", roots.archivedSessionsDir, repo, true);
+  const moved = await makeSession("moved", roots.sessionsDir);
+  const vanished = await makeSession("vanished", roots.sessionsDir);
+  const liveMoved = await makeSession("live-moved", roots.sessionsDir);
+  const liveVanished = await makeSession("live-vanished", roots.sessionsDir);
+  const liveNew = path.join(roots.sessionsDir, "project", "live-new.jsonl");
+  await makeSession("deleted", roots.deletedSessionsDir);
+
+  const runtime = (id, filePath) => {
+    const timestamp = "2026-01-01T00:00:00.000Z";
+    const manager = {
+      getHeader: () => ({ type: "session", id, cwd: linked, timestamp }),
+      getEntries: () => [{ type: "message", id: `${id}-user`, parentId: null, timestamp, message: { role: "user", content: id } }],
+      getSessionFile: () => filePath,
+      getSessionId: () => id,
+      getSessionName: () => undefined,
+      getCwd: () => linked,
+    };
+    const wrapper = new AgentSessionWrapper({ sessionId: id, sessionFile: filePath, sessionManager: manager, agent: {}, dispose() {} });
+    wrapper.isRunning = () => false;
+    wrapper.hasPendingUserInteraction = () => false;
+    wrapper.getExecutionState = () => ({ active: false });
+    return wrapper;
+  };
+  const previousSessions = globalThis.__piSessions;
+  const wrappers = [runtime("live-moved", liveMoved), runtime("live-vanished", liveVanished), runtime("live-new", liveNew)];
+  globalThis.__piSessions = new Map(wrappers.map((wrapper) => [wrapper.sessionId, wrapper]));
+  for (const wrapper of wrappers) emitActivityEvent({ kind: "session", sessionId: wrapper.sessionId });
+  t.after(async () => {
+    globalThis.__piSessions = previousSessions;
+    for (const wrapper of wrappers) wrapper.destroy();
+    await Promise.all(wrappers.map((wrapper) => wrapper.waitUntilDisposed()));
+  });
+
+  await writeFile(process.env.PI_WEB_HIDDEN_FILE, JSON.stringify({ sessions: ["session-hidden"], projects: [repo], devices: [], visibleSessions: [] }));
+  await writeFile(process.env.PI_WEB_FAVORITES_FILE, JSON.stringify({ sessions: ["favorite"] }));
+  await writeFile(process.env.PI_WEB_SESSION_CATEGORIES_FILE, JSON.stringify({ to_discuss: [], to_revise: [], completed: ["completed"] }));
+
+  const readRows = async () => {
+    const response = await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1`));
+    const data = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(data));
+    const rows = data.graph.worktrees.find((worktree) => worktree.path === linked).associatedSessions;
+    return new Map(rows.map((row) => [row.id, row]));
+  };
+  const waitForRows = async (matches) => {
+    let rows;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try {
+        rows = await readRows();
+        if (matches(rows)) return rows;
+      } catch (error) {
+        if (attempt === 99) throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return rows;
+  };
+  const expectedIds = ["project-hidden", "session-hidden", "favorite", "completed", "archived-hidden", "moved", "vanished", "live-moved", "live-vanished", "live-new"].sort();
+  const before = await waitForRows((rows) => JSON.stringify([...rows.keys()].sort()) === JSON.stringify(expectedIds));
+  assert.deepEqual([...before.keys()].sort(), expectedIds);
+  assert.ok(before.get("project-hidden").relations.includes("creator"));
+  assert.equal(before.get("project-hidden").hidden, true);
+  assert.equal(before.get("favorite").favorite, true);
+  assert.equal(before.get("completed").category, "completed");
+  assert.equal(before.get("archived-hidden").archived, true);
+  assert.equal(before.get("archived-hidden").hidden, undefined);
+  assert.equal(before.has("deleted"), false);
+
+  const compactResponse = await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&associations=1`));
+  assert.equal(compactResponse.status, 200);
+  const compact = await compactResponse.json();
+  assert.equal(compact.graph, undefined);
+  assert.equal(compact.associationsAvailable, true);
+  assert.equal(compact.worktreeAssociations[repo], undefined, "the list needs only linked worktree memberships");
+  const memberships = compact.worktreeAssociations[linked];
+  assert.deepEqual(memberships.map((row) => row.id).sort(), expectedIds);
+  assert.deepEqual(memberships.find((row) => row.id === "project-hidden").relations, ["creator"]);
+  assert.ok(memberships.every((row) => Object.keys(row).sort().join(",") === "id,relations"));
+
+  const focusedResponse = await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1&mainSessionId=project-hidden`));
+  const focused = await focusedResponse.json();
+  assert.equal(focusedResponse.status, 200);
+  assert.deepEqual(focused.graph.worktrees.find((worktree) => worktree.path === repo).associatedSessions.map((row) => row.id), ["project-hidden"]);
+  assert.deepEqual(focused.graph.worktrees.find((worktree) => worktree.path === linked).associatedSessions.map((row) => row.id).sort(), expectedIds);
+  const noMain = await (await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1&mainSessionId=`))).json();
+  assert.deepEqual(noMain.graph.worktrees.find((worktree) => worktree.path === repo).associatedSessions, []);
+
+  const archivedMoved = path.join(roots.archivedSessionsDir, "project", "moved.jsonl");
+  await rename(moved, archivedMoved);
+  assert.equal((await waitForRows((rows) => rows.get("moved")?.archived === true)).get("moved")?.archived, true);
+  await rename(archivedMoved, moved);
+  assert.equal((await waitForRows((rows) => rows.get("moved")?.archived === false)).get("moved")?.archived, false);
+
+  await rename(moved, path.join(roots.deletedSessionsDir, "project", "moved.jsonl"));
+  await rm(vanished);
+  await rename(liveMoved, path.join(roots.deletedSessionsDir, "project", "live-moved.jsonl"));
+  await rm(liveVanished);
+  const after = await readRows();
+  for (const id of ["moved", "vanished", "live-moved", "live-vanished"]) assert.equal(after.has(id), false);
+  assert.equal(after.has("live-new"), true, "a runtime that has not created its first file is not deleted");
+  assert.equal(after.has("project-hidden"), true);
+  assert.equal(after.has("archived-hidden"), true);
+
+  const events = [];
+  const unsubscribe = subscribeActivityEvents((event) => events.push(event));
+  try {
+    await appendFile(projectHiddenFile, `${JSON.stringify({ type: "custom", id: "release", timestamp: "2026-01-01T00:00:03.000Z", customType: "pi-web:worktree-binding", data: { version: 1, action: "release", relation: "creator", projectRoot: repo, worktreePath: linked } })}\n`);
+    const released = await waitForRows((rows) => !rows.has("project-hidden"));
+    assert.equal(released.has("project-hidden"), false);
+    assert.ok(events.some((event) => event.sessionId === "project-hidden" && event.worktreeAssociationChanged === true && event.worktreeProjectKey === repo));
+  } finally { unsubscribe(); }
+
+  const lookup = async (id, includeHidden = true) => (await (await getSessions(new Request(
+    `http://localhost/api/sessions?sessionId=${id}${includeHidden ? "&includeHidden=1" : ""}`,
+  ))).json()).sessions;
+  assert.equal((await lookup("live-new"))[0]?.id, "live-new");
+  assert.deepEqual(await lookup("live-new", false), []);
+  assert.deepEqual(await lookup("live-moved"), []);
+  assert.deepEqual(await lookup("live-vanished"), []);
+});
+
+test("association projection covers nested cwd, storage labels, archive, children and deleted-session exclusion", async () => {
+  const project = path.join(suiteRoot, "projection-repo");
+  const main = project;
+  const task = path.join(project, ".worktrees", "task");
+  await mkdir(task, { recursive: true });
+  const { dev, ino } = await stat(task);
+  const session = (id, cwd, extra = {}) => ({
+    id,
+    path: `/sessions/${id}.jsonl`,
+    cwd,
+    projectRoot: project,
+    created: "2026-01-01T00:00:00.000Z",
+    modified: "2026-01-01T00:00:00.000Z",
+    messageCount: 1,
+    firstMessage: id,
+    ...extra,
+  });
+  const owner = session("owner", main);
+  const childRelation = (parentSessionId, kind = "subagent") => kind === "side"
+    ? { kind, parentSessionId }
+    : { kind, parentSessionId, profile: "worker", description: "child", status: "completed" };
+  const child = session("child", `${task}/src`, { relation: childRelation("owner") });
+  const side = session("side", `${task}/nested`, { relation: childRelation("owner", "side") });
+  const archived = session("archived", task, { archived: true });
+  const orphan = session("orphan", task, { relation: childRelation("missing") });
+  const cycleA = session("cycle-a", task, { relation: childRelation("cycle-b") });
+  const cycleB = session("cycle-b", task, { relation: childRelation("cycle-a") });
+  const deleted = session("deleted", task, { path: `${getPiSessionRoots().deletedSessionsDir}/repo/deleted.jsonl` });
+  const sessions = [
+    owner,
+    child,
+    side,
+    archived,
+    orphan,
+    cycleA,
+    cycleB,
+    deleted,
+    session("ordinary", `${task}/src`),
+    session("favorite", main),
+    session("to-discuss", main),
+    session("to-revise", main),
+    session("completed", main),
+  ];
+  const state = {
+    version: 1,
+    bindings: [{
+      data: { version: 1, action: "bind", relation: "creator", projectRoot: project, worktreePath: task, worktreeIdentity: { dev, ino } },
+      createdAt: "2026-01-01T00:00:00.000Z",
+    }],
+    creations: [],
+    pendingCreations: [],
+    uncertain: false,
+  };
+  const runtime = new Map([["owner", { status: "running", execution: { active: true } }], ["archived", { status: "running" }]]);
+  const registry = new WorktreeAssociationRegistry();
+  for (const row of sessions) registry.upsert(row, row.id === owner.id ? state : undefined);
+  const associations = registry.lookup({
+    projectRoot: project,
+    worktrees: [{ path: main }, { path: task }],
+    favoriteSessionIds: new Set(["favorite"]),
+    categoryBySessionId: new Map([
+      ["to-discuss", "to_discuss"],
+      ["to-revise", "to_revise"],
+      ["completed", "completed"],
+    ]),
+    runtime: (id) => runtime.get(id),
+  });
+  const mainRows = new Map(associations[main].map((row) => [row.id, row]));
+  const taskRows = new Map(associations[task].map((row) => [row.id, row]));
+  assert.deepEqual([...mainRows.keys()].sort(), ["completed", "favorite", "owner", "to-discuss", "to-revise"].sort());
+  assert.deepEqual([...taskRows.keys()].sort(), ["archived", "ordinary", "owner"].sort());
+  assert.equal(mainRows.get("favorite")?.favorite, true);
+  assert.equal(mainRows.get("to-discuss")?.category, "to_discuss");
+  assert.equal(mainRows.get("to-revise")?.category, "to_revise");
+  assert.equal(mainRows.get("completed")?.category, "completed");
+  assert.equal(taskRows.get("archived")?.status, "archived");
+  assert.equal(taskRows.get("archived")?.archived, true);
+  assert.equal(taskRows.get("owner")?.status, "running");
+  assert.ok(taskRows.get("owner")?.relations.includes("creator"));
+  assert.ok(taskRows.get("owner")?.relations.includes("child-cwd"));
+  assert.equal(taskRows.has("deleted"), false);
+  assert.equal(taskRows.has("orphan"), false);
+  assert.equal(taskRows.has("cycle-a"), false);
+  assert.equal(taskRows.has("cycle-b"), false);
+
+  const remounted = new WorktreeAssociationRegistry();
+  remounted.upsert(owner, { ...state, bindings: [{ ...state.bindings[0], data: { ...state.bindings[0].data, worktreeIdentity: { dev: dev + 1, ino } } }] });
+  const remountedAssociations = remounted.lookup({ projectRoot: project, worktrees: [{ path: main }, { path: task }] });
+  assert.ok(remountedAssociations[task].some((row) => row.id === "owner"), "a remount may change st_dev without replacing the worktree");
+
+  const replaced = new WorktreeAssociationRegistry();
+  replaced.upsert(owner, { ...state, bindings: [{ ...state.bindings[0], data: { ...state.bindings[0].data, worktreeIdentity: { dev, ino: ino + 1 } } }] });
+  const unverified = replaced.lookup({ projectRoot: project, worktrees: [{ path: main }, { path: task }] });
+  assert.deepEqual(unverified[task], [], "a replacement directory cannot inherit an old binding");
 });

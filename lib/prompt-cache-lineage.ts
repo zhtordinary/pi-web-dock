@@ -1,10 +1,12 @@
+import { getCurrentSystemMessage, type TranscriptMessages } from "@earendil-works/pi-ai/utils/transcript";
 import type { ExtensionAPI, InlineExtension } from "@earendil-works/pi-coding-agent";
 
 /** Reader-owned session header field. It is not a runtime or transport identity. */
 export const PROMPT_CACHE_LINEAGE_HEADER = "promptCacheLineage";
 export const PROMPT_CACHE_LINEAGE_EXTENSION_NAME = "pi-web-prompt-cache-lineage";
 export const PROMPT_CACHE_LINEAGE_PROVIDER = "openai-codex";
-export const PROMPT_CACHE_LINEAGE_MODEL = "gpt-5.6-luna";
+export const PROMPT_CACHE_LINEAGE_CODEX_API = "openai-codex-responses";
+export const PROMPT_CACHE_LINEAGE_API = "openai-responses";
 export const PROMPT_CACHE_KEY_MAX_LENGTH = 64;
 export const PROMPT_CACHE_AFFINITY = Symbol.for("pi-web:prompt-cache-affinity");
 
@@ -38,10 +40,18 @@ export function promptCacheLineageForCopy(sourceSessionId: string, sourceHeader?
   return effectivePromptCacheKey(sourceSessionId, sourceHeader);
 }
 
-function isTargetModel(model: unknown): boolean {
+/** Only wait for current connections named in the previous prompt; never reuse their old summaries. */
+export function cachedMcpSummaryNamespaces(messages: TranscriptMessages): Set<string> {
+  const section = getCurrentSystemMessage(messages)?.sections?.mcp_servers;
+  if (typeof section !== "string") return new Set();
+  return new Set([...section.matchAll(/^- (mcp__[^\s]+) \((?:codemode|tool_search)\)(?::\s*\S.*)?$/gm)].map((match) => match[1]));
+}
+
+function supportsPromptCacheLineage(model: unknown): boolean {
   if (!model || typeof model !== "object" || Array.isArray(model)) return false;
-  const candidate = model as { provider?: unknown; id?: unknown };
-  return candidate.provider === PROMPT_CACHE_LINEAGE_PROVIDER && candidate.id === PROMPT_CACHE_LINEAGE_MODEL;
+  const candidate = model as { api?: unknown; provider?: unknown };
+  return candidate.api === PROMPT_CACHE_LINEAGE_API
+    || (candidate.provider === PROMPT_CACHE_LINEAGE_PROVIDER && candidate.api === PROMPT_CACHE_LINEAGE_CODEX_API);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -57,7 +67,7 @@ export function applyPromptCacheLineage<T>(
   lineageKey: string | undefined,
   model: unknown,
 ): T {
-  if (!lineageKey || !isTargetModel(model) || !isRecord(payload)) return payload;
+  if (!lineageKey || !supportsPromptCacheLineage(model) || !isRecord(payload)) return payload;
   // Pi omits prompt_cache_key when cacheRetention is "none". Do not turn a
   // disabled-cache request back on, and do not infer cache state elsewhere.
   if (typeof payload.prompt_cache_key !== "string") return payload;

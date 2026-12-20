@@ -13,7 +13,8 @@ const MODEL_CONFIG_LONG_PATHS = new Set(["catalog", "discover", "discover-manage
 const SKILL_LONG_PATHS = new Set(["analyze", "check", "install", "update"]);
 
 function isLongModelConfigRequest(path: readonly string[]): boolean {
-  return path[0] === "models-config" && MODEL_CONFIG_LONG_PATHS.has(path[1] ?? "");
+  return (path[0] === "models-config" && MODEL_CONFIG_LONG_PATHS.has(path[1] ?? ""))
+    || (path[0] === "model-speed" && path[1] === "query");
 }
 
 function isLongRunningRemoteRequest(path: readonly string[], method: string): boolean {
@@ -68,7 +69,7 @@ async function forward(req: Request, path: string[], peerId: string, method: str
   });
   const requestContentType = req.headers.get("content-type");
   if (requestContentType) targetHeaders.set("content-type", requestContentType);
-  for (const header of ["range", "if-range", "if-match", "last-event-id", "x-reader-side-recovery-key"]) {
+  for (const header of ["range", "if-range", "if-match", "if-none-match", "last-event-id", "x-reader-side-recovery-key"]) {
     const value = req.headers.get(header);
     if (value) targetHeaders.set(header, value);
   }
@@ -95,8 +96,19 @@ async function forward(req: Request, path: string[], peerId: string, method: str
   }
 
   const responseHeaders = new Headers();
-  responseHeaders.set("content-type", upstream.headers.get("content-type") ?? "application/json");
-  responseHeaders.set("cache-control", "no-store");
+  const contentType = upstream.headers.get("content-type") ?? "application/json";
+  const sessionImage = path[0] === "sessions" && (path.at(-1) === "image" || path.at(-1) === "tool-result-image");
+  const fileImage = path[0] === "files"
+    && ["read", "download"].includes(url.searchParams.get("type") ?? "")
+    && contentType.toLowerCase().startsWith("image/");
+  const cacheableImage = method === "GET"
+    && (sessionImage || fileImage)
+    && contentType.toLowerCase().startsWith("image/")
+    && (upstream.status === 200 || upstream.status === 304);
+  responseHeaders.set("content-type", contentType);
+  responseHeaders.set("cache-control", cacheableImage
+    ? upstream.headers.get("cache-control") ?? "private, max-age=0, must-revalidate"
+    : "no-store");
   // Preserve the peer's response hardening for file and HTML-preview routes.
   // Dropping these headers would turn authenticated remote SVG/HTML responses
   // into script-capable content in the Pi Web origin.

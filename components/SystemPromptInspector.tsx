@@ -6,11 +6,14 @@ import type {
   PromptRange,
   RuntimeContextSource,
   RuntimeExtensionInspection,
+  RuntimeHarnessComponentEstimate,
   RuntimeInspection,
+  RuntimeMcpInspection,
   RuntimeSkillInspection,
   RuntimeToolInspection,
 } from "@/lib/runtime-inspection";
 import { useI18n } from "@/hooks/useI18n";
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { extensionDisplayName, pluginNameFromSource, pluginSourceKind } from "@/lib/plugin-source";
 import type { ToolEntry } from "@/lib/tool-presets";
 
@@ -21,7 +24,7 @@ interface Props {
   tools?: ToolEntry[] | null;
 }
 
-type InspectorTab = "prompt" | "context" | "tools" | "skills" | "extensions";
+type InspectorTab = "prompt" | "context" | "tools" | "skills" | "extensions" | "mcp";
 
 const TABS: Array<{ id: InspectorTab; key: string }> = [
   { id: "prompt", key: "system.inspection.prompt" },
@@ -29,6 +32,7 @@ const TABS: Array<{ id: InspectorTab; key: string }> = [
   { id: "tools", key: "system.inspection.tools" },
   { id: "skills", key: "system.inspection.skills" },
   { id: "extensions", key: "system.inspection.extensions" },
+  { id: "mcp", key: "system.inspection.mcp" },
 ];
 
 function rangeLabel(range: PromptRange | undefined, t: (key: string, params?: Record<string, string | number>) => string): string | null {
@@ -38,6 +42,24 @@ function rangeLabel(range: PromptRange | undefined, t: (key: string, params?: Re
 
 function hashLabel(hash: string | undefined): string | null {
   return hash ? `${hash.slice(0, 12)}…` : null;
+}
+
+export function formatCompactCount(count: number, locale: string): string {
+  const normalized = Number.isFinite(count) ? count : 0;
+  const absolute = Math.abs(normalized);
+  const units = [
+    { value: 1_000_000_000, suffix: "B" },
+    { value: 1_000_000, suffix: "M" },
+    { value: 1_000, suffix: "K" },
+  ];
+  let unitIndex = units.findIndex((unit) => absolute >= unit.value);
+  if (unitIndex < 0) return normalized.toLocaleString(locale);
+  let value = normalized / units[unitIndex].value;
+  if (unitIndex > 0 && Math.abs(Number(value.toFixed(2))) >= 1_000) {
+    unitIndex -= 1;
+    value = normalized / units[unitIndex].value;
+  }
+  return `${value.toLocaleString(locale, { maximumFractionDigits: 2 })}${units[unitIndex].suffix}`;
 }
 
 function jsonText(value: unknown): string {
@@ -134,7 +156,683 @@ function SectionEmpty({ children }: { children: React.ReactNode }) {
   return <div style={{ padding: "24px 16px", color: "var(--text-muted)", fontSize: 12, textAlign: "center", fontStyle: "italic" }}>{children}</div>;
 }
 
-function ContextSourceRow({ item, t }: { item: RuntimeContextSource; t: (key: string, params?: Record<string, string | number>) => string }) {
+const INLINE_EXTENSION_LABEL_KEYS: Record<string, string> = {
+  "pi-web-session-control": "i18n.builtinRuntimeExtensionSessionControl",
+  "pi-web-project-command-environment": "i18n.builtinRuntimeExtensionProjectCommandEnvironment",
+  "pi-web-project-command-powershell": "i18n.builtinRuntimeExtensionPowerShell",
+  "pi-web-worktree-create": "i18n.builtinRuntimeExtensionWorktreeCreate",
+  "pi-web-subagents": "i18n.builtinRuntimeExtensionSubagents",
+};
+
+function rawHarnessSourceName(source: string | undefined, t: (key: string, params?: Record<string, string | number>) => string): string {
+  if (!source || source === "unknown") return t("system.inspection.unknownSource");
+  if (source === "builtin") return t("system.inspection.sourceBuiltin");
+  if (source.startsWith("builtin:")) {
+    const builtinName = source.slice("builtin:".length);
+    if (builtinName === "codemode") return "Pi Codemode";
+    if (builtinName === "tool-search") return "Pi Tool Search";
+    return `Pi ${builtinName}`;
+  }
+  if (source === "inline") return t("system.inspection.sourceInline");
+  if (source.startsWith("inline:")) {
+    const inlineName = source.slice("inline:".length);
+    const labelKey = INLINE_EXTENSION_LABEL_KEYS[inlineName];
+    if (labelKey) return t(labelKey);
+    return inlineName.startsWith("pi-web-") ? inlineName.slice("pi-web-".length) : inlineName;
+  }
+  if (pluginSourceKind(source) === "local" && /\.(?:[cm]?[jt]sx?|mjs|cjs)$/i.test(source)) {
+    return extensionDisplayName(source);
+  }
+  return pluginNameFromSource(source);
+}
+
+function duplicatedHarnessSourceNames(components: RuntimeHarnessComponentEstimate[], t: (key: string, params?: Record<string, string | number>) => string): Set<string> {
+  const seen = new Map<string, Set<string>>();
+  for (const item of components) {
+    if (item.id !== "tool:source") continue;
+    const label = rawHarnessSourceName(item.source, t);
+    const rawSet = seen.get(label) ?? new Set<string>();
+    rawSet.add(item.source ?? "");
+    seen.set(label, rawSet);
+  }
+  const duplicated = new Set<string>();
+  for (const [label, rawSet] of seen) {
+    if (rawSet.size > 1) duplicated.add(label);
+  }
+  return duplicated;
+}
+
+function harnessSourceLabel(
+  source: string | undefined,
+  t: (key: string, params?: Record<string, string | number>) => string,
+  duplicatedNames?: Set<string>,
+): string {
+  const base = rawHarnessSourceName(source, t);
+  if (
+    !source
+    || source === "builtin"
+    || source.startsWith("builtin:")
+    || source === "inline"
+    || source.startsWith("inline:")
+    || source === "unknown"
+    || !duplicatedNames?.has(base)
+  ) {
+    return base;
+  }
+  const kindKey = pluginSourceKind(source) === "npm"
+    ? "system.inspection.sourceNpm"
+    : pluginSourceKind(source) === "git"
+      ? "system.inspection.sourceGit"
+      : "system.inspection.sourceLocal";
+  return `${base} (${t(kindKey)})`;
+}
+
+function harnessComponentLabel(
+  item: RuntimeHarnessComponentEstimate,
+  t: (key: string, params?: Record<string, string | number>) => string,
+  duplicatedNames?: Set<string>,
+  compactSource = false,
+): string {
+  const labels: Record<string, string> = {
+    "system-prompt": "system.inspection.componentSystemPrompt",
+    "tool-declarations": "system.inspection.componentToolDeclarations",
+    "prompt:agent-files": "system.inspection.componentAgentFiles",
+    "prompt:system-prompt-file": "system.inspection.componentSystemPromptFile",
+    "prompt:append-system-prompts": "system.inspection.componentAppendPrompts",
+    "prompt:skills": "system.inspection.componentSkillList",
+    "prompt:rules": "system.inspection.componentPromptRules",
+    "prompt:tool-catalog": "system.inspection.componentToolCatalog",
+    "prompt:mcp": "system.inspection.componentMcpPrompt",
+    "prompt:docs": "system.inspection.componentPromptDocs",
+    "prompt:base": "system.inspection.componentPromptBase",
+    "prompt:other": "system.inspection.componentOtherPrompt",
+    "tool:mcp:initial": "system.inspection.componentMcpSchemas",
+    "tool:mcp:dynamic": "system.inspection.componentMcpDynamic",
+    "tool:dynamic": "system.inspection.componentDynamicTools",
+    "tool:serialization:initial": "system.inspection.componentSerialization",
+  };
+  if (item.id === "prompt:agent-files") {
+    return t(item.source === "global"
+      ? "system.inspection.componentGlobalAgentFile"
+      : item.source === "project"
+        ? "system.inspection.componentProjectAgentFile"
+        : "system.inspection.componentOtherAgentFiles");
+  }
+  const key = labels[item.id];
+  if (key) return t(key);
+  if (item.id === "prompt:section") {
+    return `${t("system.inspection.componentPromptSection")} · ${item.source ?? ""}`;
+  }
+  if (item.id === "tool:source") {
+    const sourceLabel = harnessSourceLabel(item.source, t, duplicatedNames);
+    return compactSource ? sourceLabel : `${t("system.inspection.componentToolSource")} · ${sourceLabel}`;
+  }
+  return item.id;
+}
+
+function harnessOriginLabel(
+  item: RuntimeHarnessComponentEstimate,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string | null {
+  if (item.id === "prompt:agent-files") {
+    return t(item.source === "global" ? "system.inspection.originGlobalFile" : item.source === "project" ? "system.inspection.originProjectFile" : "system.inspection.originExternalInjection");
+  }
+  if (item.id === "prompt:skills") return t("system.inspection.originRuntimeLoaded");
+  if (item.id === "prompt:rules" || item.id === "prompt:tool-catalog") return t("system.inspection.originPiAssembly");
+  if (item.id === "prompt:section") return t("system.inspection.originExternalInjection");
+  if (item.id === "prompt:base" || item.id === "prompt:docs") return t("system.inspection.originPiRuntime");
+  if (item.id === "prompt:other") return t("system.inspection.originReaderGrouping");
+  if (item.id === "prompt:mcp") return t("system.inspection.originRuntimeIntegration");
+  if (item.id === "tool:serialization:initial") return t("system.inspection.originPiAssembly");
+  if (item.id === "tool:dynamic" || item.id === "tool:mcp:initial" || item.id === "tool:mcp:dynamic") return t("system.inspection.originRuntimeIntegration");
+  if (item.id === "tool:source") {
+    const source = item.source ?? "";
+    if (source === "builtin" || source.startsWith("builtin:")) return t("system.inspection.originPiCore");
+    if (source === "inline" || source.startsWith("inline:")) return t("system.inspection.originReaderInline");
+    if (pluginSourceKind(source) === "npm") return t("system.inspection.originPackage");
+    if (pluginSourceKind(source) === "git") return t("system.inspection.sourceGit");
+    if (pluginSourceKind(source) === "local") return t("system.inspection.sourceLocal");
+    return t("system.inspection.originRuntimeIntegration");
+  }
+  return null;
+}
+
+function HarnessOriginTag({ item, t }: { item: RuntimeHarnessComponentEstimate; t: (key: string, params?: Record<string, string | number>) => string }) {
+  const label = harnessOriginLabel(item, t);
+  if (!label) return null;
+  return (
+    <span
+      title={item.source}
+      style={{
+        flexShrink: 0,
+        padding: "1px 5px",
+        border: "1px solid var(--border)",
+        borderRadius: 999,
+        background: "var(--bg-panel)",
+        color: "var(--text-dim)",
+        fontSize: 9,
+        lineHeight: 1.25,
+        whiteSpace: "nowrap",
+      }}
+    >
+      {label}
+    </span>
+  );
+}
+
+function formatToolPreview(tools: string[] | undefined): string | null {
+  if (!tools || tools.length === 0) return null;
+  const joined = tools.join(", ");
+  if (joined.length <= 28) return joined;
+  const selected: string[] = [];
+  let length = 0;
+  for (const name of tools) {
+    const nextLength = length === 0 ? name.length : length + 2 + name.length;
+    if (selected.length > 0 && nextLength > 22) break;
+    selected.push(name);
+    length = nextLength;
+  }
+  const remaining = tools.length - selected.length;
+  return remaining > 0 ? `${selected.join(", ")} +${remaining}` : selected.join(", ");
+}
+
+function harnessDeliveryLabel(delivery: RuntimeHarnessComponentEstimate["delivery"], t: (key: string, params?: Record<string, string | number>) => string): string {
+  return delivery === "every-request"
+    ? t("system.inspection.deliveryEveryRequest")
+    : delivery === "on-demand"
+      ? t("system.inspection.deliveryOnDemand")
+      : t("system.inspection.deliveryNotSent");
+}
+
+function harnessShareLabel(partTokens: number, totalTokens: number): string {
+  if (totalTokens <= 0 || partTokens <= 0) return "0%";
+  const percent = Math.round((partTokens / totalTokens) * 100);
+  return percent === 0 ? "<1%" : `${percent}%`;
+}
+
+function harnessShowItemCount(item: RuntimeHarnessComponentEstimate): boolean {
+  if (item.count === undefined) return false;
+  return item.id === "tool:source"
+    || item.id === "tool:mcp:initial"
+    || item.id === "prompt:agent-files"
+    || item.id === "prompt:append-system-prompts"
+    || item.id === "prompt:skills";
+}
+
+function sortHarnessChildren(items: RuntimeHarnessComponentEstimate[]): RuntimeHarnessComponentEstimate[] {
+  const deliveryRank = (delivery: RuntimeHarnessComponentEstimate["delivery"]) => (delivery === "every-request" ? 0 : delivery === "on-demand" ? 1 : 2);
+  return [...items].sort((left, right) =>
+    deliveryRank(left.delivery) - deliveryRank(right.delivery)
+    || right.estimatedTokens - left.estimatedTokens
+    || right.characters - left.characters
+  );
+}
+
+const HARNESS_PREVIEW_ROWS = 5;
+
+function HarnessBreakdownColumn({
+  group,
+  title,
+  count,
+  groupTokens,
+  harnessTotalTokens,
+  rows,
+  duplicatedNames,
+  t,
+  locale,
+  expandedTail,
+  onToggleTail,
+}: {
+  group: "system-prompt" | "tool-declarations";
+  title: string;
+  count?: number;
+  groupTokens: number;
+  harnessTotalTokens: number;
+  rows: RuntimeHarnessComponentEstimate[];
+  duplicatedNames: Set<string>;
+  t: (key: string, params?: Record<string, string | number>) => string;
+  locale: string;
+  expandedTail: boolean;
+  onToggleTail: () => void;
+}) {
+  const hasTail = rows.length > HARNESS_PREVIEW_ROWS + 1;
+  const visibleRows = hasTail && !expandedTail ? rows.slice(0, HARNESS_PREVIEW_ROWS) : rows;
+  const tailRows = hasTail ? rows.slice(HARNESS_PREVIEW_ROWS) : [];
+  const tailTokens = tailRows.reduce((sum, item) => sum + item.estimatedTokens, 0);
+  const tailToolCount = tailRows.reduce((sum, item) => sum + (item.id === "tool:source" || item.id === "tool:mcp:initial" ? (item.count ?? 0) : 0), 0);
+  const dotColor = group === "system-prompt" ? "var(--accent)" : "color-mix(in srgb, var(--text-muted) 65%, transparent)";
+  const headingBorder = group === "system-prompt"
+    ? "1px solid color-mix(in srgb, var(--accent) 46%, var(--border))"
+    : "1px solid color-mix(in srgb, var(--text-muted) 38%, var(--border))";
+
+  return (
+    <div style={{ minWidth: 0 }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "baseline",
+          justifyContent: "space-between",
+          gap: 8,
+          paddingBottom: 4,
+          marginBottom: 3,
+          borderBottom: headingBorder,
+          fontSize: 10.5,
+        }}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "var(--text)", fontWeight: 600, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: 999, background: dotColor, flexShrink: 0 }} />
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{title}</span>
+          {count !== undefined && (
+            <span style={{ color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontWeight: 400, fontSize: 10, fontVariantNumeric: "tabular-nums" }}>
+              ({count.toLocaleString(locale)})
+            </span>
+          )}
+        </span>
+        <span style={{ flexShrink: 0, color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 10, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
+          {formatCompactCount(groupTokens, locale)} · {harnessShareLabel(groupTokens, harnessTotalTokens)}
+        </span>
+      </div>
+
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "minmax(0, 1fr) max-content auto",
+          columnGap: 10,
+          rowGap: 0,
+          alignItems: "baseline",
+          minWidth: 0,
+        }}
+      >
+        {visibleRows.map((item) => {
+          const label = harnessComponentLabel(item, t, duplicatedNames, true);
+          const showCount = harnessShowItemCount(item);
+          const toolPreview = formatToolPreview(item.tools);
+          const tooltipParts = [
+            item.source,
+            item.tools?.length ? item.tools.join(", ") : null,
+            `${item.estimatedTokens.toLocaleString(locale)} tokens`,
+            `${item.characters.toLocaleString(locale)} ${t("system.inspection.characters")}`,
+          ].filter(Boolean);
+          return (
+            <div key={`${item.id}:${item.source ?? ""}:${item.delivery}`} style={{ display: "contents" }}>
+              <div
+                title={tooltipParts.join(" · ")}
+                style={{
+                  display: "flex",
+                  alignItems: "baseline",
+                  gap: 5,
+                  minWidth: 0,
+                  padding: "2px 0",
+                  fontSize: 11,
+                  lineHeight: 1.4,
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "baseline", gap: 4, flex: toolPreview ? "0 1 auto" : "1 1 auto", minWidth: 0 }}>
+                  <span style={{ color: "var(--text-muted)", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {label}
+                  </span>
+                  {showCount && (
+                    <span style={{ flexShrink: 0, color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 10, fontVariantNumeric: "tabular-nums" }}>
+                      ({item.count!.toLocaleString(locale)})
+                    </span>
+                  )}
+                </span>
+                {toolPreview && (
+                  <span style={{ flex: "1 1 0%", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 10 }}>
+                    : {toolPreview}
+                  </span>
+                )}
+              </div>
+              <span
+                data-harness-origin-slot="true"
+                style={{
+                  display: "flex",
+                  alignItems: "baseline",
+                  justifyContent: "flex-start",
+                  minWidth: 0,
+                  padding: "2px 0",
+                }}
+              >
+                <HarnessOriginTag item={item} t={t} />
+              </span>
+              <div style={{ display: "inline-flex", alignItems: "baseline", justifySelf: "end", gap: 8, flexShrink: 0, padding: "2px 0", fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums" }}>
+                <span style={{ color: "var(--text)", fontSize: 11, fontWeight: 500 }}>{formatCompactCount(item.estimatedTokens, locale)}</span>
+                <span style={{ color: "var(--text-dim)", fontSize: 10, minWidth: 28, textAlign: "right" }}>{harnessShareLabel(item.estimatedTokens, groupTokens)}</span>
+              </div>
+            </div>
+          );
+        })}
+
+        {hasTail && (
+          <button
+            type="button"
+            aria-expanded={expandedTail}
+            onClick={onToggleTail}
+            style={{
+              gridColumn: "1 / -1",
+              width: "100%",
+              display: "flex",
+              alignItems: "baseline",
+              justifyContent: "space-between",
+              gap: 10,
+              padding: "2px 0",
+              marginTop: 1,
+              border: 0,
+              background: "none",
+              cursor: "pointer",
+              font: "inherit",
+              fontSize: 11,
+              lineHeight: 1.4,
+              textAlign: "left",
+            }}
+          >
+            <span style={{ color: "var(--accent)", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {expandedTail
+                ? `▾ ${t("system.inspection.harnessLessItems", { count: tailRows.length })}`
+                : `▸ ${tailToolCount > 0
+                  ? t("system.inspection.harnessMoreItemsWithTools", { count: tailRows.length, tools: tailToolCount.toLocaleString(locale) })
+                  : t("system.inspection.harnessMoreItems", { count: tailRows.length })}`}
+            </span>
+            {!expandedTail && (
+              <span style={{ display: "inline-flex", alignItems: "baseline", gap: 8, flexShrink: 0, fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums" }}>
+                <span style={{ color: "var(--text-muted)", fontSize: 11, fontWeight: 500 }}>{formatCompactCount(tailTokens, locale)}</span>
+                <span style={{ color: "var(--text-dim)", fontSize: 10, minWidth: 28, textAlign: "right" }}>{harnessShareLabel(tailTokens, groupTokens)}</span>
+              </span>
+            )}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function HarnessBreakdown({
+  inspection,
+  promptTokens,
+  toolDefinitionTokens,
+  harnessTokens,
+  t,
+  locale,
+}: {
+  inspection: RuntimeInspection;
+  promptTokens: number;
+  toolDefinitionTokens: number;
+  harnessTokens: number;
+  t: (key: string, params?: Record<string, string | number>) => string;
+  locale: string;
+}) {
+  const isMobile = useIsMobile();
+  const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
+  const expanded = expandedOverride ?? !isMobile;
+  const [expandedTailGroups, setExpandedTailGroups] = useState<Record<string, boolean>>({});
+  const components = useMemo(() => inspection.harnessContext?.components ?? [], [inspection.harnessContext]);
+  const duplicatedNames = useMemo(() => duplicatedHarnessSourceNames(components, t), [components, t]);
+
+  const promptTotalRow = components.find((item) => item.id === "system-prompt");
+  const toolTotalRow = components.find((item) => item.id === "tool-declarations");
+  const promptTotal = promptTotalRow?.estimatedTokens ?? promptTokens;
+  const toolTotal = toolTotalRow?.estimatedTokens ?? toolDefinitionTokens;
+  const toolCount = toolTotalRow?.count ?? inspection.harnessContext?.toolDefinitions.count;
+  const shareDenominator = promptTotal + toolTotal > 0 ? promptTotal + toolTotal : harnessTokens;
+  const promptPercentValue = shareDenominator > 0 ? Math.round((promptTotal / shareDenominator) * 100) : 0;
+  const toolPercentValue = shareDenominator > 0 ? Math.round((toolTotal / shareDenominator) * 100) : 0;
+
+  const columns = (["system-prompt", "tool-declarations"] as const).map((group) => {
+    const total = components.find((item) => item.id === group);
+    const rows = sortHarnessChildren(
+      components.filter((item) => item.group === group && !item.additive && item.delivery === "every-request" && item.estimatedTokens > 0),
+    );
+    return {
+      group,
+      title: group === "system-prompt" ? t("system.inspection.prompt") : t("system.inspection.harnessToolDeclarations"),
+      count: group === "tool-declarations" ? (total?.count ?? toolCount) : undefined,
+      groupTokens: total?.estimatedTokens ?? (group === "system-prompt" ? promptTotal : toolTotal),
+      rows,
+    };
+  }).filter((column) => column.rows.length > 0);
+
+  const equationItems = (
+    <>
+      <span style={{ color: "var(--text-muted)", fontVariantNumeric: "tabular-nums" }}>
+        {t("system.inspection.prompt")}{" "}
+        <strong style={{ color: "var(--text)", fontFamily: "var(--font-mono)", fontWeight: 600 }}>{formatCompactCount(promptTotal, locale)}</strong>
+      </span>
+      {(toolTotal > 0 || (toolCount ?? 0) > 0) && (
+        <>
+          <span aria-hidden="true" style={{ color: "var(--text-dim)" }}>+</span>
+          <span style={{ color: "var(--text-muted)", fontVariantNumeric: "tabular-nums" }}>
+            {t("system.inspection.harnessToolDeclarations")}
+            {toolCount !== undefined ? ` (${toolCount.toLocaleString(locale)})` : ""}{" "}
+            <strong style={{ color: "var(--text)", fontFamily: "var(--font-mono)", fontWeight: 600 }}>{formatCompactCount(toolTotal, locale)}</strong>
+          </span>
+        </>
+      )}
+    </>
+  );
+  const requestEquation = (
+    <>
+      <span style={{ color: "var(--text)", fontWeight: 600 }}>{t("system.inspection.harnessEveryRequest")}</span>
+      {equationItems}
+      <span aria-hidden="true" style={{ color: "var(--text-dim)" }}>=</span>
+      <strong style={{ color: "var(--text)", fontFamily: "var(--font-mono)", fontWeight: 600, whiteSpace: "nowrap" }}>{formatCompactCount(harnessTokens, locale)} tokens</strong>
+    </>
+  );
+
+  return (
+    <div
+      data-harness-breakdown
+      style={{
+        marginTop: 7,
+        padding: "8px 10px",
+        border: "1px solid var(--border)",
+        borderRadius: 6,
+        background: "var(--bg)",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "4px 10px" }}>
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "3px 7px", minWidth: 0, fontSize: 11 }}>
+          {requestEquation}
+        </div>
+
+        {columns.length > 0 && (
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => setExpandedOverride((prev) => !(prev ?? !isMobile))}
+              style={{
+                padding: "2px 7px",
+                border: "1px solid var(--border)",
+                borderRadius: 4,
+                background: "var(--bg-panel)",
+                color: "var(--text-muted)",
+                cursor: "pointer",
+                fontSize: 10,
+                lineHeight: 1.4,
+                whiteSpace: "nowrap",
+              }}
+            >
+              {expanded ? `${t("system.inspection.harnessCollapse")} ▴` : `${t("system.inspection.harnessExpand")} ▾`}
+            </button>
+        )}
+      </div>
+
+      {shareDenominator > 0 && (
+        <div
+          style={{
+            marginTop: 6,
+            display: "flex",
+            alignItems: "stretch",
+            gap: promptTotal > 0 && toolTotal > 0 ? 3 : 0,
+          }}
+        >
+          {promptTotal > 0 && (
+            <div
+              title={`${t("system.inspection.prompt")} · ${formatCompactCount(promptTotal, locale)} tokens (${harnessShareLabel(promptTotal, shareDenominator)})`}
+              style={{
+                width: `${(promptTotal / shareDenominator) * 100}%`,
+                minWidth: 4,
+                height: 20,
+                padding: "0 7px",
+                borderRadius: 4,
+                border: "1px solid color-mix(in srgb, var(--accent) 36%, transparent)",
+                background: "color-mix(in srgb, var(--accent) 13%, var(--bg-panel))",
+                color: "var(--accent)",
+                fontSize: 10,
+                fontWeight: 600,
+                fontVariantNumeric: "tabular-nums",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 4,
+                overflow: "hidden",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {promptPercentValue >= (isMobile ? 34 : 22) ? (
+                <>
+                  <span>{t("system.inspection.prompt")}</span>
+                  <span style={{ fontFamily: "var(--font-mono)" }}>{harnessShareLabel(promptTotal, shareDenominator)}</span>
+                </>
+              ) : promptPercentValue >= 10 ? (
+                <span style={{ fontFamily: "var(--font-mono)" }}>{harnessShareLabel(promptTotal, shareDenominator)}</span>
+              ) : null}
+            </div>
+          )}
+          {toolTotal > 0 && (
+            <div
+              title={`${t("system.inspection.harnessToolDeclarations")} · ${formatCompactCount(toolTotal, locale)} tokens (${harnessShareLabel(toolTotal, shareDenominator)})`}
+              style={{
+                flex: "1 1 0%",
+                minWidth: 4,
+                height: 20,
+                padding: "0 7px",
+                borderRadius: 4,
+                border: "1px solid var(--border)",
+                background: "color-mix(in srgb, var(--text-muted) 11%, var(--bg-panel))",
+                color: "var(--text)",
+                fontSize: 10,
+                fontWeight: 600,
+                fontVariantNumeric: "tabular-nums",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 4,
+                overflow: "hidden",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {toolPercentValue >= (isMobile ? 34 : 22) ? (
+                <>
+                  <span>{t("system.inspection.harnessToolDeclarations")}</span>
+                  <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>{harnessShareLabel(toolTotal, shareDenominator)}</span>
+                </>
+              ) : toolPercentValue >= 10 ? (
+                <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>{harnessShareLabel(toolTotal, shareDenominator)}</span>
+              ) : null}
+            </div>
+          )}
+        </div>
+      )}
+
+      {expanded && columns.length > 0 && (
+        <div
+          data-harness-columns
+          style={{
+            position: "relative",
+            display: "grid",
+            gridTemplateColumns: isMobile || columns.length === 1 ? "minmax(0, 1fr)" : "repeat(2, minmax(0, 1fr))",
+            columnGap: isMobile ? 0 : "clamp(40px, 3.5vw, 68px)",
+            rowGap: 10,
+            marginTop: 8,
+            paddingTop: 7,
+            paddingRight: 4,
+            borderTop: "1px solid var(--border)",
+            maxHeight: "min(230px, 30vh)",
+            overflowY: "auto",
+          }}
+        >
+          {columns.map((column) => (
+            <HarnessBreakdownColumn
+              key={column.group}
+              group={column.group}
+              title={column.title}
+              count={column.count}
+              groupTokens={column.groupTokens}
+              harnessTotalTokens={shareDenominator}
+              rows={column.rows}
+              duplicatedNames={duplicatedNames}
+              t={t}
+              locale={locale}
+              expandedTail={Boolean(expandedTailGroups[column.group])}
+              onToggleTail={() => setExpandedTailGroups((prev) => ({ ...prev, [column.group]: !prev[column.group] }))}
+            />
+          ))}
+          {columns.length > 1 && (
+            <span
+              data-harness-divider
+              aria-hidden="true"
+              style={{
+                display: isMobile ? "none" : "block",
+                position: "absolute",
+                top: 7,
+                bottom: 0,
+                left: "50%",
+                width: 1,
+                transform: "translateX(-50%)",
+                background: "color-mix(in srgb, var(--border) 72%, var(--bg))",
+                pointerEvents: "none",
+              }}
+            />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function HarnessComposition({ inspection, t, locale }: { inspection: RuntimeInspection; t: (key: string, params?: Record<string, string | number>) => string; locale: string }) {
+  const components = inspection.harnessContext?.components ?? [];
+  if (!inspection.harnessContext || components.length === 0) return null;
+  const duplicatedNames = duplicatedHarnessSourceNames(components, t);
+  const orderedComponents = (["system-prompt", "tool-declarations"] as const).flatMap((group) => {
+    const total = components.find((item) => item.id === group && item.additive);
+    const children = sortHarnessChildren(components.filter((item) => item.group === group && !item.additive));
+    return [...(total ? [total] : []), ...children];
+  });
+  const displayList = orderedComponents.length > 0 ? orderedComponents : components;
+  return (
+    <div style={{ padding: "10px 0 12px", borderBottom: "1px solid var(--border)" }}>
+      <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <strong style={{ color: "var(--text)", fontSize: 12 }}>{t("system.inspection.compositionTitle")}</strong>
+        <span style={{ color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 10, fontVariantNumeric: "tabular-nums" }}>
+          {formatCompactCount(inspection.harnessContext.estimatedTokens, locale)} tokens
+        </span>
+      </div>
+      <div style={{ marginTop: 4, color: "var(--text-muted)", fontSize: 10, lineHeight: 1.4 }}>{t("system.inspection.compositionHint")}</div>
+      <div style={{ marginTop: 7 }}>
+        {displayList.map((item) => {
+          const toolPreview = formatToolPreview(item.tools);
+          const titleText = [item.source, item.tools?.join(", ")].filter(Boolean).join(" · ") || undefined;
+          return (
+            <div key={`${item.id}:${item.source ?? ""}:${item.delivery}`} title={titleText} style={{ display: "flex", alignItems: "baseline", gap: 8, padding: item.additive ? "5px 0" : "4px 0 4px 12px", borderTop: "1px solid color-mix(in srgb, var(--border) 55%, transparent)", fontSize: 10 }}>
+              <div style={{ minWidth: 0, flex: "1 1 auto", color: item.additive ? "var(--text)" : "var(--text-muted)", fontWeight: item.additive ? 600 : 400, overflowWrap: "anywhere" }}>
+                {harnessComponentLabel(item, t, duplicatedNames)}
+                {item.count !== undefined && <span style={{ color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums" }}> · {item.count}</span>}
+                <HarnessOriginTag item={item} t={t} />
+                {toolPreview && <span style={{ marginLeft: 6, color: "var(--text-dim)", fontFamily: "var(--font-mono)" }}>{toolPreview}</span>}
+              </div>
+              <span style={{ flexShrink: 0, color: "var(--text-dim)" }}>{harnessDeliveryLabel(item.delivery, t)}</span>
+              <span style={{ flexShrink: 0, color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums" }}>{formatCompactCount(item.estimatedTokens, locale)} tokens</span>
+            </div>
+          );
+        })}
+      </div>
+      <div style={{ marginTop: 6, color: "var(--text-dim)", fontSize: 10 }}>{t("system.inspection.compositionNoDoubleCount")}</div>
+    </div>
+  );
+}
+
+function ContextSourceRow({ item, t, locale }: { item: RuntimeContextSource; t: (key: string, params?: Record<string, string | number>) => string; locale: string }) {
   const kindKey = item.kind === "agent-file"
     ? "system.inspection.agentFile"
     : item.kind === "system-prompt-file"
@@ -152,7 +850,8 @@ function ContextSourceRow({ item, t }: { item: RuntimeContextSource; t: (key: st
           <div style={{ marginTop: 4, color: "var(--text-muted)", fontFamily: "var(--font-mono)", fontSize: 11, overflowWrap: "anywhere" }}>{item.path}</div>
         </div>
         <div style={{ flexShrink: 0, color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 10, textAlign: "right" }}>
-          {item.characters ?? 0} {t("system.inspection.characters")}
+          {item.inSystemPrompt && <div>{formatCompactCount(item.promptCharacters ?? item.characters ?? 0, locale)} {t("system.inspection.promptCharacters")} · {formatCompactCount(Math.ceil((item.promptCharacters ?? item.characters ?? 0) / 4), locale)} tokens</div>}
+          {item.characters !== undefined && item.promptCharacters !== undefined && item.characters !== item.promptCharacters && <div>{t("system.inspection.sourceCharacters")}: {formatCompactCount(item.characters, locale)}</div>}
           {item.sha256 && <div title={item.sha256}>SHA {hashLabel(item.sha256)}</div>}
         </div>
       </div>
@@ -219,6 +918,47 @@ function ToolRow({ item, t }: { item: RuntimeToolInspection; t: (key: string, pa
           <ul style={{ margin: "5px 0 0 18px", padding: 0 }}>{item.promptGuidelines.map((guideline) => <li key={guideline}>{guideline}</li>)}</ul>
         </details>
       )}
+    </div>
+  );
+}
+
+function McpRow({ item, t }: { item: RuntimeMcpInspection; t: (key: string, params?: Record<string, string | number>) => string }) {
+  const stateLabel = item.state === "ready"
+    ? t("system.inspection.mcpStateReady")
+    : item.state === "connecting"
+      ? t("system.inspection.mcpStateConnecting")
+      : item.state === "needs-auth"
+        ? t("system.inspection.mcpStateNeedsAuth")
+        : item.state === "failed"
+          ? t("system.inspection.mcpStateFailed")
+          : item.state === "disconnected"
+            ? t("system.inspection.mcpStateDisconnected")
+            : item.state === "not-trusted"
+              ? t("system.inspection.mcpStateNotTrusted")
+              : item.state === "not-registered"
+                ? t("system.inspection.mcpStateNotRegistered")
+                : t("system.inspection.mcpStateUnknown");
+  const exposureLabel = item.exposure === "direct"
+    ? t("system.inspection.mcpExposureDirect")
+    : item.exposure === "codemode"
+      ? t("system.inspection.mcpExposureCodemode")
+      : item.exposure === "deferred"
+        ? t("system.inspection.mcpExposureDeferred")
+        : t("system.inspection.mcpExposureUnknown");
+  const stateTone = item.state === "ready" ? "good" : item.state === "unknown" ? "muted" : "warn";
+  return (
+    <div style={{ padding: "10px 0", borderBottom: "1px solid var(--border)" }}>
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+        <strong style={{ color: "var(--text)", fontFamily: "var(--font-mono)", fontSize: 12 }}>{item.name}</strong>
+        <StatusPill tone={stateTone}>{stateLabel}</StatusPill>
+        <StatusPill>{exposureLabel}</StatusPill>
+        <span style={{ color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 10 }}>
+          {item.tools.modelVisible}/{item.tools.total} {t("system.inspection.mcpTools")}
+        </span>
+      </div>
+      <div style={{ marginTop: 4, color: "var(--text-muted)", fontFamily: "var(--font-mono)", fontSize: 10, overflowWrap: "anywhere" }}>{item.namespace}</div>
+      {item.summary && <div style={{ marginTop: 4, color: "var(--text-muted)", fontSize: 11, lineHeight: 1.45 }}>{item.summary}</div>}
+      {item.error && <div style={{ marginTop: 4, color: "#9a3412", fontSize: 10, overflowWrap: "anywhere" }}>{item.error}</div>}
     </div>
   );
 }
@@ -355,6 +1095,7 @@ export function SystemPromptInspector({ prompt, inspection, tools }: Props) {
         name: tool.name,
         description: tool.description,
         active: tool.active,
+        exposure: "direct",
         mentionedInSystemPrompt: false,
         parameters: tool.parameters ?? {},
         promptGuidelines: tool.promptGuidelines ?? [],
@@ -363,8 +1104,6 @@ export function SystemPromptInspector({ prompt, inspection, tools }: Props) {
     };
   }, [inspection, tools]);
   const activeTools = useMemo(() => displayInspection?.tools.filter((item) => item.active).length ?? 0, [displayInspection]);
-  const loadedExtensions = useMemo(() => displayInspection?.extensions.filter((item) => item.status === "loaded").length ?? 0, [displayInspection]);
-  const failedExtensions = useMemo(() => displayInspection?.extensions.filter((item) => item.status === "failed").length ?? 0, [displayInspection]);
 
   type SkillFilter = "all" | "in-prompt" | "explicit-only" | "not-in-prompt";
   type ToolFilter = "all" | "active" | "inactive";
@@ -425,17 +1164,29 @@ export function SystemPromptInspector({ prompt, inspection, tools }: Props) {
     if (contextFilter === "not-in-prompt") return allContextSources.filter((item) => !item.inSystemPrompt);
     return allContextSources;
   }, [allContextSources, contextFilter]);
+  const promptVisibleSkills = useMemo(() => allSkills.filter((skill) => skill.promptVisible).length, [allSkills]);
+  const allMcp = useMemo(() => displayInspection?.mcp ?? [], [displayInspection]);
+  const promptTokens = inspection?.systemPrompt.estimatedTokens ?? Math.ceil((prompt ?? "").length / 4);
+  const toolDefinitionTokens = inspection?.harnessContext?.toolDefinitions.estimatedTokens ?? 0;
+  const harnessTokens = inspection?.harnessContext?.estimatedTokens ?? promptTokens;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "min(680px, 78vh)", maxHeight: "min(680px, 78vh)", background: "var(--bg-panel)", borderBottom: "1px solid var(--border)" }}>
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", maxHeight: "100%", background: "var(--bg-panel)" }}>
       <div style={{ flex: "0 0 auto", padding: "11px 14px 10px", borderBottom: "1px solid var(--border)" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
             <span style={{ color: "var(--text)", fontSize: 13, fontWeight: 650 }}>{t("system.inspection.title")}</span>
             {inspection && <StatusPill tone="good">{t("system.inspection.snapshot")}</StatusPill>}
             {inspection && (
-              <span style={{ color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 11 }}>
-                {inspection.systemPrompt.characters.toLocaleString(locale)} {t("system.inspection.characters")} · {inspection.systemPrompt.lines.toLocaleString(locale)} {t("system.inspection.lines")} · {t("system.inspection.promptTokens", { count: (inspection.systemPrompt.estimatedTokens ?? Math.ceil((prompt ?? "").length / 4)).toLocaleString(locale) })}
+              <span
+                title={t("system.inspection.harnessBreakdown", {
+                  prompt: formatCompactCount(promptTokens, locale),
+                  tools: formatCompactCount(toolDefinitionTokens, locale),
+                  harness: formatCompactCount(harnessTokens, locale),
+                })}
+                style={{ color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 11 }}
+              >
+                {formatCompactCount(inspection.systemPrompt.characters, locale)} {t("system.inspection.characters")} · {inspection.systemPrompt.lines.toLocaleString(locale)} {t("system.inspection.lines")} · {t("system.inspection.harnessTokens", { count: formatCompactCount(harnessTokens, locale) })}
               </span>
             )}
           </div>
@@ -461,7 +1212,17 @@ export function SystemPromptInspector({ prompt, inspection, tools }: Props) {
         </div>
         {inspection && (
           <div style={{ marginTop: 6, color: "var(--text-muted)", fontSize: 11, lineHeight: 1.45 }}>
-            {t("system.inspection.sourceExplanation")}
+            <div>{t("system.inspection.sourceExplanation")}</div>
+            {inspection.harnessContext && (
+              <HarnessBreakdown
+                inspection={inspection}
+                promptTokens={promptTokens}
+                toolDefinitionTokens={toolDefinitionTokens}
+                harnessTokens={harnessTokens}
+                t={t}
+                locale={locale}
+              />
+            )}
           </div>
         )}
         {inspection && inspection.errors.length > 0 && (
@@ -477,10 +1238,12 @@ export function SystemPromptInspector({ prompt, inspection, tools }: Props) {
           const count = item.id === "tools"
             ? `${activeTools}/${inspection?.tools.length ?? 0}`
             : item.id === "skills"
-              ? String(inspection?.skills.length ?? 0)
+              ? `${promptVisibleSkills}/${allSkills.length}`
               : item.id === "extensions"
-                ? `${loadedExtensions}${failedExtensions ? `+${failedExtensions}` : ""}`
-                : null;
+                ? `${allExtensions.length}`
+                : item.id === "mcp"
+                  ? `${allMcp.length}`
+                  : null;
           return (
             <button
               key={item.id}
@@ -508,18 +1271,21 @@ export function SystemPromptInspector({ prompt, inspection, tools }: Props) {
         )}
 
         {tab === "context" && (
-          !allContextSources.length ? (
-            <SectionEmpty>{t("system.inspection.noContext")}</SectionEmpty>
-          ) : (
-            <>
-              <FilterBar options={contextOptions} selected={contextFilter} onSelect={setContextFilter} />
-              {filteredContextSources.length ? (
-                filteredContextSources.map((item) => <ContextSourceRow key={`${item.kind}:${item.path}`} item={item} t={t} />)
-              ) : (
-                <SectionEmpty>{t("system.inspection.noFilteredItems")}</SectionEmpty>
-              )}
-            </>
-          )
+          <>
+            {inspection && <HarnessComposition inspection={inspection} t={t} locale={locale} />}
+            {!allContextSources.length ? (
+              <SectionEmpty>{t("system.inspection.noContext")}</SectionEmpty>
+            ) : (
+              <>
+                <FilterBar options={contextOptions} selected={contextFilter} onSelect={setContextFilter} />
+                {filteredContextSources.length ? (
+                  filteredContextSources.map((item) => <ContextSourceRow key={`${item.kind}:${item.path}`} item={item} t={t} locale={locale} />)
+                ) : (
+                  <SectionEmpty>{t("system.inspection.noFilteredItems")}</SectionEmpty>
+                )}
+              </>
+            )}
+          </>
         )}
 
         {tab === "tools" && (
@@ -564,6 +1330,14 @@ export function SystemPromptInspector({ prompt, inspection, tools }: Props) {
                 <SectionEmpty>{t("system.inspection.noFilteredItems")}</SectionEmpty>
               )}
             </>
+          )
+        )}
+
+        {tab === "mcp" && (
+          !allMcp.length ? (
+            <SectionEmpty>{t("system.inspection.noMcp")}</SectionEmpty>
+          ) : (
+            allMcp.map((item) => <McpRow key={item.namespace} item={item} t={t} />)
           )
         )}
       </div>

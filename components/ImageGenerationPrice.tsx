@@ -5,7 +5,6 @@ import { apiPathForPeer } from "@/lib/file-api";
 import type { GenCapability } from "@/lib/gen-capabilities";
 import type { ImageGenerationQuote } from "@/lib/image-generation-pricing";
 import { compactImageQuoteSummary } from "./image-generation-quote-display";
-import { ConfigButton } from "./SettingsUi";
 
 const rateLabels = {
   default: "chat.imagePriceDefault",
@@ -66,7 +65,9 @@ export function ImageGenerationPrice({ provider, model, remotePeer, capability, 
     if (quote?.status === "available" && quote.rows.length > 0) {
       const official = quote.source === "google" || quote.source === "openai";
       const summary = compactImageQuoteSummary(quote, t);
-      const summaryText = official ? t("chat.imagePriceOfficial", { price: summary }) : summary;
+      const summaryText = quote.source === "manual"
+        ? t("chat.imagePriceManualCompact", { price: summary })
+        : official ? t("chat.imagePriceOfficial", { price: summary }) : summary;
       const summaryTitle = quote.unit === "million-tokens"
         ? quote.rows.map((row) => `${row.name}: $${row.amount}/M token`).join(" · ")
         : undefined;
@@ -86,7 +87,7 @@ export function ImageGenerationPrice({ provider, model, remotePeer, capability, 
           <span>{t("chat.imagePriceTitle")}{compact ? "" : ` · ${model}`}</span>
           {quote?.status === "available" && (
             <span style={{ fontSize: 10, fontWeight: 400, color: "var(--text-dim)" }}>
-              ({quote.source === "apimart" ? "API Mart" : quote.source === "laozhang" ? "LaoZhang" : quote.source === "google" ? "Google" : "OpenAI"} · {quote.group} · {t(quote.unit === "image" ? "chat.imagePricePerImage" : quote.unit === "call" ? "chat.imagePricePerCall" : "chat.imagePricePerMillion")})
+              ({quote.source === "manual" ? t("chat.imagePriceManualFallback") : quote.source === "apimart" ? "API Mart" : quote.source === "laozhang" ? "LaoZhang" : quote.source === "google" ? "Google" : "OpenAI"} · {quote.group} · {t(quote.unit === "image" ? "chat.imagePricePerImage" : quote.unit === "call" ? "chat.imagePricePerCall" : "chat.imagePricePerMillion")})
             </span>
           )}
         </span>
@@ -124,7 +125,10 @@ export function ImageGenerationPrice({ provider, model, remotePeer, capability, 
             </div>
           ))}
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginTop: 4, fontSize: 10, color: "var(--text-dim)" }}>
-            <span>{t("chat.imagePriceCheckedAt")} {new Date(quote.fetchedAt).toLocaleString()}</span>
+            <span>
+              {t("chat.imagePriceCheckedAt")} {new Date(quote.fetchedAt).toLocaleString()}
+              {quote.effectiveAt ? ` · ${t("chat.imagePriceEffective")} ${quote.effectiveAt}` : ""}
+            </span>
             {quote.sourceUrl ? (
               <a href={quote.sourceUrl} target="_blank" rel="noreferrer" style={{ color: "var(--accent)", textDecoration: "underline" }}>
                 {t("chat.imagePriceSource")}

@@ -47,6 +47,10 @@ export interface ImageGenerationCost {
   model: string;
   amount: number | null;
   status: "confirmed" | "estimated" | "pending" | "unavailable";
+  /** Estimated rows only: which public rate table produced the amount. */
+  estimateSource?: "genai-prices" | "manual";
+  /** Estimated rows only, when a configured manual fallback supplied the rate. */
+  estimateFallback?: { source: string; effectiveAt?: string };
   billing: ImageGenerationBilling;
   outputs?: ImageGenerationOutput[];
 }
@@ -156,8 +160,16 @@ export function readImageGenerationCosts(value: unknown): ImageGenerationCost[] 
       const output = readImageGenerationOutput(value);
       return output && output.toolCallId === billing.toolCallId && output.usageIds.includes(row.id as string) ? [output] : [];
     }) : [];
+    const estimateSource = row.estimateSource === "genai-prices" || row.estimateSource === "manual" ? row.estimateSource : undefined;
+    const fallback = record(row.estimateFallback) ? row.estimateFallback : undefined;
+    const fallbackSource = fallback && typeof fallback.source === "string" && fallback.source.trim() && fallback.source.length <= 300
+      && !/[\p{Cc}\p{Cf}]/u.test(fallback.source) ? fallback.source : undefined;
+    const effectiveAt = fallbackSource && typeof fallback?.effectiveAt === "string" && /^[0-9T:.+\-Z]{4,40}$/u.test(fallback.effectiveAt)
+      ? fallback.effectiveAt : undefined;
     return [{ id: row.id, provider: row.provider, model: row.model, billing, amount: row.amount as number | null,
-      status: row.status as ImageGenerationCost["status"], ...(outputs.length ? { outputs } : {}) }];
+      status: row.status as ImageGenerationCost["status"], ...(outputs.length ? { outputs } : {}),
+      ...(estimateSource ? { estimateSource } : {}),
+      ...(fallbackSource ? { estimateFallback: { source: fallbackSource, ...(effectiveAt ? { effectiveAt } : {}) } } : {}) }];
   });
 }
 

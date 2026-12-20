@@ -4,6 +4,8 @@ import type { SubagentToolDetails } from "@/lib/subagent-extension";
 
 import { Fragment, memo, useState, useRef, useEffect, useMemo, useCallback, type CSSProperties, type ComponentProps } from "react";
 import { MarkdownBody } from "./MarkdownBody";
+import { QuestionnaireReceipt } from "./QuestionnaireReceipt";
+import { readQuestionnaireReceipt } from "@/lib/inline-questionnaire";
 import { ImagePreview } from "./ImagePreview";
 import { copyText } from "@/lib/clipboard";
 import { sendAgentCommand } from "@/lib/agent-client";
@@ -14,8 +16,8 @@ import type { QuestionAnalysisJobView, QuestionDraftView } from "@/lib/question-
 import { useI18n } from "@/hooks/useI18n";
 import { formatMessageTime as formatTime } from "@/lib/i18n/format";
 import { parseCompactionSummary } from "@/lib/compaction-summary";
-import type { TurnUsage } from "@/lib/turn-usage";
-import { toolFieldsOfInput } from "@/lib/tool-fields";
+import { isSyntheticAgyBridgeUsage, type TurnUsage } from "@/lib/turn-usage";
+import { toolFieldsOfInput, toolInputPreview } from "@/lib/tool-fields";
 import { turnCacheHitRate, type TurnResources } from "@/lib/turn-resources";
 import type { CompactionContextInfo } from "@/lib/pi-types";
 import type { SessionCompactionCost } from "@/lib/session-cost";
@@ -31,15 +33,17 @@ import { applyPatchPreviewToFiles, applyPatchResultHasFailures, extractApplyPatc
 import { isApplyPatchToolName, isEditToolName } from "@/lib/tool-names";
 import { TurnWrittenFiles } from "./TurnWrittenFiles";
 import type { WrittenFile } from "@/lib/turn-written-files";
-import { skillExpansionToCommand } from "@/lib/slash-display";
+import { parseSkillExpansionDisplay, skillExpansionToCommand } from "@/lib/slash-display";
 import { SESSION_PEER_CUSTOM_TYPE } from "@/lib/session-peer-message";
 import { isSubagentWakeMessage, stripHiddenUserQuestionPreservingWhitespace } from "@/lib/session-hover-preview";
 import { CODEMODE_TOOL_NAME, codemodeCalls, codemodeScript, codemodeScriptPreview, stripCodemodeHeader } from "@/lib/codemode-view";
 import { CodemodeCallList } from "./CodemodeToolView";
 import { ImageGenerationCost } from "./ImageGenerationCost";
 import { imageGenerationCostsFromDetails, mergeImageGenerationCosts, type ImageGenerationCost as ImageCost } from "@/lib/image-generation-cost";
+import { formatCostAmount, formatCostLowerBound } from "@/lib/session-stats-format";
 import { isToolCallExpanded, setToolCallExpanded } from "@/lib/tool-call-expansion";
 import { mcpToolLabel, prettyMcpResultText } from "@/lib/mcp-tool-display";
+import { takeGraphemes, truncateGraphemes } from "@/lib/text-truncate";
 import type {
   AgentMessage,
   UserMessage,
@@ -279,8 +283,8 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} modelNames={modelNames} cwd={cwd} remotePeer={remotePeer} onOpenFile={onOpenFile} showTimestamp={showTimestamp} sessionId={sessionId} entryId={entryId} onFork={onFork} forking={forking} imageGenerationCosts={imageGenerationCosts} calculatedCost={calculatedCost} turnUsage={turnUsage} turnResources={turnResources} onTurnResourcesExpand={onTurnResourcesExpand} responseDurationMs={responseDurationMs} modelWaitPercent={modelWaitPercent} writtenFiles={writtenFiles} turnDurationMs={turnDurationMs} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} onStartSideBranch={onStartSideBranch} isSideBranch={isSideBranch} />;
   }
   if (message.role === "toolResult") {
-    // Rendered inline under its toolCall — skip standalone rendering if paired
-    return null;
+    const receipt = readQuestionnaireReceipt(message);
+    return receipt ? <QuestionnaireReceipt receipt={receipt} /> : null;
   }
   if (message.role === "custom") {
     if ((message as CustomMessage).customType === "compaction") {
@@ -473,14 +477,10 @@ function UserMessageView({ message, cwd, sessionId, questionAnalysisJob, questio
 
   const previewSources = imageBlocks.map((image) => imageSource(image, remotePeer, sessionId)).filter((s): s is string => Boolean(s));
 
-  const commandText = skillExpansionToCommand(content);
-  const commandSeparator = commandText?.search(/\s/) ?? -1;
-  const commandName = commandText
-    ? commandSeparator === -1 ? commandText : commandText.slice(0, commandSeparator)
-    : "";
-  const commandArgs = commandText && commandSeparator !== -1
-    ? commandText.slice(commandSeparator + 1)
-    : "";
+  const skillDisplay = parseSkillExpansionDisplay(content);
+  const commandText = skillDisplay?.commandText ?? null;
+  const commandNames = skillDisplay?.names ?? [];
+  const commandArgs = skillDisplay?.args ?? "";
 
   const time = formatTime(message.displayTimestamp ?? message.timestamp);
   const canFork = !!entryId && !!onFork;
@@ -723,8 +723,13 @@ function UserMessageView({ message, cwd, sessionId, questionAnalysisJob, questio
                     textAlign: "left",
                   }}
                 >
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {commandName}
+                  <span style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
+                    {commandNames.map((name, index) => (
+                      <Fragment key={name}>
+                        {index > 0 && <span aria-hidden="true" style={{ color: "var(--text-dim)" }}>+</span>}
+                        <span>{`/skill:${name}`}</span>
+                      </Fragment>
+                    ))}
                   </span>
                   <svg
                     width="11"
@@ -1062,7 +1067,7 @@ function QuestionAnalysisUsageView({ result, labels, includeScope = true }: { re
   const currency = result.pricing?.currency ?? "USD";
   const currencyPrefix = currency === "USD" ? "$" : `${currency} `;
   const costText = pricingConfigured && typeof cost === "number" && Number.isFinite(cost)
-    ? `${currencyPrefix}${cost.toFixed(6)}`
+    ? formatCostAmount(cost, currencyPrefix)
     : labels.pricingUnavailable;
   const contextSource = result.context?.source;
   const scopeText = result.context?.mode === "context"
@@ -1283,6 +1288,7 @@ function AssistantMessageView({
   estimatedTokensRef.current = estimatedTokens;
 
   const displayedUsage = turnUsage ?? message.usage;
+  const hideTurnCacheRate = !turnUsage && isSyntheticAgyBridgeUsage(message);
 
   // Streaming-based timing for thinking blocks
   const blockStartTimesRef = useRef<Map<number, number>>(new Map());
@@ -1395,7 +1401,7 @@ function AssistantMessageView({
         {/* Not keyed by the entry id: a message of this run gets one when the file is
             read again, and its blocks keep their state across that read (#1184). */}
         {blockItems.map(({ block, originalIndex }) => (
-          <BlockView key={originalIndex} block={block} toolResults={toolResults} isStreaming={isStreaming} streamingDuration={block.type === "thinking" ? streamingDurations.get(originalIndex) : undefined} toolBatchDurationMs={toolBatchTiming?.durationMs} toolBatchCallId={toolBatchTiming?.firstToolCallId} cwd={cwd} remotePeer={remotePeer} onOpenFile={onOpenFile} sessionId={sessionId} entryId={entryId} blockIndex={originalIndex} imageGenerationCosts={imageGenerationCosts} />
+          <BlockView key={originalIndex} block={block} toolResults={toolResults} isStreaming={isStreaming} notRun={message.stopReason === "aborted" || message.stopReason === "error"} streamingDuration={block.type === "thinking" ? streamingDurations.get(originalIndex) : undefined} toolBatchDurationMs={toolBatchTiming?.durationMs} toolBatchCallId={toolBatchTiming?.firstToolCallId} cwd={cwd} remotePeer={remotePeer} onOpenFile={onOpenFile} sessionId={sessionId} entryId={entryId} blockIndex={originalIndex} imageGenerationCosts={imageGenerationCosts} />
         ))}
       </div>
 
@@ -1441,7 +1447,7 @@ function AssistantMessageView({
           {unansweredTruncation && onCompact && (
             <button
               type="button"
-              onClick={onCompact}
+              onClick={() => onCompact()}
               disabled={isCompacting}
               style={{
                 display: "block",
@@ -1474,7 +1480,7 @@ function AssistantMessageView({
         {(displayedUsage || turnDurationMs !== undefined) && !isStreaming && (
           <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
             {[
-              displayedUsage ? formatUsage(displayedUsage, t("chat.turnCacheHitRate"), t("chat.turnCacheUnavailable"), calculatedCost) : null,
+              displayedUsage ? formatUsage(displayedUsage, t("chat.turnCacheHitRate"), t("chat.turnCacheUnavailable"), calculatedCost, hideTurnCacheRate) : null,
               turnDurationMs !== undefined ? t("chat.turnDuration", { time: formatTurnDuration(turnDurationMs) }) : null,
             ].filter(Boolean).join(" \u00b7 ")}
           </div>
@@ -1676,7 +1682,7 @@ export function TurnResourcesPanel({ resources, loading = false }: { resources: 
   );
 }
 
-function BlockView({ block, toolResults, isStreaming, streamingDuration, toolBatchDurationMs, toolBatchCallId, cwd, remotePeer, onOpenFile, sessionId, entryId, blockIndex, imageGenerationCosts }: { block: AssistantContentBlock; toolResults?: Map<string, ToolResultMessage>; isStreaming?: boolean; streamingDuration?: number; toolBatchDurationMs?: number; toolBatchCallId?: string; cwd?: string; remotePeer?: string; onOpenFile?: (filePath: string) => void; sessionId?: string; entryId?: string; blockIndex: number; imageGenerationCosts?: readonly ImageCost[] }) {
+function BlockView({ block, toolResults, isStreaming, notRun, streamingDuration, toolBatchDurationMs, toolBatchCallId, cwd, remotePeer, onOpenFile, sessionId, entryId, blockIndex, imageGenerationCosts }: { block: AssistantContentBlock; toolResults?: Map<string, ToolResultMessage>; isStreaming?: boolean; notRun?: boolean; streamingDuration?: number; toolBatchDurationMs?: number; toolBatchCallId?: string; cwd?: string; remotePeer?: string; onOpenFile?: (filePath: string) => void; sessionId?: string; entryId?: string; blockIndex: number; imageGenerationCosts?: readonly ImageCost[] }) {
   if (block.type === "text") {
     return <TextBlock block={block as TextContent} isStreaming={isStreaming} cwd={cwd} remotePeer={remotePeer} sessionId={sessionId} onOpenFile={onOpenFile} imageGenerationCosts={imageGenerationCosts} />;
   }
@@ -1689,7 +1695,7 @@ function BlockView({ block, toolResults, isStreaming, streamingDuration, toolBat
     const durationMs = result?.durationMs !== undefined
       ? normalizeMeasuredDurationMs(result.durationMs)
       : tc.toolCallId === toolBatchCallId ? toolBatchDurationMs : undefined;
-    return <ToolCallBlock block={tc} result={result} durationMs={durationMs} sessionId={sessionId} remotePeer={remotePeer} imageGenerationCosts={imageGenerationCosts} />;
+    return <ToolCallBlock block={tc} result={result} notRun={notRun} durationMs={durationMs} sessionId={sessionId} remotePeer={remotePeer} imageGenerationCosts={imageGenerationCosts} />;
   }
   return null;
 }
@@ -1775,7 +1781,7 @@ function isSubagentToolDetails(value: unknown): value is SubagentToolDetails {
   return details.kind === "pi-web-subagent" && typeof details.sessionId === "string";
 }
 
-function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpenSession, imageGenerationCosts }: { block: ToolCallContent; result?: ToolResultMessage; durationMs?: number; sessionId?: string; remotePeer?: string; onOpenSession?: (sessionId: string) => void; imageGenerationCosts?: readonly ImageCost[] }) {
+function ToolCallBlock({ block, result, notRun = false, durationMs, sessionId, remotePeer, onOpenSession, imageGenerationCosts }: { block: ToolCallContent; result?: ToolResultMessage; notRun?: boolean; durationMs?: number; sessionId?: string; remotePeer?: string; onOpenSession?: (sessionId: string) => void; imageGenerationCosts?: readonly ImageCost[] }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(() => isToolCallExpanded(block.toolCallId));
   const [fullResultText, setFullResultText] = useState<string | null>(null);
@@ -1846,6 +1852,12 @@ function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpe
     : fullResultText.trim() === "(no output)" || fullResultText.trim() === "";
   const isError = (result?.isError ?? false)
     || (isApplyPatchToolName(block.toolName) && applyPatchResultHasFailures(result?.details));
+  // Live shell/codemode results are partial snapshots, not completed calls.
+  // Aborted/failed assistant messages never ran their remaining calls.
+  const pending = !isError && !notRun && (result === undefined || result.isPartial === true);
+  const divider = isError
+    ? "1px solid rgba(248,113,113,0.25)"
+    : pending ? "1px solid var(--border)" : "1px solid rgba(34,197,94,0.2)";
   const resultImages = resultContent.filter((block): block is ImageContent => block.type === "image");
   const unsupportedImageModel = block.toolName === "read" && isRecord(result?.details)
     && typeof result.details.imageUnsupportedByModel === "string" && result.details.imageUnsupportedByModel
@@ -1865,12 +1877,13 @@ function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpe
 
   return (
     <div
+      data-tool-state={isError ? "error" : pending ? "pending" : "done"}
       style={{
         borderRadius: 7,
         overflow: "hidden",
         fontSize: 12,
-        border: isError ? "1px solid rgba(248,113,113,0.45)" : "1px solid rgba(34,197,94,0.25)",
-        background: isError ? "rgba(248,113,113,0.05)" : "rgba(34,197,94,0.04)",
+        border: isError ? "1px solid rgba(248,113,113,0.45)" : pending ? "1px solid var(--border)" : "1px solid rgba(34,197,94,0.25)",
+        background: isError ? "rgba(248,113,113,0.05)" : pending ? "var(--bg-subtle)" : "rgba(34,197,94,0.04)",
       }}
     >
       {/* ── Tool call header ── */}
@@ -1894,7 +1907,7 @@ function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpe
           minWidth: 0,
         }}
       >
-        <span title={mcpLabel ? block.toolName : undefined} style={{ color: isError ? "#f87171" : "#16a34a", fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 11, flexShrink: 0 }}>
+        <span title={mcpLabel ? block.toolName : undefined} style={{ color: isError ? "#f87171" : pending ? "var(--text-muted)" : "#16a34a", fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 11, flexShrink: 0 }}>
           {mcpLabel ? <><span style={{ fontWeight: 500, opacity: 0.75 }}>{mcpLabel.server}/</span>{mcpLabel.tool}</> : block.toolName}
         </span>
         <span style={{ color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>
@@ -1922,6 +1935,7 @@ function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpe
         </div>
       )}
 
+      <>
       {/* ── Expanded: input args (only when no richer view exists); a codemode script in place of its JSON ── */}
       {expanded && (isStreamingInput || !isEditTool) && !patchFiles && (
         toolFields ? (
@@ -1938,7 +1952,7 @@ function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpe
               fontSize: 12,
               lineHeight: 1.5,
               background: "var(--bg-subtle)",
-              borderTop: isError ? "1px solid rgba(248,113,113,0.25)" : "1px solid rgba(34,197,94,0.2)",
+              borderTop: divider,
             }}
           >
             {toolFields.map((field) => (
@@ -1967,7 +1981,7 @@ function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpe
             lineHeight: 1.5,
             overflow: "auto",
             background: "var(--bg-subtle)",
-            borderTop: isError ? "1px solid rgba(248,113,113,0.25)" : "1px solid rgba(34,197,94,0.2)",
+            borderTop: divider,
             whiteSpace: "pre-wrap",
             wordBreak: "break-all",
           }}
@@ -1978,12 +1992,12 @@ function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpe
       )}
 
       {expanded && codemode && (
-        <CodemodeCallList calls={codemode.calls} omitted={codemode.omitted} isError={isError} />
+        <CodemodeCallList calls={codemode.calls} omitted={codemode.omitted} divider={divider} />
       )}
 
       {/* ── Expanded: applied-patch split diff ── */}
       {expanded && patchFiles && (
-        <div style={{ borderTop: "1px solid rgba(34,197,94,0.15)", background: "var(--bg)" }}>
+        <div style={{ borderTop: divider, background: "var(--bg)" }}>
           <SplitFilesView files={patchFiles} />
         </div>
       )}
@@ -2003,12 +2017,14 @@ function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpe
         resultDiff ? (
           <PairedDiffResult
             diff={resultDiff}
+            divider={divider}
           />
         ) : (
           <PairedResult
             text={displayedResultText}
             isEmpty={displayedResultIsEmpty}
             isError={isError}
+            pending={pending}
             images={resultImages}
             sessionId={sessionId}
             remotePeer={remotePeer}
@@ -2017,6 +2033,7 @@ function ToolCallBlock({ block, result, durationMs, sessionId, remotePeer, onOpe
           />
         )
       )}
+      </>
     </div>
   );
 }
@@ -2025,13 +2042,14 @@ interface ResultDiff {
   text: string;
 }
 
-function PairedDiffResult({ diff }: {
+function PairedDiffResult({ diff, divider }: {
   diff: ResultDiff;
+  divider?: string;
 }) {
   return (
     <div
       style={{
-        borderTop: "1px solid rgba(34,197,94,0.15)",
+        borderTop: divider ?? "1px solid rgba(34,197,94,0.15)",
         background: "var(--bg)",
       }}
     >
@@ -2118,7 +2136,7 @@ function getApplyPatchFiles(block: ToolCallContent, result?: ToolResultMessage):
 function summarizeApplyPatchInput(block: ToolCallContent): string | null {
   const paths = extractApplyPatchPaths(getApplyPatchInputText(block.input, block.rawInput));
   if (paths.length === 0) return null;
-  return paths.join(", ").slice(0, 120);
+  return takeGraphemes(paths.join(", "), 120);
 }
 
 function SplitDiffHeader({ title, side }: { title: string; side: "left" | "right" }) {
@@ -2283,10 +2301,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function PairedResult({ text, isEmpty, isError, images, sessionId, remotePeer, loadingFullResult, fullResultError }: {
+function PairedResult({ text, isEmpty, isError, pending = false, images, sessionId, remotePeer, loadingFullResult, fullResultError }: {
   text: string;
   isEmpty: boolean;
   isError: boolean;
+  pending?: boolean;
   images: ImageContent[];
   sessionId?: string;
   remotePeer?: string;
@@ -2300,7 +2319,7 @@ function PairedResult({ text, isEmpty, isError, images, sessionId, remotePeer, l
       aria-busy={loadingFullResult || undefined}
       title={fullResultError ?? undefined}
       style={{
-        borderTop: `1px solid ${isError ? "rgba(248,113,113,0.3)" : "rgba(34,197,94,0.15)"}`,
+        borderTop: `1px solid ${isError ? "rgba(248,113,113,0.3)" : pending ? "var(--border)" : "rgba(34,197,94,0.15)"}`,
         background: isError ? "rgba(248,113,113,0.04)" : "var(--bg-subtle)",
       }}
     >
@@ -2356,12 +2375,10 @@ function CompactionMessageView({ message, onOpenFile, compactionCost, compaction
       ? `${t("session.compactionContextBefore")} ${formatMetricNumber(tokensBefore)} / ${formatMetricNumber(compactionContext.contextWindow)} (${((tokensBefore / compactionContext.contextWindow) * 100).toFixed(1)}%)`
       : `${t("session.compactionContextBefore")} ${formatMetricNumber(tokensBefore)} ${t("session.tokens")}`;
   const compactionAmount = compactionCost?.amount;
-  const displayCompactionAmount = typeof compactionAmount === "number" && compactionCost?.status === "partial"
-    ? Math.floor(compactionAmount * 10_000) / 10_000
-    : compactionAmount;
   const amountText = compactionCost
-    ? typeof displayCompactionAmount === "number"
-      ? `${compactionCost.status === "partial" ? "≥" : ""}${compactionCost.currency === "USD" ? "$" : `${compactionCost.currency} `}${displayCompactionAmount.toFixed(4)}`
+    ? typeof compactionAmount === "number"
+      ? (compactionCost.status === "partial" ? formatCostLowerBound : formatCostAmount)(
+        compactionAmount, compactionCost.currency === "USD" ? "$" : `${compactionCost.currency} `)
       : t("session.unpriced")
     : null;
   const compactionUsageText = compactionCost
@@ -2706,26 +2723,12 @@ function formatCustomType(type: string): string {
 function previewText(text: string): string {
   const normalized = text.replace(/\s+/g, " ").trim();
   if (!normalized) return "Show extension message";
-  return normalized.length > 140 ? `${normalized.slice(0, 140)}...` : normalized;
+  return truncateGraphemes(normalized, 140, { ellipsis: "..." });
 }
 
 
 function getToolPreview(block: ToolCallContent, resultPatchPath: string | null): string {
-  const input = block.input;
-  if (!input || typeof input !== "object") return resultPatchPath?.slice(0, 120) ?? "";
-  const keys = Object.keys(input);
-  if (keys.length === 0) return resultPatchPath?.slice(0, 120) ?? "";
-
-  // Common tool input patterns
-  if ("command" in input) return String(input.command).slice(0, 120);
-  if ("path" in input) return String(input.path).slice(0, 120);
-  if ("file_path" in input) return String(input.file_path).slice(0, 120);
-  if (resultPatchPath) return resultPatchPath.slice(0, 120);
-  if ("pattern" in input) return String(input.pattern).slice(0, 120);
-  if ("query" in input) return String(input.query).slice(0, 120);
-
-  const first = input[keys[0]];
-  return String(first).slice(0, 120);
+  return toolInputPreview(block.input, resultPatchPath, block.toolName);
 }
 
 function formatUsage(usage: {
@@ -2734,12 +2737,12 @@ function formatUsage(usage: {
   cacheRead: number;
   cacheWrite: number;
   cost: { total: number };
-}, cacheLabel: string, unavailableLabel: string, calculatedCost?: number): string {
+}, cacheLabel: string, unavailableLabel: string, calculatedCost?: number, hideCacheHitRate = false): string {
   const parts = [];
-  const rate = turnCacheHitRate(usage);
+  const rate = hideCacheHitRate ? null : turnCacheHitRate(usage);
   parts.push(rate === null ? unavailableLabel : `${cacheLabel} ${rate.toFixed(1)}%`);
   const cost = calculatedCost !== undefined && Number.isFinite(calculatedCost) ? calculatedCost : undefined;
-  if (cost !== undefined && Number.isFinite(cost)) parts.push(`$${cost.toFixed(4)}`);
+  if (cost !== undefined && Number.isFinite(cost)) parts.push(formatCostAmount(cost));
   return parts.join(" · ");
 }
 

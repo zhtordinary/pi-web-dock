@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { useTheme } from "@/hooks/useTheme";
 import { THEME_OPTIONS } from "@/lib/theme";
@@ -33,6 +33,7 @@ import { PluginsConfig } from "./PluginsConfig";
 import { McpConfig } from "./McpConfig";
 import { ConfigButton, ConfigSwitch } from "./SettingsUi";
 import { ReaderFloatingSelect } from "./ReaderFloatingSelect";
+import type { SettingsPanelController } from "./UnifiedSettingsModal";
 
 interface Props {
   cwd: string | null;
@@ -558,13 +559,22 @@ export function SettingsPanel({ cwd, sessionId, initialSection, onClose, onSessi
     { id: "mcp", label: t("settings.mcp") },
   ] as const).map((item) => ({ ...item, requiresProject: settingsSectionRequiresProject(item.id) }));
   const sectionRequiresProject = settingsSectionRequiresProject(section);
+  const modelsControllerRef = useRef<SettingsPanelController | null>(null);
+  const agentsControllerRef = useRef<SettingsPanelController | null>(null);
+  const requestClose = useCallback(() => {
+    const dirty = Boolean(modelsControllerRef.current?.isDirty() || agentsControllerRef.current?.isDirty());
+    if (dirty && !window.confirm(t("settings.discardChanges"))) return;
+    modelsControllerRef.current?.discard();
+    agentsControllerRef.current?.discard();
+    onClose();
+  }, [onClose, t]);
 
   useEffect(() => setLastSettingsSection(initialSection), [initialSection]);
 
   // Bubble phase, unless something nearer handled the key. The trust dialog,
   // which opens above Settings, takes Escape in the capture phase and stops it,
   // so one Escape closes that dialog and leaves Settings open.
-  useEffect(() => listenForPanelEscape(document, onClose), [onClose]);
+  useEffect(() => listenForPanelEscape(document, requestClose), [requestClose]);
 
   // Focus moves into Settings as it opens and back to what had it once it closes. Left
   // on the chat composer (a bare /mcp opens Settings from there), Escape would reach the
@@ -605,10 +615,10 @@ export function SettingsPanel({ cwd, sessionId, initialSection, onClose, onSessi
       aria-modal="true"
       aria-label={t("settings.title")}
       tabIndex={-1}
-      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
-      className="settings-dialog-backdrop"
+      onClick={(event) => { if (event.target === event.currentTarget) requestClose(); }}
+      className="settings-dialog-backdrop motion-open-backdrop"
     >
-      <div className="settings-dialog-surface">
+      <div className="settings-dialog-surface motion-open-dialog">
         <div className="settings-dialog-header">
           <strong className="settings-dialog-title">{t("settings.title")}</strong>
           <div className="settings-mobile-section-picker">
@@ -641,14 +651,14 @@ export function SettingsPanel({ cwd, sessionId, initialSection, onClose, onSessi
               );
             })}
           </nav>
-          <button type="button" onClick={onClose} title={t("i18n.close")} aria-label={t("i18n.close")} className="config-close-button settings-dialog-close">×</button>
+          <button type="button" onClick={requestClose} title={t("i18n.close")} aria-label={t("i18n.close")} className="config-close-button settings-dialog-close">×</button>
         </div>
 
         <main className="settings-dialog-main">
           {sectionHost("general", <GeneralSettings key={JSON.stringify(remotePeer ?? null)} sessionId={sessionId} remotePeer={remotePeer} onSessionReloaded={onSessionReloaded} quoteSelectionEnabled={quoteSelectionEnabled} onQuoteSelectionChange={onQuoteSelectionChange} />)}
-          {sectionHost("models", <ModelsConfig embedded cwd={cwd ?? undefined} remotePeer={remotePeer} onClose={onClose} />)}
+          {sectionHost("models", <ModelsConfig embedded cwd={cwd ?? undefined} remotePeer={remotePeer} onClose={requestClose} controllerRef={modelsControllerRef} />)}
           {cwd && sectionHost("skills", <SkillsConfig embedded key={`${remotePeer ?? "local"}:${cwd}`} cwd={cwd} remotePeer={remotePeer} trust={projectTrust} onClose={onClose} />)}
-          {cwd && sectionHost("agents", <AgentsConfig embedded key={`${remotePeer ?? "local"}:${cwd}`} cwd={cwd} sessionId={sessionId} remotePeer={remotePeer} trust={projectTrust} onClose={onClose} onReloaded={onSessionReloaded} />)}
+          {cwd && sectionHost("agents", <AgentsConfig embedded key={`${remotePeer ?? "local"}:${cwd}`} cwd={cwd} sessionId={sessionId} remotePeer={remotePeer} trust={projectTrust} onClose={requestClose} onReloaded={onSessionReloaded} controllerRef={agentsControllerRef} />)}
           {cwd && sectionHost("plugins", <PluginsConfig embedded key={`${remotePeer ?? "local"}:${cwd}`} cwd={cwd} remotePeer={remotePeer} trust={projectTrust} onClose={onClose} onReloaded={onSessionReloaded} />)}
           {sectionHost("mcp", <McpConfig embedded key={`${remotePeer ?? "local"}:${cwd ?? "global"}`} cwd={cwd} remotePeer={remotePeer} trust={projectTrust} onTrustProject={onOpenTrustDialog} onProjectTrustChanged={onProjectTrustChanged} onClose={onClose} />)}
         </main>

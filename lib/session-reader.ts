@@ -5,7 +5,7 @@ import {
   buildSessionContext as piBuildSessionContext,
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "fs";
 import { basename, isAbsolute, join, normalize as normalizePath, relative, resolve as resolvePath, sep } from "path";
 import { getPiSessionRoots } from "./session-archive";
 import { pruneOrphanedSubprojectAssignments } from "./subproject-state";
@@ -27,6 +27,7 @@ import { listWorktrees, resolveProject, canonicalizeCaseOnlyPath, type ProjectIn
 import { samePath } from "./paths";
 import { draftViewByTarget, latestQuestionAnalysisJobs, toQuestionAnalysisJobView, type QuestionAnalysisJobView, type QuestionDraftView } from "./question-analysis-jobs";
 import { MAX_TOOL_RESULT_IMAGE_BYTES, TOOL_RESULT_IMAGE_MIMES } from "./tool-result-images";
+import { HISTORY_IMAGE_CACHE_VERSION } from "./session-history-media";
 import { getSessionReadEntry, getSessionReadSnapshot, invalidateSessionReadCache } from "./session-read-cache";
 import { sessionDisplayInputs, SESSION_DISPLAY_INPUT_CUSTOM_TYPE } from "./session-hover-preview";
 import { sessionControlDisplayText } from "./session-control-display";
@@ -588,7 +589,7 @@ async function loadAllSessionsFromSdk(projectSessionIds?: ReadonlySet<string>): 
   return filterCurrentPersistedSessions(await attachSessionProjectInfo(sessions, projectSessionIds), false);
 }
 
-function sessionDirectoryForCwd(cwd: string): string {
+export function sessionDirectoryForCwd(cwd: string): string {
   const safePath = `--${resolvePath(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
   return join(getPiSessionRoots().sessionsDir, safePath);
 }
@@ -617,10 +618,10 @@ function relationForListedSession(
     if (piSubagent) return piSubagent;
     const side = readSideRelation(entries);
     if (side) return { kind: "side", ...side };
-    return parentSessionId ? { kind: "fork", originSessionId: parentSessionId } : undefined;
+    return forkRelation(parentSessionPath, parentSessionId);
   } catch {
     return piSubagentRelation(filePath, firstMessage, parentSessionPath, parentSessionId)
-      ?? (parentSessionId ? { kind: "fork", originSessionId: parentSessionId } : undefined);
+      ?? forkRelation(parentSessionPath, parentSessionId);
   }
 }
 
@@ -748,7 +749,7 @@ function piSubagentRelation(
   return detectPiSubagentRelation(childPath, firstMessage, parentSessionPath, parentSessionId);
 }
 
-function buildScannedSessionList(scanned: ScannedSessionInfo[], archived = false, projectSessionIds?: ReadonlySet<string>): Promise<SessionInfo[]> {
+export function buildScannedSessionList(scanned: ScannedSessionInfo[], archived = false, projectSessionIds?: ReadonlySet<string>): Promise<SessionInfo[]> {
   const pathToId = new Map<string, string>();
   for (const session of scanned) pathToId.set(sessionPathKey(session.path), session.id);
   const parentLookupCache = new Map<string, string | null>();
@@ -787,7 +788,7 @@ function buildScannedSessionList(scanned: ScannedSessionInfo[], archived = false
           : side
             ? { relation: { kind: "side" as const, ...side } }
             : item.parentSessionPath
-              ? { relation: { kind: "fork" as const, ...(parentSessionId ? { originSessionId: parentSessionId } : {}) } }
+              ? { relation: forkRelation(item.parentSessionPath, parentSessionId) }
               : {}),
       transient: false,
       ...(archived ? { archived: true as const } : {}),
@@ -970,6 +971,7 @@ export async function readSessionCatalogRows(archived: boolean, options: Session
   return {
     sessions,
     activity: scan.activity,
+    worktreeAssociations: scan.worktreeAssociations,
     hasHeaderlessMetadata: scan.hasHeaderlessMetadata,
     async verify() {
       const current = await scan.isCurrent();
@@ -1238,6 +1240,35 @@ function counterpartSessionPath(filePath: string): string | undefined {
   return resolvePathWithinDefaultSessions(join(targetRoot, rel), targetRoot) ?? undefined;
 }
 
+function deletedParentCounterpart(filePath: string): string | undefined {
+  const scope = sessionPathScope(filePath);
+  if (!scope) return undefined;
+  const roots = getPiSessionRoots();
+  const sourceRoot = scope === "archived" ? roots.archivedSessionsDir : roots.sessionsDir;
+  const rel = relative(canonicalizeCaseOnlyPath(resolvePath(sourceRoot)), canonicalizeCaseOnlyPath(resolvePath(filePath)));
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+  const candidate = join(roots.deletedSessionsDir, rel);
+  try {
+    let current = roots.deletedSessionsDir;
+    if (lstatSync(current).isSymbolicLink()) return undefined;
+    for (const part of rel.split(sep)) {
+      current = join(current, part);
+      if (lstatSync(current).isSymbolicLink()) return undefined;
+    }
+    return lstatSync(candidate).isFile() ? candidate : undefined;
+  } catch { return undefined; }
+}
+
+export function forkRelation(parentPath?: string, parentId?: string): Extract<NonNullable<SessionInfo["relation"]>, { kind: "fork" }> | undefined {
+  if (!parentPath && !parentId) return undefined;
+  const scope = parentPath ? sessionPathScope(parentPath) : undefined;
+  const counterpart = parentPath ? counterpartSessionPath(parentPath) : undefined;
+  const originStatus = parentPath && scope && existsSync(parentPath) ? scope
+    : counterpart && existsSync(counterpart) ? (scope === "active" ? "archived" : "active")
+      : parentPath && deletedParentCounterpart(parentPath) ? "deleted" : "unavailable";
+  return { kind: "fork", ...(parentId ? { originSessionId: parentId } : {}), originStatus };
+}
+
 export function resolveParentSessionIdReadOnly(
   parentSessionPath: string,
   pathToId?: ReadonlyMap<string, string>,
@@ -1262,6 +1293,12 @@ export function resolveParentSessionIdReadOnly(
   if (!resolved) {
     const counterpart = counterpartSessionPath(parentSessionPath);
     if (counterpart) resolved = resolveCandidate(counterpart);
+  }
+  if (!resolved) {
+    const deleted = deletedParentCounterpart(parentSessionPath);
+    if (deleted) {
+      try { resolved = readSessionHeader(deleted)?.id; } catch { /* Deleted history is not executable. */ }
+    }
   }
   lookupCache?.set(key, resolved ?? null);
   return resolved;
@@ -2043,7 +2080,7 @@ function deferToolResultBase64Images(message: AgentMessage, sessionId: string | 
       const source: ImageContent["source"] = {
         type: "url",
         media_type: image.mime,
-        url: `/api/sessions/${encodeURIComponent(sessionId)}/entries/${encodeURIComponent(entryId)}/tool-result-image?blockIndex=${blockIndex}`,
+        url: `/api/sessions/${encodeURIComponent(sessionId)}/entries/${encodeURIComponent(entryId)}/tool-result-image?blockIndex=${blockIndex}&v=${HISTORY_IMAGE_CACHE_VERSION}`,
       };
       return [{ type: "image", source } satisfies ImageContent];
     }

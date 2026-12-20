@@ -4,8 +4,11 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { createPortal } from "react-dom";
 import {
   Archive,
+  ArchiveRestore,
+  ArrowRightLeft,
   Check,
   ChevronRight,
+  ClipboardCheck,
   Eye,
   EyeOff,
   FolderGit2,
@@ -19,6 +22,16 @@ import type { SessionActivityItem, SessionActivityResponse } from "@/lib/session
 import type { SessionStorageCategory } from "@/lib/session-category-state";
 import { projectKeysMatch } from "@/lib/subproject-groups";
 import { isSessionActivityArchiveBlocked } from "@/lib/session-activity-status";
+import { clearSessionActivityCache } from "@/lib/session-activity-fetch";
+import type { SessionInfo } from "@/lib/types";
+
+export interface SessionProjectTarget {
+  deviceId: string;
+  path: string;
+  key: string;
+  label: string;
+  projectKey: string;
+}
 
 export interface SessionContextMenuProps {
   item: SessionActivityItem;
@@ -27,6 +40,10 @@ export interface SessionContextMenuProps {
   mutateTitle: string | null;
   position: { x: number; y: number } | null;
   onClose: () => void;
+  // Project migration
+  projectTargets?: readonly SessionProjectTarget[];
+  onSessionMoved?: (session: SessionInfo) => void;
+  onSessionMoveChanged?: () => void;
   // Subprojects
   subprojects?: NonNullable<SessionActivityResponse["subprojects"]>;
   onMoveToSubproject?: (item: SessionActivityItem, subprojectId: string | null) => Promise<boolean>;
@@ -107,16 +124,19 @@ export function SessionContextMenu({
   mutateTitle,
   position,
   onClose,
+  projectTargets = [],
+  onSessionMoved,
+  onSessionMoveChanged,
   subprojects = [],
   onMoveToSubproject,
   hasSubagents = false,
   subagentsVisible = false,
   onToggleSubagents,
-  onFavorite,
-  onUnfavorite,
-  onSetCategory,
-  onHide,
-  onUnhide,
+  onFavorite: rawOnFavorite,
+  onUnfavorite: rawOnUnfavorite,
+  onSetCategory: rawOnSetCategory,
+  onHide: rawOnHide,
+  onUnhide: rawOnUnhide,
   onRename,
   onArchive,
   archiveDisabled = false,
@@ -127,19 +147,35 @@ export function SessionContextMenu({
   t,
 }: SessionContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
+  const projectItemRef = useRef<HTMLButtonElement>(null);
+  const projectMenuRef = useRef<HTMLDivElement>(null);
   const subprojectItemRef = useRef<HTMLButtonElement>(null);
   const submenuRef = useRef<HTMLDivElement>(null);
 
   const [menuPosition, setMenuPosition] = useState<{ left: number; top: number } | null>(null);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [projectMenuPosition, setProjectMenuPosition] = useState<{ left: number; top: number } | null>(null);
+  const [projectMoving, setProjectMoving] = useState(false);
+  const [projectMoveError, setProjectMoveError] = useState<string | null>(null);
   const [submenuOpen, setSubmenuOpen] = useState(false);
   const [submenuPosition, setSubmenuPosition] = useState<{ left: number; top: number } | null>(null);
   const [subprojectMoving, setSubprojectMoving] = useState(false);
 
+  const availableProjectTargets = (projectTargets ?? []).filter(
+    (project) => project.deviceId === item.device.id
+      && !projectKeysMatch(project.projectKey, item.projectKey)
+      && project.path !== (item.session.projectRoot ?? item.session.cwd),
+  );
   const availableSubprojects = subprojects.filter(
     (sp) => sp.deviceId === item.device.id && projectKeysMatch(sp.projectKey, item.projectKey)
   );
-  const restoresToNormal = Boolean(onUnhide || (item.favorite && onUnfavorite) || (item.category && onSetCategory));
-  const archiveBlockedByActivity = !restoresToNormal && isSessionActivityArchiveBlocked(item);
+  const onFavorite = item.session.archived ? undefined : rawOnFavorite;
+  const onUnfavorite = item.session.archived ? undefined : rawOnUnfavorite;
+  const onSetCategory = item.session.archived ? undefined : rawOnSetCategory;
+  const onHide = item.session.archived ? undefined : rawOnHide;
+  const onUnhide = item.session.archived ? undefined : rawOnUnhide;
+  const archiveBlockedByActivity = isSessionActivityArchiveBlocked(item);
+  const projectMoveDisabled = !onSessionMoved || availableProjectTargets.length === 0 || item.device.online === false || busy || projectMoving || item.session.transient || item.session.relation?.kind === "subagent" || item.status !== "idle";
 
   const reposition = useCallback(() => {
     if (!position || !menuRef.current) return;
@@ -151,6 +187,18 @@ export function SessionContextMenu({
     );
     setMenuPosition((cur) => (cur?.left === next.left && cur.top === next.top ? cur : next));
   }, [position]);
+
+  const repositionProjectMenu = useCallback(() => {
+    if (!projectMenuOpen || !projectItemRef.current) return;
+    const rect = projectItemRef.current.getBoundingClientRect();
+    const projectMenuRect = projectMenuRef.current?.getBoundingClientRect();
+    const width = projectMenuRect?.width || 280;
+    const height = projectMenuRect?.height || 180;
+    const right = rect.right + 4;
+    const left = right + width <= window.innerWidth - 8 ? right : Math.max(8, rect.left - width - 4);
+    const top = Math.min(Math.max(8, rect.top), Math.max(8, window.innerHeight - height - 8));
+    setProjectMenuPosition({ left, top });
+  }, [projectMenuOpen]);
 
   const repositionSubmenu = useCallback(() => {
     if (!submenuOpen || !subprojectItemRef.current) return;
@@ -181,6 +229,21 @@ export function SessionContextMenu({
   }, [position, reposition]);
 
   useLayoutEffect(() => {
+    if (!projectMenuOpen) {
+      setProjectMenuPosition(null);
+      return;
+    }
+    const frame = window.requestAnimationFrame(repositionProjectMenu);
+    window.addEventListener("resize", repositionProjectMenu);
+    window.addEventListener("scroll", repositionProjectMenu, true);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", repositionProjectMenu);
+      window.removeEventListener("scroll", repositionProjectMenu, true);
+    };
+  }, [projectMenuOpen, repositionProjectMenu]);
+
+  useLayoutEffect(() => {
     if (!submenuOpen) {
       setSubmenuPosition(null);
       return;
@@ -201,7 +264,7 @@ export function SessionContextMenu({
       const target = event.target;
       if (
         target instanceof Node &&
-        (menuRef.current?.contains(target) || submenuRef.current?.contains(target))
+        (menuRef.current?.contains(target) || projectMenuRef.current?.contains(target) || submenuRef.current?.contains(target))
       ) {
         return;
       }
@@ -211,7 +274,7 @@ export function SessionContextMenu({
       const target = event.target;
       if (
         target instanceof Node &&
-        (menuRef.current?.contains(target) || submenuRef.current?.contains(target))
+        (menuRef.current?.contains(target) || projectMenuRef.current?.contains(target) || submenuRef.current?.contains(target))
       ) {
         return;
       }
@@ -227,7 +290,10 @@ export function SessionContextMenu({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        if (submenuOpen) {
+        if (projectMenuOpen) {
+          setProjectMenuOpen(false);
+          projectItemRef.current?.focus();
+        } else if (submenuOpen) {
           setSubmenuOpen(false);
           subprojectItemRef.current?.focus();
         } else {
@@ -247,7 +313,37 @@ export function SessionContextMenu({
       document.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("blur", closeOnWindowBlur);
     };
-  }, [onClose, position, submenuOpen]);
+  }, [onClose, position, projectMenuOpen, submenuOpen]);
+
+  const handleProjectChoose = async (targetCwd: string) => {
+    if (projectMoving || !onSessionMoved || !canMutateAny || item.device.online === false || item.session.transient || item.session.relation?.kind === "subagent" || item.status !== "idle") return;
+    setProjectMoving(true);
+    setProjectMoveError(null);
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(item.session.id)}/project`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targetCwd }),
+      });
+      const body = await response.json().catch(() => ({})) as { error?: unknown; path?: string; cwd?: string; projectRoot?: string; projectKey?: string; session?: SessionInfo };
+      if (!response.ok) throw new Error(typeof body.error === "string" ? body.error : `HTTP ${response.status}`);
+      const movedSession = body.session ?? {
+        ...item.session,
+        path: body.path ?? item.session.path,
+        cwd: body.cwd ?? targetCwd,
+        projectRoot: body.projectRoot ?? targetCwd,
+        projectKey: body.projectKey ?? targetCwd,
+      };
+      clearSessionActivityCache();
+      onSessionMoved({ ...item.session, ...movedSession, subprojectId: undefined });
+      onSessionMoveChanged?.();
+      onClose();
+    } catch (cause) {
+      setProjectMoveError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setProjectMoving(false);
+    }
+  };
 
   const handleSubprojectChoose = async (subprojectId: string | null) => {
     if (subprojectMoving || !onMoveToSubproject) return;
@@ -279,6 +375,12 @@ export function SessionContextMenu({
     visibility: menuPosition ? "visible" : "hidden",
   };
 
+  const projectMenuPositionStyle: React.CSSProperties = {
+    left: projectMenuPosition?.left ?? -10_000,
+    top: projectMenuPosition?.top ?? -10_000,
+    visibility: projectMenuPosition ? "visible" : "hidden",
+  };
+
   const submenuPositionStyle: React.CSSProperties = {
     left: submenuPosition?.left ?? -10_000,
     top: submenuPosition?.top ?? -10_000,
@@ -295,7 +397,41 @@ export function SessionContextMenu({
         onContextMenu={(event) => event.preventDefault()}
         style={{ ...contextMenuStyle, ...menuPositionStyle }}
       >
-        {/* 1. 转移到子项目（首项，按项目分组的子项目需要） */}
+        {/* 1. 迁移到其他项目 */}
+        <button
+          ref={projectItemRef}
+          className="reader-context-menu-item"
+          type="button"
+          role="menuitem"
+          aria-haspopup="menu"
+          aria-expanded={projectMenuOpen}
+          disabled={projectMoveDisabled}
+          onClick={() => {
+            if (projectMoveDisabled) return;
+            setProjectMoveError(null);
+            setSubmenuOpen(false);
+            setProjectMenuOpen(true);
+          }}
+          onMouseEnter={() => {
+            if (!projectMoveDisabled) {
+              setSubmenuOpen(false);
+              setProjectMenuOpen(true);
+            }
+          }}
+          style={{
+            ...contextMenuItemStyle,
+            opacity: projectMoveDisabled ? 0.5 : 1,
+            justifyContent: "space-between",
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <ArrowRightLeft size={14} strokeWidth={1.8} aria-hidden="true" />
+            <span>{t("sessionActivity.moveToOtherProject")}</span>
+          </span>
+          <ChevronRight size={14} strokeWidth={1.8} style={{ opacity: 0.6, flexShrink: 0 }} aria-hidden="true" />
+        </button>
+
+        {/* 2. 移动到子项目 */}
         <button
           ref={subprojectItemRef}
           className="reader-context-menu-item"
@@ -304,8 +440,12 @@ export function SessionContextMenu({
           aria-haspopup="menu"
           aria-expanded={submenuOpen}
           disabled={!onMoveToSubproject || item.device.online === false || busy || item.session.transient}
-          onClick={() => setSubmenuOpen((open) => !open)}
+          onClick={() => {
+            setProjectMenuOpen(false);
+            setSubmenuOpen(true);
+          }}
           onMouseEnter={() => {
+            setProjectMenuOpen(false);
             if (availableSubprojects.length > 0) setSubmenuOpen(true);
           }}
           style={{
@@ -321,113 +461,7 @@ export function SessionContextMenu({
           <ChevronRight size={14} strokeWidth={1.8} style={{ opacity: 0.6, flexShrink: 0 }} aria-hidden="true" />
         </button>
 
-        <div role="separator" aria-orientation="horizontal" style={separatorStyle} />
-
-        {/* 2. 收藏 / 取消收藏 */}
-        {(onFavorite || onUnfavorite) && (
-          <button
-            className="reader-context-menu-item"
-            type="button"
-            role="menuitem"
-            disabled={!canMutateAny || busy}
-            onClick={() => {
-              onClose();
-              void (item.favorite ? onUnfavorite : onFavorite)?.();
-            }}
-            style={{ ...contextMenuItemStyle, justifyContent: "space-between" }}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <Star
-                size={14}
-                strokeWidth={1.8}
-                fill={item.favorite ? "var(--accent)" : "none"}
-                color={item.favorite ? "var(--accent)" : "currentColor"}
-                aria-hidden="true"
-              />
-              <span>{item.favorite ? t("sessionActivity.unfavoriteSession") : t("sessionActivity.favoriteSession")}</span>
-            </span>
-            {item.favorite && <Check size={14} strokeWidth={2} style={{ color: "var(--accent)", flexShrink: 0 }} aria-hidden="true" />}
-          </button>
-        )}
-
-        {/* 3. 待讨论 */}
-        {onSetCategory && (
-          <button
-            className="reader-context-menu-item"
-            type="button"
-            role="menuitem"
-            disabled={!canMutateAny || busy}
-            onClick={() => void handleCategoryToggle("to_discuss")}
-            style={{ ...contextMenuItemStyle, justifyContent: "space-between" }}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <MessageSquare
-                size={14}
-                strokeWidth={1.8}
-                color={item.category === "to_discuss" ? "#3b82f6" : "currentColor"}
-                aria-hidden="true"
-              />
-              <span>{t("sessionActivity.toDiscuss")}</span>
-            </span>
-            {item.category === "to_discuss" && (
-              <Check size={14} strokeWidth={2} style={{ color: "#3b82f6", flexShrink: 0 }} aria-hidden="true" />
-            )}
-          </button>
-        )}
-
-        {/* 4. 待修改 */}
-        {onSetCategory && (
-          <button
-            className="reader-context-menu-item"
-            type="button"
-            role="menuitem"
-            disabled={!canMutateAny || busy}
-            onClick={() => void handleCategoryToggle("to_revise")}
-            style={{ ...contextMenuItemStyle, justifyContent: "space-between" }}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <Pencil
-                size={14}
-                strokeWidth={1.8}
-                color={item.category === "to_revise" ? "#f59e0b" : "currentColor"}
-                aria-hidden="true"
-              />
-              <span>{t("sessionActivity.toRevise")}</span>
-            </span>
-            {item.category === "to_revise" && (
-              <Check size={14} strokeWidth={2} style={{ color: "#f59e0b", flexShrink: 0 }} aria-hidden="true" />
-            )}
-          </button>
-        )}
-
-        {/* 5. 已完成 */}
-        {onSetCategory && (
-          <button
-            className="reader-context-menu-item"
-            type="button"
-            role="menuitem"
-            disabled={!canMutateAny || busy}
-            onClick={() => void handleCategoryToggle("completed")}
-            style={{ ...contextMenuItemStyle, justifyContent: "space-between" }}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <Check
-                size={14}
-                strokeWidth={2}
-                color={item.category === "completed" ? "#10b981" : "currentColor"}
-                aria-hidden="true"
-              />
-              <span>{t("sessionActivity.completed")}</span>
-            </span>
-            {item.category === "completed" && (
-              <Check size={14} strokeWidth={2} style={{ color: "#10b981", flexShrink: 0 }} aria-hidden="true" />
-            )}
-          </button>
-        )}
-
-        <div role="separator" aria-orientation="horizontal" style={separatorStyle} />
-
-        {/* 6. 子 Agent 与隐藏 */}
+        {/* 3. 子 Agent */}
         {hasSubagents && onToggleSubagents && (
           <button
             className="reader-context-menu-item"
@@ -443,6 +477,73 @@ export function SessionContextMenu({
             <span>{subagentsVisible ? t("sidebar.hideSubagents") : t("sidebar.showSubagents")}</span>
           </button>
         )}
+        <div role="separator" aria-orientation="horizontal" style={separatorStyle} />
+
+        {/* 4. 重命名 */}
+        <button
+          className="reader-context-menu-item"
+          type="button"
+          role="menuitem"
+          disabled={!canMutateAny || busy}
+          onClick={() => {
+            onClose();
+            onRename();
+          }}
+          style={{ ...contextMenuItemStyle, color: "#f59e0b" }}
+        >
+          <Pencil size={14} strokeWidth={1.8} aria-hidden="true" />
+          <span>{mutateTitle ?? t("sessionActivity.rename")}</span>
+        </button>
+
+        {/* 5. 归档 / 恢复 */}
+        {onArchive && (
+          <button
+            className="reader-context-menu-item"
+            type="button"
+            role="menuitem"
+            disabled={archiveBlockedByActivity || archiveDisabled || !canMutateAny || busy}
+            onClick={() => {
+              if (archiveBlockedByActivity) return;
+              onClose();
+              onArchive();
+            }}
+            style={{
+              ...contextMenuItemStyle,
+              opacity: archiveBlockedByActivity || archiveDisabled || !canMutateAny || busy ? 0.5 : 1,
+            }}
+          >
+            {item.session.archived
+              ? <ArchiveRestore size={14} strokeWidth={1.8} aria-hidden="true" />
+              : <Archive size={14} strokeWidth={1.8} aria-hidden="true" />}
+            <span>{archiveBlockedByActivity ? t("talkMap.archiveRunning") : archiveTitle ?? (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))}</span>
+          </button>
+        )}
+
+        {/* 6. 删除 */}
+        {onDelete && (
+          <button
+            className="reader-context-menu-item"
+            data-danger="true"
+            type="button"
+            role="menuitem"
+            disabled={deleteDisabled || !canMutateAny || busy}
+            onClick={() => {
+              onClose();
+              onDelete();
+            }}
+            style={{
+              ...contextMenuItemStyle,
+              color: "#dc2626",
+              opacity: deleteDisabled || !canMutateAny || busy ? 0.5 : 1,
+            }}
+          >
+            <Trash2 size={14} strokeWidth={1.8} aria-hidden="true" />
+            <span>{deleteTitle ?? t("sessionActivity.delete")}</span>
+          </button>
+        )}
+        <div role="separator" aria-orientation="horizontal" style={separatorStyle} />
+
+        {/* 7. 隐藏 / 取消隐藏 */}
         {onUnhide ? (
           <button
             className="reader-context-menu-item"
@@ -475,69 +576,164 @@ export function SessionContextMenu({
           </button>
         ) : null}
 
-        <div role="separator" aria-orientation="horizontal" style={separatorStyle} />
-
-        {/* 7. 重命名 */}
-        <button
-          className="reader-context-menu-item"
-          type="button"
-          role="menuitem"
-          disabled={!canMutateAny || busy}
-          onClick={() => {
-            onClose();
-            onRename();
-          }}
-          style={contextMenuItemStyle}
-        >
-          <Pencil size={14} strokeWidth={1.8} aria-hidden="true" />
-          <span>{mutateTitle ?? t("sessionActivity.rename")}</span>
-        </button>
-
-        {/* 8. 归档 / 恢复 */}
-        {onArchive && (
+        {/* 8. 收藏 / 取消收藏 */}
+        {(onFavorite || onUnfavorite) && (
           <button
             className="reader-context-menu-item"
             type="button"
             role="menuitem"
-            disabled={archiveBlockedByActivity || archiveDisabled || !canMutateAny || busy}
+            disabled={!canMutateAny || busy}
             onClick={() => {
-              if (archiveBlockedByActivity) return;
               onClose();
-              onArchive();
+              void (item.favorite ? onUnfavorite : onFavorite)?.();
             }}
-            style={{
-              ...contextMenuItemStyle,
-              opacity: archiveBlockedByActivity || archiveDisabled || !canMutateAny || busy ? 0.5 : 1,
-            }}
+            style={{ ...contextMenuItemStyle, justifyContent: "space-between" }}
           >
-            <Archive size={14} strokeWidth={1.8} aria-hidden="true" />
-            <span>{archiveBlockedByActivity ? t("talkMap.archiveRunning") : archiveTitle ?? (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))}</span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <Star
+                size={14}
+                strokeWidth={1.8}
+                fill={item.favorite ? "var(--accent)" : "none"}
+                color={item.favorite ? "var(--accent)" : "currentColor"}
+                aria-hidden="true"
+              />
+              <span>{item.favorite ? t("sessionActivity.unfavoriteSession") : t("sessionActivity.favoriteSession")}</span>
+            </span>
+            {item.favorite && <Check size={14} strokeWidth={2} style={{ color: "var(--accent)", flexShrink: 0 }} aria-hidden="true" />}
           </button>
         )}
 
-        {/* 9. 删除 */}
-        {onDelete && (
+        {/* 9. 待讨论 */}
+        {onSetCategory && (
           <button
             className="reader-context-menu-item"
-            data-danger="true"
             type="button"
             role="menuitem"
-            disabled={deleteDisabled || !canMutateAny || busy}
-            onClick={() => {
-              onClose();
-              onDelete();
-            }}
-            style={{
-              ...contextMenuItemStyle,
-              color: "#dc2626",
-              opacity: deleteDisabled || !canMutateAny || busy ? 0.5 : 1,
-            }}
+            disabled={!canMutateAny || busy}
+            onClick={() => void handleCategoryToggle("to_discuss")}
+            style={{ ...contextMenuItemStyle, justifyContent: "space-between" }}
           >
-            <Trash2 size={14} strokeWidth={1.8} aria-hidden="true" />
-            <span>{deleteTitle ?? t("sessionActivity.delete")}</span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <MessageSquare
+                size={14}
+                strokeWidth={1.8}
+                color={item.category === "to_discuss" ? "#3b82f6" : "currentColor"}
+                aria-hidden="true"
+              />
+              <span>{t("sessionActivity.toDiscuss")}</span>
+            </span>
+            {item.category === "to_discuss" && (
+              <Check size={14} strokeWidth={2} style={{ color: "#3b82f6", flexShrink: 0 }} aria-hidden="true" />
+            )}
           </button>
         )}
+
+        {/* 10. 待修改 */}
+        {onSetCategory && (
+          <button
+            className="reader-context-menu-item"
+            type="button"
+            role="menuitem"
+            disabled={!canMutateAny || busy}
+            onClick={() => void handleCategoryToggle("to_revise")}
+            style={{ ...contextMenuItemStyle, justifyContent: "space-between" }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <Pencil
+                size={14}
+                strokeWidth={1.8}
+                color={item.category === "to_revise" ? "#f59e0b" : "currentColor"}
+                aria-hidden="true"
+              />
+              <span>{t("sessionActivity.toRevise")}</span>
+            </span>
+            {item.category === "to_revise" && (
+              <Check size={14} strokeWidth={2} style={{ color: "#f59e0b", flexShrink: 0 }} aria-hidden="true" />
+            )}
+          </button>
+        )}
+
+        {/* 11. 待验证 */}
+        {onSetCategory && (
+          <button
+            className="reader-context-menu-item"
+            type="button"
+            role="menuitem"
+            disabled={!canMutateAny || busy}
+            onClick={() => void handleCategoryToggle("to_verify")}
+            style={{ ...contextMenuItemStyle, justifyContent: "space-between" }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <ClipboardCheck
+                size={14}
+                strokeWidth={1.8}
+                color={item.category === "to_verify" ? "#8b5cf6" : "currentColor"}
+                aria-hidden="true"
+              />
+              <span>{t("sessionActivity.toVerify")}</span>
+            </span>
+            {item.category === "to_verify" && (
+              <Check size={14} strokeWidth={2} style={{ color: "#8b5cf6", flexShrink: 0 }} aria-hidden="true" />
+            )}
+          </button>
+        )}
+
+        {/* 12. 已完成 */}
+        {onSetCategory && (
+          <button
+            className="reader-context-menu-item"
+            type="button"
+            role="menuitem"
+            disabled={!canMutateAny || busy}
+            onClick={() => void handleCategoryToggle("completed")}
+            style={{ ...contextMenuItemStyle, justifyContent: "space-between" }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <Check
+                size={14}
+                strokeWidth={2}
+                color={item.category === "completed" ? "#10b981" : "currentColor"}
+                aria-hidden="true"
+              />
+              <span>{t("sessionActivity.completed")}</span>
+            </span>
+            {item.category === "completed" && (
+              <Check size={14} strokeWidth={2} style={{ color: "#10b981", flexShrink: 0 }} aria-hidden="true" />
+            )}
+          </button>
+        )}
+
       </div>
+
+      {/* 迁移到其他项目 子菜单 */}
+      {projectMenuOpen && (
+        <div
+          ref={projectMenuRef}
+          role="menu"
+          tabIndex={-1}
+          aria-label={t("sessionActivity.moveToOtherProject")}
+          onContextMenu={(event) => event.preventDefault()}
+          style={{ ...contextMenuStyle, minWidth: 320, maxWidth: "min(420px, calc(100vw - 16px))", maxHeight: "min(480px, calc(100vh - 24px))", overflowY: "auto", padding: 6, ...projectMenuPositionStyle }}
+        >
+          {availableProjectTargets.map((project, index) => (
+            <button
+              key={`${project.deviceId}:${project.key}:${project.path}`}
+              className="reader-context-menu-item"
+              type="button"
+              role="menuitem"
+              disabled={projectMoving}
+              onClick={() => void handleProjectChoose(project.path)}
+              style={{ ...contextMenuItemStyle, display: "flex", alignItems: "center", gap: 8, minHeight: 36, padding: "7px 10px", whiteSpace: "nowrap", borderBottom: index < availableProjectTargets.length - 1 ? "1px solid var(--border)" : 0, opacity: projectMoving ? 0.5 : 1 }}
+              title={project.path}
+            >
+              <span style={{ minWidth: 0, flex: "0 1 42%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 550 }}>{project.label}</span>
+              <span aria-hidden="true" style={{ color: "var(--text-dim)", flexShrink: 0 }}>·</span>
+              <span style={{ minWidth: 0, flex: "1 1 58%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 10 }}>{project.path}</span>
+            </button>
+          ))}
+          {projectMoveError && <div role="alert" style={{ padding: "6px 12px", color: "#dc2626", fontSize: 10, lineHeight: 1.35, overflowWrap: "anywhere" }}>{projectMoveError}</div>}
+        </div>
+      )}
 
       {/* 转移到子项目 子菜单 */}
       {submenuOpen && (

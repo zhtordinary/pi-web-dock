@@ -403,7 +403,7 @@ test("falls back to plain AnsiText for malformed or object-valued fields without
   assert.equal(snapshot, null);
 
   const source = await (await import("node:fs/promises")).readFile(new URL("./ExtensionWidgets.tsx", import.meta.url), "utf8");
-  assert.match(source, /snapshot \? \([\s\S]*?<AsyncStatusSnapshotContent[\s\S]*?childRootToWorkflow=\{childRootToWorkflow\}[\s\S]*?\/>[\s\S]*?: \([\s\S]*?<pre className="extension-widget-content">[\s\S]*?<AnsiText text=\{formatExtensionWidgetContent\(widget\.lines\)\} \/>/);
+  assert.match(source, /snapshot \? \([\s\S]*?<AsyncStatusSnapshotContent[\s\S]*?childRootToWorkflow=\{childRootToWorkflow\}[\s\S]*?\/>[\s\S]*?: \([\s\S]*?<pre className="extension-widget-content">[\s\S]*?<AnsiText text=\{formatExtensionWidgetContent\(widget\.lines\)\}(?: cells)? \/>/);
   assert.equal(parseAsyncStatusSnapshot(["ordinary widget text"]), null);
 });
 
@@ -412,6 +412,15 @@ test("refreshes async model metadata when widget snapshot contents change", asyn
   const source = await readFile(new URL("./ExtensionWidgets.tsx", import.meta.url), "utf8");
   assert.match(source, /const asyncSnapshotContentKey = expandedWidget \? expandedWidget\.lines\.join\("\\n"\) : "";/);
   assert.match(source, /\}, \[asyncSnapshotContentKey, asyncSnapshotIdsKey, remotePeer, sessionId\]\);/);
+});
+
+test("keeps child-root coverage during same-session metadata refreshes", async () => {
+  const source = await readFile(new URL("./ExtensionWidgets.tsx", import.meta.url), "utf8");
+  const start = source.indexOf("const sameScope = modelMetadataScopeRef.current === scopeKey;");
+  const end = source.indexOf("const params = new URLSearchParams", start);
+  const refreshBlock = source.slice(start, end);
+  assert.ok(refreshBlock.includes("if (!sameScope) setChildRootToWorkflow({});"));
+  assert.equal(refreshBlock.split("setChildRootToWorkflow({});").length - 1, 1);
 });
 
 test("retains last-known model metadata when a refresh returns only partial fields", () => {
@@ -648,7 +657,6 @@ test("standalone async roots retain their own turn and tool metrics", async () =
   assert.match(source, /!children\.length && activity\?\.turnCount/);
   assert.match(source, /!children\.length && activity\?\.toolCount/);
 });
-
 
 test("uses Reader semantic colors for async states and removes internal summary chrome", async () => {
   const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");

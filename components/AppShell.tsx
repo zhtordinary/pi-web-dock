@@ -1,52 +1,32 @@
 "use client";
-
-import { UnifiedSettingsModal, type SettingsTab } from "./UnifiedSettingsModal";
-import { FileViewerModal } from "./FileViewerModal";
-import { SystemPromptInspector } from "./SystemPromptInspector";
-import { SystemPromptPanel } from "./SystemPromptPanel";
-
-// ---------------------------------------------------------------------------
-// 面板术语（四面板规范命名）：交代任务、写注释、开 issue 时统一用这套名字。
-// 1 聚合侧栏 Aggregate Sidebar：全部设备视图最外层固定左栏（设备切换条 + 跨设备
-//   活动会话列表 + 筛选）。外层页渲染 SessionActivitySidebar 且 activityScope="all"，
-//   右侧为目标设备 iframe 工作区。
-// 2 原始会话侧栏 Original Session Sidebar：左栏「会话模式」（activitySidebarMode=false）——
-//   项目选择 + 会话树 + 文件浏览器（./SessionSidebar，#session-sidebar）。
-// 3 活动会话侧栏 Activity Session Sidebar：左栏「活动模式」（activitySidebarMode=true）——
-//   活动会话列表 + 筛选 + 文件浏览器（SessionActivitySidebar，.session-activity-sidebar）。
-// 4 活动大面板 Activity Panel：顶栏「会话活动」单击弹出的浮层面板
-//   （.session-activity-panel），与左栏可同开；双击切换侧栏的旧行为已取消。
-// 关系：2 与 3 是同一左栏槽位的两种模式（activitySidebarMode 切换）；1 是 3 的外层实例。
-// ---------------------------------------------------------------------------
-
-import { useState, useCallback, useRef, useEffect, useLayoutEffect, type ReactNode, type SetStateAction } from "react";
+import dynamic from "next/dynamic";
+import type { SettingsTab } from "./UnifiedSettingsModal";
+// 面板术语：Aggregate/Original/Activity Session Sidebar 与 Activity Panel；2/3 共用左栏槽位，1 是 3 的外层实例。
+import { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo, type ReactNode, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useGlobalKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
 import { SessionSidebar, PiWebTitle } from "./SessionSidebar";
-import { useAppShellWorktree, useAppShellWorktreeCapability, AppShellWorktreeOverlays, AppShellWorktreeBranchNavigator, AppShellWorktreeBranchPanel, type AppShellWorktreeCallbacks } from "./app-shell-worktree";
+import { useAppShellWorktree, useAppShellWorktreeCapability, AppShellWorktreeOverlays, AppShellWorktreeBranchNavigator, AppShellWorktreeBranchPanel, resolveSessionNavigationScope, worktreeSessionActivityItem, type AppShellWorktreeCallbacks, type SessionNavigationMembership } from "./app-shell-worktree";
 import { AppShellSidekickRightPanel, SIDEKICK_TAB_ID, SidekickMessageIcon, buildSidekickButtonLabel, useAppShellSidekick, useAppShellSidekickLifecycle } from "./app-shell-sidekick";
 import { readSharedFilters, applyRemoteSharedFilters, readSharedRevision, readSharedOwnerEpoch, subscribeSharedFiltersBroadcast, updateSharedFilters, SessionActivityPanel, SessionActivitySidebar, SharedActivityFilters } from "./SessionActivityPanel";
 import { SessionInfoResourcePanel } from "./SessionInfoResourcePanel";
 import { SessionTopBarStats } from "./SessionTopBarStats";
 import { SessionWaitHistory, SessionWaitPanel } from "./SessionWaitPanel";
 import { openReaderEventSource } from "@/lib/reader-events-client";
-import { createRemoteSessionMutationClient, type MutationTarget, type PendingSessionMutation } from "@/lib/remote-session-mutation";
-import { isSessionMutationBridgeAuthenticationRequired, sessionMutationBridgeOrigin } from "@/lib/session-mutation-bridge";
+import { createRemoteSessionMutationClient, type MutationTarget, type PendingSessionMutation, type RemoteMutationResult } from "@/lib/remote-session-mutation";
+import { sessionMutationBridgeOrigin } from "@/lib/session-mutation-bridge";
 import { ChatWindow } from "./ChatWindow";
 import type { BranchLeafChangeHandler } from "./BranchNavigator";
 import { SIDEKICK_RIGHT_PANEL_TARGET_ID, SIDEKICK_TOPBAR_PORTAL_ID } from "./SidekickDrawer";
 import { CUSTOM_PROMPTS_CHANGED_EVENT } from "@/lib/custom-prompt-types";
-
 export { SIDEKICK_TAB_ID };
 import { ExplorerSection } from "./ExplorerSection";
-import { FileViewer } from "./FileViewer";
 import { BatchContinueButton } from "./BatchContinueButton";
 import { TabBar, type Tab } from "./TabBar";
 import { movePanelTab, orderPanelTabs } from "@/lib/panel-tab-order";
-import { TerminalPanel } from "./TerminalPanel";
 import { newTerminalTab, restoreTerminalTabs, TERMINAL_TABS_KEY, type TerminalTab } from "./terminal-tab-state";
-import { clearFileTabAnchor, getFileTabId, openFileTab, replaceFileTab, saveFileViewerState } from "./file-tab-state";
+import { clearFileTabAnchor, getFileTabId, openFileTab, replaceFileTab, saveFileViewerState, updateKeptFileTabIds } from "./file-tab-state";
 import { ProjectTrustDialog, type ProjectTrustFailure } from "./ProjectTrustDialog";
 import { AgentFamilyMenu } from "./AgentFamilyMenu";
 import { claimSoundRequest, markSessionDialogInteracted, SOUND_CLAIM_REQUEST_EVENT, SOUND_CLAIM_RESPONSE_EVENT, SOUND_DIALOG_INTERACTION_EVENT, SOUND_UNLOCK_EVENT, statusSoundRequestId, tryPlaySoundRequest, useAudio, waitSoundRequestId, wasSessionDialogRecentlyInteracted } from "@/hooks/useAudio";
@@ -71,6 +51,7 @@ import {
   readCollapsedProviderNames,
 } from "@/lib/model-visibility-preference";
 import { getFileName, normalizeFilePathSlashes } from "@/lib/file-paths";
+import { isAudioPath, isVideoPath } from "@/lib/file-types";
 import { apiPathForPeer } from "@/lib/file-api";
 import { clearSessionActivityCache, fetchSessionActivity } from "@/lib/session-activity-fetch";
 import { prefetchLocalInitialSessionHistory } from "@/lib/session-history-controller";
@@ -82,10 +63,10 @@ import {
   showBrowserNotification,
 } from "@/lib/browser-notifications";
 import { sessionCompletionTag, type SessionCompletionIdentity } from "@/lib/session-completion-notification";
-import { getInitialNavigation, withTabOpen } from "@/lib/initial-navigation";
-import { clearTabOpenSession, getTabOpen, setTabOpenNewSession, setTabOpenSession } from "@/lib/tab-session";
+import { getInitialNavigation, withTabOpen, withoutCwdParameter } from "@/lib/initial-navigation";
+import { clearTabOpenNewSession, clearTabOpenSession, getTabOpen, setTabOpenNewSession, setTabOpenSession } from "@/lib/tab-session";
 import { canRefreshPreview, hasRefreshRisk } from "@/lib/preview-refresh";
-import { advanceNewDraftInstance, hasMemoryDraftContent, initialNewDraftInstance } from "@/lib/draft-store";
+import { hasMemoryDraftContent } from "@/lib/draft-store";
 import {
   clearLastOpen,
   getLastOpenSession,
@@ -105,6 +86,7 @@ import {
 } from "@/lib/panel-layout";
 import type { BlockingExtensionUiRequest, SessionInfo, SessionTreeNode, UserMessage } from "@/lib/types";
 import type { SessionActivityDevice, SessionActivityItem } from "@/lib/session-activity-types";
+import type { WorktreeSessionAssociation } from "@/lib/worktree-associations";
 import type { WorktreeBindingDraft } from "@/lib/worktree-bindings";
 import type { SessionForkResult } from "@/hooks/useAgentSession";
 import type { McpRefusalReason, ProjectTrustStatus } from "@/lib/api-types";
@@ -122,7 +104,24 @@ import { ImageLightbox } from "./ImageLightbox";
 import { QuoteAnnotationModal } from "./QuoteAnnotationModal";
 import { ResourceToolbar } from "./app-shell-resource-toolbar";
 import { isHiddenRelation } from "@/lib/session-family";
-
+import { missingCwdFromBody } from "@/lib/missing-cwd";
+import { moveFileDrafts } from "@/lib/file-drafts";
+import { LazyPanelErrorBoundary } from "./LazyPanelErrorBoundary";
+const LazyPanelPlaceholder = ({ label = "Loading…" }: { label?: string }) => <div role="status" aria-live="polite" style={{ display: "grid", minHeight: 72, placeItems: "center", padding: 16, color: "var(--text-muted)", fontSize: 12 }}>{label}</div>;
+const LazyTerminalPanel = dynamic(() => import("./TerminalPanel").then((module) => module.TerminalPanel), { ssr: false, loading: () => <LazyPanelPlaceholder label="Loading terminal…" /> });
+const createLazyUnifiedSettingsModal = () => dynamic(() => import("./UnifiedSettingsModal").then((module) => module.UnifiedSettingsModal), { ssr: false, loading: () => null });
+const LazyFileViewer = dynamic(() => import("./FileViewer").then((module) => module.FileViewer), { ssr: false, loading: () => <LazyPanelPlaceholder label="Loading file viewer…" /> });
+const createLazyFileViewerModal = () => dynamic(() => import("./FileViewerModal").then((module) => module.FileViewerModal), { ssr: false, loading: () => null });
+const SystemPromptLoading = () => {
+  const { t } = useI18n();
+  return <div role="status" aria-live="polite" style={{ padding: "22px 16px", color: "var(--text-muted)", fontSize: 12, fontStyle: "italic" }}>{t("system.loading")}</div>;
+};
+const LazySystemPromptInspector = dynamic(() => import("./SystemPromptInspector").then((module) => module.SystemPromptInspector), { ssr: false, loading: () => <SystemPromptLoading /> });
+const LazySystemPromptPanel = dynamic(() => import("./SystemPromptPanel").then((module) => module.SystemPromptPanel), { ssr: false, loading: () => <SystemPromptLoading /> });
+const TerminalPanel = LazyTerminalPanel;
+const FileViewer = LazyFileViewer;
+const SystemPromptInspector = LazySystemPromptInspector;
+const SystemPromptPanel = LazySystemPromptPanel;
 type SessionCopyField = "file" | "id" | "projectDir" | "gitBranch" | "gitWorktree" | "sourceInfo";
 type LayoutControlId = "sessions" | "explorer" | "reader" | "document";
 type LayoutControlSurface = "top" | "panel" | "panel-action" | "recovery" | "sidebar";
@@ -131,11 +130,9 @@ type AutoNameStatus =
   | { kind: "naming" }
   | { kind: "success" }
   | { kind: "error"; message: string };
-
 function isSubagentSession(session: Pick<SessionInfo, "relation"> | null | undefined): boolean {
   return isHiddenRelation(session?.relation);
 }
-
 interface SessionTopBarButtonProps {
   children: ReactNode;
   ariaLabel: string;
@@ -149,7 +146,6 @@ interface SessionTopBarButtonProps {
   compact?: boolean;
   borderless?: boolean;
 }
-
 function SessionTopBarButton({
   children,
   ariaLabel,
@@ -671,9 +667,8 @@ function isMobileViewport(): boolean {
     && window.matchMedia(MOBILE_VIEWPORT_QUERY).matches;
 }
 
-function buildNewSessionDraftKey(cwd: string, subprojectId?: string | null, instanceId?: number): string {
-  const base = subprojectId ? `new:${cwd}:subproject:${subprojectId}` : `new:${cwd}`;
-  return instanceId === undefined ? base : `${base}:instance:${instanceId}`;
+function buildNewSessionDraftKey(cwd: string, subprojectId?: string | null): string {
+  return subprojectId ? `new:${cwd}:subproject:${subprojectId}` : `new:${cwd}`;
 }
 
 function buildNewSessionPrefill(label?: string | null): string | null {
@@ -730,7 +725,7 @@ async function loadLocalSession(sessionId: string): Promise<SessionInfo | null> 
   const pending = localSessionLookups.get(sessionId);
   if (pending) return pending;
   const request = (async () => {
-    const response = await fetch(`/api/sessions?sessionId=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+    const response = await fetch(`/api/sessions?sessionId=${encodeURIComponent(sessionId)}&includeHidden=1`, { cache: "no-store" });
     if (!response.ok) throw new Error("Session lookup HTTP " + response.status);
     const body = await response.json() as { sessions: SessionInfo[] };
     return body.sessions.find((session) => session.id === sessionId) ?? null;
@@ -901,6 +896,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   const [favoritesView, setFavoritesView] = useState(false);
   const [toDiscussView, setToDiscussView] = useState(false);
   const [toReviseView, setToReviseView] = useState(false);
+  const [toVerifyView, setToVerifyView] = useState(false);
   const [completedView, setCompletedView] = useState(false);
   const [remoteSession, setRemoteSession] = useState<{ device: SessionActivityDevice; sessionInfo: SessionInfo | null; searchTerm: string | null; newSessionCwd: string | null; sessionRunning: boolean; newSessionSubprojectId?: string | null; newSessionSubprojectLabel?: string | null; newSessionContextSourceId?: string | null; newSessionWorktreeBinding?: WorktreeBindingDraft | null; draftInstanceKey?: string; promotedSessionId?: string } | null>(null);
   const committedRemoteSessionRef = useRef(remoteSession);
@@ -1044,7 +1040,6 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   // is not mounted. ChatWindow receives the audio callbacks as props.
   const { soundEnabled, onSoundToggle, playDoneSound, playErrorSound, canPlaySound } = useAudio();
   const notifiedAttentionRequestIdsRef = useRef(new Set<string>());
-  const activeTopPanelRef = useRef<string | null>(null);
   const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(() => new Set());
   const runningEventRevisionRef = useRef(0);
   const applyRunningSnapshot = useCallback((values: string[]) => {
@@ -1137,7 +1132,6 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   const [newSessionSubprojectId, setNewSessionSubprojectId] = useState<string | null>(() => initialNavigation.subprojectId);
   const [newSessionSubprojectLabel, setNewSessionSubprojectLabel] = useState<string | null>(() => initialNavigation.subprojectLabel);
   const activeNewSessionDraftKeyRef = useRef<string | null>(null);
-  const newSessionDraftInstanceRef = useRef(initialNewDraftInstance());
   const [initialCwdStatus, setInitialCwdStatus] = useState<"idle" | "validating" | "ready" | "error">(
     () => initialNavigation.requestedCwd ? "validating" : "idle",
   );
@@ -1145,6 +1139,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   const [refreshKey, setRefreshKey] = useState(0);
   const [explorerRefreshKey, setExplorerRefreshKey] = useState(0);
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsTab | null>(null);
+  const [UnifiedSettingsModal, setUnifiedSettingsModal] = useState(createLazyUnifiedSettingsModal);
+  const [FileViewerModal, setFileViewerModal] = useState(createLazyFileViewerModal);
   const [modelsRefreshKey, setModelsRefreshKey] = useState(0);
   const [projectTrust, setProjectTrust] = useState<ProjectTrustStatus | null>(null);
   const [projectTrustDialogOpen, setProjectTrustDialogOpen] = useState(false);
@@ -1265,7 +1261,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   });
   const reclampSidebarWidth = sidebarResizer.reclampWidth;
   const reclampRightPanelWidth = rightPanelResizer.reclampWidth;
-  const mobileAggregateSessionOpen = isMobileViewport() && aggregateWorkspaceActive && (selectedSession !== null || remoteSession !== null);
+  const mobileAggregateSessionOpen = isMobileViewport() && aggregateWorkspaceActive && (selectedSession !== null || remoteSession !== null || newSessionCwd !== null);
   useEffect(() => {
     // Full embedded device views open their directory sidebar on desktop;
     // session-only workspaces start collapsed and can reveal it with the top-bar toggle.
@@ -1312,11 +1308,12 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     if (mountRestorePendingRef.current) return;
     const cur = new URLSearchParams(window.location.search);
     const next = stripLegacyWorkspaceLayout(cur);
-    const isCollection = hiddenView || favoritesView || toDiscussView || toReviseView || completedView;
+    const isCollection = hiddenView || favoritesView || toDiscussView || toReviseView || toVerifyView || completedView;
     if (isCollection) {
       let collectionScope = hiddenView ? "hidden" : "favorites";
       if (toDiscussView) collectionScope = "to_discuss";
       else if (toReviseView) collectionScope = "to_revise";
+      else if (toVerifyView) collectionScope = "to_verify";
       else if (completedView) collectionScope = "completed";
       else if (favoritesView) collectionScope = "favorites";
       // 收纳页/收藏页：scope 恒在。会话在隐藏页内打开（聚合完整视图原地）时
@@ -1390,16 +1387,16 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     } else if (!isCollection) {
       next.delete("scope");
     }
+    const selectedSearchTerm = selectedSession
+      ? highlightTerm
+      : remoteSession?.sessionInfo
+        ? remoteSession.searchTerm
+        : null;
+    if (selectedSearchTerm?.trim()) next.set("hl", selectedSearchTerm.trim());
+    else if (selectedSession || remoteSession?.sessionInfo) next.delete("hl");
     const nextStr = next.toString();
-    if (nextStr !== cur.toString()) {
-      if (!nextStr) {
-        window.history.replaceState(window.history.state, "", window.location.pathname);
-        router.replace(window.location.pathname, { scroll: false });
-      } else {
-        router.replace(`?${nextStr}`, { scroll: false });
-      }
-    }
-  }, [aggregateWorkspaceActive, embeddedReaderMode, embeddedReaderUrl, remoteSession, selectedSession, embeddedSessionKey, embeddedDeviceId, embeddedIframeSessionId, router, embeddedScopeAll, hiddenView, favoritesView, toDiscussView, toReviseView, completedView, searchParams]);
+    if (nextStr !== cur.toString()) window.history.replaceState(window.history.state, "", nextStr ? `?${nextStr}` : window.location.pathname);
+  }, [aggregateWorkspaceActive, embeddedReaderMode, embeddedReaderUrl, remoteSession, selectedSession, highlightTerm, embeddedSessionKey, embeddedDeviceId, embeddedIframeSessionId, router, embeddedScopeAll, hiddenView, favoritesView, toDiscussView, toReviseView, toVerifyView, completedView, searchParams]);
   // 设备 url 缓存：刷新恢复时先命中缓存立即挂 iframe，后台再校验刷新，
   // 消除“先渲染聚合总览 → 再挂会话 iframe”的多余链路（一次 /api/session-runs 往返）。
   const DEVICE_URL_CACHE_KEY = "pi-web-reader:device-urls-v1";
@@ -1496,7 +1493,6 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     stats: SessionStatsInfo;
   } | null>(null);
   const activeTopBarIdentityRef = useRef<{ sessionId: string | null; peer: string | null; generation: number }>({ sessionId: null, peer: null, generation: 0 });
-  const sessionStatsRefreshRef = useRef<(() => Promise<void>) | null>(null);
   const [autoNameStatus, setAutoNameStatus] = useState<AutoNameStatus>({ kind: "idle" });
   const autoNameTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeSessionIdRef = useRef<string | null>(selectedSession?.id ?? null);
@@ -1968,7 +1964,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       }
       const filters = readSharedFilters();
       const next = new URLSearchParams(window.location.search);
-      if (filters.archiveView === "archived" && next.get("scope") !== "hidden") next.set("view", "archived");
+      if (filters.archiveView === "archived") next.set("view", "archived");
       else next.delete("view");
       if (next.toString() !== window.location.search.replace(/^\?/, "")) window.history.replaceState(window.history.state, "", next.toString() ? `${window.location.pathname}?${next.toString()}` : window.location.pathname);
     };
@@ -2040,7 +2036,6 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
 
   // Single active panel — only one dropdown open at a time
   const [activeTopPanel, setActiveTopPanel] = useState<"branches" | "system" | "session" | "activity" | "agents" | "language" | null>(null);
-  activeTopPanelRef.current = activeTopPanel;
   const [topPanelPos, setTopPanelPos] = useState<{ top: number; left: number; width: number } | null>(null);
   const suppressActivityPanelRestoreRef = useRef(false);
   const [fileSearchFocusRequest, setFileSearchFocusRequest] = useState(0);
@@ -2058,9 +2053,6 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     _mobile = false,
   ) => {
     if (isMobileViewport()) setSidebarOpen(false);
-    if (panel === "system" && activeTopPanelRef.current !== "system") {
-      void systemPromptLoaderRef.current?.();
-    }
     // Prime position in same event as activation; waiting only for the effect can
     // leave the button selected while the panel render remains gated by topPanelPos.
     updateTopPanelPosition();
@@ -2225,9 +2217,28 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     return () => document.removeEventListener("pointerdown", handlePointerDown);
   }, [activeTopPanel]);
 
-  // Files unmount when inactive; workspace terminals stay mounted until closed.
+  // Keep up to three recent text/document viewers mounted (hidden when inactive)
+  // so switching tabs preserves scroll and iframe state. Media viewers are kept
+  // only while active, so hidden audio/video cannot continue playing.
   const [fileTabs, setFileTabs] = useState<Tab[]>([]);
   const [activeFileTabId, setActiveFileTabId] = useState<string | null>(null);
+  const [keptFileTabIds, setKeptFileTabIds] = useState<string[]>([]);
+  const eligibleKeptFileTabs = fileTabs.filter((tab) => (
+    tab.id === activeFileTabId
+    || !tab.filePath
+    || (!isAudioPath(tab.filePath) && !isVideoPath(tab.filePath))
+  ));
+  const effectiveKeptFileTabIds = useMemo(
+    () => updateKeptFileTabIds(keptFileTabIds, eligibleKeptFileTabs, activeFileTabId),
+    [activeFileTabId, eligibleKeptFileTabs, keptFileTabIds],
+  );
+  useEffect(() => {
+    if (effectiveKeptFileTabIds !== keptFileTabIds) setKeptFileTabIds(effectiveKeptFileTabIds);
+  }, [effectiveKeptFileTabIds, keptFileTabIds]);
+  const mountedFileTabs = useMemo(() => {
+    const kept = new Set(effectiveKeptFileTabIds);
+    return fileTabs.filter((tab) => Boolean(tab.filePath) && kept.has(tab.id));
+  }, [effectiveKeptFileTabIds, fileTabs]);
   const [terminalTabs, setTerminalTabs] = useState<TerminalTab[]>([]);
   const [terminalsRestored, setTerminalsRestored] = useState(false);
   const [terminalCleanupError, setTerminalCleanupError] = useState<string | null>(null);
@@ -2267,15 +2278,17 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     })),
   ];
   const panelTabs = orderPanelTabs(rawPanelTabs, panelTabOrder);
-  const panelTabIds = rawPanelTabs.map((tab) => tab.id).join("\n");
+  // Tab ids contain file paths, which may contain newlines; JSON keeps each id
+  // as an independent value instead of using a lossy separator.
+  const panelTabIdsKey = JSON.stringify(rawPanelTabs.map((tab) => tab.id));
 
   useEffect(() => {
-    const openIds = new Set(panelTabIds ? panelTabIds.split("\n") : []);
+    const openIds = new Set(JSON.parse(panelTabIdsKey) as string[]);
     setPanelTabOrder((current) => {
       const next = current.filter((id) => openIds.has(id));
       return next.length === current.length ? current : next;
     });
-  }, [panelTabIds]);
+  }, [panelTabIdsKey]);
 
   useEffect(() => {
     try {
@@ -2303,6 +2316,13 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   const handleExplorerPathRenamed = useCallback((oldPath: string, newPath: string, isDir: boolean, remotePeer?: string) => {
     const oldNormalized = normalizeFilePathSlashes(oldPath).replace(/\/+$/, "");
     const newNormalized = normalizeFilePathSlashes(newPath).replace(/\/+$/, "");
+    moveFileDrafts((draftPath) => {
+      const normalized = normalizeFilePathSlashes(draftPath).replace(/\/+$/, "");
+      if (normalized !== oldNormalized && !(isDir && normalized.startsWith(`${oldNormalized}/`))) return null;
+      return isDir && normalized.startsWith(`${oldNormalized}/`)
+        ? `${newNormalized}${normalized.slice(oldNormalized.length)}`
+        : newNormalized;
+    });
     let nextActiveTabId: string | null = null;
     const nextTabs = fileTabs.map((tab) => {
       if ((tab.remotePeer ?? undefined) !== (remotePeer ?? undefined)) return tab;
@@ -2531,6 +2551,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     const controller = new AbortController();
     setInitialCwdStatus("validating");
     setInitialCwdError(null);
+    let missing = false;
 
     void fetch("/api/cwd/validate", {
       method: "POST",
@@ -2539,15 +2560,16 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       signal: controller.signal,
     })
       .then(async (response) => {
-        const data = await response.json().catch(() => ({})) as { cwd?: string; error?: string };
+        const data = await response.json().catch(() => ({})) as { cwd?: string; error?: string; reason?: unknown };
         if (!response.ok || !data.cwd) {
+          missing = missingCwdFromBody(data) !== null;
           throw new Error(data.error ?? `HTTP ${response.status}`);
         }
 
         // The sidebar will notify us when it adopts this cwd. Avoid remounting
         // the just-created empty chat during that initial synchronization.
         suppressCwdBumpRef.current = true;
-        activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(data.cwd, initialNavigation.subprojectId, newSessionDraftInstanceRef.current);
+        activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(data.cwd, initialNavigation.subprojectId);
         setNewSessionSubprojectId(initialNavigation.subprojectId);
         setNewSessionSubprojectLabel(initialNavigation.subprojectLabel);
         setNewSessionCwd(data.cwd);
@@ -2555,6 +2577,13 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
+        if (missing) {
+          clearTabOpenNewSession(requestedCwd);
+          const search = window.location.search.replace(/^\?/, "");
+          const next = withoutCwdParameter(search);
+          if (next !== search) router.replace(`${window.location.pathname}${next ? `?${next}` : ""}`, { scroll: false });
+          setInitialNavigation((navigation) => ({ ...navigation, requestedCwd: null, subprojectId: null, subprojectLabel: null }));
+        }
         setInitialCwdError(error instanceof Error ? error.message : String(error));
         setInitialCwdStatus("error");
       });
@@ -2715,7 +2744,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     }
     // Close any session that belongs to a different project — it no longer
     // matches the selected project directory.
-    activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(cwd, null, advanceNewDraftInstance(newSessionDraftInstanceRef));
+    activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(cwd);
     setSelectedSession(null);
     setNewSessionSubprojectId(null);
     setNewSessionSubprojectLabel(null);
@@ -2739,7 +2768,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     replaceWorkspaceRoot();
   }, [activeCwd, ensureCwdAllowed, invalidateWorkspaceRestore, newSessionCwd, rememberProjectPath, replaceWorkspaceRoot, restoreWorkspaceContext, selectedSession, terminalTabs, updateManualFileContext]);
 
-  const handleSelectSession = useCallback((session: SessionInfo, isRestore = false, searchTerm?: string) => {
+  const handleSelectSession = useCallback((session: SessionInfo, isRestore = false, searchTerm?: string, skipUrlUpdate = false) => {
     closeTalkMap();
     updateManualFileContext(resolveMainlineFileContext({
       deviceId: null,
@@ -2810,9 +2839,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       // onCwdChange effect firing after setSelectedCwd in the sidebar
       suppressCwdBumpRef.current = true;
     }
-    // Skip router.replace when restoring from URL — the param is already correct
-    // and calling replace in production Next.js triggers a Suspense remount loop
-    if (!isRestore || new URLSearchParams(window.location.search).get("session") !== session.id) {
+    // Restores and activity navigation avoid redundant route updates.
+    if (!skipUrlUpdate && (!isRestore || new URLSearchParams(window.location.search).get("session") !== session.id)) {
       const params = workspaceParams();
       params.set("session", session.id);
       if (searchTerm?.trim()) params.set("hl", searchTerm.trim());
@@ -2867,12 +2895,13 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     setSidebarOpen(!isMobileViewport());
   }, [handleSelectSession, invalidateWorkspaceRestore, localDeviceId, updateManualFileContext, writeDeviceUrlCache]);
   const handleOpenRelatedSession = useCallback((device: { id: string; name: string; url?: string }, sessionId: string) => {
-    if (embeddedReaderMode && device.id !== localDeviceId) {
-      window.parent.postMessage({ type: EMBEDDED_OPEN_SESSION_EVENT, device, sessionId }, "*");
+    const resolvedDevice = device.url || device.id === localDeviceId ? device : { ...device, url: readDeviceUrlCache(device.id) ?? undefined };
+    if (embeddedReaderMode && resolvedDevice.id !== localDeviceId) {
+      window.parent.postMessage({ type: EMBEDDED_OPEN_SESSION_EVENT, device: resolvedDevice, sessionId }, "*");
       return;
     }
-    openRemoteSession({ ...device, online: true, lastSeenAt: new Date().toISOString() }, sessionId);
-  }, [embeddedReaderMode, localDeviceId, openRemoteSession]);
+    openRemoteSession({ ...resolvedDevice, online: true, lastSeenAt: new Date().toISOString() }, sessionId);
+  }, [embeddedReaderMode, localDeviceId, openRemoteSession, readDeviceUrlCache]);
   // 嵌入页（大面板恒为全部设备）点异设备会话时，外层壳收到 open-session
   // 消息后切换 iframe 到该会话（session-only 嵌入）。
   useEffect(() => {
@@ -2982,7 +3011,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     ensureCwdAllowed(cwd);
     const ghostConversion = options?.talkMapGhost;
     setPendingRestoreMessage(options?.initialMessage ? { role: "user", content: options.initialMessage } : null);
-    const draftKey = buildNewSessionDraftKey(cwd, nextSubprojectId, advanceNewDraftInstance(newSessionDraftInstanceRef));
+    const draftKey = buildNewSessionDraftKey(cwd, nextSubprojectId);
     activeNewSessionDraftKeyRef.current = draftKey;
     pendingTalkMapGhostConversionRef.current = ghostConversion ? { ...ghostConversion, draftKey } : null;
     setSelectedSession(null);
@@ -3001,6 +3030,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     return true;
   }, [clearEmbeddedReaderOwner, closeTalkMap, closeWorktreeGraph, embeddedReaderMode, ensureCwdAllowed, invalidateWorkspaceRestore, rememberProjectPath, replaceWorkspaceRoot, updateManualFileContext]);
 
+  const handleActivitySessionMoved = useCallback((moved: SessionInfo) => { if (activeSessionIdRef.current !== moved.id) return; updateManualFileContext(resolveMainlineFileContext({ deviceId: null, projectRoot: moved.projectRoot, cwd: moved.cwd })); activeProjectKeyRef.current = moved.projectRoot ?? moved.cwd; setActiveCwd(moved.cwd); setSelectedSession(moved); setSessionKey((key) => key + 1); const params = workspaceParams(); params.set("session", moved.id); router.replace(`?${params.toString()}`, { scroll: false }); }, [router, updateManualFileContext, workspaceParams]);
   const handleActivityProjectCwdChange = useCallback((cwd: string | null) => {
     if (!cwd) {
       invalidateWorkspaceRestore();
@@ -3096,13 +3126,14 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     if (selectedSession) hydrateSelectedSession(selectedSession.id);
   }, [hydrateSelectedSession, remoteSession, selectedSession]);
 
+  const handleSessionInfoChanged = useCallback(() => {
+    setRefreshKey((key) => key + 1);
+    refreshTopBarSessionMetadata();
+  }, [refreshTopBarSessionMetadata]);
+
   const handleSessionStatsButtonClick = useCallback(() => {
-    if (activeTopPanelRef.current !== "session") {
-      void sessionStatsRefreshRef.current?.();
-      refreshTopBarSessionMetadata();
-    }
     toggleTopPanel("session");
-  }, [refreshTopBarSessionMetadata, toggleTopPanel]);
+  }, [toggleTopPanel]);
 
   // Called by ChatWindow when a new session gets its real id from pi.
   // Keep the current embed shape (piWebEmbedded / piWebSessionOnly) in the
@@ -3116,7 +3147,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     // draft's Talk Map context and move its sidebar highlight back to the old
     // draft.
     if (activeNewSessionDraftKeyRef.current !== sourceDraftKey) return;
-    completeTalkMapGhostConversion(session.id, sourceDraftKey);
+    if (!pendingRestoreMessage) completeTalkMapGhostConversion(session.id, sourceDraftKey);
     if (embeddedReaderMode && typeof window !== "undefined" && window.parent !== window) {
       // 嵌入页草稿发送成功、会话已创建：通知外层把草稿键（device:new:cwd）
       // 升级为真实会话键——侧栏高亮跟随新会话、URL 同步（刷新可恢复）。
@@ -3140,7 +3171,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     const params = workspaceParams();
     params.set("session", session.id);
     router.replace(`?${params.toString()}`, { scroll: false });
-  }, [completeTalkMapGhostConversion, invalidateWorkspaceRestore, router, hydrateSelectedSession, workspaceParams, embeddedReaderMode]);
+  }, [completeTalkMapGhostConversion, invalidateWorkspaceRestore, router, hydrateSelectedSession, workspaceParams, embeddedReaderMode, pendingRestoreMessage]);
 
   const deliverSessionNotification = useCallback(({
     targetSession,
@@ -3218,9 +3249,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     deliverSessionNotification({
       targetSession: selectedSession,
       title: translate("i18n.attentionNeeded"),
-      body: request.method === "custom"
-        ? translate("i18n.extensionInputNeeded")
-        : request.title,
+      body: request.title,
       tag: `pi-extension-ui:${request.id}`,
     });
   }, [deliverSessionNotification, selectedSession, translate]);
@@ -3585,8 +3614,9 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     const favoritesScope = params.get("scope") === "favorites";
     const toDiscussScope = params.get("scope") === "to_discuss";
     const toReviseScope = params.get("scope") === "to_revise";
+    const toVerifyScope = params.get("scope") === "to_verify";
     const completedScope = params.get("scope") === "completed";
-    const collectionScope = params.get("scope") === "hidden" || params.get("scope") === "favorites" || toDiscussScope || toReviseScope || completedScope;
+    const collectionScope = params.get("scope") === "hidden" || params.get("scope") === "favorites" || toDiscussScope || toReviseScope || toVerifyScope || completedScope;
     const currentScopeName = hiddenScope
       ? "hidden"
       : favoritesScope
@@ -3595,9 +3625,11 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
           ? "to_discuss"
           : toReviseScope
             ? "to_revise"
-            : completedScope
-              ? "completed"
-              : null;
+            : toVerifyScope
+              ? "to_verify"
+              : completedScope
+                ? "completed"
+                : null;
     const collectionArchiveQuery = params.get("view") === "archived" || readSharedFilters().archiveView === "archived"
       ? "&archived=1"
       : "";
@@ -3609,6 +3641,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       setFavoritesView(favoritesScope);
       setToDiscussView(toDiscussScope);
       setToReviseView(toReviseScope);
+      setToVerifyView(toVerifyScope);
       setCompletedView(completedScope);
       setEmbeddedSessionKey(null);
       setEmbeddedDeviceId(null);
@@ -3637,6 +3670,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       setFavoritesView(favoritesScope);
       setToDiscussView(toDiscussScope);
       setToReviseView(toReviseScope);
+      setToVerifyView(toVerifyScope);
       setCompletedView(completedScope);
       setEmbeddedSessionKey(null);
       setEmbeddedDeviceId(null);
@@ -3652,10 +3686,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       setRightPanelOpen(false);
       setSidebarOpen(!isMobileViewport());
       try {
-        const _runsScopeUrl = `/api/session-runs?scope=${hiddenScope ? "hidden" : "favorites"}${collectionArchiveQuery}`;
-        void _runsScopeUrl;
         const body = await fetchSessionActivity<{ sessions?: SessionActivityItem[] }>(
-          `/api/session-runs?scope=${currentScopeName ?? "all"}${collectionArchiveQuery}`,
+          `/api/session-runs?scope=${collectionArchiveQuery ? "all" : currentScopeName ?? "all"}${collectionArchiveQuery}`,
         );
         const item = (body?.sessions ?? []).find((candidate) => deviceParam
           ? candidate.device.id === deviceParam && candidate.session.id === sessionParam
@@ -3677,6 +3709,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     setFavoritesView(false);
     setToDiscussView(false);
     setToReviseView(false);
+    setToVerifyView(false);
     setCompletedView(false);
     if (!deviceParam && !sessionParam) {
       // 无聚合参数：聚合总览（monitor off 且无会话的退出场景）。
@@ -3872,9 +3905,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    // 归档视图 URL 锁定：?view=archived → 恢复归档 tab（与 localStorage 存储互备；
-    // 与 scope=hidden 互斥——隐藏页无归档切换）。
-    if (params.get("view") === "archived" && params.get("scope") !== "hidden") {
+    // 归档视图 URL 锁定：?view=archived → 恢复归档 tab（与 localStorage 存储互备）。
+    if (params.get("view") === "archived") {
       updateSharedFilters({ archiveView: "archived" });
     }
     let cancelled = false;
@@ -3982,32 +4014,37 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   const handleRestoreMessageApplied = useCallback(() => {
     setPendingRestoreMessage(null);
   }, []);
-
   const remoteMutationClientRef = useRef<ReturnType<typeof createRemoteSessionMutationClient> | null>(null);
   const remoteMutationTargetsRef = useRef<MutationTarget[]>([]);
-  const [remoteMutationNotice, setRemoteMutationNotice] = useState<string | null>(null);
-  const [remoteMutationLink, setRemoteMutationLink] = useState<string | null>(null);
-  const [pendingRemoteMutations, setPendingRemoteMutations] = useState<PendingSessionMutation[]>([]);
-  const [mutationRecoveryOpen, setMutationRecoveryOpen] = useState(false);
-  const [mutationRecoveryBusy, setMutationRecoveryBusy] = useState(false);
-  const [mutationRecoveryIncomplete, setMutationRecoveryIncomplete] = useState(false);
-  const [mutationAuthenticationTargets, setMutationAuthenticationTargets] = useState<MutationTarget[]>([]);
+  const [remoteMutationNotice, setRemoteMutationNotice] = useState<string | null>(null), [remoteMutationLink, setRemoteMutationLink] = useState<string | null>(null);
+  const [pendingRemoteMutations, setPendingRemoteMutations] = useState<PendingSessionMutation[]>([]), [mutationRecoveryBusy, setMutationRecoveryBusy] = useState(false);
+  const [mutationRecoveryAttention, setMutationRecoveryAttention] = useState(false), [mutationAuthenticationTargets, setMutationAuthenticationTargets] = useState<MutationTarget[]>([]);
   const getRemoteMutationClient = useCallback(() => {
-    if (!remoteMutationClientRef.current) {
-      let storage: Storage | undefined, legacyStorage: Storage | undefined;
+    if (!remoteMutationClientRef.current) { let storage: Storage | undefined, legacyStorage: Storage | undefined;
       try { storage = window.localStorage; legacyStorage = window.sessionStorage; } catch { /* Server discovery remains available. */ }
-      remoteMutationClientRef.current = createRemoteSessionMutationClient({ storage, legacyStorage });
-    }
+      remoteMutationClientRef.current = createRemoteSessionMutationClient({ storage, legacyStorage }); }
     return remoteMutationClientRef.current;
   }, []);
+  const hideRemoteMutationNotice = useCallback(() => {
+    setRemoteMutationNotice(null); setRemoteMutationLink(null); setMutationAuthenticationTargets([]); setMutationRecoveryAttention(false);
+  }, []);
+  const showRemoteMutationNotice = useCallback((message: string, target?: MutationTarget) => {
+    let link: string | null = null; try { if (target) link = sessionMutationBridgeOrigin(target.url); } catch { /* An invalid target has no safe link to open. */ }
+    setRemoteMutationNotice(message); setRemoteMutationLink(link); setMutationRecoveryAttention(true);
+  }, []);
   const showRemoteMutationAuthentication = useCallback((target: MutationTarget, notSent = false) => {
-    setRemoteMutationLink(sessionMutationBridgeOrigin(target.url));
-    setRemoteMutationNotice((notSent ? `${translate("mutationRecovery.notSent")} ` : "") + translate("mutationRecovery.authenticationRequired"));
-    setMutationRecoveryIncomplete(true);
-    setMutationRecoveryOpen(true);
+    let link: string | null = null; try { link = sessionMutationBridgeOrigin(target.url); } catch { /* An invalid target has no safe link to open. */ }
+    setRemoteMutationLink(link); setRemoteMutationNotice((notSent ? `${translate("mutationRecovery.notSent")} ` : "") + translate("mutationRecovery.authenticationRequired"));
+    setMutationAuthenticationTargets([target]); setMutationRecoveryAttention(true);
   }, [translate]);
+  const showRemoteMutationOutcome = useCallback((receipt: RemoteMutationResult, target?: MutationTarget) => {
+    if (receipt.authenticationRequired && target) return showRemoteMutationAuthentication(target, receipt.notSent);
+    const message = receipt.notSent ? translate(`mutationRecovery.${receipt.notSentReason ?? "notSent"}`)
+      : ["failed", "conflict"].includes(receipt.status) ? translate("mutationRecovery.failed", { detail: receipt.error ?? translate("mutationRecovery.failedHint") })
+      : ["unknown", "not_found"].includes(receipt.status) ? translate("mutationRecovery.unknown") : null;
+    if (message) showRemoteMutationNotice(message, target);
+  }, [showRemoteMutationAuthentication, showRemoteMutationNotice, translate]);
   const refreshRemoteMutationRecovery = useCallback(async () => {
-    setRemoteMutationNotice(null);
     setMutationRecoveryBusy(true);
     try {
       const response = await fetch("/api/session-mutations?peers=1", { cache: "no-store", signal: AbortSignal.timeout(12_000) });
@@ -4017,57 +4054,58 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
         remoteMutationTargetsRef.current = body.peers;
       }
       const recovered = await getRemoteMutationClient().recover(remoteMutationTargetsRef.current);
-      setMutationRecoveryIncomplete(!response.ok || recovered.unavailableTargets.length > 0);
       setMutationAuthenticationTargets(recovered.authenticationRequiredTargets);
-    } catch { setMutationRecoveryIncomplete(true); setRemoteMutationNotice(translate("mutationRecovery.refreshFailed")); }
-    finally { setMutationRecoveryBusy(false); }
-  }, [getRemoteMutationClient, translate]);
+      const authenticationTarget = recovered.authenticationRequiredTargets[0];
+      if (authenticationTarget) showRemoteMutationAuthentication(authenticationTarget);
+      else if (recovered.actionRequired[0]) {
+        const item = recovered.actionRequired[0];
+        showRemoteMutationOutcome(item.receipt, item.target);
+      } else if (!recovered.unavailableTargets.length) {
+        hideRemoteMutationNotice();
+      }
+    } catch { /* Background reconciliation stays silent while unresolved. */
+    } finally { setMutationRecoveryBusy(false); }
+  }, [getRemoteMutationClient, hideRemoteMutationNotice, showRemoteMutationAuthentication, showRemoteMutationOutcome]);
   useEffect(() => {
-    const client = getRemoteMutationClient();
-    const update = () => setPendingRemoteMutations(client.snapshot());
-    update();
-    const unsubscribe = client.subscribe(update);
-    void refreshRemoteMutationRecovery();
-    return unsubscribe;
+    const client = getRemoteMutationClient(), update = () => setPendingRemoteMutations(client.snapshot());
+    update(); const unsubscribe = client.subscribe(update); void refreshRemoteMutationRecovery(); return unsubscribe;
   }, [getRemoteMutationClient, refreshRemoteMutationRecovery]);
+  useEffect(() => {
+    if (!pendingRemoteMutations.some(item => !["failed", "conflict"].includes(item.receipt.status))) return;
+    const timer = window.setInterval(() => void refreshRemoteMutationRecovery(), 30_000); return () => window.clearInterval(timer);
+  }, [pendingRemoteMutations, refreshRemoteMutationRecovery]);
   const queryRemoteMutation = useCallback(async (item: PendingSessionMutation) => {
     try {
       const receipt = await getRemoteMutationClient().query(item.command.operationId, item.target.id);
       if (receipt.authenticationRequired) { showRemoteMutationAuthentication(item.target); return; }
-      if (receipt.refreshUnavailable) {
-        setMutationRecoveryIncomplete(true);
-        setRemoteMutationNotice(translate("mutationRecovery.refreshFailed"));
+      if (receipt.refreshUnavailable) return;
+      if (receipt.status === "completed") {
+        hideRemoteMutationNotice();
+        clearSessionActivityCache(); setRefreshKey(key => key + 1);
         return;
       }
-      setRemoteMutationNotice(receipt.status === "completed" ? translate("mutationRecovery.originalComplete")
-        : translate("mutationRecovery.originalStatus", { status: translate(`mutationRecovery.status.${receipt.status}`), detail: receipt.error ?? translate("mutationRecovery.inspectHint") }));
-      if (receipt.status === "completed") { clearSessionActivityCache(); setRefreshKey(key => key + 1); }
-    } catch { setRemoteMutationNotice(translate("mutationRecovery.queryFailed")); }
-  }, [getRemoteMutationClient, showRemoteMutationAuthentication, translate]);
-  const reviewRemoteMutation = useCallback(async (item: PendingSessionMutation) => {
-    if (!window.confirm(translate("mutationRecovery.reviewConfirm"))) return;
-    try {
-      const reviewed = await getRemoteMutationClient().review(item.command.operationId, item.target.id);
-      setRemoteMutationNotice(reviewed ? translate("mutationRecovery.reviewed") : translate("mutationRecovery.reviewBlocked"));
-      if (reviewed && !getRemoteMutationClient().snapshot().length) setMutationRecoveryOpen(false);
-    } catch (error) {
-      if (isSessionMutationBridgeAuthenticationRequired(error)) showRemoteMutationAuthentication(item.target);
-      else setRemoteMutationNotice(translate("mutationRecovery.reviewFailed"));
+      if (["accepted", "running"].includes(receipt.status)) {
+        hideRemoteMutationNotice();
+        return;
+      }
+      showRemoteMutationOutcome(receipt, item.target);
+    } catch {
+      showRemoteMutationNotice(translate("mutationRecovery.channelFailed"), item.target);
     }
-  }, [getRemoteMutationClient, showRemoteMutationAuthentication, translate]);
-
+  }, [getRemoteMutationClient, hideRemoteMutationNotice, showRemoteMutationAuthentication, showRemoteMutationNotice, showRemoteMutationOutcome, translate]);
   const continueRemoteMutation = useCallback(async (item: PendingSessionMutation) => {
     setRemoteMutationNotice(null);
     try {
       const receipt = await getRemoteMutationClient().continueOriginal(item.command.operationId, item.target.id);
       if (receipt.authenticationRequired) { showRemoteMutationAuthentication(item.target, receipt.notSent); return; }
-      setRemoteMutationNotice(receipt.notSent ? translate(`mutationRecovery.${receipt.notSentReason ?? "notSent"}`)
-        : receipt.status === "completed" ? translate("mutationRecovery.originalComplete")
-        : translate("mutationRecovery.originalStatus", { status: translate(`mutationRecovery.status.${receipt.status}`), detail: receipt.error ?? translate("mutationRecovery.inspectHint") }));
-      if (receipt.status === "completed") { clearSessionActivityCache(); setRefreshKey(key => key + 1); }
-    } catch { setRemoteMutationNotice(translate("mutationRecovery.continueFailed")); }
-  }, [getRemoteMutationClient, showRemoteMutationAuthentication, translate]);
-
+      if (receipt.status === "completed") {
+        hideRemoteMutationNotice();
+        clearSessionActivityCache(); setRefreshKey(key => key + 1);
+        return;
+      }
+      showRemoteMutationOutcome(receipt, item.target);
+    } catch { showRemoteMutationNotice(translate("mutationRecovery.continueFailed"), item.target); }
+  }, [getRemoteMutationClient, hideRemoteMutationNotice, showRemoteMutationAuthentication, showRemoteMutationNotice, showRemoteMutationOutcome, translate]);
   // Recovery owns the original operation even after its session row disappears.
   const mutateRemoteSession = useCallback(async (
     device: SessionActivityDevice,
@@ -4075,39 +4113,35 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     sessionId: string,
     name?: string,
   ): Promise<boolean> => {
-    if (!device.url) { setMutationRecoveryOpen(true); setRemoteMutationNotice(translate("mutationRecovery.addressUnavailable")); return false; }
+    hideRemoteMutationNotice();
+    if (!device.url) { showRemoteMutationNotice(translate("mutationRecovery.addressUnavailable")); return false; }
+    const target = { id: device.id, name: device.name, url: device.url };
     try {
-      const target = new URL(device.url);
-      setRemoteMutationLink(["http:", "https:"].includes(target.protocol) ? sessionMutationBridgeOrigin(target.origin) : null);
-    } catch { setRemoteMutationLink(null); }
-    setRemoteMutationNotice(translate("mutationRecovery.checking"));
-    try {
-      const receipt = await getRemoteMutationClient()({ id: device.id, name: device.name, url: device.url }, op, sessionId, name);
+      const receipt = await getRemoteMutationClient()(target, op, sessionId, name);
       if (receipt.authenticationRequired) {
         showRemoteMutationAuthentication({ id: device.id, url: new URL(device.url).origin }, receipt.notSent);
         return false;
       }
       if (receipt.previousOperation) {
-        setMutationRecoveryOpen(true);
-        setRemoteMutationNotice(receipt.status === "completed" ? translate("mutationRecovery.previousComplete")
-          : translate("mutationRecovery.previousQueried", { detail: receipt.error ?? translate("mutationRecovery.inspectHint") }));
+        if (receipt.status === "completed") hideRemoteMutationNotice();
+        else showRemoteMutationNotice(receipt.status === "failed" || receipt.status === "conflict"
+          ? translate("mutationRecovery.failed", { detail: receipt.error ?? translate("mutationRecovery.failedHint") })
+          : translate("mutationRecovery.previousQueried", { detail: receipt.error ?? translate("mutationRecovery.queryHint") }), target);
         clearSessionActivityCache(); setRefreshKey(key => key + 1);
         return false;
       }
       if (receipt.status === "completed" || (op === "archive" && receipt.archivePhase && receipt.archivePhase !== "cancelled")) {
-        setRemoteMutationNotice(receipt.status === "completed" ? translate("mutationRecovery.completed") : null);
-        if (!getRemoteMutationClient().snapshot().length) setMutationRecoveryOpen(false);
+        hideRemoteMutationNotice();
         clearSessionActivityCache(); setRefreshKey(key => key + 1);
         return true;
       }
-      setMutationRecoveryOpen(true);
-      setRemoteMutationNotice(receipt.notSent ? translate(`mutationRecovery.${receipt.notSentReason ?? "notSent"}`)
-        : ["failed", "conflict"].includes(receipt.status) ? translate("mutationRecovery.failed", { detail: receipt.error ?? translate("mutationRecovery.failedHint") })
-        : translate("mutationRecovery.unknown", { id: receipt.operationId, detail: receipt.error ?? translate("mutationRecovery.queryHint") }));
+      showRemoteMutationOutcome(receipt, target);
       return false;
-    } catch { setMutationRecoveryOpen(true); setRemoteMutationNotice(translate("mutationRecovery.channelFailed")); return false; }
-  }, [getRemoteMutationClient, showRemoteMutationAuthentication, translate]);
-
+    } catch {
+      showRemoteMutationNotice(translate("mutationRecovery.channelFailed"), target);
+      return false;
+    }
+  }, [getRemoteMutationClient, hideRemoteMutationNotice, showRemoteMutationAuthentication, showRemoteMutationNotice, showRemoteMutationOutcome, translate]);
   const handleSessionDeleted = useCallback((sessionId: string, propagate = true) => {
     clearSessionActivityCache();
     invalidateWorkspaceRestore();
@@ -4179,7 +4213,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       const cwd = selectedSession.cwd;
       const subprojectId = selectedSession.subprojectId ?? null;
       clearLastOpen(workspaceKeyOf(selectedSession));
-      activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(cwd, subprojectId, advanceNewDraftInstance(newSessionDraftInstanceRef));
+      activeNewSessionDraftKeyRef.current = buildNewSessionDraftKey(cwd, subprojectId);
       setSelectedSession(null);
       setNewSessionSubprojectId(subprojectId);
       setNewSessionSubprojectLabel(null);
@@ -4257,10 +4291,13 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     const remotePeer = options?.remotePeer ?? fallbackContext?.deviceId ?? workspace.remotePeer ?? undefined;
     const cwd = options?.cwd ?? fallbackContext?.cwd ?? workspace.cwd ?? undefined;
     const projectRoot = options?.projectRoot ?? fallbackContext?.projectRoot ?? cwd;
-    const tabId = getFileTabId(filePath, remotePeer);
+    const normalizedFilePath = typeof normalizeFilePathSlashes === "function"
+      ? normalizeFilePathSlashes(filePath)
+      : filePath.replace(/\\/g, "/");
+    const tabId = getFileTabId(normalizedFilePath, remotePeer);
     const tabInput = {
       fileName,
-      filePath,
+      filePath: normalizedFilePath,
       remotePeer,
       cwd,
       projectRoot,
@@ -4559,10 +4596,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
 
   const handleOpenTerminal = useCallback((cwd: string, peer?: string) => {
     updateManualFileContext(resolveMainlineFileContext({ deviceId: peer ?? null, projectRoot: cwd, cwd }));
-    const terminalList = Array.isArray(terminalTabs) ? terminalTabs : [];
-    const existing = terminalList.find((tab) => tab.cwd === cwd && tab.peer === peer);
-    const tab = existing ?? newTerminalTab(cwd, peer);
-    if (!existing) setTerminalTabs((tabs) => [...tabs, tab]);
+    const tab = newTerminalTab(cwd, peer);
+    setTerminalTabs((tabs) => [...tabs, tab]);
     setActiveFileTabId(tab.id);
     setRightPanelOpen(true);
     if (isMobile) setSidebarOpen(false);
@@ -4629,6 +4664,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     setFavoritesView(false);
     setToDiscussView(false);
     setToReviseView(false);
+    setToVerifyView(false);
     setCompletedView(false);
     setEmbeddedSessionKey(null);
     setEmbeddedResourceSession(null);
@@ -4654,6 +4690,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     setFavoritesView(true);
     setToDiscussView(false);
     setToReviseView(false);
+    setToVerifyView(false);
     setCompletedView(false);
     setEmbeddedSessionKey(null);
     setEmbeddedResourceSession(null);
@@ -4678,6 +4715,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     setFavoritesView(false);
     setToDiscussView(true);
     setToReviseView(false);
+    setToVerifyView(false);
     setCompletedView(false);
     setEmbeddedSessionKey(null);
     setEmbeddedResourceSession(null);
@@ -4702,6 +4740,32 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     setFavoritesView(false);
     setToDiscussView(false);
     setToReviseView(true);
+    setToVerifyView(false);
+    setCompletedView(false);
+    setEmbeddedSessionKey(null);
+    setEmbeddedResourceSession(null);
+    setEmbeddedDeviceId(null);
+    setEmbeddedIframeSessionId(null);
+    setEmbeddedReaderUrl(null);
+    setEmbeddedDeviceWorkspaceActive(false);
+    setAggregateWorkspaceActive(false);
+    setRemoteSession(null);
+    setSelectedSession(null);
+    setEmbeddedScopeAll(false);
+    setActiveTopPanel(null);
+    setActivitySidebarMode(true);
+    setReaderMode(false);
+    setRightPanelOpen(false);
+    setSidebarOpen(!isMobileViewport());
+  }, [invalidateWorkspaceRestore]);
+
+  const handleOpenToVerifyView = useCallback(() => {
+    invalidateWorkspaceRestore();
+    setHiddenView(false);
+    setFavoritesView(false);
+    setToDiscussView(false);
+    setToReviseView(false);
+    setToVerifyView(true);
     setCompletedView(false);
     setEmbeddedSessionKey(null);
     setEmbeddedResourceSession(null);
@@ -4726,6 +4790,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     setFavoritesView(false);
     setToDiscussView(false);
     setToReviseView(false);
+    setToVerifyView(false);
     setCompletedView(true);
     setEmbeddedSessionKey(null);
     setEmbeddedResourceSession(null);
@@ -4751,6 +4816,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     setFavoritesView(false);
     setToDiscussView(false);
     setToReviseView(false);
+    setToVerifyView(false);
     setCompletedView(false);
     if (!device) {
       if (aggregateWorkspaceActive) {
@@ -4797,6 +4863,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     setFavoritesView(false);
     setToDiscussView(false);
     setToReviseView(false);
+    setToVerifyView(false);
     setCompletedView(false);
   }, []);
 
@@ -4811,36 +4878,39 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     }));
   }, []);
 
-  const handleOpenActivitySession = useCallback((item: SessionActivityItem, searchTerm?: string, deviceFilter?: string) => {
+  const handleOpenActivitySession = useCallback((item: SessionActivityItem, searchTerm?: string, deviceFilter?: string, navigation?: SessionNavigationMembership) => {
     closeTalkMap();
     // 活动列表选择是新的会话导航：取消旧新建草稿/工作区恢复，避免异步完成回写旧会话。
     invalidateWorkspaceRestore();
     activeNewSessionDraftKeyRef.current = null;
     remoteNewSessionDraftKeyRef.current = null;
-    // 隐藏页内点会话：保持 hiddenView（侧栏不跳变），走聚合完整视图原地打开，
-    // URL sync 写 scope=hidden&monitor=on[&device]&session，刷新恢复隐藏页+会话。
-    // 会话打开时的设备筛选语境：panel 传 state.device（"all" | 设备 id）；undefined
-    // （搜索等入口）= 聚合语境，按全部设备处理。
     const aggregateDeviceScope = deviceFilter === undefined || deviceFilter === "all";
+    const currentCollectionScope = hiddenView ? "hidden" : favoritesView ? "favorites" : toDiscussView ? "to_discuss" : toReviseView ? "to_revise" : toVerifyView ? "to_verify" : completedView ? "completed" : null;
+    const { membership: targetMembership, scope: targetScope } = resolveSessionNavigationScope(currentCollectionScope, navigation);
+    const collectionScope = targetScope === "normal" ? null : targetScope;
+    if (navigation) {
+      updateSharedFilters({ device: deviceFilter ?? item.device.id, archiveView: targetMembership.archived ? "archived" : "active", project: [], status: "all", days: "all" });
+      setHiddenView(targetScope === "hidden"); setFavoritesView(targetScope === "favorites"); setToDiscussView(targetScope === "to_discuss"); setToReviseView(targetScope === "to_revise"); setToVerifyView(targetScope === "to_verify"); setCompletedView(targetScope === "completed");
+      setActivitySidebarMode(true); setAggregateWorkspaceActive(true);
+    }
     setEmbeddedScopeAll(aggregateDeviceScope);
     const isLocalSession = item.device.id === localDeviceId;
     const target = new URL(isLocalSession ? window.location.origin : item.device.url || window.location.origin);
     const isRemoteSession = !isLocalSession;
     if (item.device.url) writeDeviceUrlCache(item.device.id, item.device.url);
-    const collectionScope = hiddenView ? "hidden" : favoritesView ? "favorites" : toDiscussView ? "to_discuss" : toReviseView ? "to_revise" : completedView ? "completed" : null;
     if (collectionScope) target.searchParams.set("scope", collectionScope);
     applyActivityArchiveView(target);
     target.searchParams.set("session", item.session.id);
     if (searchTerm?.trim()) target.searchParams.set("hl", searchTerm.trim());
     else target.searchParams.delete("hl");
-
+    const commitActivityUrl = () => embeddedReaderMode || !window.history?.replaceState ? router.replace(`${target.pathname}${target.search}`, { scroll: false }) : window.history.replaceState(window.history.state, "", `${target.pathname}${target.search}`);
     if (isLocalSession && !embeddedReaderMode && !embeddedDeviceWorkspaceActive) {
       if (collectionScope || aggregateDeviceScope || isMobileViewport()) {
         setAggregateWorkspaceActive(true);
       }
       setActiveTopPanel(null);
-      handleSelectSession(item.session, true, searchTerm);
-      router.replace(`${target.pathname}${target.search}`, { scroll: false });
+      commitActivityUrl();
+      handleSelectSession(item.session, true, searchTerm, true);
       return;
     }
 
@@ -4934,15 +5004,15 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       }
     }
     setActiveTopPanel(null);
-    const isCategoryView = toDiscussView || toReviseView || completedView;
+    const isCategoryView = collectionScope === "to_discuss" || collectionScope === "to_revise" || collectionScope === "to_verify" || collectionScope === "completed";
     if (isCategoryView && !embeddedReaderMode) {
       clearEmbeddedReaderOwner();
       setAggregateWorkspaceActive(true);
       if (isLocalSession) {
         suppressActivityPanelRestoreRef.current = true;
         setRemoteSession(null);
-        handleSelectSession(item.session, true, searchTerm);
-        router.replace(`${target.pathname}${target.search}`, { scroll: false });
+        commitActivityUrl();
+        handleSelectSession(item.session, true, searchTerm, true);
       } else {
         updateManualFileContext(null);
         markActivitySessionViewed(item.session.id);
@@ -4951,7 +5021,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       }
       return;
     }
-    if ((aggregateWorkspaceActive || hiddenView || favoritesView || isMobileViewport() || aggregateDeviceScope) && !embeddedReaderMode) {
+    if ((Boolean(navigation) || aggregateWorkspaceActive || collectionScope === "hidden" || collectionScope === "favorites" || isMobileViewport() || aggregateDeviceScope) && !embeddedReaderMode) {
       // 全部设备完整视图（或隐藏页）点会话：原地打开（不整页切 iframe）。
       // 隐藏页 monitor off 总览点会话 → 进入聚合完整视图（主区会话窗，侧栏保持隐藏列表）。
       // Aggregate navigation owns the main chat surface. Drop any previous
@@ -4964,8 +5034,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
         // 本机会话：本机 ChatWindow 直接打开。
         suppressActivityPanelRestoreRef.current = true;
         setRemoteSession(null);
-        handleSelectSession(item.session, true, searchTerm);
-        router.replace(`${target.pathname}${target.search}`, { scroll: false });
+        commitActivityUrl();
+        handleSelectSession(item.session, true, searchTerm, true);
       } else {
         updateManualFileContext(null);
         // 远程会话：主区切远程会话视图（经 /api/remote 代理读取+操作）；
@@ -4982,12 +5052,16 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     setEmbeddedReaderUrl(null);
     if (isLocalSession) {
       suppressActivityPanelRestoreRef.current = true;
-      handleSelectSession(item.session, true, searchTerm);
-      router.replace(`${target.pathname}${target.search}`, { scroll: false });
+      commitActivityUrl();
+      handleSelectSession(item.session, true, searchTerm, true);
     } else {
       window.open(target.toString(), "_blank", "noopener,noreferrer");
     }
-  }, [aggregateWorkspaceActive, clearEmbeddedReaderOwner, closeTalkMap, completedView, embeddedDeviceId, embeddedDeviceWorkspaceActive, embeddedReaderMode, embeddedReaderUrl, embeddedResourceSession, embeddedSessionKey, favoritesView, handleSelectSession, hiddenView, invalidateEmbeddedSessionRequest, invalidateWorkspaceRestore, localDeviceId, markActivitySessionViewed, resourceToolbarOwnedByParent, router, searchParams, selectRemoteActivitySession, sessionOnlyMode, toDiscussView, toReviseView, updateManualFileContext, writeDeviceUrlCache]);
+  }, [aggregateWorkspaceActive, clearEmbeddedReaderOwner, closeTalkMap, completedView, embeddedDeviceId, embeddedDeviceWorkspaceActive, embeddedReaderMode, embeddedReaderUrl, embeddedResourceSession, embeddedSessionKey, favoritesView, handleSelectSession, hiddenView, invalidateEmbeddedSessionRequest, invalidateWorkspaceRestore, localDeviceId, markActivitySessionViewed, resourceToolbarOwnedByParent, router, searchParams, selectRemoteActivitySession, sessionOnlyMode, toDiscussView, toReviseView, toVerifyView, updateManualFileContext, writeDeviceUrlCache]);
+
+  const handleOpenWorktreeSession = useCallback((device: SessionActivityDevice, association: WorktreeSessionAssociation, session: SessionInfo, _worktreePath: string) => {
+    handleOpenActivitySession(worktreeSessionActivityItem(device, association, session), undefined, device.id, { archived: association.archived || session.archived === true, hidden: association.hidden === true, favorite: association.favorite === true, category: association.category });
+  }, [handleOpenActivitySession, localDeviceId]);
 
   // 远程草稿创建成功后原地切换为会话视图（不离开聚合完整视图）。
   const handleRemoteSessionCreated = useCallback((session: SessionInfo, sourceDraftKey: string, instanceKey?: string) => {
@@ -5006,7 +5080,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
   const effectiveNewSessionSubprojectLabel = newSessionCwd ? newSessionSubprojectLabel : null;
   const newSessionPrefill = buildNewSessionPrefill(effectiveNewSessionSubprojectLabel);
   const newSessionDraftKey = selectedSession === null && effectiveNewSessionCwd
-    ? buildNewSessionDraftKey(effectiveNewSessionCwd, effectiveNewSessionSubprojectId, newSessionDraftInstanceRef.current)
+    ? buildNewSessionDraftKey(effectiveNewSessionCwd, effectiveNewSessionSubprojectId)
     : null;
   useLayoutEffect(() => {
     activeNewSessionDraftKeyRef.current = newSessionDraftKey;
@@ -5090,7 +5164,6 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     setSystemPrompt(null);
     setSystemTools(null);
     setRuntimeInspection(null);
-    systemPromptLoaderRef.current = null;
     setBranchTree([]);
     setBranchActiveLeafId(null);
     setBranchSwitchLocked(false);
@@ -5648,15 +5721,17 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       {sidebarHeader}
       {activitySidebarMode ? (
         <div style={{ display: "flex", flexDirection: sideBySideSidebarPanels ? "row" : "column", flex: 1, minHeight: 0 }}>
-          <div style={{
-            display: activitySidebarContainerVisible ? "flex" : "none",
-            flexDirection: "column",
-            flex: 1,
-            minHeight: 0,
-            width: sideBySideSidebarPanels ? `${sidebarResizer.width}px` : undefined,
-            minWidth: sideBySideSidebarPanels ? `${sidebarResizer.width}px` : undefined,
-            borderRight: sideBySideSidebarPanels ? "1px solid var(--border)" : undefined,
-          }}>
+          <div
+            data-session-activity-sidebar-visible={activitySidebarContainerVisible ? "true" : "false"}
+            style={{
+              display: activitySidebarContainerVisible ? "flex" : "none",
+              flexDirection: "column",
+              flex: 1,
+              minHeight: 0,
+              width: sideBySideSidebarPanels ? `${sidebarResizer.width}px` : undefined,
+              minWidth: sideBySideSidebarPanels ? `${sidebarResizer.width}px` : undefined,
+              borderRight: sideBySideSidebarPanels ? "1px solid var(--border)" : undefined,
+            }}>
             {!isEmbeddedSessionOnly && (
               <SessionActivitySidebar
                 remotePeer={activePeerId}
@@ -5673,6 +5748,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
                 onInjectContext={handleActivityInjectContext}
                 onCopySessionInfo={handleActivityCopySessionInfo}
                 onSessionDeleted={handleSessionDeleted}
+                onSessionMoved={handleActivitySessionMoved}
                 onRemoteMutate={mutateRemoteSession}
 
                 onDeviceChange={!embeddedReaderMode ? handleChangeActivityDevice : undefined}
@@ -5684,11 +5760,13 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
                 favoriteView={favoritesView}
                 toDiscussView={toDiscussView}
                 toReviseView={toReviseView}
+                toVerifyView={toVerifyView}
                 completedView={completedView}
                 onOpenHidden={handleOpenHiddenView}
                 onOpenFavorites={handleOpenFavoritesView}
                 onOpenToDiscuss={handleOpenToDiscussView}
                 onOpenToRevise={handleOpenToReviseView}
+                onOpenToVerify={handleOpenToVerifyView}
                 onOpenCompleted={handleOpenCompletedView}
                 soundAlerts={!embeddedReaderMode}
                 statusSoundOwner={activityOwnsBackgroundStatusSounds ? "activity" : "chat"}
@@ -6030,6 +6108,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       newSessionPrefill={newSessionPrefill}
       newSessionDraftKey={newSessionDraftKey}
       onAgentEnd={() => handleAgentEnd()}
+      onSessionInfoChanged={handleSessionInfoChanged}
       onAttentionNeeded={(request) => handleAttentionNeeded(request, selectedSession)}
       onSessionCreated={handleSessionCreated}
       onSessionForked={handleSessionForked}
@@ -6051,7 +6130,6 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       onRuntimeInspectionChange={handleRuntimeInspectionChange}
       onSystemPromptLoaderChange={handleSystemPromptLoaderChange}
       onSessionStatsChange={reportSessionStatsChange}
-      sessionStatsRefreshRef={sessionStatsRefreshRef}
       onSessionStatsPanelOpen={openSessionStatsPanel}
       highlightTerm={highlightTerm}
       onContextUsageChange={reportContextUsageChange}
@@ -6134,6 +6212,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     ?? null;
   worktreeCallbacksRef.current = {
     handleSelectSession,
+    handleOpenWorktreeSession,
     openRemoteSession,
     loadLocalSession,
     invalidateWorkspaceRestore,
@@ -6144,71 +6223,12 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     bumpRefresh: () => setRefreshKey((key) => key + 1),
     applyTalkMapRestoreMessage: (message) => setPendingRestoreMessage(message),
   };
-  const mutationRecoveryVisible = pendingRemoteMutations.length > 0
-    || Boolean(mutationRecoveryOpen && (remoteMutationNotice || mutationRecoveryBusy));
+  const pendingRemoteMutationActions = pendingRemoteMutations.filter(item => ["unknown", "not_found"].includes(item.receipt.status));
+  const mutationRecoveryVisible = mutationRecoveryAttention || pendingRemoteMutationActions.length > 0;
 
   return (
     <>
     <style>{`
-      @keyframes session-info-pop {
-        0% {
-          opacity: 0;
-          transform: translateY(-24px);
-          filter: blur(6px);
-          box-shadow: 0 2px 8px rgba(0,0,0,0);
-        }
-        55% {
-          opacity: 1;
-          transform: translateY(0);
-          filter: blur(0);
-          background: color-mix(in srgb, var(--accent) 8%, var(--bg-panel));
-          box-shadow: 0 18px 44px rgba(37,99,235,0.16);
-        }
-        100% {
-          opacity: 1;
-          transform: translateY(0);
-          filter: blur(0);
-          background: var(--bg-panel);
-          box-shadow: 0 10px 28px rgba(0,0,0,0.10);
-        }
-      }
-      @keyframes session-info-light-wash {
-        0% {
-          opacity: 0;
-          transform: translateX(-110%) skewX(-16deg);
-        }
-        24% {
-          opacity: 0.42;
-        }
-        100% {
-          opacity: 0;
-          transform: translateX(115%) skewX(-16deg);
-        }
-      }
-      .session-info-popover {
-        position: relative;
-        overflow: hidden;
-        transform-origin: top right;
-        animation: session-info-pop 360ms ease-out both;
-        will-change: transform, opacity, filter, background, box-shadow;
-      }
-      .session-info-popover::after {
-        content: "";
-        position: absolute;
-        top: 0;
-        bottom: 0;
-        left: 0;
-        width: 44%;
-        pointer-events: none;
-        background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 24%, transparent), transparent);
-        animation: session-info-light-wash 620ms ease-out both;
-      }
-      @media (prefers-reduced-motion: reduce) {
-        .session-info-popover,
-        .session-info-popover::after {
-          animation: none;
-        }
-      }
       .mobile-session-stats {
         container-type: inline-size;
       }
@@ -6730,8 +6750,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
                   }}
                 >
                   <div style={{ flex: 1, minHeight: 0 }}>
-                  <SessionActivityPanel onOpenSession={handleOpenActivitySession} onProjectCwdChange={handleActivityProjectCwdChange}
-                onProjectRemoved={handleActivityProjectRemoved} onNewSession={handleNewActivitySession} onOpenWorktreeGraph={handleOpenWorktreeGraph} onOpenTalkMapForSession={handleActivityTalkMap} onInjectContext={handleActivityInjectContext} onCopySessionInfo={handleActivityCopySessionInfo} onSessionDeleted={handleSessionDeleted} onActivityDeviceFilterChange={!embeddedReaderMode ? handleActivityDeviceFilterChange : undefined} activityScope={embeddedReaderMode ? "local" : hiddenView ? "hidden" : favoritesView ? "favorites" : "all"} hiddenView={hiddenView} favoriteView={favoritesView} toDiscussView={toDiscussView} toReviseView={toReviseView} completedView={completedView} onOpenHidden={handleOpenHiddenView} onOpenFavorites={handleOpenFavoritesView} onOpenToDiscuss={handleOpenToDiscussView} onOpenToRevise={handleOpenToReviseView} onOpenCompleted={handleOpenCompletedView} refreshKey={refreshKey} viewedAtBySession={activityViewedAt} onViewedAtChange={mergeActivityViewedAt} focusSessionId={activeActivitySessionId} focusSessionKey={activeActivitySessionKey} highlightedSessionId={talkMapSidebarSessionId} remotePeer={activePeerId} soundAlerts={!embeddedReaderMode} statusSoundOwner={activityOwnsBackgroundStatusSounds ? "activity" : "chat"} />
+                  <SessionActivityPanel onOpenSession={handleOpenActivitySession} onProjectCwdChange={handleActivityProjectCwdChange} onSessionMoved={handleActivitySessionMoved}
+                onProjectRemoved={handleActivityProjectRemoved} onNewSession={handleNewActivitySession} onOpenWorktreeGraph={handleOpenWorktreeGraph} onOpenTalkMapForSession={handleActivityTalkMap} onInjectContext={handleActivityInjectContext} onCopySessionInfo={handleActivityCopySessionInfo} onSessionDeleted={handleSessionDeleted} onActivityDeviceFilterChange={!embeddedReaderMode ? handleActivityDeviceFilterChange : undefined} activityScope={embeddedReaderMode ? "local" : hiddenView ? "hidden" : favoritesView ? "favorites" : "all"} hiddenView={hiddenView} favoriteView={favoritesView} toDiscussView={toDiscussView} toReviseView={toReviseView} toVerifyView={toVerifyView} completedView={completedView} onOpenHidden={handleOpenHiddenView} onOpenFavorites={handleOpenFavoritesView} onOpenToDiscuss={handleOpenToDiscussView} onOpenToRevise={handleOpenToReviseView} onOpenToVerify={handleOpenToVerifyView} onOpenCompleted={handleOpenCompletedView} refreshKey={refreshKey} viewedAtBySession={activityViewedAt} onViewedAtChange={mergeActivityViewedAt} focusSessionId={activeActivitySessionId} focusSessionKey={activeActivitySessionKey} highlightedSessionId={talkMapSidebarSessionId} remotePeer={activePeerId} soundAlerts={!embeddedReaderMode} statusSoundOwner={activityOwnsBackgroundStatusSounds ? "activity" : "chat"} />
                   </div>
                   <SessionWaitHistory onOpenSession={handleOpenRelatedSession} />
                 </div>
@@ -6761,19 +6781,23 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
                 />
               )}
               {activeTopPanel === "system" && (
-                runtimeInspection ? (
-                  <SystemPromptInspector
-                    prompt={systemPrompt}
-                    inspection={runtimeInspection}
-                    tools={systemTools}
-                  />
-                ) : (
-                  <SystemPromptPanel
-                    loading={systemInfoLoading}
-                    prompt={systemPrompt}
-                    translate={translate}
-                  />
-                )
+                <div style={{ height: "min(680px, 78vh)", background: "var(--bg-panel)", borderBottom: "1px solid var(--border)" }}>
+                  <LazyPanelErrorBoundary>
+                    {runtimeInspection ? (
+                      <SystemPromptInspector
+                        prompt={systemPrompt}
+                        inspection={runtimeInspection}
+                        tools={systemTools}
+                      />
+                    ) : (
+                      <SystemPromptPanel
+                        loading={systemInfoLoading}
+                        prompt={systemPrompt}
+                        translate={translate}
+                      />
+                    )}
+                  </LazyPanelErrorBoundary>
+                </div>
               )}
               {activeTopPanel === "session" && (
                 <div className="session-info-popover" style={{
@@ -7012,7 +7036,6 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
                       onRuntimeInspectionChange={handleRuntimeInspectionChange}
                       onSystemPromptLoaderChange={handleSystemPromptLoaderChange}
                       onSessionStatsChange={reportSessionStatsChange}
-                      sessionStatsRefreshRef={sessionStatsRefreshRef}
                       onContextUsageChange={reportContextUsageChange}
                       onSessionForked={handleSessionForked}
                       restoreMessage={pendingRestoreMessage}
@@ -7062,7 +7085,6 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
                       onRuntimeInspectionChange={handleRuntimeInspectionChange}
                       onSystemPromptLoaderChange={handleSystemPromptLoaderChange}
                       onSessionStatsChange={reportSessionStatsChange}
-                      sessionStatsRefreshRef={sessionStatsRefreshRef}
                       onContextUsageChange={reportContextUsageChange}
                       highlightTerm={null}
                       onOpenFile={handleOpenRemoteFile}
@@ -7292,7 +7314,9 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
           />
         </AppShellSidekickRightPanel>
 
-        {/* Only the active viewer is mounted. Lightweight per-tab state is restored on activation. */}
+        {/* Keep up to three recent file viewers mounted (hidden when inactive) so
+            switching tabs preserves scroll and iframe state. Hidden viewers do not
+            watch files or receive mention shortcuts; media is mounted only while active. */}
         <div
           style={{
             flex: 1,
@@ -7301,44 +7325,62 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
             display: isSidekickTabActive ? "none" : "block",
           }}
         >
-          {activeFileTab?.filePath ? (
-            <FileViewer
-              key={`${activeFileTab.id}:${activeFileTab.viewerRevision ?? 0}`}
-              filePath={activeFileTab.filePath}
-              cwd={activeFileCwd ?? undefined}
-              remotePeer={activeFileTab.remotePeer}
-              sourceSessionId={activeFileTab.sourceSessionId}
-              gitRefreshKey={explorerRefreshKey}
-              panelOpen={rightPanelOpen}
-              initialDisplayMode={activeFileTab.initialDisplayMode}
-              initialPage={activeFileTab.page}
-              initialAnchor={activeFileTab.anchor}
-              onAnchorApplied={() => setFileTabs((tabs) => clearFileTabAnchor(tabs, activeFileTab.id, activeFileTab.viewerRevision ?? 0))}
-              initialState={activeFileTab.viewerState}
-              watchEnabled={rightPanelOpen}
-              onStateChange={(viewerState) => handleFileViewerStateChange(
-                activeFileTab.id,
-                activeFileTab.viewerRevision ?? 0,
-                viewerState,
-              )}
-              onDirtyChange={(dirty) => handleFileViewerDirtyChange(activeFileTab.id, dirty)}
-              onMentionLines={rightPanelOpen ? handleFileLineMention : undefined}
-              onAtMention={handleAtMention}
-              onOpenFile={(filePath, page, anchor) => handleOpenFile(
-                filePath,
-                getFileName(filePath),
-                { sourceSessionId: activeFileTab.sourceSessionId, remotePeer: activeFileTab.remotePeer, cwd: activeFileCwd ?? undefined, projectRoot: activeFileTab.projectRoot ?? activeFileCwd ?? undefined, page, anchor },
-              )}
-            />
-          ) : !activeTerminalTab ? (
+          {mountedFileTabs.map((tab) => {
+            const isActive = tab.id === activeFileTabId;
+            const activeAndOpen = rightPanelOpen && isActive;
+            const tabCwd = resolveActiveFileCwd({
+              tabCwd: tab.cwd,
+              tabPeer: tab.remotePeer ?? null,
+              activePeer: activePeerId,
+              remoteSessionPeer: remoteSession?.device.id ?? null,
+              remoteSessionCwd: remoteSession?.sessionInfo?.cwd ?? remoteSession?.newSessionCwd,
+              localCwd: activeCwd,
+            });
+            const tabRevision = tab.viewerRevision ?? 0;
+            return (
+              <div
+                key={`${tab.id}:${tabRevision}`}
+                hidden={!isActive}
+                style={{ width: "100%", height: "100%" }}
+              >
+                <LazyPanelErrorBoundary>
+                  <FileViewer
+                    filePath={tab.filePath!}
+                  cwd={tabCwd ?? undefined}
+                  remotePeer={tab.remotePeer}
+                  sourceSessionId={tab.sourceSessionId}
+                  gitRefreshKey={explorerRefreshKey}
+                  panelOpen={activeAndOpen}
+                  initialDisplayMode={tab.initialDisplayMode}
+                  initialPage={tab.page}
+                  initialAnchor={tab.anchor}
+                  onAnchorApplied={() => setFileTabs((tabs) => clearFileTabAnchor(tabs, tab.id, tabRevision))}
+                  initialState={tab.viewerState}
+                  watchEnabled={activeAndOpen}
+                  onStateChange={(viewerState) => handleFileViewerStateChange(tab.id, tabRevision, viewerState)}
+                  onDirtyChange={(dirty) => handleFileViewerDirtyChange(tab.id, dirty)}
+                  onMentionLines={activeAndOpen ? handleFileLineMention : undefined}
+                  onAtMention={activeAndOpen ? handleAtMention : undefined}
+                  onOpenFile={(filePath, page, anchor) => handleOpenFile(
+                    filePath,
+                    getFileName(filePath),
+                    { sourceSessionId: tab.sourceSessionId, remotePeer: tab.remotePeer, cwd: tabCwd ?? undefined, projectRoot: tab.projectRoot ?? tabCwd ?? undefined, page, anchor },
+                  )}
+                  />
+                </LazyPanelErrorBoundary>
+              </div>
+            );
+          })}
+          {!activeFileTab?.filePath && !activeTerminalTab && (
             <div style={{ height: "100%", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--text-dim)", fontSize: 12 }}>
                {translate("files.noneOpen")}
             </div>
-          ) : null}
+          )}
           {terminalTabs.map((tab) => (
             <div key={tab.id} hidden={tab.id !== activeFileTabId} style={{ width: "100%", height: "100%" }}>
-              <TerminalPanel
-                tab={tab}
+              <LazyPanelErrorBoundary>
+                <TerminalPanel
+                  tab={tab}
                 active={rightPanelOpen && tab.id === activeFileTabId}
                 onRestart={() => setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id ? { ...item, closing: "restart" } : item))}
                 onClosed={() => handleTerminalClosed(tab)}
@@ -7347,44 +7389,42 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
                   if (tab.closing === "close") handleTerminalClosed(tab);
                   else setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id ? { ...item, closing: undefined } : item));
                 }}
-              />
+                />
+              </LazyPanelErrorBoundary>
             </div>
           ))}
         </div>
       </div>
     </div>
     {mutationRecoveryVisible && (
-    <details className="remote-mutation-recovery" open={mutationRecoveryOpen} onToggle={event => setMutationRecoveryOpen(event.currentTarget.open)}
-      aria-label={translate("mutationRecovery.title")} style={{
-        flexShrink: 0, minHeight: 0, width: "100%", maxHeight: "min(35%, 260px)",
-        overflowY: "auto", overflowX: "hidden", overflowWrap: "anywhere", overscrollBehavior: "contain",
-        padding: "6px 12px", paddingLeft: "max(12px, env(safe-area-inset-left))", paddingRight: "max(12px, env(safe-area-inset-right))",
-        paddingBottom: "max(6px, env(safe-area-inset-bottom))", background: "var(--bg-panel)", borderTop: "1px solid var(--border)", fontSize: 12,
-      }}>
-      <summary aria-busy={mutationRecoveryBusy || pendingRemoteMutations.some(item => item.busy)} style={{ cursor: "pointer", position: "sticky", top: 0, background: "var(--bg-panel)", lineHeight: "20px" }}>{translate("mutationRecovery.title")}{pendingRemoteMutations.length ? ` (${pendingRemoteMutations.length})` : ""}</summary>
+    <div className="remote-mutation-recovery" role="alert" aria-label={translate("mutationRecovery.title")} style={{
+      position: "fixed", right: "max(12px, env(safe-area-inset-right))", bottom: "max(12px, env(safe-area-inset-bottom))", zIndex: 1200,
+      width: "min(420px, calc(100% - 24px))", maxHeight: "min(40vh, 300px)", overflowY: "auto", overflowWrap: "anywhere",
+      padding: 10, background: "var(--bg-panel)", border: "1px solid var(--border)", boxShadow: "0 8px 24px rgba(0,0,0,0.16)", fontSize: 12,
+    }}>
+      <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+        <strong style={{ flex: 1 }}>{translate("mutationRecovery.title")}</strong>
+        {!pendingRemoteMutationActions.length && <button type="button" onClick={hideRemoteMutationNotice} aria-label={translate("i18n.close")}>×</button>}
+      </div>
       {remoteMutationNotice && <p role="status">{remoteMutationNotice}</p>}
       {remoteMutationLink && <p><a href={remoteMutationLink} target="_blank" rel="noopener noreferrer">{translate("mutationRecovery.openReader")}</a></p>}
-      <button type="button" disabled={mutationRecoveryBusy} onClick={() => void refreshRemoteMutationRecovery()}>{translate(mutationRecoveryBusy ? "mutationRecovery.querying" : "mutationRecovery.find")}</button>
-      {mutationRecoveryIncomplete && <p role="status">{translate("mutationRecovery.incomplete")}</p>}
       {mutationAuthenticationTargets.map(target => <p key={target.id} role="status">
         {target.name ?? target.id}: {translate("mutationRecovery.authenticationRequired")} {" "}
         <a href={sessionMutationBridgeOrigin(target.url)} target="_blank" rel="noopener noreferrer">{translate("mutationRecovery.openReader")}</a>
       </p>)}
-      {pendingRemoteMutations.map(item => <div key={`${item.target.id}:${item.command.operationId}`} style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
-        <div>{item.target.name ?? item.target.id} · {translate(item.actionKnown === false ? "mutationRecovery.historical" : `mutationRecovery.action.${item.command.op}`)}</div>
-        <div>{translate("mutationRecovery.session", { id: item.command.sessionId })}{item.command.name !== undefined ? ` → ${item.command.name}` : ""}</div>
-        {item.actionKnown !== false && item.command.force && <div>{translate("mutationRecovery.force")}</div>}
-        <div style={{ overflowWrap: "anywhere", opacity: 0.7 }}>{translate("mutationRecovery.operation", { id: item.command.operationId })}</div>
+      {pendingRemoteMutationActions.map(item => <div key={`${item.target.id}:${item.command.operationId}`} style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+        <div>{item.target.name ?? item.target.id} · {translate(`mutationRecovery.action.${item.command.op}`)}</div>
         <div role="status">{translate(item.busy ? "mutationRecovery.queryingOriginal" : `mutationRecovery.status.${item.receipt.status}`)}{item.receipt.error ? ` · ${item.receipt.error}` : ""}</div>
-        {item.receipt.status === "not_found" && item.actionKnown !== false && <p>{translate("mutationRecovery.continueHint")}</p>}
+        {item.actionKnown === false
+          ? <p>{translate("mutationRecovery.originalUnavailable")}</p>
+          : <p>{translate("mutationRecovery.continueHint")}</p>}
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
           <button type="button" disabled={item.busy} onClick={() => void queryRemoteMutation(item)}>{translate("mutationRecovery.queryOriginal")}</button>
-          {item.receipt.status === "not_found" && item.actionKnown !== false && <button type="button" disabled={item.busy} onClick={() => void continueRemoteMutation(item)}>{translate("mutationRecovery.continueOriginal")}</button>}
+          {item.actionKnown !== false && <button type="button" disabled={item.busy} onClick={() => void continueRemoteMutation(item)}>{translate("mutationRecovery.continueOriginal")}</button>}
           <a href={sessionMutationBridgeOrigin(item.target.url)} target="_blank" rel="noopener noreferrer">{translate("mutationRecovery.openDevice")}</a>
-          {!["accepted", "running", "not_found"].includes(item.receipt.status) && <button type="button" disabled={item.busy} onClick={() => void reviewRemoteMutation(item)}>{translate("mutationRecovery.review")}</button>}
         </div>
       </div>)}
-    </details>
+    </div>
     )}
     </div>
     {terminalCleanupError && <div role="alert" style={{ position: "fixed", bottom: 12, right: 12, zIndex: 1200, maxWidth: 420, padding: 10, background: "var(--bg-panel)", border: "1px solid var(--border)", fontSize: 12 }}>
@@ -7401,7 +7441,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     )}
     {/* skillsConfigOpen && resourceCwd handled by UnifiedSettingsModal */}
     {settingsModalTab !== null && (
-      <UnifiedSettingsModal
+      <LazyPanelErrorBoundary modalKind="config" onRetry={() => setUnifiedSettingsModal(() => createLazyUnifiedSettingsModal())} onClose={() => { setSettingsModalTab(null); setUnifiedSettingsModal(() => createLazyUnifiedSettingsModal()); }}>
+        <UnifiedSettingsModal
         initialTab={settingsModalTab}
         onClose={() => {
           setSettingsModalTab(null);
@@ -7431,7 +7472,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
           handleOpenFile(filePath, fileName, { remotePeer: resourcePeer, sourceSessionId: resourceSessionId, cwd: resourceCwd ?? undefined, page, anchor });
           setSettingsModalTab(null);
         }}
-      />
+        />
+      </LazyPanelErrorBoundary>
     )}
     {projectTrustDialogOpen && projectTrustCwd && (
       <ProjectTrustDialog
@@ -7446,7 +7488,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       />
     )}
     {sessionPopupFile && (
-      <FileViewerModal
+      <LazyPanelErrorBoundary modalKind="file-viewer" onRetry={() => setFileViewerModal(() => createLazyFileViewerModal())} onClose={() => { setSessionPopupFile(null); setFileViewerModal(() => createLazyFileViewerModal()); }}>
+        <FileViewerModal
         filePath={sessionPopupFile.filePath}
         cwd={sessionPopupFile.cwd}
         remotePeer={sessionPopupFile.remotePeer}
@@ -7467,7 +7510,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
           activateReaderMode(target.cwd, target.remotePeer);
         }}
         onClose={() => setSessionPopupFile(null)}
-      />
+        />
+      </LazyPanelErrorBoundary>
     )}
     {embeddedSlashDetails && embeddedReaderUrl && (
       <SlashCommandDetailsSurface

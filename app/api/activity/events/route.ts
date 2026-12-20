@@ -1,4 +1,4 @@
-import { activityCursor, activityEventsSince, subscribeActivityEvents, type ActivityEvent } from "@/lib/activity-events";
+import { activityCursor, activityEventsSince, subscribeActivityEvents, subscribeSubagentActivityRefreshes, type ActivityEvent } from "@/lib/activity-events";
 import { subscribeSessionWaitChanges } from "@/lib/session-wait-events";
 import {
   createReaderStreamWriter,
@@ -42,6 +42,7 @@ function handleSse(req: Request): Response {
       let closed = false;
       let heartbeat: ReturnType<typeof setInterval> | null = null;
       let unsubscribe = () => {};
+      let stopSubagentActivity = () => {};
       let stopWaitChanges = () => {};
       let unregister = () => {};
       const writer = createReaderStreamWriter(
@@ -56,6 +57,7 @@ function handleSse(req: Request): Response {
         if (heartbeat !== null) clearInterval(heartbeat);
         req.signal.removeEventListener("abort", onAbort);
         unsubscribe();
+        stopSubagentActivity();
         stopWaitChanges();
         try {
           if (closeController === "error") controller.error(new Error("Reader activity stream shutting down"));
@@ -71,6 +73,7 @@ function handleSse(req: Request): Response {
         return;
       }
 
+      stopSubagentActivity = subscribeSubagentActivityRefreshes();
       unsubscribe = subscribeActivityEvents((event: ActivityEvent) => {
         writer.write(`data: ${JSON.stringify({ type: "activity", ...event })}\n\n`);
       });

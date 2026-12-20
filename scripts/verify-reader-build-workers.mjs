@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -32,10 +32,11 @@ try {
   git("init", "-b", "main", "--template=");
   git("commit", "--allow-empty", "-m", "Fixture");
   const lines = entries => entries.map(entry => JSON.stringify(entry) + "\n").join("");
+  const { dev, ino } = statSync(project);
   writeFileSync(join(sessions, `${id}.jsonl`), lines([
     { type: "session", version: 3, id, timestamp, cwd: project },
     { type: "custom", id: "bind", timestamp, customType: "pi-web:worktree-binding",
-      data: { version: 1, action: "bind", relation: "task-root", projectRoot: project, worktreePath: project } },
+      data: { version: 1, action: "bind", relation: "task-root", projectRoot: project, worktreePath: project, worktreeIdentity: { dev, ino } } },
   ]));
   const key = createHash("sha256").update(`${deviceId}\0${id}`).digest("hex").slice(0, 32);
   writeFileSync(join(ledger, `${key}.jsonl`), lines([
@@ -75,10 +76,11 @@ try {
   assert.equal(live.outcome, "replayed");
   assert.equal(live.durableLedger.lastPersistedCursor, 1);
   assert.deepEqual(live.events.map(event => event.cursor), [1]);
-  const history = await get("worktrees", `/api/worktrees?creationHistory=1&cwd=${encodeURIComponent(project)}`);
-  assert.equal(history.state, "complete");
-  assert.deepEqual(history.bindings.map(binding => binding.sessionId), [id]);
-  assert.equal(new Set(loaded).size, 2);
+  const worktreeGraph = await get("worktrees", `/api/worktrees?graph=1&cwd=${encodeURIComponent(project)}`);
+  const associations = worktreeGraph.graph.worktrees.find(worktree => worktree.path === project).associatedSessions;
+  assert.deepEqual(associations.map(session => session.id), [id]);
+  assert.ok(associations[0].relations.includes("task-root"));
+  assert.equal(new Set(loaded).size, 1);
   console.log(JSON.stringify({ compiledReaderWorkers: "ledger-replay-and-git-association-passed", entries: loaded }));
 } finally {
   rmSync(home, { recursive: true, force: true });

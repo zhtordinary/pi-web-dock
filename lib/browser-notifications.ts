@@ -51,8 +51,6 @@ export function isBlockingExtensionUiRequest(
     case "input":
     case "editor":
       return true;
-    case "custom":
-      return request.closed !== true;
     default:
       return false;
   }

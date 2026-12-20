@@ -15,7 +15,7 @@ import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { writePrivateFileAtomicSync } from "@/lib/atomic-file";
 import { getRpcSessionByFile } from "@/lib/rpc-manager";
 import { acquireSessionRuntimeOwnership } from "@/lib/session-runtime-ownership";
-import { loadImageGenerationPackage } from "@/lib/image-generation-package";
+import { loadImageGenerationPackage, type GenerationPublicPricingFallback } from "@/lib/image-generation-package";
 import { imageGenerationQuote } from "@/lib/image-generation-pricing";
 
 export const dynamic = "force-dynamic";
@@ -236,11 +236,14 @@ function readJsonFile(path: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
-function readGenConfig(agentDir: string): { outputDir: string; providers: Record<string, GenProviderConfig> } {
+function readGenConfig(agentDir: string): { outputDir: string; providers: Record<string, GenProviderConfig>; publicPricing?: Record<string, GenerationPublicPricingFallback> } {
   const j = readJsonFile(join(agentDir, GEN_CONFIG_FILE));
   const providersRaw = j.providers && typeof j.providers === "object" ? (j.providers as Record<string, GenProviderConfig>) : {};
   const outputDir = typeof j.outputDir === "string" && j.outputDir.trim() ? j.outputDir.trim() : loadImageGenerationPackage().DEFAULT_OUTPUT_DIR;
-  return { ...j, outputDir, providers: providersRaw };
+  const publicPricing = j.publicPricing && typeof j.publicPricing === "object" && !Array.isArray(j.publicPricing)
+    ? (j.publicPricing as Record<string, GenerationPublicPricingFallback>)
+    : undefined;
+  return { ...j, outputDir, providers: providersRaw, ...(publicPricing ? { publicPricing } : {}) };
 }
 
 /** Project-scoped generation config: <projectDir>/.pi/multimodal-proxy.json. */
@@ -434,7 +437,8 @@ export async function GET(req: Request) {
     if (providerMatches.length !== 1) return Response.json({ error: "Unknown generation provider/model" }, { status: 400 });
     const [providerName, provider] = providerMatches[0];
     if (!genProviderModels(provider).includes(model)) return Response.json({ error: "Unknown generation provider/model" }, { status: 400 });
-    return Response.json(await imageGenerationQuote(provider.baseUrl ?? "", model, fetch, url.searchParams.get("refresh") === "1", providerName),
+    const fallback = generation.genPublicPricingFallback?.(genCfg, providerName, model);
+    return Response.json(await imageGenerationQuote(provider.baseUrl ?? "", model, fetch, url.searchParams.get("refresh") === "1", providerName, fallback),
       { headers: { "Cache-Control": "no-store" } });
   }
   let sessionCfg: Record<string, unknown> = {};

@@ -1,6 +1,7 @@
 import type { HiddenState } from "./hidden-state.ts";
 import type { SessionRecapSummary } from "./session-recap.ts";
 import type { SessionInfo } from "./types";
+import type { SessionStorageCategory } from "./session-category-state.ts";
 import type { SubprojectDefinition, SubprojectSortSetting } from "./subproject-state.ts";
 
 export type { SessionRecapSummary };
@@ -38,12 +39,24 @@ export interface SessionActivityDevice {
   error?: string;
 }
 
+export type SessionArchiveStatusUnavailableReason = "offline" | "timeout" | "protocol_unavailable" | "invalid_response";
+
+export interface SessionArchiveStatusUnavailable {
+  deviceId: string;
+  reason: SessionArchiveStatusUnavailableReason;
+}
+
+export function isArchiveStatusTransportUnavailable(reason: SessionArchiveStatusUnavailableReason | undefined): boolean {
+  return reason === "offline" || reason === "timeout";
+}
+
 export type ArchiveIntentAction = "cancel" | "retry";
 
 export interface SessionArchiveIntentView {
   operationId: string;
   sessionId: string;
   deviceId: string;
+  operation?: "archive" | "delete";
   phase: import("./session-archive-intent").ArchiveIntentPhase;
   revision: number;
   createdAt: string;
@@ -75,6 +88,7 @@ export function isSessionArchiveIntentView(value: unknown, deviceId: string): va
     && (item.stale === undefined || item.stale === true)
     && typeof item.operationId === "string" && item.operationId.length > 0 && item.operationId.length <= 200
     && typeof item.sessionId === "string" && item.sessionId.length > 0 && item.sessionId.length <= 200
+    && (item.operation === undefined || item.operation === "archive" || item.operation === "delete")
     && ["waiting", "moving", "verifying", "blocked"].includes(item.phase)
     && Number.isSafeInteger(item.revision) && item.revision > 0
     && typeof item.createdAt === "string" && typeof item.updatedAt === "string"
@@ -90,8 +104,8 @@ export interface SessionActivityItem {
   session: SessionInfo;
   /** 会话是否被数据所属设备收藏；普通聚合页也透传，供星标按钮使用。 */
   favorite?: boolean;
-  /** 会话所属收纳分类（待讨论、待修改、已完成）。 */
-  category?: "to_discuss" | "to_revise" | "completed";
+  /** 会话所属收纳分类（待讨论、待修改、待验证、已完成）。 */
+  category?: SessionStorageCategory;
   projectKey: string;
   /** 数据所属设备上的项目级隐藏标记，不含会话或设备级隐藏。 */
   projectHidden?: boolean;
@@ -145,15 +159,15 @@ export interface SessionActivityResponse {
   schemaVersion: 1;
   /** Read-only run observation across storage categories; not a sidebar list. */
   view?: "completion";
-  scope: "local" | "all" | "hidden" | "favorites" | "to_discuss" | "to_revise" | "completed";
+  scope: "local" | "all" | "hidden" | "favorites" | SessionStorageCategory;
   generatedAt: string;
   device: SessionActivityDevice;
   devices: SessionActivityDevice[];
   sessions: SessionActivityItem[];
   /** Pending/blocked archives are distinct from completed archived sessions. */
   archiveIntents?: SessionArchiveIntentView[];
-  /** Peers whose archive status could not be verified, including older protocols. */
-  archiveStatusUnavailable?: string[];
+  /** Internal peer archive-state failures; the activity list does not render these diagnostics. */
+  archiveStatusUnavailable?: SessionArchiveStatusUnavailable[];
   knownProjects?: KnownProjectEntry[];
   /** Definitions owned by response.device; assignments ride on SessionInfo.subprojectId. */
   subprojects?: SessionActivitySubproject[];

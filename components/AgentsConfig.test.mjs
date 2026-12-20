@@ -25,6 +25,7 @@ test("AgentsConfig preserves drafts independently while switching profiles", () 
   assert.ok(source.includes("const [draftsByKey, setDraftsByKey] = useState<Record<string, SubagentProfile>>({});"), "stores drafts per profile");
   assert.match(selectSource, /rememberCurrentDraft/, "selection remembers current draft");
   assert.match(selectSource, /draftsByKey\[key\]/, "selection restores target draft");
+  assert.doesNotMatch(selectSource, /confirmDraftSwitch|window\.confirm/, "profile selection does not prompt before switching");
   assert.match(source, /Object\.keys\(draftsByKey\)\.length > 0/, "hidden drafts remain dirty");
   assert.match(source, /for \(const profile of pendingDrafts\.values\(\)\)/, "save persists hidden drafts too");
 });
@@ -63,11 +64,23 @@ test("AgentsConfig clears saved drafts before reload and follows a renamed profi
   assert.match(saveSource, /scope: refreshProfile\.scope, name: refreshProfile\.name/);
 });
 
-test("AgentsConfig exposes the native concurrency limit and persists changes", () => {
+test("AgentsConfig exposes common concurrency and retry settings", () => {
   assert.match(source, /const \[maxConcurrent, setMaxConcurrent\] = useState\(10\)/);
   assert.match(source, /body: JSON\.stringify\(\{ maxConcurrent: value \}\)/);
   assert.match(source, /aria-label=\{t\("agents\.maxConcurrent"\)\}/);
+  assert.match(source, /data-agents-toolbar="true"/);
+  assert.match(source, /className="agents-toolbar-number-field"/);
+  assert.match(source, /className="agents-toolbar-switch-field"/);
+  assert.match(source, /className="agents-toolbar-number-input"/);
   assert.match(source, /max=\{32\}/);
+  assert.match(source, /const \[subagentRetryEnabled, setSubagentRetryEnabled\] = useState\(true\)/);
+  assert.match(source, /const \[subagentMaxRetries, setSubagentMaxRetries\] = useState\(5\)/);
+  assert.match(source, /body: JSON\.stringify\(\{ retry: patch \}\)/);
+  assert.match(source, /aria-label=\{t\("agents\.retryCount"\)\}/);
+  assert.match(source, /max=\{20\}/);
+  assert.match(source, /agents\.retryEnabled/);
+  assert.match(source, /agents\.retryEnabledShort/);
+  assert.match(source, /agents\.builtInShortTitle/);
 });
 
 test("AgentsConfig separates Reader roles from pi-subagents runtime roles", () => {
@@ -76,6 +89,13 @@ test("AgentsConfig separates Reader roles from pi-subagents runtime roles", () =
   assert.match(source, /runtimeKind === "native"/);
   assert.match(source, /agents\.externalRuntimeReadonly/);
   assert.match(source, /selectedProfile\?\.scope === "workspace"/);
+});
+
+test("AgentsConfig displays the selected model, not the parent provider, for explicit profiles", () => {
+  assert.match(source, /const effectiveModelReference = \(draft\.modelSource === "parent"/);
+  assert.match(source, /\[sessionEvidence\?\.provider, sessionEvidence\?\.modelId\]/);
+  assert.match(source, /\[draft\.modelProvider, draft\.modelId\]/);
+  assert.match(source, /effectiveModelReference \? ` · \$\{effectiveModelReference\}`/);
 });
 
 test("built-in enablement is persisted through the profile API instead of a local-only draft", () => {

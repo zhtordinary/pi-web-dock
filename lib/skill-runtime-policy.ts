@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import type {
   PureResolvedSkillPolicy,
   SkillInvocationMode,
@@ -102,11 +102,19 @@ export interface RuntimeSkillRoute {
   name: string;
   args: string;
   expandedText: string;
+  expandedBlock: string;
+  resourcePaths: string[];
   skill: RuntimeSkillLike;
   policy: PureResolvedSkillPolicy;
   bodySha256: string;
   bodyCharacters: number;
   bodyEstimatedTokens: number;
+}
+
+export interface RuntimeSkillCommandSequence {
+  routes: RuntimeSkillRoute[];
+  args: string;
+  expandedText: string;
 }
 
 export class SkillRuntimeRouteError extends Error {
@@ -416,10 +424,77 @@ export function parseSkillCommand(text: string): { name: string; args: string } 
   return { name, args };
 }
 
+const SKILL_RESOURCE_ROOTS = ["references", "examples", "scripts", "assets"] as const;
+const MAX_SKILL_RESOURCE_ENTRIES = 200;
+const MAX_SKILL_RESOURCE_DEPTH = 4;
+
 function readSkillBody(skill: RuntimeSkillLike): { body: string; hash: string } {
   const source = readFileSync(skill.filePath, "utf8");
   const body = parseFrontmatter(source).rest.trim();
   return { body, hash: createHash("sha256").update(body).digest("hex") };
+}
+
+function listSkillResources(baseDir: string): string[] {
+  const resources: string[] = [];
+  const visit = (directory: string, relativeDirectory: string, depth: number): void => {
+    if (depth > MAX_SKILL_RESOURCE_DEPTH || resources.length >= MAX_SKILL_RESOURCE_ENTRIES) return;
+    let entries;
+    try {
+      entries = readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const relativePath = `${relativeDirectory}/${entry.name}`;
+      if (entry.isDirectory()) {
+        visit(join(directory, entry.name), relativePath, depth + 1);
+      } else if (entry.isFile()) {
+        resources.push(relativePath);
+      }
+      if (resources.length >= MAX_SKILL_RESOURCE_ENTRIES) return;
+    }
+  };
+
+  for (const root of SKILL_RESOURCE_ROOTS) {
+    visit(join(baseDir, root), root, 1);
+    if (resources.length >= MAX_SKILL_RESOURCE_ENTRIES) break;
+  }
+  return resources.sort((a, b) => a.localeCompare(b));
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+function formatSkillResourceIndex(resourcePaths: readonly string[]): string {
+  if (resourcePaths.length === 0) return "";
+  return [
+    "Bundled resources (load only when needed):",
+    "<skill_resources>",
+    ...resourcePaths.map((path) => `  <file>${escapeXml(path)}</file>`),
+    "</skill_resources>",
+  ].join("\n");
+}
+
+function buildSkillBlock(skill: RuntimeSkillLike, body: string, resourcePaths: readonly string[]): string {
+  const resourceIndex = formatSkillResourceIndex(resourcePaths);
+  const resources = resourceIndex ? `${resourceIndex}\n\n` : "";
+  return `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.\n\n${resources}${body}\n</skill>`;
+}
+
+export function addSkillResourceIndex(expandedText: string, route: RuntimeSkillRoute): string {
+  const resourceIndex = formatSkillResourceIndex(route.resourcePaths);
+  if (!resourceIndex) return expandedText;
+  const marker = `References are relative to ${route.skill.baseDir}.\n\n`;
+  return expandedText.includes(marker)
+    ? expandedText.replace(marker, `${marker}${resourceIndex}\n\n`)
+    : expandedText;
 }
 
 export function routeSkillCommand(
@@ -464,16 +539,53 @@ export function routeSkillCommand(
   } catch (error) {
     throw new SkillRuntimeRouteError("read-failed", parsed.name, `Skill /skill:${parsed.name} could not be read: ${error instanceof Error ? error.message : String(error)}`, policy);
   }
-  const block = `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.\n\n${body}\n</skill>`;
+  const resourcePaths = listSkillResources(skill.baseDir);
+  const expandedBlock = buildSkillBlock(skill, body, resourcePaths);
   return {
     name: parsed.name,
     args: parsed.args,
-    expandedText: parsed.args ? `${block}\n\n${parsed.args}` : block,
+    expandedText: parsed.args ? `${expandedBlock}\n\n${parsed.args}` : expandedBlock,
+    expandedBlock,
+    resourcePaths,
     skill,
     policy,
     bodySha256: bodyHash,
     bodyCharacters: body.length,
     bodyEstimatedTokens: Math.ceil(body.length / 4),
+  };
+}
+
+function hasSkillCandidate(
+  name: string,
+  options: { skills: readonly RuntimeSkillLike[]; context?: RuntimeSkillPolicyContext },
+): boolean {
+  return [...options.skills, ...(options.context?.catalogSkills ?? [])].some((skill) => skill.name === name);
+}
+
+export function routeSkillCommandSequence(
+  text: string,
+  options: { skills: readonly RuntimeSkillLike[]; context?: RuntimeSkillPolicyContext },
+): RuntimeSkillCommandSequence | null {
+  const first = routeSkillCommand(text, options);
+  if (!first) return null;
+
+  const routes = [first];
+  let args = first.args;
+  while (args.startsWith("/skill:")) {
+    const token = args.match(/^\/skill:([^\s]+)(?: |$)/);
+    if (!token || !hasSkillCandidate(token[1], options)) break;
+    routes.push(routeSkillCommand(`/skill:${token[1]}`, options)!);
+    args = args.slice(token[0].length).trim();
+  }
+
+  const blocks = routes.map((route) => route.expandedBlock).join("\n\n");
+  const expandedText = routes.length > 1
+    ? `<skills names="${routes.map((route) => route.name).join(",")}">\n${blocks}\n</skills>${args ? `\n\n${args}` : ""}`
+    : first.expandedText;
+  return {
+    routes,
+    args,
+    expandedText,
   };
 }
 

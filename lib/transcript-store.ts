@@ -21,13 +21,15 @@ export function upsertMessage<T extends TranscriptMessages>(current: T, message:
   if (index < 0 && occurrence) index = current.messages.findIndex(item => occurrenceId(item) === occurrence);
   const messages = [...current.messages], entryIds = [...current.entryIds];
   if (index < 0) { messages.push(occurrence || entryId ? message : withOccurrence(message)); entryIds.push(entryId); index = messages.length - 1; }
-  else {
+  else if (!entryId && entryIds[index]) {
+    // A late recovery must never downgrade the already-persisted row back to an optimistic one.
+  } else {
     const retained = occurrenceId(messages[index]) ?? occurrence;
     messages[index] = retained ? withOccurrence(message, retained, clientId ?? clientMessageId(messages[index])) : message;
     if (entryId) entryIds[index] = entryId;
   }
-  if (clientId && entryId) for (let i = messages.length - 1; i >= 0; i--) {
-    if (i !== index && !entryIds[i] && clientMessageId(messages[i]) === clientId) { messages.splice(i, 1); entryIds.splice(i, 1); }
+  if (clientId) for (let i = messages.length - 1; i >= 0; i--) {
+    if (i !== index && clientMessageId(messages[i]) === clientId) { messages.splice(i, 1); entryIds.splice(i, 1); }
   }
   return { ...current, messages, entryIds };
 }

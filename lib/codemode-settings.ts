@@ -330,7 +330,7 @@ export function readProjectCodemodeMode(cwd: string): ProjectCodemodeMode | unde
  * setting is unset or ignored. The SDK root does not export it;
  * `lib/codemode-settings.test.mjs` pins it to the SDK's value.
  */
-export const CODEMODE_INLINE_BUDGET_DEFAULT = 3000;
+export const CODEMODE_INLINE_BUDGET_DEFAULT = 0;
 /** The largest budget Settings saves. pi itself takes any finite number of 0 or more. */
 export const CODEMODE_INLINE_BUDGET_MAX = 1_000_000;
 

@@ -184,15 +184,17 @@ export function serializeMcpConfig(document: Record<string, unknown>, originalTe
 /**
  * The document the SDK's editors read: `{}` for a missing file, else the
  * parsed text, which must be an object whose `mcpServers` is an object when
- * present. No byte-order mark is stripped, as the SDK strips none. A syntax
- * error never quotes the file (`jsonErrorMessage()`), which may hold secrets.
+ * present. A leading byte-order mark is ignored, as the SDK's config editor
+ * does. A syntax error never quotes the file (`jsonErrorMessage()`), which may
+ * hold secrets.
  */
 export function parseMcpConfigDocument(text: string | undefined, path: string): Record<string, unknown> {
+  const source = text?.replace(/^\uFEFF/, "");
   let parsed: unknown;
   try {
-    parsed = text === undefined ? {} : JSON.parse(text);
+    parsed = source === undefined ? {} : JSON.parse(source);
   } catch (error) {
-    throw new McpConfigWriteError("unparsable", path, `${path}: ${jsonErrorMessage(error, text ?? "")}`);
+    throw new McpConfigWriteError("unparsable", path, `${path}: ${jsonErrorMessage(error, source ?? "")}`);
   }
   if (!isRecord(parsed) || (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers))) {
     throw new McpConfigWriteError("invalid-shape", path, `${path}: expected an object with an "mcpServers" object`);
@@ -380,7 +382,8 @@ export function editMcpConfigFile<T>(
       let text: string | undefined;
       let existingMode: number | undefined;
       if (read.ok) {
-        text = read.text;
+        // Do not carry a leading BOM into the rewritten document.
+        text = read.text.replace(/^\uFEFF/, "");
         existingMode = read.mode;
       } else if (read.code !== "ENOENT") {
         throw new McpConfigWriteError(read.reason, resolved.path, `${resolved.path}: ${read.error}`);

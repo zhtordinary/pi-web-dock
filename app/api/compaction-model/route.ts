@@ -1,8 +1,9 @@
 import { stat } from "fs/promises";
 import { resolve } from "path";
 import { getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { createModelRuntimeWithExtensions, disposeModelRuntime } from "@/lib/model-runtime";
+import { createModelRuntimeWithExtensions, disposeModelRuntime, getModelRuntimeWithExtensions } from "@/lib/model-runtime";
 import { parseCompactionModel, parseCompactionThinking } from "@/lib/compaction-model";
+import { parseModelMaxRetries } from "@/lib/model-retry";
 import { allowsResponseSpeed, modelResponseSpeedCapabilities, readResponseSpeedSetting } from "@/lib/fast-mode";
 import { CompactionSettingsConflictError, readCompactionSettings, writeCompactionSettings } from "@/lib/compaction-model-settings";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
@@ -34,15 +35,13 @@ export async function GET(req: Request) {
   try {
     const settings = await readCompactionSettings();
     const cwd = await requestCwd(req ? new URL(req.url).searchParams.get("cwd") : undefined);
-    const runtime = await createModelRuntimeWithExtensions();
-    try {
-      const models = await selectableModels(runtime, cwd);
-      return Response.json({ ...settings, models: models.map((item) => ({
-        provider: item.provider, modelId: item.id, name: item.name, contextWindow: item.contextWindow,
-        ...modelResponseSpeedCapabilities(item),
-        thinkingLevels: getSupportedThinkingLevels(item), thinkingLevelMap: item.thinkingLevelMap,
-      })) });
-    } finally { disposeModelRuntime(runtime); }
+    const runtime = await getModelRuntimeWithExtensions();
+    const models = await selectableModels(runtime, cwd);
+    return Response.json({ ...settings, models: models.map((item) => ({
+      provider: item.provider, modelId: item.id, name: item.name, contextWindow: item.contextWindow,
+      ...modelResponseSpeedCapabilities(item),
+      thinkingLevels: getSupportedThinkingLevels(item), thinkingLevelMap: item.thinkingLevelMap,
+    })) });
   } catch (error) {
     return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
   }
@@ -57,19 +56,20 @@ export async function PUT(req: Request) {
     const value: unknown = await req.json();
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid compression settings");
     body = value as Record<string, unknown>;
-    if (Object.keys(body).some((key) => !["model", "thinkingLevel", "fastMode", "expected", "cwd"].includes(key)) || !("model" in body || "thinkingLevel" in body || "fastMode" in body)) {
-      throw new Error("Model, thinking or response speed is required");
+    if (Object.keys(body).some((key) => !["model", "thinkingLevel", "fastMode", "maxRetries", "expected", "cwd"].includes(key)) || !("model" in body || "thinkingLevel" in body || "fastMode" in body || "maxRetries" in body)) {
+      throw new Error("Model, thinking, response speed or retry count is required");
     }
     if ("cwd" in body && body.cwd !== undefined && typeof body.cwd !== "string") throw new Error("Invalid cwd");
     if ("model" in body) parseCompactionModel(body.model);
     if ("thinkingLevel" in body) parseCompactionThinking(body.thinkingLevel);
     if ("fastMode" in body) readResponseSpeedSetting(body.fastMode);
+    if ("maxRetries" in body) parseModelMaxRetries(body.maxRetries);
     if ("expected" in body) {
       const value = body.expected;
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid expected compression settings");
       const snapshot = value as Record<string, unknown>;
-      if (!("model" in snapshot) || !("thinkingLevel" in snapshot) || Object.keys(snapshot).some((key) => !["model", "thinkingLevel", "fastMode"].includes(key))) throw new Error("Invalid expected compression settings");
-      expected = { model: parseCompactionModel(snapshot.model), thinkingLevel: parseCompactionThinking(snapshot.thinkingLevel), fastMode: readResponseSpeedSetting(snapshot.fastMode) };
+      if (!("model" in snapshot) || !("thinkingLevel" in snapshot) || Object.keys(snapshot).some((key) => !["model", "thinkingLevel", "fastMode", "maxRetries"].includes(key))) throw new Error("Invalid expected compression settings");
+      expected = { model: parseCompactionModel(snapshot.model), thinkingLevel: parseCompactionThinking(snapshot.thinkingLevel), fastMode: readResponseSpeedSetting(snapshot.fastMode), maxRetries: parseModelMaxRetries(snapshot.maxRetries) };
     }
   } catch (error) {
     return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400 });
@@ -80,6 +80,7 @@ export async function PUT(req: Request) {
     const model = "model" in body ? parseCompactionModel(body.model) : previous.model;
     const thinkingLevel = "thinkingLevel" in body ? parseCompactionThinking(body.thinkingLevel) : previous.thinkingLevel;
     const fastMode = "fastMode" in body ? readResponseSpeedSetting(body.fastMode) : previous.fastMode;
+    const maxRetries = "maxRetries" in body ? parseModelMaxRetries(body.maxRetries) : previous.maxRetries;
     const modelChanged = "model" in body && JSON.stringify(model) !== JSON.stringify(previous.model);
     if (!model && !allowsResponseSpeed(fastMode, undefined)) return Response.json({ error: "Choose a compatible compression model before setting response speed" }, { status: 400 });
     if (model) {
@@ -102,8 +103,8 @@ export async function PUT(req: Request) {
         }
       } finally { disposeModelRuntime(runtime); }
     }
-    await writeCompactionSettings(model, thinkingLevel, fastMode, previous);
-    return Response.json({ model, ...("thinkingLevel" in body ? { thinkingLevel } : {}), ...("fastMode" in body ? { fastMode } : {}) });
+    await writeCompactionSettings(model, thinkingLevel, fastMode, maxRetries, previous);
+    return Response.json({ model, ...( "thinkingLevel" in body ? { thinkingLevel } : {}), ...( "fastMode" in body ? { fastMode } : {}), ...( "maxRetries" in body ? { maxRetries } : {}) });
   } catch (error) {
     return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: error instanceof CompactionSettingsConflictError ? 409 : 500 });
   }

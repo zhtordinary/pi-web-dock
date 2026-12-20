@@ -7,6 +7,11 @@ export type MutationTarget = { id: string; url: string; name?: string };
 export type RemoteMutationResult = SessionMutationReceipt & { notSent?: boolean; notSentReason?: "upgrade" | "unavailable" | "recoveryUnavailable" | "storageUnavailable" | "authenticationRequired"; authenticationRequired?: boolean; upgradeRequired?: boolean; previousOperation?: boolean; refreshUnavailable?: boolean };
 export type PendingSessionMutation = { target: MutationTarget; command: SessionMutationCommand;
   receipt: SessionMutationReceipt; busy?: boolean; confirmed?: boolean; actionKnown?: boolean };
+export type RemoteMutationRecoveryResult = {
+  unavailableTargets: MutationTarget[];
+  authenticationRequiredTargets: MutationTarget[];
+  actionRequired: PendingSessionMutation[];
+};
 const STORAGE_KEY = "pi-web.pending-session-mutations.v2";
 const LEGACY_KEY = "pi-web.pending-session-mutations.v1";
 const settled = (receipt: SessionMutationReceipt) => ["completed", "failed", "conflict"].includes(receipt.status);
@@ -126,13 +131,13 @@ export function createRemoteSessionMutationClient(options: {
       const { response, value } = await fetchJson(target, { capabilities: "1" });
       const data = value as { protocol?: number; deviceId?: string; error?: string; archiveIntent?: number; archiveBarrier?: number } | null;
       if (response.ok && data?.protocol === SESSION_MUTATION_PROTOCOL && data.deviceId === target.id) {
-        return op === "archive" && (data.archiveIntent !== 1 || data.archiveBarrier !== 2) ? "upgrade_required" : "supported";
+        return (op === "archive" || op === "delete") && (data.archiveIntent !== 1 || data.archiveBarrier !== 2) ? "upgrade_required" : "supported";
       }
       if ([404, 405].includes(response.status) || (response.ok && data?.protocol !== SESSION_MUTATION_PROTOCOL)
         || data?.error === "Mutation receipt unavailable") return "upgrade_required";
     } catch { /* Browser direct transport may still reach the same device. */ }
     try { const channel = await bridge(target); const supported = channel.protocol === SESSION_MUTATION_PROTOCOL
-      && (op !== "archive" || (channel.archiveIntent === 1 && channel.archiveBarrier === 2)); channel.close(); return supported ? "supported" : "upgrade_required"; }
+      && (!(op === "archive" || op === "delete") || (channel.archiveIntent === 1 && channel.archiveBarrier === 2)); channel.close(); return supported ? "supported" : "upgrade_required"; }
     catch (error) { return isSessionMutationBridgeAuthenticationRequired(error) ? "authentication_required"
       : (error as { code?: string }).code === "UPGRADE_REQUIRED" ? "upgrade_required" : "unavailable"; }
   });
@@ -183,19 +188,23 @@ export function createRemoteSessionMutationClient(options: {
     const refreshUnavailable = retained !== observed && retained.status !== observed.status;
     item.receipt = retained; item.busy = false; item.confirmed = settled(retained);
     if (item.confirmed) {
-      try { if (acknowledgeResolved && await acknowledge(item.target, item.command, false)) pending.delete(keyOf(item.command)); } catch { /* A confirmed fact can be re-acknowledged; never execute it again. */ }
+      try {
+        if ((acknowledgeResolved || retained.status === "completed") && await acknowledge(item.target, item.command, false)) {
+          pending.delete(keyOf(item.command));
+        }
+      } catch { /* A confirmed fact can be re-acknowledged; never execute it again. */ }
     }
     save();
     return { ...retained, ...(refreshUnavailable ? { refreshUnavailable: true } : {}), ...(authenticationRequired ? { authenticationRequired: true } : {}) };
   };
-  const query = async (operationId: string, deviceId: string): Promise<RemoteMutationResult> => {
+  const query = async (operationId: string, deviceId: string, acknowledgeResolved = false): Promise<RemoteMutationResult> => {
     const key = keyOf({ operationId, deviceId, sessionId: "" });
     const item = pending.get(key);
     if (!item) throw new Error("Recovery operation not found");
     const running = inFlight.get(key); if (running) return running;
     item.busy = true; save();
     const task = reconcileSessionMutation(item.command, { proxy: transport(item.target), resume: true, openBridge: () => bridge(item.target) })
-      .then(receipt => finish(item, receipt)).finally(() => { inFlight.delete(key); item.busy = false; save(); });
+      .then(receipt => finish(item, receipt, acknowledgeResolved)).finally(() => { inFlight.delete(key); item.busy = false; save(); });
     inFlight.set(key, task);
     return task;
   };
@@ -261,11 +270,12 @@ export function createRemoteSessionMutationClient(options: {
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     query,
     continueOriginal,
-    recover: async (targets: MutationTarget[] = []) => {
+    recover: async (targets: MutationTarget[] = []): Promise<RemoteMutationRecoveryResult> => {
       const all = new Map([...pending.values()].map(item => [item.target.id, item.target]));
       for (const target of targets) all.set(target.id, targetOf(target));
       const unavailableTargets: MutationTarget[] = [];
       const authenticationRequiredTargets: MutationTarget[] = [];
+      const actionRequired: PendingSessionMutation[] = [];
       await Promise.all([...all.values()].map(async target => { try {
         const supported = [...pending.values()].some(item => item.target.id === target.id) ? "supported" : await capability(target);
         if (supported === "supported") await discover(target);
@@ -282,14 +292,20 @@ export function createRemoteSessionMutationClient(options: {
           const receipt = await query(item.command.operationId, item.target.id);
           if (receipt.refreshUnavailable || receipt.authenticationRequired) unavailableTargets.push(item.target);
           if (receipt.authenticationRequired) authenticationRequiredTargets.push(item.target);
+          if (!receipt.authenticationRequired && ["unknown", "not_found", "failed", "conflict"].includes(receipt.status)) {
+            actionRequired.push({ ...item, receipt });
+          }
         } catch (error) {
           unavailableTargets.push(item.target);
           if (isSessionMutationBridgeAuthenticationRequired(error)) authenticationRequiredTargets.push(item.target);
         }
       }));
       save();
-      return { unavailableTargets: [...new Map(unavailableTargets.map(target => [target.id, target])).values()],
-        authenticationRequiredTargets: [...new Map(authenticationRequiredTargets.map(target => [target.id, target])).values()] };
+      return {
+        unavailableTargets: [...new Map(unavailableTargets.map(target => [target.id, target])).values()],
+        authenticationRequiredTargets: [...new Map(authenticationRequiredTargets.map(target => [target.id, target])).values()],
+        actionRequired,
+      };
     },
     review: async (operationId: string, deviceId: string) => {
       const item = pending.get(keyOf({ operationId, deviceId, sessionId: "" }));

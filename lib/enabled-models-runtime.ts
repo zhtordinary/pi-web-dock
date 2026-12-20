@@ -1,7 +1,7 @@
 import { homedir } from "os";
 import { join, sep } from "path";
 import { getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
 import { getGlobalSettingsPath, readGlobalSettings, updateGlobalSettings } from "./global-settings-file";
 import { getProjectTrustStatus } from "./project-trust";
 import {
@@ -10,6 +10,7 @@ import {
   SettingsManager,
   type ModelRuntime,
 } from "@earendil-works/pi-coding-agent";
+import { fastModeStatus } from "./fast-mode";
 import {
   computeEnabledModelsState,
   validateProviderEntries,
@@ -133,6 +134,7 @@ export interface EnabledModelsViewOptions {
   customProviders: ReadonlySet<string>;
   scope: "global" | "project";
   settingsPath: string;
+  thinkingLevelDefaults?: Record<string, string>;
   modelError?: string;
 }
 
@@ -143,6 +145,7 @@ export function buildEnabledModelsView({
   customProviders,
   scope,
   settingsPath,
+  thinkingLevelDefaults,
   modelError,
 }: EnabledModelsViewOptions): EnabledModelsView {
   const state = computeEnabledModelsState(input);
@@ -152,11 +155,19 @@ export function buildEnabledModelsView({
   for (const model of models) {
     const ref = modelRef(model);
     const pin = state.pins[ref];
+    const speed = fastModeStatus("default", model);
     const entry: EnabledModelsModelView = {
       id: model.id,
       name: model.name || model.id,
       ref,
       enabled: enabled.has(ref),
+      api: model.api,
+      thinkingLevels: getSupportedThinkingLevels(model),
+      ...(thinkingLevelDefaults?.[ref] ? { defaultThinkingLevel: thinkingLevelDefaults[ref] } : {}),
+      contextWindow: model.contextWindow,
+      fastModeSupported: speed.supported,
+      ultrafastSupported: speed.ultrafastSupported,
+      responseSpeedDefault: speed.defaultMode,
       ...(pin ? { thinkingPin: pin } : {}),
     };
     const list = byProvider.get(model.provider);

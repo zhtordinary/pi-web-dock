@@ -30,18 +30,21 @@ interface UseResizablePanelOptions {
   growthDirection: "left" | "right" | "up" | "down";
   maxWidth: number;
   minWidth: number;
+  /**
+   * False keeps the size the user chose (the stored one, or the last a drag, a
+   * key or a reset committed) apart from the one shown: a window too small for
+   * it shows less without saving that, and the panel grows back with the window.
+   */
+  persistClamp?: boolean;
   storageKey: string;
   widthRef: MutableRefObject<number>;
 }
 
-interface CommitOptions {
-  forcePersist?: boolean;
-  persist?: boolean;
-}
+type PanelStorage = "sessionStorage" | "localStorage";
 
-function readStoredWidth(storageKey: string): number | null {
+function readStoredWidth(store: PanelStorage, storageKey: string): number | null {
   try {
-    const stored = window.localStorage.getItem(storageKey);
+    const stored = window[store].getItem(storageKey);
     if (stored === null) return null;
     const parsed = Number.parseInt(stored, 10);
     return Number.isFinite(parsed) ? parsed : null;
@@ -50,9 +53,9 @@ function readStoredWidth(storageKey: string): number | null {
   }
 }
 
-function writeStoredWidth(storageKey: string, width: number): void {
+function writeStoredWidth(store: PanelStorage, storageKey: string, width: number): void {
   try {
-    window.localStorage.setItem(storageKey, String(width));
+    window[store].setItem(storageKey, String(width));
   } catch {
     // Resizing remains available when storage is unavailable.
   }
@@ -69,12 +72,15 @@ export function useResizablePanel(options: UseResizablePanelOptions) {
     growthDirection,
     maxWidth,
     minWidth,
+    persistClamp = true,
     storageKey,
     widthRef,
   } = options;
   const panelRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragState | null>(null);
   const restoredRef = useRef(false);
+  // With persistClamp off: the user's size, which only their own commits change.
+  const preferredRef = useRef(defaultWidth);
   const [width, setWidth] = useState(defaultWidth);
   const [isResizing, setIsResizing] = useState(false);
   const [mounted, setMounted] = useState(false);
@@ -95,15 +101,25 @@ export function useResizablePanel(options: UseResizablePanelOptions) {
     panelRef.current?.style.setProperty(cssVariable, `${nextWidth}px`);
   }, [cssVariable, widthRef]);
 
-  const commitWidth = useCallback((candidate: number, commitOptions: CommitOptions = {}) => {
-    const { forcePersist = false, persist = true } = commitOptions;
+  const commitWidth = useCallback((candidate: number, source: "restore" | "fit" | "user") => {
     const nextWidth = clampWidth(candidate);
     const changed = nextWidth !== widthRef.current;
     applyLiveWidth(nextWidth);
     setWidth(nextWidth);
-    if (persist && (changed || forcePersist)) writeStoredWidth(storageKey, nextWidth);
-    return nextWidth;
-  }, [applyLiveWidth, clampWidth, storageKey, widthRef]);
+    if (source === "fit" && (!persistClamp || !changed)) return;
+
+    // Remember even the initial size: an untouched tab must not pick up another
+    // tab's resize on reload. Only a user action sets the default for fresh tabs.
+    preferredRef.current = persistClamp ? nextWidth : clampPanelWidth(candidate, minWidth, maxWidth);
+    writeStoredWidth("sessionStorage", storageKey, preferredRef.current);
+    if (source === "user") writeStoredWidth("localStorage", storageKey, preferredRef.current);
+  }, [applyLiveWidth, clampWidth, maxWidth, minWidth, persistClamp, storageKey, widthRef]);
+
+  // Fits the panel to the window again: as it is now, or the user's size
+  // (a drag under way keeps the size under the pointer).
+  const fitWidth = useCallback(() => {
+    commitWidth(persistClamp || dragRef.current ? widthRef.current : preferredRef.current, "fit");
+  }, [commitWidth, persistClamp, widthRef]);
 
   const restoreBodyState = useCallback((drag: DragState) => {
     document.body.style.cursor = drag.previousCursor;
@@ -116,7 +132,8 @@ export function useResizablePanel(options: UseResizablePanelOptions) {
     dragRef.current = null;
     restoreBodyState(drag);
     setIsResizing(false);
-    commitWidth(widthRef.current, { forcePersist: true });
+    // A plain click must not publish this tab's size as a new default.
+    commitWidth(widthRef.current, widthRef.current !== drag.startWidth ? "user" : "fit");
 
     try {
       if (drag.target.hasPointerCapture(pointerId)) {
@@ -182,12 +199,10 @@ export function useResizablePanel(options: UseResizablePanelOptions) {
 
   const resetWidth = useCallback(() => {
     const nextDefault = getDefaultWidth?.() ?? defaultWidth;
-    commitWidth(nextDefault, { forcePersist: true });
+    commitWidth(nextDefault, "user");
   }, [commitWidth, defaultWidth, getDefaultWidth]);
 
-  const reclampWidth = useCallback(() => {
-    commitWidth(widthRef.current);
-  }, [commitWidth, widthRef]);
+  const reclampWidth = fitWidth;
 
   const onKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
     const step = event.shiftKey ? 32 : 12;
@@ -196,47 +211,49 @@ export function useResizablePanel(options: UseResizablePanelOptions) {
     const negativeKey = axis === "vertical" ? "ArrowUp" : "ArrowLeft";
     const growKey = positiveDirection ? positiveKey : negativeKey;
     const shrinkKey = positiveDirection ? negativeKey : positiveKey;
+    // Growing never lowers the user's size: while the window caps the panel
+    // below it, grow and End start from that size, not the one shown.
+    const growFrom = persistClamp ? widthRef.current : Math.max(widthRef.current, preferredRef.current);
 
     if (event.key === growKey) {
       event.preventDefault();
-      commitWidth(widthRef.current + step, { forcePersist: true });
+      commitWidth(growFrom + step, "user");
     } else if (event.key === shrinkKey) {
       event.preventDefault();
-      commitWidth(widthRef.current - step, { forcePersist: true });
+      commitWidth(widthRef.current - step, "user");
     } else if (event.key === "Home") {
       event.preventDefault();
-      commitWidth(minWidth, { forcePersist: true });
+      commitWidth(minWidth, "user");
     } else if (event.key === "End") {
       event.preventDefault();
-      commitWidth(effectiveMaxWidth(), { forcePersist: true });
+      commitWidth(Math.max(growFrom, effectiveMaxWidth()), "user");
     } else if (event.key === "Enter") {
       event.preventDefault();
       resetWidth();
     }
-  }, [axis, commitWidth, effectiveMaxWidth, growthDirection, minWidth, resetWidth, widthRef]);
+  }, [axis, commitWidth, effectiveMaxWidth, growthDirection, minWidth, persistClamp, resetWidth, widthRef]);
 
   useEffect(() => {
     if (restoredRef.current) return;
     restoredRef.current = true;
 
-    const storedWidth = readStoredWidth(storageKey);
-    const candidate = storedWidth ?? getDefaultWidth?.() ?? defaultWidth;
-    const restoredWidth = commitWidth(candidate, { persist: false });
-    if (storedWidth !== null && storedWidth !== restoredWidth) {
-      writeStoredWidth(storageKey, restoredWidth);
-    }
+    const candidate = readStoredWidth("sessionStorage", storageKey)
+      ?? readStoredWidth("localStorage", storageKey)
+      ?? getDefaultWidth?.()
+      ?? defaultWidth;
+    commitWidth(candidate, "restore");
   }, [commitWidth, defaultWidth, getDefaultWidth, storageKey]);
 
   useEffect(() => {
     if (!restoredRef.current) return;
-    commitWidth(widthRef.current);
+    fitWidth();
 
     const onResize = () => {
-      commitWidth(widthRef.current);
+      fitWidth();
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
-  }, [commitWidth, widthRef]);
+  }, [fitWidth]);
 
   useEffect(() => {
     if (!isResizing) return;

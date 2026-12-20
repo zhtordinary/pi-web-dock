@@ -96,6 +96,19 @@ test("a pathless tool labels a single successful result patch without guessing m
   assert.match(render(patch("src/example.ts"), { input: { path: "given.ts" } }), />given\.ts</);
 });
 
+test("tool cards stay neutral until their result is final", () => {
+  const block = { type: "toolCall", toolCallId: "call-tool-state", toolName: "bash", input: { command: "sleep 5" } };
+  const message = { role: "assistant", provider: "test", model: "test-model", content: [block] };
+  const stateOf = (props = {}, currentMessage = message) => renderMessage(currentMessage, props).match(/data-tool-state="(\w+)"/)?.[1];
+  const result = (extra = {}) => ({ role: "toolResult", toolCallId: block.toolCallId, toolName: "bash", content: [{ type: "text", text: "out" }], ...extra });
+
+  assert.equal(stateOf({ toolResults: new Map() }), "pending");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, result({ isPartial: true })]]) }), "pending");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, result()]]) }), "done");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, result({ isError: true })]]) }), "error");
+  assert.equal(stateOf({ toolResults: new Map() }, { ...message, stopReason: "aborted" }), "done");
+});
+
 test("excludes markdown chrome and oversized reveal prompts from session search", () => {
   const codeHtml = renderMessage({ role: "assistant", provider: "test", model: "test-model", content: [{ type: "text", text: "```ts\nvisible code text\n```" }] });
   assert.match(codeHtml, /class="markdown-code-header"/);
@@ -259,6 +272,22 @@ Review the supplied files.
 
 src/main.ts`;
 
+const COMPLETE_MULTI_SKILL_EXPANSION = `<skills names="review,plain-language">
+<skill name="review" location="/skills/review/SKILL.md">
+References are relative to /skills/review.
+
+Review the supplied files.
+</skill>
+
+<skill name="plain-language" location="/skills/plain-language/SKILL.md">
+References are relative to /skills/plain-language.
+
+Use plain language.
+</skill>
+</skills>
+
+请直接回答`;
+
 test("renders a provider error when the assistant message has no content", () => {
   const html = renderMessage({
     role: "assistant",
@@ -364,7 +393,7 @@ test("shows turn cache hit rate and keeps the shared calculated cost", () => {
     turnUsage: { input: 20, output: 500, cacheRead: 70, cacheWrite: 10, cost: { total: 9 }, costAvailable: true },
     calculatedCost: 0.1234,
   });
-  assert.match(html, /Cache hit rate 70\.0% · \$0\.1234/);
+  assert.match(html, /Cache hit rate 70\.0% · \$0\.12/);
 });
 
 test("cache footer distinguishes zero hits from missing prompt token usage", () => {
@@ -598,6 +627,20 @@ test("renders a complete SDK skill expansion as a compact command", () => {
   assert.doesNotMatch(html, /Review the supplied files/);
 });
 
+test("renders every active Skill in a composed expansion", () => {
+  const html = renderMessage({
+    role: "user",
+    content: COMPLETE_MULTI_SKILL_EXPANSION,
+  });
+
+  assert.match(html, /\/skill:review/);
+  assert.match(html, /\/skill:plain-language/);
+  assert.match(html, /请直接回答/);
+  assert.match(html, /aria-expanded="false"/);
+  assert.doesNotMatch(html, /Review the supplied files/);
+  assert.doesNotMatch(html, /Use plain language\./);
+});
+
 test("does not collapse incomplete skill-looking user text", () => {
   const html = renderMessage({
     role: "user",
@@ -719,7 +762,7 @@ test("renders compaction usage and cost in header", () => {
     compactionCost: { usage: { inputTokens: 100, cachedInputTokens: 20, cacheWriteTokens: 5, outputTokens: 10, reasoningTokens: 2, totalTokens: 135 }, amount: 0.0012, currency: "USD", status: "calculated" },
   });
   assert.match(html, /135 Token/);
-  assert.match(html, /\$0\.0012/);
+  assert.match(html, /Cost &lt;\$0\.01/);
   assert.match(html, /(?:Input|输入):/);
 });
 
@@ -727,7 +770,7 @@ test("renders unknown compaction cost as a zero lower bound", () => {
   const html = renderMessage({ role: "custom", customType: "compaction", content: "summary", timestamp: Date.now() }, {
     compactionCost: { usage: { inputTokens: 100, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 10, reasoningTokens: 0, totalTokens: 110 }, amount: 0, currency: "USD", status: "partial" },
   });
-  assert.match(html, /≥\$0\.0000/);
+  assert.match(html, /\$0\.00/);
   assert.doesNotMatch(html, /unpriced|未计价/);
 });
 
@@ -754,7 +797,7 @@ test("renders custom-message images as buttons that open a larger preview", () =
 test("extension text keeps terminal layout without changing peer collaboration or remote media", () => {
   const content = "Status\n  │ ready │\n  └───────┘";
   const extension = renderMessage({ role: "custom", customType: "extension", content, display: true });
-  assert.match(extension, /class="markdown-body markdown-custom-message is-terminal-layout"/);
+  assert.match(extension, /class="markdown-body(?: markdown-bidi)? markdown-custom-message is-terminal-layout"/);
   assert.match(extension, /Status<br\/> {2}│ ready │<br\/> {2}└───────┘/);
   const remote = renderMessage({ role: "custom", customType: "extension", content: "![chart](/Volumes/project/chart.png)", display: true }, {
     sessionId: "session-1", remotePeer: "air",
@@ -1155,7 +1198,7 @@ test("image generation shows reconciled charges even when the tool is collapsed 
       imageGenerationCosts: [{ ...receipt, amount: 0.015, status: "confirmed" }],
     });
     assert.match(html, /data-cost-status="confirmed"/);
-    assert.match(html, /Actual charge \$0\.015/);
+    assert.match(html, /Actual charge \$0\.01/);
     assert.match(html, /0.15 credits/);
     assert.match(html, /2 images returned/);
     assert.match(html, /task-billing/);
@@ -1172,7 +1215,7 @@ test("the final answer renders its receipt directly below the generated image wi
   });
   assert.match(html, /alt="result"/);
   assert.ok(html.indexOf('alt="result"') < html.indexOf('data-cost-placement="image"'));
-  assert.match(html, /Actual charge \$0\.015/);
+  assert.match(html, /Actual charge \$0\.01/);
   assert.match(html, /gpt-image-2 · 2K · Verified/);
 });
 
@@ -1187,7 +1230,7 @@ test("an unknown image charge is not displayed as free and stale cost responses 
   assert.doesNotMatch(unknown, /\$0(?:[<\s]|$)/);
   const known = renderMessage(message, { toolResults: new Map([[toolCallId, { ...result, details: { imageGeneration: [{ ...receipt, billing: { ...pending, status: "confirmed", amount: 0.0000002 } }] } }]]),
     imageGenerationCosts: [{ ...receipt, status: "pending", amount: null }] });
-  assert.match(known, /Actual charge \$2e-7/);
+  assert.match(known, /Actual charge &lt;\$0\.01/);
   assert.doesNotMatch(known, /Pending reconciliation/);
 });
 
@@ -1281,4 +1324,66 @@ test("nested tool arguments keep the JSON view so no subtree is hidden", (t) => 
   assert.doesNotMatch(html, /class="tool-call-fields"/);
   assert.match(html, /blockedBy/);
   assert.match(html, /subject/);
+});
+
+test("displays unavailable instead of 0.0% for synthetic agy-bridge intermediate estimates while keeping real and non-agy rates", () => {
+  const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+  const syntheticToolUse = renderMessage({
+    role: "assistant",
+    provider: "antigravity",
+    api: "agy-bridge",
+    model: "gemini-4-hydrogen",
+    stopReason: "toolUse",
+    content: [{ type: "text", text: "checking" }],
+    usage: { input: 13930, output: 73, cacheRead: 0, cacheWrite: 0, cost: zeroCost },
+  });
+  assert.match(syntheticToolUse, /Cache hit rate unavailable/);
+  assert.doesNotMatch(syntheticToolUse, /0\.0%/);
+
+  const syntheticAborted = renderMessage({
+    role: "assistant",
+    provider: "antigravity",
+    api: "agy-bridge",
+    model: "gemini-4-hydrogen",
+    stopReason: "aborted",
+    content: [{ type: "text", text: "stopped early" }],
+    usage: { input: 13930, output: 73, cacheRead: 0, cacheWrite: 0, cost: zeroCost },
+  });
+  assert.match(syntheticAborted, /Cache hit rate unavailable/);
+  assert.doesNotMatch(syntheticAborted, /0\.0%/);
+
+  const realStop = renderMessage({
+    role: "assistant",
+    provider: "antigravity",
+    api: "agy-bridge",
+    model: "gemini-4-hydrogen",
+    stopReason: "stop",
+    content: [{ type: "text", text: "done" }],
+    usage: { input: 44354, output: 5365, cacheRead: 170519, cacheWrite: 0, cost: zeroCost },
+  });
+  assert.match(realStop, /Cache hit rate 79\.4%/);
+
+  const toolUseWithRealTurnUsage = renderMessage({
+    role: "assistant",
+    provider: "antigravity",
+    api: "agy-bridge",
+    model: "gemini-4-hydrogen",
+    stopReason: "toolUse",
+    content: [{ type: "text", text: "partial handoff" }],
+    usage: { input: 13930, output: 73, cacheRead: 0, cacheWrite: 0, cost: zeroCost },
+  }, {
+    turnUsage: { input: 22461, output: 4312, cacheRead: 1737853, cacheWrite: 0, cost: zeroCost },
+  });
+  assert.match(toolUseWithRealTurnUsage, /Cache hit rate 98\.7%/);
+
+  const realOtherProviderZeroCache = renderMessage({
+    role: "assistant",
+    provider: "openai",
+    api: "openai-responses",
+    model: "gpt-5.6-luna",
+    stopReason: "toolUse",
+    content: [{ type: "text", text: "cold start" }],
+    usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: zeroCost },
+  });
+  assert.match(realOtherProviderZeroCache, /Cache hit rate 0\.0%/);
 });

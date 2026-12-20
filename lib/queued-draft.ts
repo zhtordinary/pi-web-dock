@@ -1,5 +1,16 @@
 import type { ChatDraftImage } from "./draft-store";
 
+export type QueuedDraftKind = "steering" | "followUp";
+
+/** The sender identity of a native peer message, bounded for the browser projection. */
+export type QueuedMessageSource = {
+  deviceId: string;
+  deviceName: string;
+  sessionId: string;
+  title?: string;
+  url?: string;
+};
+
 /** Reader identity, never text, owns a queued occurrence and its attachments. */
 export type QueuedDraftMessage = {
   itemId: string;
@@ -8,6 +19,7 @@ export type QueuedDraftMessage = {
   text: string;
   hasImages: boolean;
   imageCount: number;
+  source?: QueuedMessageSource;
   /** Included only when recalling, not in the frequently broadcast summary. */
   images?: ChatDraftImage[];
 };
@@ -23,6 +35,9 @@ export type QueuedDraftSummary = {
   itemId?: string;
   text: string;
   hasImages: boolean;
+  role?: string;
+  customType?: string;
+  source?: QueuedMessageSource;
 };
 
 export function readQueuedDraftState(value: unknown): QueuedDraftState | null {
@@ -39,6 +54,15 @@ export function readQueuedDraftState(value: unknown): QueuedDraftState | null {
       || typeof item.text !== "string" || typeof item.hasImages !== "boolean"
       || !Number.isSafeInteger(item.imageCount) || item.imageCount < 0
       || item.hasImages !== (item.imageCount > 0)) return null;
+    if (item.source !== undefined) {
+      const source = item.source;
+      if (!source || typeof source !== "object" || Array.isArray(source)
+        || typeof source.deviceId !== "string" || !source.deviceId
+        || typeof source.deviceName !== "string" || !source.deviceName
+        || typeof source.sessionId !== "string" || !source.sessionId
+        || (source.title !== undefined && typeof source.title !== "string")
+        || (source.url !== undefined && typeof source.url !== "string")) return null;
+    }
     seen.add(item.itemId);
     if (item.images !== undefined && (!Array.isArray(item.images)
       || item.images.some(image => !image || typeof image.data !== "string" || typeof image.mimeType !== "string"))) return null;
@@ -46,19 +70,25 @@ export function readQueuedDraftState(value: unknown): QueuedDraftState | null {
   return state as QueuedDraftState;
 }
 
-/** A custom/peer message must never be forged into a user prompt. */
-export function assertUserQueueRecall(state: QueuedDraftState): void {
-  if ([...state.steering, ...state.followUp].some(item => item.role !== "user" || item.customType !== undefined)) {
-    throw Object.assign(new Error("This queue contains non-user messages. Recall to a user draft is unavailable; the queue is unchanged."), { code: "queue_contains_non_user_messages" });
-  }
+/** A peer/custom item is never forged into the user's draft. */
+export function isUserQueuedItem(item: QueuedDraftMessage): boolean {
+  return item.role === "user" && item.customType === undefined;
+}
+
+export function queuedItem(state: QueuedDraftState, kind: QueuedDraftKind, itemId: string): QueuedDraftMessage | null {
+  return state[kind].find(item => item.itemId === itemId) ?? null;
+}
+
+/** Recall clears the whole queue, so this is how many items the legacy clear discards. */
+export function queuedNonUserCount(state: QueuedDraftState): number {
+  return [...state.steering, ...state.followUp].filter(item => !isUserQueuedItem(item)).length;
 }
 
 /** Reject incomplete recall responses rather than silently losing attachments. */
 export function recalledQueuedDrafts(value: unknown): QueuedDraftMessage[] {
   const state = readQueuedDraftState(value);
   if (!state) throw new Error("The server did not return queue item identities; queued attachments cannot be safely recalled");
-  assertUserQueueRecall(state);
-  const items = [...state.steering, ...state.followUp];
+  const items = [...state.steering, ...state.followUp].filter(isUserQueuedItem);
   if (items.some(item => (item.images?.length ?? 0) !== item.imageCount)) {
     throw new Error("The server did not return the queued attachments");
   }
@@ -137,10 +167,17 @@ export function savePendingQueueRecall(scope: string, state: QueuedDraftState): 
 }
 export function clearPendingQueueRecall(scope: string): void { pendingRecalls.delete(scope); }
 export function queuedImageCount(state: QueuedDraftState): number {
-  return [...state.steering, ...state.followUp].reduce((sum, item) => sum + item.imageCount, 0);
+  // Only attachments a recall actually restores consume input capacity.
+  return [...state.steering, ...state.followUp].filter(isUserQueuedItem).reduce((sum, item) => sum + item.imageCount, 0);
 }
 
-export type QueueRecallOperation = { operationId: string; expected: QueuedDraftState; restored?: boolean };
+export type QueueRecallOperation = {
+  operationId: string;
+  expected: QueuedDraftState;
+  kind?: QueuedDraftKind;
+  itemId?: string;
+  restored?: boolean;
+};
 const recallOperations = new Map<string, QueueRecallOperation>();
 const RECALL_OPERATION_PREFIX = "reader-queue-recall:";
 function recallStorage(): Storage | null {
@@ -155,16 +192,29 @@ export function getQueueRecallOperation(scope: string): QueueRecallOperation | n
     const raw = recallStorage()?.getItem(RECALL_OPERATION_PREFIX + scope);
     if (!raw) return null;
     const saved = JSON.parse(raw) as QueueRecallOperation;
-    if (typeof saved.operationId !== "string" || !readQueuedDraftState(saved.expected)) return null;
+    if (typeof saved.operationId !== "string" || !readQueuedDraftState(saved.expected)
+      || (saved.kind !== undefined && !["steering", "followUp"].includes(saved.kind))
+      || (saved.itemId !== undefined && (typeof saved.itemId !== "string" || !saved.itemId))) return null;
     recallOperations.set(scope, saved);
     return saved;
   } catch { return null; }
 }
-export function beginQueueRecallOperation(scope: string, expected: QueuedDraftState): QueueRecallOperation {
+export function beginQueueRecallOperation(
+  scope: string,
+  expected: QueuedDraftState,
+  selection?: { kind: QueuedDraftKind; itemId: string },
+): QueueRecallOperation {
   const existing = getQueueRecallOperation(scope);
   if (existing) return existing;
-  const summary = (items: QueuedDraftMessage[]) => items.map(({ itemId, role, customType, text, hasImages, imageCount }) => ({ itemId, role, ...(customType !== undefined ? { customType } : {}), text, hasImages, imageCount }));
-  const operation = { operationId: globalThis.crypto.randomUUID(), expected: { ...expected, steering: summary(expected.steering), followUp: summary(expected.followUp) } };
+  const summary = (items: QueuedDraftMessage[]) => items.map(({ itemId, role, customType, text, hasImages, imageCount, source }) => ({
+    itemId, role, ...(customType !== undefined ? { customType } : {}), text, hasImages, imageCount,
+    ...(source ? { source: { ...source } } : {}),
+  }));
+  const operation = {
+    operationId: globalThis.crypto.randomUUID(),
+    expected: { ...expected, steering: summary(expected.steering), followUp: summary(expected.followUp) },
+    ...(selection ? { kind: selection.kind, itemId: selection.itemId } : {}),
+  };
   try { recallStorage()?.setItem(RECALL_OPERATION_PREFIX + scope, JSON.stringify(operation)); }
   catch { /* Server discovery remains authoritative when browser storage is unavailable. */ }
   recallOperations.set(scope, operation);

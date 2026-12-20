@@ -8,8 +8,10 @@ import { testTranslator } from "./test-locale.mjs";
 const source = await readFile(new URL("./ModelRoutingConfig.tsx", import.meta.url), "utf8");
 const rpcSource = await readFile(new URL("../lib/rpc-manager.ts", import.meta.url), "utf8");
 const en = testTranslator("en");
+const zhCN = testTranslator("zh-CN");
+const zhTW = testTranslator("zh-TW");
 
-test("ModelRoutingConfig provides one-click manual switch for all non-idle sessions on each route", () => {
+test("ModelRoutingConfig switches eligible non-idle sessions on each route", () => {
   // Contains action button on each route item
   assert.match(source, /handleSwitchNonIdleSessions\(route\)/);
   assert.match(source, /t\("modelRouting\.applyToNonIdle"\)/);
@@ -18,20 +20,31 @@ test("ModelRoutingConfig provides one-click manual switch for all non-idle sessi
   assert.match(source, /maxAttempts/);
   assert.match(source, /DEFAULT_ROUTE_MAX_ATTEMPTS/);
 
-  // Queries all sessions across devices
-  assert.match(source, /fetch\("\/api\/session-runs\?scope=all", \{ cache: "no-store" \}\)/);
+  // Queries all active storage scopes across devices
+  assert.match(source, /fetch\("\/api\/session-runs\?scope=all&view=completion", \{ cache: "no-store" \}\)/);
 
-  // Filters sessions whose status is NOT idle
-  assert.match(source, /filter\(\(s\)\s*=>\s*s\.status\s*&&\s*s\.status\s*!==\s*"idle"\)/);
+  // Counts and targets only eligible non-idle sessions; subagent and side sessions stay untouched.
+  assert.match(source, /function isModelRoutingTarget\(session: SessionActivityItem\)/);
+  assert.match(source, /!isHiddenRelation\(session\.session\.relation\)/);
+  assert.match(source, /data\.sessions\.filter\(isModelRoutingTarget\)/);
+  assert.match(source, /allSessions\.filter\(isModelRoutingTarget\)/);
 
   // The target model, reasoning and speed must change together on the target runtime.
   assert.match(source, /sendAgentCommand\(\s*item\.session\.id,\s*\{[\s\S]*?type:\s*"set_model"/);
+  assert.match(source, /sessionPath:\s*item\.session\.path/);
   assert.match(source, /thinkingLevel:\s*route\.thinkingLevel/);
   assert.match(source, /fastMode:\s*route\.fastMode \?\? "default"/);
+  assert.match(source, /MODEL_SWITCH_CONCURRENCY/);
+  assert.match(source, /Promise\.all\(batch\.map\(switchSession\)\)/);
+  assert.match(source, /switchFailureDetails/);
+  assert.match(source, /failure\.message/);
   assert.doesNotMatch(source, /type:\s*"set_thinking_level"/);
 
-  // Exposes non-idle count in header
+  // Exposes the eligible count and explains why no eligible target may exist.
   assert.match(source, /t\("modelRouting\.nonIdleCount", \{ count: nonIdleCount \}\)/);
+  assert.match(en("modelRouting.noNonIdle"), /eligible non-idle/);
+  assert.match(zhCN("modelRouting.noNonIdle"), /可切换/);
+  assert.match(zhTW("modelRouting.noNonIdle"), /可切換/);
 });
 
 const routingHelpersSource = source.slice(

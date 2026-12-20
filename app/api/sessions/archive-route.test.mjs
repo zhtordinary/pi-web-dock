@@ -55,6 +55,7 @@ function fixture({ background = [], busy = false, queued = 0, siblingError, sibl
     "@/lib/session-child-tree": { resolvePiSubagentBundleRoot: path => child ? pathModule.join(activeRoot, "parent.jsonl") : path },
     "@/lib/session-archive": { getPiSessionRoots: () => ({ agentDir: pathModule.resolve("agent"), sessionsDir: activeRoot, archivedSessionsDir: archiveRoot }), isSessionFileRecentlyChanged: () => recent, listSideSessionFiles: () => [],
       readSessionId: () => "fixture",
+      readNativeSubagentOwner: () => undefined,
       readSessionArchiveMembers: (path) => {
         const root = moved || already ? targetRoot : sourceRoot;
         if (path !== pathModule.join(root, "session.jsonl")) return new Map();
@@ -70,6 +71,9 @@ function fixture({ background = [], busy = false, queued = 0, siblingError, sibl
     "@/lib/state-file-transaction": { acquireStateWriteLock: () => { calls.push("lock"); if (conflict) throw Object.assign(new Error("owned"), { code: "ELOCKED" }); return () => calls.push("unlock"); } },
     "@/bin/session-lifecycle-lease.cjs": { acquireSessionStorageTransition: () => () => {}, acquireSessionLifecycleLease: () => { calls.push("family-lock"); if (lifecycleConflict) throw Object.assign(new Error("owned"), { code: "ELOCKED" }); return () => calls.push("family-unlock"); } },
     "@/lib/activity-events": { emitActivityEvent: () => calls.push("event") },
+    "@/lib/hidden-state": { clearSessionHidden: id => calls.push(["clear-hidden", id]) },
+    "@/lib/favorite-state": { setFavorite: (id, favorite) => calls.push(["favorite", id, favorite]) },
+    "@/lib/session-category-state": { setSessionCategory: (id, category) => calls.push(["category", id, category]) },
     "@/lib/session-caches": { clearSessionCaches: () => calls.push("clear") },
   };
   const close = compile(closeSource, { "./rpc-manager": dependencies["@/lib/rpc-manager"], "./subagent-activity": { getSessionBackgroundRunIds: () => background },
@@ -143,6 +147,15 @@ test("restore moves archived history without starting or shutting down a runtime
   const indices = ["lock", "move", "verify", "unlock"].map(value => f.calls.indexOf(value));
   assert.ok(indices.every((value, index) => value >= 0 && (index === 0 || value > indices[index - 1])));
   assert.ok(!f.calls.includes("shutdown") && !f.calls.includes("sibling"));
+});
+test("restore clears every collection label for the moved session", async () => {
+  const f = fixture();
+  assert.equal((await f.restore()).status, 200);
+  assert.deepEqual(f.calls.filter(call => Array.isArray(call) && ["clear-hidden", "favorite", "category"].includes(call[0])), [
+    ["clear-hidden", "fixture"],
+    ["favorite", "fixture", false],
+    ["category", "fixture", null],
+  ]);
 });
 test("restore publishes the whole verified family once and refuses an incomplete move", async () => {
   const valid = fixture({ family: true });

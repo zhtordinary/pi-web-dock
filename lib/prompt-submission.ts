@@ -3,7 +3,7 @@ import { apiPathForPeer } from "./file-api";
 import { readPendingPrompt, updatePendingPrompt, type PendingPrompt } from "./prompt-outbox";
 
 export type PromptSubmissionResult =
-  | { status: "confirmed"; sessionId: string }
+  | { status: "confirmed"; sessionId: string; handled?: true }
   | { status: "pending"; sessionId?: string; reason: string }
   | { status: "rejected"; sessionId?: string; reason: string; code?: string };
 
@@ -76,7 +76,9 @@ export async function submitSavedPrompt(
 async function submitLockedPrompt(id: string, options: SubmitOptions): Promise<PromptSubmissionResult> {
   let entry = await readPendingPrompt(id);
   if (!entry) throw new Error("The saved submission is unavailable");
-  if (entry.phase === "admitted" && entry.sessionId) return { status: "confirmed", sessionId: entry.sessionId };
+  if (entry.phase === "admitted" && entry.sessionId) {
+    return { status: "confirmed", sessionId: entry.sessionId, ...(entry.handled ? { handled: true } : {}) };
+  }
   if (entry.phase === "rejected") return { status: "rejected", sessionId: entry.sessionId, reason: entry.error ?? "The submission was rejected" };
   if (entry.phase === "saved" && (entry.cancelRequested || options.isCancelled?.())) {
     await update(id, (current) => ({ ...current, cancelRequested: true, phase: "rejected", error: "Stopped before message admission" }));
@@ -141,7 +143,7 @@ async function submitLockedPrompt(id: string, options: SubmitOptions): Promise<P
       const prior = await receipt(entry.peer, sessionId, "prompt", promptKey);
       if (prior && ["running", "completed"].includes(prior.outcome ?? "")) {
         await update(id, (current) => ({ ...current, phase: "admitted" }));
-        return { status: "confirmed", sessionId };
+        return { status: "confirmed", sessionId, ...(entry.handled ? { handled: true } : {}) };
       }
       if (prior || !options.retryMissing || entry.cancelRequested) return { status: "pending", sessionId, reason: "Message admission is being reconciled" };
     }
@@ -157,12 +159,12 @@ async function submitLockedPrompt(id: string, options: SubmitOptions): Promise<P
       return { status: "rejected", sessionId, reason: "Stopped before message admission" };
     }
     options.onDispatch?.();
-    await sendManagedPrompt(sessionId, {
+    const admission = await sendManagedPrompt(sessionId, {
       ...entry.command, expectedLeafId: entry.expectedLeafId,
       dryRun: false, confirm: true, confirmationReason: PROMPT_REASON, idempotencyKey: promptKey,
     }, entry.peer ?? undefined);
-    await update(id, (current) => ({ ...current, phase: "admitted" }));
-    return { status: "confirmed", sessionId };
+    await update(id, (current) => ({ ...current, phase: "admitted", ...(admission.handled ? { handled: true } : {}) }));
+    return { status: "confirmed", sessionId, ...(admission.handled ? { handled: true } : {}) };
   } catch (error) {
     if (error instanceof AgentCommandError && error.accepted === false && !resumed) {
       await update(id, (current) => ({ ...current, phase: "rejected", error: error.message }));

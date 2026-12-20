@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { clearProjectHidden, HIDDEN_KINDS, readHiddenState, setHidden, type HiddenKind } from "@/lib/hidden-state";
 import { clearSessionStorage } from "@/lib/session-storage-state";
-import { attachSessionProjectInfo, listAllSessions, listArchivedSessions } from "@/lib/session-reader";
+import { attachSessionProjectInfo, listAllSessions, listArchivedSessions, readSessionInfoReadOnly } from "@/lib/session-reader";
 import { getRpcSessionInfos } from "@/lib/rpc-manager";
 import { projectIdentityKey } from "@/lib/project-identity";
 import { localDeviceId, readActivityConfig } from "@/lib/activity-peers";
@@ -23,6 +23,26 @@ async function clearDeviceStorage(): Promise<void> {
     ...await listArchivedSessions({ force: true }),
   ];
   clearSessionStorage(sessions.map((session) => session.id));
+}
+
+/**
+ * Project restore only needs project information for sessions that have an
+ * explicit visibility record. Avoid rebuilding both full catalogs just to
+ * remove those records.
+ */
+async function readProjectVisibilitySessions(): Promise<Array<{ id: string; projectKey?: string }>> {
+  const state = readHiddenState();
+  const sessionIds = [...new Set([...state.sessions, ...state.visibleSessions])];
+  if (sessionIds.length === 0) return [];
+  const sessions = (await Promise.all(sessionIds.map(async (sessionId) => {
+    const [runtime] = getRpcSessionInfos({ sessionId });
+    return runtime ?? await readSessionInfoReadOnly(sessionId);
+  }))).filter((session): session is NonNullable<typeof session> => Boolean(session));
+  const attached = await attachSessionProjectInfo(sessions);
+  return attached.map((session) => ({
+    id: session.id,
+    projectKey: session.projectKey ?? projectIdentityKey(session.projectRoot ?? session.cwd),
+  }));
 }
 
 export async function POST(req: Request) {
@@ -72,11 +92,7 @@ export async function DELETE(req: Request) {
       return NextResponse.json({ error: "The device id does not match this peer", code: "peer_identity_mismatch" }, { status: 409 });
     }
     const hidden = kind === "project"
-      ? clearProjectHidden(id, [
-        ...await listAllSessions({ readOnly: true }),
-        ...await listArchivedSessions({ readOnly: true }),
-        ...await attachSessionProjectInfo(getRpcSessionInfos()),
-      ].map((session) => ({ id: session.id, projectKey: session.projectKey ?? projectIdentityKey(session.projectRoot ?? session.cwd) })))
+      ? clearProjectHidden(id, await readProjectVisibilitySessions())
       : setHidden(kind, id, false);
     return NextResponse.json({ ok: true, hidden });
   } catch (error) {

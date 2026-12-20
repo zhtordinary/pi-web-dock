@@ -15,6 +15,7 @@ import { splitFinalAssistantBlocks } from "./message-display";
 import { historyOrderKeys, historyClientMessageIds } from "./transcript-order";
 import { historyImageUrl, readBase64ImageBlock } from "./session-history-media";
 import { extractTurnWrittenFiles } from "./turn-written-files";
+import { readQuestionnaireReceipt } from "./inline-questionnaire";
 import {
   HISTORY_CONTENT_CHARACTERS,
   HISTORY_INDEX_NODES,
@@ -430,7 +431,8 @@ function collapsedTurn(projection: HistoryProjection, start: number, end: number
     const entry = projection.entries[index];
     const message = messages[index - turnStart];
     const split = message.role === "assistant" && finals.has(index) ? splitFinalAssistantBlocks(message) : null;
-    const process = message.role === "toolResult" || message.role === "bashExecution"
+    const receipt = readQuestionnaireReceipt(message);
+    const process = (message.role === "toolResult" && (!receipt || byteLength(message) > HISTORY_INLINE_MESSAGE_BYTES)) || message.role === "bashExecution"
       || (message.role === "assistant" && (!finals.has(index) || !!split?.processBlocks.length));
     const answer = split && process && split.answerBlocks.length > 0;
     const toolCallCount = message.role === "assistant" && Array.isArray(message.content)

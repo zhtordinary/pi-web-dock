@@ -9,15 +9,15 @@ import test from "node:test";
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { CodeBlock } = await jiti.import("./MermaidBlock.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
-const { loadPrismLanguages, prismLanguagesLoaded } = await jiti.import("@/lib/prism-languages");
+const { loadPrismLanguage, prismLanguageReady } = await jiti.import("@/lib/prism-languages");
 
 test("preloaded client languages hydrate server markup without a mismatch", async () => {
   const code = "const hydration = 42;";
   const element = React.createElement(I18nProvider, { initialLocale: "en" }, React.createElement(CodeBlock, { code, lang: "javascript" }));
-  assert.equal(prismLanguagesLoaded(), false);
+  assert.equal(prismLanguageReady("javascript"), false);
   const html = renderToString(element);
-  await loadPrismLanguages();
-  assert.equal(prismLanguagesLoaded(), true);
+  await loadPrismLanguage("javascript");
+  assert.equal(prismLanguageReady("javascript"), true);
   const dom = new JSDOM(`<!doctype html><html><body><div id="root">${html}</div></body></html>`, { url: "http://reader.test/" });
   const originals = new Map();
   for (const [key, value] of Object.entries({ window: dom.window, document: dom.window.document,

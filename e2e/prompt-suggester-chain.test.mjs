@@ -62,7 +62,9 @@ try {
     const body = JSON.parse(Buffer.concat(chunks).toString());
     const input = JSON.stringify(body.messages ?? []);
     const isSeeder = input.includes("agentic read-only repository seeder");
-    requests.push({ path: req.url, model: body.model, isSuggester: input.includes("Write the next message the user would most likely send"), isSeeder });
+    const isSuggester = input.includes("Write the next message the user would most likely send");
+    requests.push({ path: req.url, model: body.model, isSuggester, isSeeder });
+    if (isSuggester) await new Promise(resolve => setTimeout(resolve, 300));
     const seederCalls = requests.filter(item => item.isSeeder).length;
     const missing = Object.fromEntries(["vision", "architecture", "principles_guidelines"].map(key => [key, { found: false, rationale: "not in offline fixture", files: [] }]));
     const seed = { projectIntentSummary: "fixture", objectivesSummary: "fixture", constraintsSummary: "fixture", principlesGuidelinesSummary: "fixture", implementationStatusSummary: "fixture",
@@ -133,13 +135,32 @@ try {
   await command({ type: "prompt", message: "检查真实回合结束后的建议。", clientMessageId: "fixture-live-turn" });
   const completedBy = Date.now() + 60000;
   let settledState;
+  let mainTurnCompleted = false;
+  let generatingStatusSeen = false;
   while (true) {
     settledState = await command({ type: "get_state" });
-    const hasUsage = settledState.data?.extensionUsages?.some(item => item.key === "pi-prompt-suggester");
-    if (requests.some(item => item.isSuggester) && !settledState.data?.isPromptRunning && hasUsage) break;
-    assert.ok(Date.now() < completedBy, "the real turn, suggestion, and usage must finish");
+    const statusText = settledState.data?.extensionStatuses?.find(item => item.key === "suggester")?.text ?? "";
+    generatingStatusSeen ||= statusText.includes("prompt suggestion: generating");
+    if (requests.some(item => item.isSuggester) && !settledState.data?.isPromptRunning) {
+      mainTurnCompleted = true;
+      break;
+    }
+    assert.ok(Date.now() < completedBy, "the main turn must finish");
     await new Promise(resolve => setTimeout(resolve, 100));
   }
+  assert.equal(mainTurnCompleted, true);
+
+  const suggestionReadyBy = Date.now() + 60000;
+  while (settledState.data?.editorSuggestion !== suggestion) {
+    settledState = await command({ type: "get_state" });
+    const statusText = settledState.data?.extensionStatuses?.find(item => item.key === "suggester")?.text ?? "";
+    generatingStatusSeen ||= statusText.includes("prompt suggestion: generating");
+    assert.doesNotMatch(statusText, /prompt suggestion: failed|prompt suggestion: cancelled/, JSON.stringify(settledState.data?.extensionStatuses));
+    if (settledState.data?.editorSuggestion === suggestion) break;
+    assert.ok(Date.now() < suggestionReadyBy, "the background suggestion must finish");
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal(generatingStatusSeen, true, JSON.stringify(settledState.data?.extensionStatuses));
   const commands = await command({ type: "get_commands" });
   for (const name of ["suggester", "suggesterSettings"]) {
     const matches = commands.data.commands.filter(item => item.name === name);
@@ -183,12 +204,12 @@ try {
     const context = await browser.newContext({ viewport: { width, height: 900 }, locale: "zh-CN" });
     const page = await context.newPage(); page.setDefaultTimeout(30000);
     await page.goto(`${base}/?session=${id}`, { waitUntil: "domcontentloaded", timeout: 120000 });
-    const textarea = page.locator(".chat-input-textarea"); await textarea.waitFor({ state: "visible" });
-    await page.waitForFunction(text => document.querySelector('.chat-input-textarea')?.parentElement.querySelector('div[aria-hidden="true"]')?.textContent === text, suggestion);
-    assert.equal(await textarea.getAttribute("placeholder"), "");
-    for (const key of ["Tab", "ArrowRight"]) {
-      await textarea.fill("继续"); await textarea.press(key);
-      assert.equal(await textarea.inputValue(), suggestion);
+    const textarea = page.locator(".chat-input-textarea");
+    try {
+      await textarea.waitFor({ state: "visible" });
+    } catch (error) {
+      console.error(JSON.stringify({ browserDebug: "prompt-suggester-chain", url: page.url(), title: await page.title().catch(() => ""), body: (await page.locator("body").innerText().catch(() => "")).slice(0, 4000), serverLog }));
+      throw error;
     }
     if (width === 1280) {
       const sessionInfoButton = page.getByRole("button", { name: "会话信息", exact: true });

@@ -126,12 +126,27 @@ export function resolveSkillLink(href: string, fromDocument: string): { document
   return { document: parts.join("/"), anchor };
 }
 
+function sameSkillPath(left: string, right: string): boolean {
+  return left === right || left.replaceAll("\\\\", "/") === right.replaceAll("\\\\", "/");
+}
+
+function collisionBlocksSkill(
+  collision: ResourceDiagnostic,
+  skills?: Array<Pick<Skill, "filePath" | "resourceEnabled">>,
+): boolean {
+  const winnerPath = collision.collision?.winnerPath;
+  if (!winnerPath || !skills) return true;
+  const winner = skills.find((candidate) => sameSkillPath(candidate.filePath, winnerPath));
+  return winner?.resourceEnabled !== false;
+}
+
 export function getSkillRuntimeDiagnosis(
   skill: Skill,
   options: {
     viewScope?: SkillViewScope;
     pluginPackages?: Record<string, PluginPackageState>;
     diagnostics?: ResourceDiagnostic[];
+    skills?: Array<Pick<Skill, "filePath" | "resourceEnabled">>;
     t?: (key: string, params?: Record<string, string | number>) => string;
   } = {},
 ): SkillRuntimeDiagnosis {
@@ -140,7 +155,7 @@ export function getSkillRuntimeDiagnosis(
   const collision = diagnostics?.find(
     (d) => d.type === "collision" && d.collision?.loserPath === skill.filePath,
   );
-  if (collision) {
+  if (collision && collisionBlocksSkill(collision, options.skills)) {
     return {
       code: "collision",
       runtimeLoaded: false,
@@ -502,6 +517,12 @@ export function sortSkillsByName(skills: Skill[]): Skill[] {
   );
 }
 
+export function getDuplicateSkillNames(skills: Array<Pick<Skill, "name">>): Set<string> {
+  const counts = new Map<string, number>();
+  for (const skill of skills) counts.set(skill.name, (counts.get(skill.name) ?? 0) + 1);
+  return new Set([...counts].filter(([, count]) => count > 1).map(([name]) => name));
+}
+
 export function getSkillCurrentStateLabel(
   diagnosis: Pick<SkillRuntimeDiagnosis, "code">,
   t: (key: string, params?: Record<string, string | number>) => string,
@@ -772,6 +793,7 @@ interface SkillContentState {
 
 function SkillDetail({
   skill,
+  duplicateName,
   cwd,
   onSetState,
   invocationBusy,
@@ -793,12 +815,14 @@ function SkillDetail({
   remotePeer,
   skillContent,
   diagnostics,
+  collisionSkills,
   slashFavoriteKeys,
   slashFavoriteCategories,
   onToggleFavorite,
   onChangeFavoriteCategory,
 }: {
   skill: Skill;
+  duplicateName: boolean;
   cwd: string;
   onSetState: (skill: Skill, state: SkillUseState | "inherit") => void;
   invocationBusy: boolean;
@@ -818,6 +842,7 @@ function SkillDetail({
   remotePeer?: string;
   skillContent: SkillContentState | null;
   diagnostics?: ResourceDiagnostic[];
+  collisionSkills?: Array<Pick<Skill, "filePath" | "resourceEnabled">>;
   onOpenFile?: (filePath: string) => void;
   onUseSkill?: (skillName: string) => void;
   slashFavoriteKeys?: string[];
@@ -851,6 +876,7 @@ function SkillDetail({
     viewScope,
     pluginPackages,
     diagnostics,
+    skills: collisionSkills,
     t,
   });
   const policyLabel = getSkillPolicyLabel(skill, t);
@@ -1011,6 +1037,21 @@ function SkillDetail({
           >
             {skill.name}
           </span>
+          {duplicateName && (
+            <span
+              title={t("i18n.skillDuplicateNameHint")}
+              style={{
+                fontSize: 10,
+                padding: "1px 5px",
+                borderRadius: 3,
+                background: "rgba(245,158,11,0.12)",
+                color: "#b45309",
+                flexShrink: 0,
+              }}
+            >
+              {t("i18n.skillDuplicateName")}
+            </span>
+          )}
           {onToggleFavorite && (
             <button
               type="button"
@@ -1056,7 +1097,6 @@ function SkillDetail({
               ariaLabel={t("skills.selectFavoriteCategory")}
               title={t("skills.selectFavoriteCategory")}
               placement="below"
-              align="start"
               triggerStyle={{
                 fontSize: 11,
                 height: 22,
@@ -1226,6 +1266,24 @@ function SkillDetail({
                   {skill.install.skillsShUrl.replace(/^https?:\/\//, "")} ↗
                 </span>
               </a>
+            </div>
+          </>
+        )}
+
+        {skill.sourceInfo?.origin === "package" && skill.sourceInfo.source && (
+          <>
+            <div style={{ color: "var(--text-dim)" }}>{t("i18n.skillPackageSource")}</div>
+            <div style={{ color: "var(--text-muted)", fontFamily: "var(--font-mono)", overflowWrap: "anywhere" }}>
+              {skill.sourceInfo.source}
+            </div>
+          </>
+        )}
+
+        {skill.pluginResourceKey && (
+          <>
+            <div style={{ color: "var(--text-dim)" }}>{t("i18n.skillResourceKey")}</div>
+            <div style={{ color: "var(--text-muted)", fontFamily: "var(--font-mono)", overflowWrap: "anywhere" }}>
+              {skill.pluginResourceKey}
             </div>
           </>
         )}
@@ -1886,6 +1944,7 @@ function SkillGroupActionItem({
 
 function SkillGroupList({
   groups,
+  duplicateSkillNames,
   selected,
   addMode,
   updateStatuses,
@@ -1900,9 +1959,11 @@ function SkillGroupList({
   onSelect,
   onUseSkill,
   diagnostics,
+  collisionSkills,
   slashFavoriteKeys,
 }: {
   groups: SkillGroup[];
+  duplicateSkillNames: ReadonlySet<string>;
   selected: string | null;
   addMode: boolean;
   updateStatuses: Record<string, SkillUpdateResult>;
@@ -1917,6 +1978,7 @@ function SkillGroupList({
   onSelect: (skill: Skill) => void;
   onUseSkill?: (skillName: string) => void;
   diagnostics?: ResourceDiagnostic[];
+  collisionSkills?: Array<Pick<Skill, "filePath" | "resourceEnabled">>;
   slashFavoriteKeys?: string[];
 }) {
   const { t } = useI18n();
@@ -2095,6 +2157,7 @@ function SkillGroupList({
                 viewScope,
                 pluginPackages,
                 diagnostics,
+                skills: collisionSkills,
                 t,
               });
               const currentStateLabel = getSkillCurrentStateLabel(diagnosis, t);
@@ -2168,6 +2231,21 @@ function SkillGroupList({
                       >
                         {skill.name}
                       </span>
+                      {duplicateSkillNames.has(skill.name) && (
+                        <span
+                          title={t("i18n.skillDuplicateNameHint")}
+                          style={{
+                            fontSize: 9,
+                            padding: "1px 4px",
+                            borderRadius: 3,
+                            background: "rgba(245,158,11,0.12)",
+                            color: "#b45309",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {t("i18n.skillDuplicateName")}
+                        </span>
+                      )}
                       {slashFavoriteKeys && (slashFavoriteKeys.includes(`skill:skill:${skill.name}`) || slashFavoriteKeys.includes(`skill:${skill.name}`)) && (
                         <span title={t("chat.favorites")} style={{ color: "#eab308", display: "inline-flex", alignItems: "center", flexShrink: 0 }}>
                           <Star size={11} fill="#eab308" strokeWidth={1} />
@@ -3126,6 +3204,7 @@ export function SkillsConfig({
     () => projectSkillFilterCounts(filterableSkills),
     [filterableSkills],
   );
+  const duplicateSkillNames = useMemo(() => getDuplicateSkillNames(skills), [skills]);
 
   const visibleSkills = useMemo(
     () => viewScope !== "project"
@@ -3356,7 +3435,10 @@ export function SkillsConfig({
               flexWrap: "wrap",
             }}
           >
-            <span style={{ fontSize: 11, color: "var(--text-muted)", marginRight: 2 }}>
+            <span
+              title={t("i18n.projectConfigSummaryHint")}
+              style={{ fontSize: 11, color: "var(--text-muted)", marginRight: 2 }}
+            >
               {t("i18n.projectConfigSummary")}
             </span>
             <FilterButton
@@ -3548,7 +3630,9 @@ export function SkillsConfig({
               ) : (
                 <SkillGroupList
                   diagnostics={diagnostics}
+                  collisionSkills={skills}
                   groups={groupedSkills}
+                  duplicateSkillNames={duplicateSkillNames}
                   slashFavoriteKeys={slashFavoriteKeys}
                   selected={selected}
                   addMode={addMode}
@@ -3653,6 +3737,7 @@ export function SkillsConfig({
               <SkillDetail
                 key={selectedSkill.filePath}
                 skill={selectedSkill}
+                duplicateName={duplicateSkillNames.has(selectedSkill.name)}
                 cwd={cwd}
                 slashFavoriteKeys={slashFavoriteKeys}
                 slashFavoriteCategories={slashFavoriteCategories}
@@ -3684,6 +3769,7 @@ export function SkillsConfig({
                 remotePeer={remotePeer}
                 skillContent={skillContentState}
                 diagnostics={diagnostics}
+                collisionSkills={skills}
                 onOpenFile={onOpenFile}
                 onUseSkill={onUseSkill}
               />

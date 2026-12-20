@@ -2,11 +2,21 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { resolveShellTools } from "./powershell-settings";
 import { SUBAGENT_CONTROL_TOOL_NAMES } from "./subagents";
+import { PRESET_DEFAULT } from "./tool-presets";
 import type { AgentSessionLike, ToolInfo } from "./pi-types";
 
 export const CODING_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
 export const THINKING_LEVEL_NAMES = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 export const SESSION_TOOL_NAMES = new Set<string>(SUBAGENT_CONTROL_TOOL_NAMES);
+
+/**
+ * Resolve the normal coding loadout for a session without an explicit Reader
+ * tool policy. Pi can restore a historical loadout from old system messages;
+ * that transcript state is not the current configured default.
+ */
+export function getConfiguredToolNames(session: AgentSessionLike): string[] {
+  return [...(session.settingsManager.getDefaultTools() ?? PRESET_DEFAULT)];
+}
 
 /** Resolve Reader's coding selection without hiding active extension tools. */
 export function resolveActiveToolNames(

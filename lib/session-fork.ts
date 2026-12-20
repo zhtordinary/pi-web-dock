@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "crypto";
 import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
-import { resolve } from "path";
+import { dirname, resolve } from "path";
 import { acquireSessionLifecycleLease } from "../bin/session-lifecycle-lease.cjs";
 import { readSessionId } from "./session-archive";
 import { forkSessionName, sessionDisplayTitle } from "./session-fork-name";
@@ -12,6 +12,7 @@ import { appendClearedSessionToolSelection, appendSessionToolSelection, readSess
 import { appendSessionFastMode, readSessionFastMode, type FastModeSelection } from "./fast-mode";
 import { createSideBoundaryEntry, createSideMetadataEntry, hasSideMetadata, readSideRelation, SIDE_META_TYPE } from "./side-session";
 import { promptCacheLineageForCopy, PROMPT_CACHE_LINEAGE_HEADER, readPromptCacheLineage } from "./prompt-cache-lineage";
+import { writeUnflushedSession } from "./session-file-write";
 import type { SessionEntry } from "./types";
 
 /**
@@ -60,6 +61,66 @@ function sameToolSelectionState(a: SessionToolSelectionState, b: SessionToolSele
     && a.policy.tools.length === b.policy.tools.length
     && a.policy.tools.every((tool, index) => tool === b.policy.tools[index])
   );
+}
+
+type UsageEvent = Record<string, unknown>;
+type PersistedEntry = Record<string, unknown> & { id?: unknown; message?: unknown; data?: unknown };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function copiedUsageEvent(value: unknown, sourceSessionId: string, sourceEntryId: string): UsageEvent | undefined {
+  if (!isRecord(value) || value.version !== 1 || typeof value.id !== "string" || !value.id.trim()) return undefined;
+  const sourceSession = typeof value.sourceSessionId === "string" ? value.sourceSessionId.trim() : "";
+  const sourceEntry = typeof value.sourceEntryId === "string" ? value.sourceEntryId.trim() : "";
+  return {
+    ...value,
+    relation: "copy",
+    ...(sourceSession && sourceEntry ? { sourceSessionId: sourceSession, sourceEntryId: sourceEntry } : { sourceSessionId, sourceEntryId }),
+  } satisfies UsageEvent;
+}
+
+function rewriteUsageEventLocation(value: unknown, sourceSessionId: string, sourceEntryId: string): { value: unknown; changed: boolean } {
+  if (!isRecord(value)) return { value, changed: false };
+  const event = copiedUsageEvent(value.usageEvent, sourceSessionId, sourceEntryId);
+  if (!event) return { value, changed: false };
+  return { value: { ...value, usageEvent: event }, changed: true };
+}
+
+/** Rewrite only the child copy; the source entries passed here are never mutated. */
+export function rewriteCopiedUsageProvenance(entries: readonly SessionEntry[], sourceSessionId: string): SessionEntry[] {
+  return (entries as unknown as readonly PersistedEntry[]).map((entry) => {
+    const sourceEntryId = typeof entry.id === "string" ? entry.id.trim() : "";
+    if (!sourceEntryId) return entry as unknown as SessionEntry;
+    let next: PersistedEntry = entry;
+    let changed = false;
+    const rewrite = (location: unknown) => {
+      const result = rewriteUsageEventLocation(location, sourceSessionId, sourceEntryId);
+      if (result.changed) changed = true;
+      return result.value;
+    };
+    const entryResult = rewriteUsageEventLocation(next, sourceSessionId, sourceEntryId);
+    if (entryResult.changed) { next = entryResult.value as PersistedEntry; changed = true; }
+    if (isRecord(next.message)) {
+      const message = rewrite(next.message);
+      if (message !== next.message) next = { ...next, message };
+    }
+    if (isRecord(next.data)) {
+      const data = rewrite(next.data);
+      if (data !== next.data) next = { ...next, data };
+    }
+    return changed ? next as unknown as SessionEntry : entry as unknown as SessionEntry;
+  });
+}
+
+function rewriteCopiedUsageFile(path: string, sourceSessionId: string): void {
+  const lines = readFileSync(path, "utf8").trimEnd().split("\n");
+  if (lines.length < 2) return;
+  const header = lines.shift()!;
+  const entries = lines.map((line) => JSON.parse(line) as SessionEntry);
+  const rewritten = rewriteCopiedUsageProvenance(entries, sourceSessionId);
+  writeFileSync(path, [header, ...rewritten.map((entry) => JSON.stringify(entry))].join("\n") + "\n", { encoding: "utf8" });
 }
 
 /** Apply source-wide branch metadata without changing the source or child identity. */
@@ -224,7 +285,7 @@ export function forkSessionIntoCwd(sourcePath: string, targetCwd: string): { ses
   try { targetIsDirectory = statSync(targetCwd).isDirectory(); } catch { /* report below */ }
   if (!targetIsDirectory) throw new SessionForkError("cwd-invalid", `Directory does not exist: ${targetCwd}`);
 
-  const source = SessionManager.open(sourcePath);
+  const source = SessionManager.open(sourcePath, dirname(sourcePath));
   const sourceCwd = source.getCwd();
   if (sourceCwd && existsSync(sourceCwd)) {
     throw new SessionForkError("cwd-exists", `The session's folder still exists: ${sourceCwd}`);
@@ -242,6 +303,7 @@ export function forkSessionIntoCwd(sourcePath: string, targetCwd: string): { ses
   const fork = SessionManager.forkFrom(sourcePath, targetCwd);
   const path = fork.getSessionFile();
   if (!path || !existsSync(path)) throw new Error("Failed to fork the session");
+  rewriteCopiedUsageFile(path, source.getSessionId());
   return { sessionId: fork.getSessionId(), path };
 }
 
@@ -269,7 +331,8 @@ function copySessionBranch(
       ? new SessionForkError("unsaved", "This session has not been saved yet. Send a message before forking it.")
       : new SessionForkError("not_found", "Session not found");
   }
-  const manager = SessionManager.open(sourcePath);
+  // Keep branches beside the source; pi 1.8 no longer infers this from open().
+  const manager = SessionManager.open(sourcePath, dirname(sourcePath));
   const leafId = live ? liveLeafId : manager.getLeafId();
   if (!leafId) throw new SessionForkError("empty", "Nothing to fork: the session has no messages");
   // The wrapper's leaf is an entry not written yet.
@@ -328,13 +391,10 @@ function copySessionBranch(
     if (path && !existsSync(path)) {
       // pi writes the copy only once it has a user or assistant message; a
       // shell-only branch (pi-web keeps those sessions) is written here.
-      const header = manager.getHeader();
-      if (header) {
-        const content = [header, ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
-        writeFileSync(path, content, { encoding: "utf8", flag: "wx" });
-      }
+      writeUnflushedSession(manager, path);
     }
     if (!path || !existsSync(path)) throw new Error("Failed to fork the session");
+    rewriteCopiedUsageFile(path, sourceSessionId);
     return { sessionId: manager.getSessionId(), path, name, sourceSessionId };
   } catch (error) {
     removeCreatedSessionFile(createdPath, sourcePath);

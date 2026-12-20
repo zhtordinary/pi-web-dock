@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -233,6 +233,9 @@ test("package updates clear removed Skill modes without transferring them by nam
     if (updates === 1) await rm(oldDir, { recursive: true, force: true });
   };
   try {
+    // Local package updates are intentionally not delegated to the SDK. Model
+    // an external filesystem refresh before the Reader re-scans the package.
+    await rm(oldDir, { recursive: true, force: true });
     const first = await postPlugins({ action: "update", source });
     assert.equal(first.status, 200);
     const firstSettings = JSON.parse(await readFile(settingsPath, "utf8"));
@@ -246,7 +249,7 @@ test("package updates clear removed Skill modes without transferring them by nam
     assert.equal(second.status, 200);
     const secondSettings = JSON.parse(await readFile(settingsPath, "utf8"));
     assert.equal(secondSettings.piWebGlobalSkillInvocationModes[oldSkill.policyKey], undefined);
-    assert.equal(updates, 2);
+    assert.equal(updates, 0);
   } finally {
     DefaultPackageManager.prototype.update = originalUpdate;
   }
@@ -450,4 +453,56 @@ test("global plugin view caps a disabled parent after CLI appends a child includ
   const enabled = await postPlugins({ action: "enable", source, scope: "global" });
   assert.equal(enabled.status, 200);
   assert.deepEqual(await readPackages(), [{ source, extensions: ["+extensions/index.ts"] }]);
+});
+
+test("removes a local package stored relative to the agent dir from another cwd", async () => {
+  const packageDir = await makePackage("local-relative-remove");
+  const other = await makePackage("local-relative-kept");
+  const stored = relative(agentDir, packageDir);
+  await writeFile(settingsPath, JSON.stringify({ packages: [other, stored] }));
+  const nested = join(root, "workspace", "nested-project");
+  await mkdir(nested, { recursive: true });
+
+  const originalRemove = DefaultPackageManager.prototype.remove;
+  DefaultPackageManager.prototype.remove = async () => {
+    throw new Error("local packages must not be uninstalled");
+  };
+  try {
+    const response = await postPlugins({ action: "remove", source: stored, scope: "global" }, nested);
+    const body = await response.json();
+    assert.equal(response.status, 200, body.error);
+    assert.deepEqual(await readPackages(), [other]);
+    assert.equal(body.packages.some((pkg) => pkg.source === stored), false);
+  } finally {
+    DefaultPackageManager.prototype.remove = originalRemove;
+  }
+});
+
+test("remove reports a package the scope does not configure", async () => {
+  const other = await makePackage("local-relative-missing-kept");
+  await writeFile(settingsPath, JSON.stringify({ packages: [other] }));
+  const response = await postPlugins({ action: "remove", source: "../gone", scope: "global" });
+  assert.equal(response.status, 404);
+  assert.deepEqual(await readPackages(), [other]);
+});
+
+test("updating a local package stored relative to the agent dir skips SDK update", async () => {
+  const packageDir = await makePackage("local-relative-update");
+  const stored = relative(agentDir, packageDir);
+  await writeFile(settingsPath, JSON.stringify({ packages: [stored] }));
+  const nested = join(root, "workspace", "nested-update-project");
+  await mkdir(nested, { recursive: true });
+
+  const originalUpdate = DefaultPackageManager.prototype.update;
+  DefaultPackageManager.prototype.update = async () => {
+    throw new Error("local packages must not be updated");
+  };
+  try {
+    const response = await postPlugins({ action: "update", source: stored, scope: "global" }, nested);
+    const body = await response.json();
+    assert.equal(response.status, 200, body.error);
+    assert.deepEqual(await readPackages(), [stored]);
+  } finally {
+    DefaultPackageManager.prototype.update = originalUpdate;
+  }
 });

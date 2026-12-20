@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import {
   emptySessionDetailsSnapshot,
   ensureSessionCost,
@@ -9,6 +9,7 @@ import {
   ensureSessionPreview,
   ensureSessionUserQuestions,
   readSessionDetails,
+  retrySessionUserQuestions,
   sessionDetailsKey,
   subscribeSessionDetails,
   type SessionDetailsRequest,
@@ -33,11 +34,9 @@ export function useSessionDetails({ sessionId, sessionPath, version = "", costVi
     [costView, deviceId, modelConfigRevision, peer, sessionId, sessionPath, version],
   );
   const key = request ? sessionDetailsKey(request) : "";
-  const snapshot = useSyncExternalStore(
-    (listener) => request ? subscribeSessionDetails(key, listener, request) : () => {},
-    () => request ? readSessionDetails(key) : emptySessionDetailsSnapshot,
-    () => emptySessionDetailsSnapshot,
-  );
+  const subscribe = useCallback((listener: () => void) => request ? subscribeSessionDetails(key, listener, request) : () => {}, [key, request]);
+  const getSnapshot = useCallback(() => request ? readSessionDetails(key) : emptySessionDetailsSnapshot, [key, request]);
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, () => emptySessionDetailsSnapshot);
 
   useEffect(() => {
     if (!request || !loadCost) return;
@@ -54,5 +53,10 @@ export function useSessionDetails({ sessionId, sessionPath, version = "", costVi
     void ensureSessionUserQuestions(request);
   }, [loadUserQuestions, request, snapshot.userQuestions]);
 
-  return snapshot;
+  const retryUserQuestions = useCallback(
+    () => request ? retrySessionUserQuestions(request) : Promise.resolve([]),
+    [request],
+  );
+
+  return { ...snapshot, retryUserQuestions };
 }

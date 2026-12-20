@@ -2,6 +2,7 @@
 
 import { useState, useCallback, useMemo } from "react";
 import type { BranchPreview, SessionEntry, SessionTreeNode } from "@/lib/types";
+import { truncateGraphemes } from "@/lib/text-truncate";
 import { useI18n } from "@/hooks/useI18n";
 
 export type BranchLeafChangeResult = void | boolean | Promise<void | boolean>;
@@ -136,7 +137,7 @@ export function getLabel(entry: SessionEntry): string {
         .map((b) => b.text)
         .join(" ");
     }
-    if (text.length > 80) text = text.slice(0, 80) + "…";
+    text = truncateGraphemes(text, 80, { ellipsis: "…" });
     if (text) return text;
     if (msg.role === "assistant") return "[assistant]";
   }

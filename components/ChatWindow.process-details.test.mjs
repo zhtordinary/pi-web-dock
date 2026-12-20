@@ -4,7 +4,9 @@ import test from "node:test";
 import { stripTypeScriptTypes } from "node:module";
 import ts from "typescript";
 import React from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
+import { JSDOM } from "jsdom";
 import { createJiti } from "jiti";
 import { splitProcessRenderSegments } from "../lib/process-render-segments.ts";
 
@@ -281,6 +283,66 @@ test("a late process failure cannot repopulate state after a session or branch s
   finish(null);
   await pending;
   assert.deepEqual(h.reads, {});
+});
+
+test("expanded process groups keep a sticky header and expose the search offset anchors", () => {
+  const html = renderToStaticMarkup(React.createElement(ProcessDetailsGroup, {
+    messageCount: 2, toolCallCount: 1, initiallyExpanded: true, t: processT,
+  }, React.createElement("span", null, "process child")));
+  assert.match(html, /data-process-details/);
+  assert.match(html, /data-process-header/);
+  assert.match(html, /position:sticky/);
+  assert.match(html, /background:var\(--bg-panel\)/);
+  assert.match(html, /border:1px solid color-mix\(in srgb,\s*var\(--accent\) 30%,\s*var\(--border\)\)/);
+  assert.match(html, /border-radius:7px/);
+  assert.match(html, /color:var\(--accent\)/);
+  assert.match(html, /width=\"12\" height=\"12\"/);
+  assert.match(html, /points=\"4 3 8 6 4 9\"/);
+  assert.match(source, /data-process-details/);
+  assert.match(source, /header\?\.offsetHeight/);
+});
+
+test("collapsing process details returns their summary to the transcript top", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  const previous = new Map();
+  for (const [name, value] of Object.entries({
+    window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
+    HTMLElement: dom.window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+  })) {
+    previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  }
+  const transcript = document.createElement("div");
+  transcript.className = "chat-transcript";
+  transcript.style.paddingTop = "14px";
+  transcript.getBoundingClientRect = () => ({ top: 72 });
+  document.body.appendChild(transcript);
+  const root = createRoot(transcript);
+  try {
+    for (const [initialScroll, expandedTop] of [[1800, 86], [1000, 272]]) {
+      await React.act(async () => root.render(React.createElement(ProcessDetailsGroup, {
+        key: initialScroll, initiallyExpanded: true, messageCount: 30, toolCallCount: 15, t: processT,
+      }, "process content")));
+      const header = transcript.querySelector("[data-process-header]");
+      const button = header.querySelector("button");
+      header.getBoundingClientRect = () => {
+        const naturalTop = 72 + 1200 - transcript.scrollTop;
+        return { top: button.getAttribute("aria-expanded") === "true" ? Math.max(86, naturalTop) : naturalTop };
+      };
+      transcript.scrollTop = initialScroll;
+      assert.equal(header.getBoundingClientRect().top, expandedTop, "fixture must cover sticky and non-sticky positions");
+      await React.act(async () => button.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })));
+      assert.equal(button.getAttribute("aria-expanded"), "false");
+      assert.equal(header.getBoundingClientRect().top, 86, "collapsed summary must remain at the top of the transcript");
+    }
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
 });
 
 test("renders process groups collapsed with their counts and hidden children", () => {

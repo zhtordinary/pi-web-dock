@@ -50,10 +50,12 @@ export async function checkCompactionModelSettings(page, artifacts) {
   try {
     for (const width of [1280, 390, 320]) {
       await page.setViewportSize({ width, height: 900 });
+      await page.locator(".chat-input-textarea").waitFor({ state: "visible" });
       const sidebar = page.getByRole("button", { name: t("sidebar.show"), exact: true });
       if (await sidebar.isVisible()) await sidebar.click();
-      await page.getByRole("button", { name: t("common.models"), exact: true }).first().click();
+      await page.locator('[data-resource-toolbar="true"]').getByRole("button", { name: t("common.models"), exact: true }).click();
       const settings = page.getByRole("dialog", { name: t("settings.title"), exact: true });
+      await settings.waitFor({ state: "visible", timeout: 120000 });
       await settings.getByRole("button", { name: t("models.tabPluginModels"), exact: true }).click();
       const label = t("compactionModel.name");
       const providerSelect = settings.getByRole("button", { name: `${label} ${t("modelRouting.provider")}`, exact: true });

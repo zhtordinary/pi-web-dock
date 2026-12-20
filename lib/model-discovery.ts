@@ -414,6 +414,7 @@ const GOOGLE_API_VERSION_SEGMENT = /\/v\d+(?:(?:alpha|beta)\d*)?$/i;
 
 export function buildModelsListUrl(baseUrl: string, api: string): URL {
   const url = new URL(baseUrl.trim());
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Model-list URL must use HTTP or HTTPS");
   const trimmedPath = url.pathname.replace(/\/+$/, "");
 
   if (!/\/models$/i.test(trimmedPath)) {
@@ -430,4 +431,16 @@ export function buildModelsListUrl(baseUrl: string, api: string): URL {
     url.searchParams.set("pageSize", "1000");
   }
   return url;
+}
+
+export function hasModelsListEndpoint(models: readonly { api: string; baseUrl?: string }[]): boolean {
+  return models.some((model) => {
+    if (!model.baseUrl) return false;
+    try {
+      buildModelsListUrl(model.baseUrl, model.api);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }

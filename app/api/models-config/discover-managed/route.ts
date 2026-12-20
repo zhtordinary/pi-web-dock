@@ -1,4 +1,4 @@
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { NextResponse } from "next/server";
 import {
   buildModelDiscoveryHeaders,
@@ -14,6 +14,7 @@ import {
 import { readModelsJson, updateModelsJson } from "@/lib/models-json-store";
 import { ModelsConfigReadError } from "@/lib/models-config-store";
 import { MODEL_RUNTIME_REFRESH_TIMEOUT_MS, refreshRpcSessionModels } from "@/lib/rpc-manager";
+import { getModelRuntimeWithExtensions } from "@/lib/model-runtime";
 
 export const dynamic = "force-dynamic";
 
@@ -169,7 +170,7 @@ export async function POST(req: Request) {
     // unreadable file is never treated as an empty provider map.
     readModelsJson();
 
-    const runtime = await ModelRuntime.create();
+    const runtime = await getModelRuntimeWithExtensions();
     const provider = runtime.getProvider(providerName);
     if (!provider) return NextResponse.json({ error: `Unknown provider: ${providerName}` }, { status: 404 });
     if (!provider.auth.apiKey) {

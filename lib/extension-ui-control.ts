@@ -8,7 +8,7 @@ export function uiResponseSchema(request: Record<string, unknown>) {
   if (request.method === "select") return { kind: "select", options: request.options, allowFreeText: false };
   if (request.method === "confirm") return { kind: "confirm", allowFreeText: false };
   if (request.method === "input" || request.method === "editor") return { kind: "text", allowFreeText: true };
-  return { kind: "custom", allowFreeText: false, supported: false };
+  return { kind: "none", allowFreeText: false, supported: false };
 }
 
 export function validateUiResponse(request: Record<string, unknown>, response: Record<string, unknown>): string {
@@ -23,7 +23,7 @@ export function validateUiResponse(request: Record<string, unknown>, response: R
     return createHash("sha256").update(JSON.stringify({ confirmed: response.confirmed })).digest("hex");
   }
   if (!["select", "input", "editor"].includes(String(request.method)) || fields[0] !== "value" || typeof response.value !== "string") {
-    throw uiControlError("ui_response_invalid", "This request requires a text value or a supported custom UI interaction");
+    throw uiControlError("ui_response_invalid", "This request requires a text value");
   }
   if (request.method === "select" && (!Array.isArray(request.options) || !request.options.includes(response.value))) {
     throw uiControlError("ui_response_invalid", "Select an advertised option. For a manual answer, choose the extension's manual-input option, then answer its new input request.");

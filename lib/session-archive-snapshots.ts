@@ -1,4 +1,4 @@
-import { isSessionArchiveIntentView, type SessionActivityResponse, type SessionArchiveIntentView } from "./session-activity-types.ts";
+import { isArchiveStatusTransportUnavailable, isSessionArchiveIntentView, type SessionActivityResponse, type SessionArchiveIntentView } from "./session-activity-types.ts";
 import { sessionDisplayTitle } from "./session-display.ts";
 
 function resolvedArchiveDisplayTitle(item: Pick<SessionArchiveIntentView, "session" | "sessionId" | "displayTitle">): string | undefined {
@@ -12,7 +12,7 @@ function resolvedArchiveDisplayTitle(item: Pick<SessionArchiveIntentView, "sessi
 
 /** Preserve last-known work only for devices whose current archive state is unavailable. */
 export function mergeArchiveIntentSnapshots(current: SessionActivityResponse, previous: unknown): SessionArchiveIntentView[] {
-  const unavailable = new Set(current.archiveStatusUnavailable ?? []);
+  const unavailable = new Map((current.archiveStatusUnavailable ?? []).map(({ deviceId, reason }) => [deviceId, reason]));
   const saved = Array.isArray(previous) ? previous.slice(0, 500).filter((item): item is SessionArchiveIntentView =>
     Boolean(item && typeof item.deviceId === "string" && isSessionArchiveIntentView(item, item.deviceId))) : [];
   const key = (item: SessionArchiveIntentView) => `${item.deviceId}\0${item.operationId}`;
@@ -24,7 +24,7 @@ export function mergeArchiveIntentSnapshots(current: SessionActivityResponse, pr
     return !label || label === "(no messages)" || label === item.sessionId ? item : { ...item, displayTitle: label };
   });
   const keys = new Set(live.map(key));
-  const stale = saved.filter((item) => unavailable.has(item.deviceId) && !keys.has(key(item))).map((item) => ({ ...item, stale: true }));
+  const stale = saved.filter((item) => isArchiveStatusTransportUnavailable(unavailable.get(item.deviceId)) && !keys.has(key(item))).map((item) => ({ ...item, stale: true }));
   return [...live, ...stale];
 }
 

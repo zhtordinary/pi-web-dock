@@ -17,6 +17,7 @@ const {
   getImagePreviewWheelZoom,
 } = await jiti.import("./ImagePreview.tsx");
 const { imageSource } = await jiti.import("./MessageView.tsx");
+const { messageImages } = await jiti.import("./SidekickDrawer.tsx");
 
 test("mock native dialog lifecycle shows, focuses, closes, and restores", () => {
   const events = [];
@@ -72,6 +73,20 @@ test("remote image sources preserve peer routing while data images remain local"
     imageSource({ source: { type: "base64", media_type: "image/png", data: "AQID" } }),
     "data:image/png;base64,AQID",
   );
+});
+
+test("Side questions render both live flat images and persisted source images without crashing", () => {
+  const flat = { role: "user", content: [
+    { type: "image", data: "AQID", mimeType: "image/png" },
+    { type: "image", data: "BAUG", mimeType: "image/png" },
+  ] };
+  const persisted = { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AQID" } }] };
+  assert.deepEqual(messageImages(flat), [
+    { previewUrl: "data:image/png;base64,AQID" },
+    { previewUrl: "data:image/png;base64,BAUG" },
+  ]);
+  assert.deepEqual(messageImages(persisted), [{ previewUrl: "data:image/png;base64,AQID" }]);
+  assert.doesNotThrow(() => messageImages({ role: "user", content: [{ type: "image" }] }));
 });
 
 test("local image paths use the session-scoped file API", () => {

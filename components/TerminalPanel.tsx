@@ -10,7 +10,8 @@ import type { TerminalEvent } from "@/lib/terminal-manager";
 import { TERMINAL_XTERM_THEMES, type TerminalTheme } from "@/lib/terminal-theme";
 import type { TerminalTab } from "./terminal-tab-state";
 import { TerminalExtraKeys } from "./TerminalExtraKeys";
-import { createTerminalExtraKeyInput, type TerminalModifiers } from "@/lib/terminal-extra-keys";
+import { NO_TERMINAL_MODIFIERS, createTerminalExtraKeyInput, type TerminalModifiers } from "@/lib/terminal-extra-keys";
+import { attachTouchTerminalController, canReadClipboard, isTouchTerminalEnvironment, keepPasteOutOfTextarea } from "@/lib/terminal-touch-paste";
 
 interface Props {
   tab: TerminalTab;
@@ -18,6 +19,17 @@ interface Props {
   onRestart: () => void;
   onClosed: () => void;
   onCloseError: (message: string) => void;
+}
+
+function shouldAutofocusTerminal() {
+  // Keep both focus entry points touch-safe: the Reader-specific terminal integration
+  // previously dropped this guard, and programmatic focus can leave iOS focused without its keyboard.
+  return window.matchMedia("(pointer: fine)").matches;
+}
+
+function shouldUseTerminalScreenReaderMode() {
+  // Mobile Safari delivers printable keys through input events, not desktop keypresses.
+  return window.matchMedia("(pointer: fine)").matches;
 }
 
 export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }: Props) {
@@ -34,7 +46,12 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [reconnectKey, setReconnectKey] = useState(0);
   const [modifiers, setModifiers] = useState<TerminalModifiers>({ ctrl: false, alt: false });
+  const [pasteFallbackOpen, setPasteFallbackOpen] = useState(false);
+  const [pasteDraft, setPasteDraft] = useState("");
+  const modifiersRef = useRef<TerminalModifiers>(NO_TERMINAL_MODIFIERS);
   const inputRef = useRef<ReturnType<typeof createTerminalExtraKeyInput> | null>(null);
+  const touchControllerRef = useRef<ReturnType<typeof attachTouchTerminalController> | null>(null);
+  const pasteInputRef = useRef<HTMLTextAreaElement>(null);
   const theme = useTerminalTheme();
   const themeRef = useRef<TerminalTheme>(theme);
   themeRef.current = theme;
@@ -53,20 +70,28 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
     let connected = false;
     let exited = false;
     let inputFailed = false;
+    let outputDeferred = false;
+    let resizeDeferred = false;
+    let deferredOutput: Array<{ reset?: boolean; data: string }> = [];
+    let deferredOutputChars = 0;
+    const MAX_DEFERRED_OUTPUT_CHARS = 512 * 1024;
     setStatus("connecting");
-    setModifiers({ ctrl: false, alt: false });
+    modifiersRef.current = NO_TERMINAL_MODIFIERS;
+    setModifiers(NO_TERMINAL_MODIFIERS);
+    setPasteFallbackOpen(false);
+    setPasteDraft("");
     setError(null);
     setExitCode(null);
 
     const terminal = new Terminal({
-      cursorBlink: true,
+      cursorBlink: shouldAutofocusTerminal(),
       fontFamily: getComputedStyle(container).getPropertyValue("--terminal-font-mono").trim()
         || getComputedStyle(container).getPropertyValue("--font-mono").trim()
         || "monospace",
       fontSize: 13,
       lineHeight: 1.25,
       scrollback: 8000,
-      screenReaderMode: true,
+      screenReaderMode: shouldUseTerminalScreenReaderMode(),
       disableStdin: true,
       theme: TERMINAL_XTERM_THEMES[themeRef.current],
     });
@@ -96,21 +121,85 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
       enabled: () => !disposed && currentRef.current.ownerKey === effectOwnerKey
         && currentRef.current.active && !currentRef.current.closing && connected && !exited && !inputFailed,
       write: (data) => writer.write(data),
-      changed: (selected) => { if (!disposed) setModifiers(selected); },
+      changed: (selected) => {
+        modifiersRef.current = selected;
+        if (!disposed) setModifiers(selected);
+      },
     });
     inputRef.current = input;
     const onData = terminal.onData((data) => input.data(data));
-    const portrait = window.matchMedia("(pointer: coarse) and (orientation: portrait)");
-    const clearModifiers = () => input.clear();
-    portrait.addEventListener("change", clearModifiers);
-    // Capture precedes xterm's textarea paste handler, including a single
-    // character pasted when the shell has not enabled bracketed paste.
-    container.addEventListener("paste", clearModifiers, true);
-    container.addEventListener("compositionstart", clearModifiers, true);
     const fitAndResize = () => {
       if (!container.offsetWidth || !container.offsetHeight) return;
+      if (outputDeferred) {
+        resizeDeferred = true;
+        return;
+      }
       fit.fit();
     };
+    const flushDeferredOutput = () => {
+      const pending = deferredOutput;
+      const shouldResize = resizeDeferred;
+      deferredOutput = [];
+      deferredOutputChars = 0;
+      resizeDeferred = false;
+      for (const item of pending) {
+        if (item.reset) terminal.reset();
+        if (item.data) terminal.write(item.data);
+      }
+      if (shouldResize) fitAndResize();
+    };
+    const writeTerminalOutput = (data: string, reset = false) => {
+      if (!outputDeferred) {
+        if (reset) terminal.reset();
+        if (data) terminal.write(data);
+        return;
+      }
+      if (reset) {
+        deferredOutput = [{ reset: true, data }];
+        deferredOutputChars = data.length;
+      } else if (data) {
+        deferredOutput.push({ data });
+        deferredOutputChars += data.length;
+      }
+      if (deferredOutputChars > MAX_DEFERRED_OUTPUT_CHARS) {
+        outputDeferred = false;
+        flushDeferredOutput();
+      }
+    };
+    const touchController = terminal.textarea && isTouchTerminalEnvironment()
+      ? attachTouchTerminalController({
+        container,
+        textarea: terminal.textarea,
+        isEnabled: () => !disposed && currentRef.current.ownerKey === effectOwnerKey
+          && currentRef.current.active && !currentRef.current.closing && connected && !exited && !inputFailed,
+        getApplicationCursorKeys: () => terminal.modes.applicationCursorKeysMode,
+        hasActiveModifier: () => modifiersRef.current.ctrl || modifiersRef.current.alt,
+        onData: (data) => input.data(data),
+        onPasteText: (text) => {
+          input.clear();
+          terminal.paste(text);
+        },
+        onResetModifiers: () => input.clear(),
+        onDeferOutputChange: (deferred) => {
+          outputDeferred = deferred;
+          if (!deferred && !disposed) flushDeferredOutput();
+        },
+      })
+      : null;
+    touchControllerRef.current = touchController;
+    const detachPasteGuard = !touchController && terminal.textarea ? keepPasteOutOfTextarea(terminal.textarea) : () => {};
+    const extraKeysMedia = window.matchMedia("(pointer: coarse) and (orientation: portrait), (pointer: coarse) and (max-width: 640px)");
+    const clearModifiers = () => {
+      input.clear();
+      touchController?.reset();
+    };
+    extraKeysMedia.addEventListener("change", clearModifiers);
+    if (!touchController) {
+      // Capture precedes xterm's textarea paste handler, including a single
+      // character pasted when the shell has not enabled bracketed paste.
+      container.addEventListener("paste", clearModifiers, true);
+      container.addEventListener("compositionstart", clearModifiers, true);
+    }
     const onResize = terminal.onResize(({ cols, rows }) => {
       if (connected && !exited && !inputFailed) writer.resize(cols, rows);
     });
@@ -121,6 +210,7 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
       if (disposed || exited || currentRef.current.ownerKey !== effectOwnerKey || !navigator.onLine) return;
       connected = false;
       input.clear();
+      touchController?.reset();
       terminal.options.disableStdin = true;
       events?.close();
       const stream = new EventSource(terminalEventPath(id, peer, offset));
@@ -129,14 +219,16 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
         if (disposed || currentRef.current.ownerKey !== effectOwnerKey || events !== stream) return;
         const event = JSON.parse(message.data) as TerminalEvent;
         if (event.type === "output") {
-          if (event.reset) terminal.reset();
-          else if (offset !== undefined && event.offset <= offset) return;
-          terminal.write(event.data);
+          if (!event.reset && offset !== undefined && event.offset <= offset) return;
+          writeTerminalOutput(event.data, Boolean(event.reset));
           offset = event.offset;
         } else {
+          outputDeferred = false;
+          flushDeferredOutput();
           exited = true;
           connected = false;
           input.clear();
+          touchController?.reset();
           terminal.options.disableStdin = true;
           events?.close();
           setExitCode(event.type === "exit" ? event.exitCode : null);
@@ -146,18 +238,20 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
       stream.onopen = () => {
         if (disposed || exited || currentRef.current.ownerKey !== effectOwnerKey || events !== stream) return;
         input.clear();
+        touchController?.reset();
         connected = true;
         if (inputFailed) return;
         terminal.options.disableStdin = false;
         setStatus("ready");
         fitAndResize();
         writer.resize(terminal.cols, terminal.rows);
-        if (container.offsetWidth && container.offsetHeight) terminal.focus();
+        if (shouldAutofocusTerminal() && container.offsetWidth && container.offsetHeight) terminal.focus();
       };
       stream.onerror = () => {
         if (disposed || exited || currentRef.current.ownerKey !== effectOwnerKey || events !== stream) return;
         connected = false;
         input.clear();
+        touchController?.reset();
         terminal.options.disableStdin = true;
         setStatus(events?.readyState === EventSource.CLOSED ? "error" : "connecting");
       };
@@ -187,6 +281,7 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
     const pageHide = () => {
       connected = false;
       input.clear();
+      touchController?.reset();
       terminal.options.disableStdin = true;
       events?.close();
       events = null;
@@ -200,9 +295,13 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
     return () => {
       disposed = true;
       input.dispose();
-      portrait.removeEventListener("change", clearModifiers);
-      container.removeEventListener("paste", clearModifiers, true);
-      container.removeEventListener("compositionstart", clearModifiers, true);
+      extraKeysMedia.removeEventListener("change", clearModifiers);
+      if (!touchController) {
+        container.removeEventListener("paste", clearModifiers, true);
+        container.removeEventListener("compositionstart", clearModifiers, true);
+      }
+      touchController?.dispose();
+      if (touchControllerRef.current === touchController) touchControllerRef.current = null;
       if (inputRef.current === input) inputRef.current = null;
       events?.close();
       void writer.stop();
@@ -213,6 +312,7 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
       window.removeEventListener("pageshow", pageShow);
       window.removeEventListener("offline", pageHide);
       window.removeEventListener("online", connect);
+      detachPasteGuard();
       terminal.dispose();
       terminalRef.current = null;
     };
@@ -223,13 +323,24 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
   }, [theme]);
 
   useEffect(() => {
-    if (active) terminalRef.current?.focus();
-    else inputRef.current?.clear();
+    if (active && shouldAutofocusTerminal()) terminalRef.current?.focus();
+    else if (!active) {
+      inputRef.current?.clear();
+      touchControllerRef.current?.reset();
+      setPasteFallbackOpen(false);
+      setPasteDraft("");
+    }
   }, [active]);
+
+  useEffect(() => {
+    if (!pasteFallbackOpen) return;
+    pasteInputRef.current?.focus({ preventScroll: true });
+  }, [pasteFallbackOpen]);
 
   useEffect(() => {
     if (!tab.closing) return;
     inputRef.current?.clear();
+    touchControllerRef.current?.reset();
     let cancelled = false;
     if (terminalRef.current) terminalRef.current.options.disableStdin = true;
     void (async () => {
@@ -246,6 +357,49 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
 
   const nextTheme = theme === "dark" ? "light" : "dark";
   const themeLabel = nextTheme === "light" ? "terminal.lightTheme" : "terminal.darkTheme";
+  const terminalDisabled = !active || status !== "ready" || Boolean(tab.closing);
+
+  const sendTerminalPaste = (text: string) => {
+    if (!text || currentRef.current.epoch !== inputEpoch) return;
+    const terminal = terminalRef.current;
+    if (!terminal) return;
+    inputRef.current?.clear();
+    touchControllerRef.current?.reset({ endComposition: true });
+    terminal.paste(text);
+    setPasteFallbackOpen(false);
+    setPasteDraft("");
+    if (currentRef.current.active && !currentRef.current.closing) terminal.focus();
+  };
+
+  const openPasteFallback = () => {
+    setPasteDraft("");
+    setPasteFallbackOpen(true);
+  };
+
+  const handleToolbarPaste = () => {
+    if (terminalDisabled || currentRef.current.epoch !== inputEpoch) return;
+    if (pasteFallbackOpen) {
+      setPasteFallbackOpen(false);
+      setPasteDraft("");
+      return;
+    }
+    if (!canReadClipboard()) {
+      openPasteFallback();
+      return;
+    }
+    const callEpoch = inputEpoch;
+    void navigator.clipboard.readText().then(
+      (text) => {
+        if (currentRef.current.epoch !== callEpoch) return;
+        if (text) sendTerminalPaste(text);
+        else openPasteFallback();
+      },
+      () => {
+        if (currentRef.current.epoch !== callEpoch) return;
+        openPasteFallback();
+      },
+    );
+  };
 
   return (
     <section className="terminal-panel" data-terminal-theme={theme} aria-label={t("terminal.title")}>
@@ -285,21 +439,78 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
         {status === "exited" && <div className="terminal-panel-exit" role="status">{exitCode === null ? t("terminal.exited") : t("terminal.exitCode", { code: exitCode })}</div>}
       </div>
       <div className="terminal-xterm"><div ref={containerRef} className="terminal-xterm-host" /></div>
-      <TerminalExtraKeys
-        modifiers={modifiers} disabled={!active || status !== "ready" || Boolean(tab.closing)}
-        onKey={(key) => {
-          if (currentRef.current.epoch !== inputEpoch) return;
-          const terminal = terminalRef.current;
-          if (!terminal) return;
-          inputRef.current?.key(key, terminal.modes.applicationCursorKeysMode);
-          if (currentRef.current.active && !currentRef.current.closing) terminal.focus();
-        }}
-        onToggleModifier={(modifier) => {
-          if (currentRef.current.epoch !== inputEpoch) return;
-          inputRef.current?.toggle(modifier);
-          if (currentRef.current.active && !currentRef.current.closing) terminalRef.current?.focus();
-        }}
-      />
+      <div className="terminal-extra-dock">
+        {pasteFallbackOpen && (
+          <form
+            className="terminal-paste-bar"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (pasteDraft) sendTerminalPaste(pasteDraft);
+            }}
+          >
+            <textarea
+              ref={pasteInputRef}
+              rows={1}
+              value={pasteDraft}
+              placeholder={t("terminal.paste")}
+              aria-label={t("terminal.paste")}
+              onPaste={(event) => {
+                const text = event.clipboardData?.getData("text/plain");
+                if (text) {
+                  event.preventDefault();
+                  sendTerminalPaste(text);
+                }
+              }}
+              onChange={(event) => {
+                const next = event.target.value;
+                const inputType = (event.nativeEvent as InputEvent).inputType;
+                if (inputType === "insertFromPaste" && next) {
+                  sendTerminalPaste(next);
+                  return;
+                }
+                setPasteDraft(next);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  setPasteFallbackOpen(false);
+                  setPasteDraft("");
+                } else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  if (pasteDraft) sendTerminalPaste(pasteDraft);
+                }
+              }}
+            />
+            <button type="submit" disabled={!pasteDraft || terminalDisabled} aria-label={t("terminal.paste")}>↵</button>
+            <button
+              type="button"
+              onClick={() => {
+                setPasteFallbackOpen(false);
+                setPasteDraft("");
+              }}
+              aria-label={t("i18n.cancel")}
+            >×</button>
+          </form>
+        )}
+        <TerminalExtraKeys
+          modifiers={modifiers} disabled={terminalDisabled}
+          onPaste={handleToolbarPaste}
+          onKey={(key) => {
+            if (currentRef.current.epoch !== inputEpoch) return;
+            const terminal = terminalRef.current;
+            if (!terminal) return;
+            touchControllerRef.current?.reset({ endComposition: true });
+            inputRef.current?.key(key, terminal.modes.applicationCursorKeysMode);
+            if (currentRef.current.active && !currentRef.current.closing) terminal.focus();
+          }}
+          onToggleModifier={(modifier) => {
+            if (currentRef.current.epoch !== inputEpoch) return;
+            touchControllerRef.current?.reset({ endComposition: true });
+            inputRef.current?.toggle(modifier);
+            if (currentRef.current.active && !currentRef.current.closing) terminalRef.current?.focus();
+          }}
+        />
+      </div>
     </section>
   );
 }

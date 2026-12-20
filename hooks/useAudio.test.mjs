@@ -443,6 +443,46 @@ test("sound settings allow toggling individual status sounds", async () => {
 });
 
 
+test("previews use the native media element when available", async () => {
+  const oldAudio = globalThis.Audio;
+  const oldFetch = globalThis.fetch;
+  const instances = [];
+  let fetchCount = 0;
+  class FakeAudio {
+    constructor(src) {
+      this.src = src;
+      this.volume = 0;
+      this.paused = true;
+      instances.push(this);
+    }
+    pause() { this.paused = true; }
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+  }
+  globalThis.Audio = FakeAudio;
+  globalThis.fetch = async () => {
+    fetchCount += 1;
+    throw new Error("native preview should not fetch through Web Audio");
+  };
+  try {
+    const fresh = await freshAudio();
+    const api = renderAudio(fresh.useAudio);
+    assert.equal(await api.playPreviewSound("done"), true);
+    assert.deepEqual(instances.map(({ src, volume, paused }) => ({ src, volume, paused })), [{
+      src: "/sounds/complete_fanfare.wav",
+      volume: 1,
+      paused: false,
+    }]);
+    assert.equal(fetchCount, 0);
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldAudio === undefined) delete globalThis.Audio;
+    else globalThis.Audio = oldAudio;
+  }
+});
+
 test("interrupted AudioContext resumes on unlock and flushes pending completion", async () => {
   const oldFetch = globalThis.fetch;
   const oldAudioContext = globalThis.AudioContext;

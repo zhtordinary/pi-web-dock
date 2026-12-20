@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import type { ImageGenerationCost as Cost } from "@/lib/image-generation-cost";
+import { formatCostAmount } from "@/lib/session-stats-format";
 
 const labels = {
   confirmed: "chat.imageCostConfirmed",
@@ -13,10 +14,13 @@ function ImageGenerationCostRow({ cost, image }: { cost: Cost; image: boolean })
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const b = cost.billing;
-  const source = cost.status === "estimated" ? "genai-prices"
+  const manual = cost.estimateSource === "manual";
+  const source = manual ? t("chat.imageCostManualRate")
+    : cost.status === "estimated" ? "genai-prices"
     : b.source === "apimart-task" ? "API Mart" : b.source === "laozhang-log" ? "LaoZhang" : cost.provider;
   const hint = b.reason === "credentials-required" ? t("chat.imageCostCredentials")
     : b.reason === "request-id-missing" ? t("chat.imageCostMissingId")
+    : manual ? t("chat.imageCostManualHint")
     : cost.status === "estimated" ? t("chat.imageCostEstimateHint")
     : cost.status === "unavailable" ? t("chat.imageCostUnavailableHint")
     : cost.status !== "confirmed" ? t("chat.imageCostWaiting") : t("chat.imageCostConfirmedHint");
@@ -25,7 +29,7 @@ function ImageGenerationCostRow({ cost, image }: { cost: Cost; image: boolean })
       <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
         style={{ display: "block", border: 0, padding: 0, background: "none", color: "inherit", font: "inherit", textAlign: "left", cursor: "pointer", overflowWrap: "anywhere" }}>
         <span style={{ fontWeight: 600, color: cost.status === "confirmed" ? "var(--text)" : undefined, fontVariantNumeric: "tabular-nums" }}>
-          {t(labels[cost.status])}{cost.amount !== null ? ` $${Number(cost.amount.toPrecision(8)).toString()}` : ""}
+          {t(labels[cost.status])}{cost.amount !== null ? ` ${formatCostAmount(cost.amount)}` : ""}
         </span>
         {b.credits !== undefined && cost.status === "confirmed" ? ` · ${b.credits} credits` : ""}
         {b.returnedImages !== undefined ? ` · ${t("chat.imageCostImages", { n: b.returnedImages })}` : ""}
@@ -37,6 +41,12 @@ function ImageGenerationCostRow({ cost, image }: { cost: Cost; image: boolean })
       <span hidden={!expanded} style={{ display: expanded ? "grid" : "none", paddingTop: 4, overflowWrap: "anywhere" }}>
         <span>{cost.provider}/{cost.model}{[b.size, b.resolution, b.quality].filter(Boolean).length ? ` · ${[b.size, b.resolution, b.quality].filter(Boolean).join(" · ")}` : ""}</span>
         <span>{hint}</span>
+        {manual && cost.estimateFallback ? (
+          <span>
+            {t("chat.imageCostManualSource")}: {cost.estimateFallback.source}
+            {cost.estimateFallback.effectiveAt ? ` · ${t("chat.imagePriceEffective")} ${cost.estimateFallback.effectiveAt}` : ""}
+          </span>
+        ) : null}
         {b.quota !== undefined && cost.status === "confirmed" ? <span>quota: {b.quota}</span> : null}
         {b.taskId || b.requestId ? <code style={{ userSelect: "text" }}>{b.taskId ?? b.requestId}</code> : null}
       </span>

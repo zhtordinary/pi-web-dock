@@ -11,7 +11,7 @@ function validSessionId(value: unknown): value is string {
 }
 
 function validCategory(value: unknown): value is SessionStorageCategory | null {
-  return value === null || value === "to_discuss" || value === "to_revise" || value === "completed";
+  return value === null || value === "to_discuss" || value === "to_revise" || value === "to_verify" || value === "completed";
 }
 
 export async function POST(req: Request) {
@@ -21,7 +21,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "kind=session and non-empty id are required" }, { status: 400 });
     }
     if (!validCategory(body.category)) {
-      return NextResponse.json({ error: "category must be 'to_discuss', 'to_revise', 'completed', or null" }, { status: 400 });
+      return NextResponse.json({ error: "category must be 'to_discuss', 'to_revise', 'to_verify', 'completed', or null" }, { status: 400 });
     }
     if (body.category === null) return NextResponse.json({ ok: true, categories: setSessionCategory(body.id, null) });
     const result = await selectSessionStorage(body.id.trim(), body.category);

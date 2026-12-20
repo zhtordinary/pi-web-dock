@@ -12,7 +12,7 @@ export interface AgentFamilySnapshot {
 export async function loadAgentFamily(
   sessionId: string, deviceId: string, peer: string | undefined, includeHidden: boolean, archived: boolean,
 ): Promise<AgentFamilySnapshot> {
-  const scopes = ["local", "favorites", "to_discuss", "to_revise", "completed", ...(includeHidden ? ["hidden"] : [])];
+  const scopes = ["local", "favorites", "to_discuss", "to_revise", "to_verify", "completed", ...(includeHidden ? ["hidden"] : [])];
   const responses = await Promise.all(scopes.map((scope) => fetchSessionActivity<SessionActivityResponse>(
     apiPathForPeer(peer, `reader/session-catalog?scope=${scope}&local=1${archived ? "&archived=1" : ""}`),
   )));

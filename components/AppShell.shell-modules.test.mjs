@@ -6,6 +6,7 @@ const appShell = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf
 const sidekick = await readFile(new URL("./app-shell-sidekick.tsx", import.meta.url), "utf8");
 const drawer = await readFile(new URL("./SidekickDrawer.tsx", import.meta.url), "utf8");
 const worktree = await readFile(new URL("./app-shell-worktree.tsx", import.meta.url), "utf8");
+const lazyBoundary = await readFile(new URL("./LazyPanelErrorBoundary.tsx", import.meta.url), "utf8");
 
 const lines = (source) => source.split("\n").length;
 
@@ -26,6 +27,34 @@ test("AppShell delegates Sidekick state, lifecycle, embedded dismissal, and righ
   assert.match(sidekick, /SIDEKICK_TAB_ID = "sidekick"/);
 });
 
+test("default-closed heavy panels stay dynamic and fail inside a retryable boundary", () => {
+  for (const [name, moduleName] of [
+    ["LazyTerminalPanel", "TerminalPanel"],
+    ["createLazyUnifiedSettingsModal", "UnifiedSettingsModal"],
+    ["LazyFileViewer", "FileViewer"],
+    ["createLazyFileViewerModal", "FileViewerModal"],
+    ["LazySystemPromptInspector", "SystemPromptInspector"],
+    ["LazySystemPromptPanel", "SystemPromptPanel"],
+  ]) {
+    const line = appShell.match(new RegExp(`const ${name} = (?:\\(\\) => )?dynamic\\(\\(\\) => import\\(\\"\\./${moduleName}\\"\\)[^\\n]+`))?.[0] ?? "";
+    assert.match(line, new RegExp(`const ${name} = (?:\\(\\) => )?dynamic`));
+    assert.match(line, /ssr: false/);
+    const loading = name.startsWith("create") ? /loading: \(\) => null/
+      : name.startsWith("LazySystemPrompt") ? /loading: \(\) => <SystemPromptLoading/ : /loading: \(\) => <LazyPanelPlaceholder/;
+    assert.match(line, loading);
+  }
+  assert.match(appShell, /import \{ LazyPanelErrorBoundary \} from "\.\/LazyPanelErrorBoundary"/);
+  assert.match(appShell, /<LazyPanelErrorBoundary>/);
+  assert.match(appShell, /<LazyPanelErrorBoundary modalKind="config" onRetry=\{\(\) => setUnifiedSettingsModal\(\(\) => createLazyUnifiedSettingsModal\(\)\)\} onClose=\{\(\) => \{ setSettingsModalTab\(null\); setUnifiedSettingsModal\(\(\) => createLazyUnifiedSettingsModal\(\)\); \}\}>/);
+  assert.match(appShell, /<LazyPanelErrorBoundary modalKind="file-viewer" onRetry=\{\(\) => setFileViewerModal\(\(\) => createLazyFileViewerModal\(\)\)\} onClose=\{\(\) => \{ setSessionPopupFile\(null\); setFileViewerModal\(\(\) => createLazyFileViewerModal\(\)\); \}\}>/);
+  assert.match(lazyBoundary, /static getDerivedStateFromError/);
+  assert.match(lazyBoundary, /Retry/);
+  assert.match(lazyBoundary, /Close/);
+  assert.match(appShell, /const \[settingsModalTab, setSettingsModalTab\] = useState<SettingsTab \| null>\(null\)/);
+  assert.match(appShell, /const \[rightPanelOpen, setRightPanelOpen\] = useState\(false\)/);
+  assert.match(appShell, /const \[activeTopPanel, setActiveTopPanel\][^=]*= useState<[^>]+>\(null\)/);
+});
+
 test("AppShell delegates Worktree graph, Git qualification, Talk Map, and branches", () => {
   assert.match(appShell, /useAppShellWorktree\(/);
   assert.match(appShell, /useAppShellWorktreeCapability\(capabilityPath, topBarSessionId\)/);
@@ -39,5 +68,6 @@ test("AppShell delegates Worktree graph, Git qualification, Talk Map, and branch
   assert.match(worktree, /<TalkMapOverlay/);
   assert.match(worktree, /<BranchNavigator /);
   assert.match(worktree, /sendAgentCommand<[\s\S]*type: "fork"/);
-  assert.ok(lines(appShell) <= 7540, `AppShell should stay slim after extraction; got ${lines(appShell)} lines`);
+  // v0.21 keeps the extracted shell contract while adding the reader-mode file graph.
+  assert.ok(lines(appShell) <= 7600, `AppShell should stay slim after extraction; got ${lines(appShell)} lines`);
 });

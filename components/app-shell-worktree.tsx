@@ -6,7 +6,10 @@ import { WorktreeGraphOverlay } from "./WorktreeGraphOverlay";
 import { BranchNavigator, BranchNavigatorPanel } from "./BranchNavigator";
 import type { BranchLeafChangeHandler } from "./BranchNavigator";
 import type { WorktreeGraphItem } from "@/lib/worktree-graph-types";
+import type { WorktreeSessionAssociation } from "@/lib/worktree-associations";
 import type { SessionActivityDevice, SessionActivityItem } from "@/lib/session-activity-types";
+import { sessionStorageScopeFor, type SessionStorageMembership } from "@/lib/session-storage-scope";
+import type { SessionStorageCategory } from "@/lib/session-category-state";
 import type { SessionInfo, SessionTreeNode, UserMessage } from "@/lib/types";
 import { sendAgentCommand } from "@/lib/agent-client";
 import { apiPathForPeer } from "@/lib/file-api";
@@ -14,6 +17,23 @@ import { buildTalkMapInjectPrompt, type TalkMapGhostCardState } from "@/lib/talk
 import { stripHiddenUserQuestion } from "@/lib/session-hover-preview";
 import type { TranslationParams } from "@/lib/i18n/types";
 import type { WorktreeBindingDraft } from "@/lib/worktree-bindings";
+
+export type SessionNavigationMembership = Pick<SessionStorageMembership, "archived" | "hidden" | "favorite" | "category">;
+type SessionCollectionScope = "hidden" | "favorites" | SessionStorageCategory;
+
+export function resolveSessionNavigationScope(current: SessionCollectionScope | null, navigation?: SessionNavigationMembership) {
+  const membership: SessionStorageMembership = {
+    archived: navigation?.archived ?? false,
+    hidden: navigation?.hidden ?? current === "hidden",
+    favorite: navigation?.favorite ?? current === "favorites",
+    category: navigation?.category ?? (current === "to_discuss" || current === "to_revise" || current === "to_verify" || current === "completed" ? current : undefined),
+  };
+  return { membership, scope: navigation ? sessionStorageScopeFor(membership) : current ?? "normal" };
+}
+
+export function worktreeSessionActivityItem(device: SessionActivityDevice, association: WorktreeSessionAssociation, session: SessionInfo): SessionActivityItem {
+  return { device, session, favorite: association.favorite, category: association.category, projectKey: session.projectKey ?? session.projectRoot ?? session.cwd, projectLabel: session.projectRoot ?? session.cwd, status: association.status === "archived" || association.status === "completed" ? "idle" : association.status, lastActivityAt: session.modified, latestRun: null, runs: [] };
+}
 
 export function AppShellWorktreeBranchNavigator({
   tree,
@@ -82,10 +102,8 @@ export function useAppShellWorktreeCapability(capabilityPath: string | null, ses
     const controller = new AbortController();
     const timer = setTimeout(() => {
       const options = { cache: "no-store" as const, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) };
-      const separator = capabilityPath.includes("?") ? "&" : "?";
-      for (const query of [new URLSearchParams({ graph: "1" }), new URLSearchParams({ creationHistory: "1", sessionId })]) {
-        void fetch(`${capabilityPath}${separator}${query}`, options).then((response) => response.body?.cancel()).catch(() => {});
-      }
+      const query = new URLSearchParams({ graph: "1" });
+      void fetch(`${capabilityPath}${capabilityPath.includes("?") ? "&" : "?"}${query}`, options).then((response) => response.body?.cancel()).catch(() => {});
     }, 250);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [capabilityPath, isCurrentGitProject, sessionId]);
@@ -97,6 +115,7 @@ export function useAppShellWorktreeCapability(capabilityPath: string | null, ses
 
 export interface AppShellWorktreeCallbacks {
   handleSelectSession: (session: SessionInfo) => void;
+  handleOpenWorktreeSession: (device: SessionActivityDevice, association: WorktreeSessionAssociation, session: SessionInfo, worktreePath: string) => void;
   openRemoteSession: (device: SessionActivityDevice, sessionId: string, searchTerm?: string | null, options?: { cwd?: string; path?: string; worktreePath?: string }) => void;
   loadLocalSession: (sessionId: string) => Promise<SessionInfo | null>;
   invalidateWorkspaceRestore: () => void;
@@ -131,7 +150,7 @@ export interface AppShellWorktreeState {
   openWorktreeGraph: (projectRoot: string | null, device?: SessionActivityDevice, sessionContext?: { id?: string | null; cwd?: string | null }) => void;
   handleOpenWorktreeGraph: (projectRoot: string | null, device?: SessionActivityDevice) => void;
   handleWorktreeGraphNewSession: (worktree: WorktreeGraphItem, prompt: string) => void;
-  handleWorktreeGraphOpenSession: (sessionId: string, worktreePath: string) => void;
+  handleWorktreeGraphOpenSession: (session: WorktreeSessionAssociation, worktreePath: string) => void;
   handleOpenTalkMapForSession: (projectRoot: string | null, device?: SessionActivityDevice, sessionId?: string | null) => void;
   handleTalkMapSession: (session: SessionInfo) => void;
   talkMapActionDevice: () => SessionActivityDevice | undefined;
@@ -234,31 +253,32 @@ export function useAppShellWorktree({
       ...(worktreeGraphProjectRoot ? { worktreeBinding: { projectRoot: worktreeGraphProjectRoot, worktreePath: worktree.path, relation: "task-root" } } : {}),
     });
   }, [callbacksRef, closeWorktreeGraph, worktreeGraphDevice, worktreeGraphProjectRoot]);
-  const handleWorktreeGraphOpenSession = useCallback((sessionId: string, worktreePath: string) => {
-    const device = worktreeGraphDevice;
+  const handleWorktreeGraphOpenSession = useCallback((association: WorktreeSessionAssociation, worktreePath: string) => {
+    const device = worktreeGraphDevice ?? { id: localDeviceId, name: localDeviceName, online: true };
     const projectRoot = worktreeGraphProjectRoot;
     const callbacks = callbacksRef.current;
     if (!callbacks) return;
-    if (device && localDeviceId && device.id !== localDeviceId) {
+    if (device.id !== localDeviceId) {
       if (!device.url) { window.alert(`Device ${device.name} is unavailable`); return; }
       closeWorktreeGraph();
-      callbacks.openRemoteSession(device, sessionId, null, { worktreePath });
+      worktreeOriginRef.current = { sessionId: association.id, deviceId: device.id, projectRoot, path: worktreePath };
+      callbacks.handleOpenWorktreeSession(device, association, association.session, worktreePath);
       return;
     }
     callbacks.invalidateWorkspaceRestore();
     const requestSerial = ++worktreeOpenRequestSerialRef.current;
-    void callbacks.loadLocalSession(sessionId).then((session) => {
+    void callbacks.loadLocalSession(association.id).then((session) => {
       if (requestSerial !== worktreeOpenRequestSerialRef.current) return;
-      if (!session) throw new Error(`Session ${sessionId} not found`);
+      if (!session) throw new Error(`Session ${association.id} not found`);
       closeWorktreeGraph();
-      worktreeOriginRef.current = { sessionId, deviceId: device?.id ?? localDeviceId, projectRoot, path: worktreePath };
-      callbacksRef.current?.handleSelectSession(session);
+      worktreeOriginRef.current = { sessionId: association.id, deviceId: device.id, projectRoot, path: worktreePath };
+      callbacksRef.current?.handleOpenWorktreeSession(device, association, session, worktreePath);
     }).catch((cause) => {
       if (requestSerial === worktreeOpenRequestSerialRef.current) {
         window.alert(cause instanceof Error ? cause.message : String(cause));
       }
     });
-  }, [callbacksRef, closeWorktreeGraph, localDeviceId, worktreeGraphDevice, worktreeGraphProjectRoot]);
+  }, [callbacksRef, closeWorktreeGraph, localDeviceId, localDeviceName, worktreeGraphDevice, worktreeGraphProjectRoot]);
 
   const handleOpenTalkMapForSession = useCallback((projectRoot: string | null, device: SessionActivityDevice | undefined, sessionId?: string | null) => {
     openTalkMap(projectRoot, device, sessionId);
@@ -454,7 +474,7 @@ export function AppShellWorktreeOverlays({
   onTalkMapSessionMutation: (session: SessionInfo, op: "archive" | "delete") => Promise<void>;
   onCloseWorktreeGraph: () => void;
   onSwitchWorktree?: (path: string) => void;
-  onOpenSession: (sessionId: string, worktreePath: string) => void;
+  onOpenSession: (session: WorktreeSessionAssociation, worktreePath: string) => void;
   onSelectWorktree: () => void;
   onNewSessionFromNode: (worktree: WorktreeGraphItem, prompt: string) => void;
 }) {

@@ -1,3 +1,4 @@
+import { truncateGraphemes } from "./text-truncate.ts";
 import type { SessionInfo } from "./types";
 
 /** The hidden boundary message at the end of a side session's inherited history. */
@@ -8,7 +9,7 @@ const SIDE_NAME_MAX_LENGTH = 40;
 export function sideChatNameFromText(text: string): string | null {
   const line = text.trim().split("\n")[0].trim();
   if (!line) return null;
-  return line.length > SIDE_NAME_MAX_LENGTH ? `${line.slice(0, SIDE_NAME_MAX_LENGTH).trimEnd()}…` : line;
+  return truncateGraphemes(line, SIDE_NAME_MAX_LENGTH, { ellipsis: "…" });
 }
 
 export type HiddenRelationKind = "subagent" | "side";
@@ -16,6 +17,14 @@ export type HiddenRelation = Extract<SessionInfo["relation"], { kind: HiddenRela
 
 export function isHiddenRelation(relation: SessionInfo["relation"]): relation is HiddenRelation {
   return relation?.kind === "subagent" || relation?.kind === "side";
+}
+
+export function forkOriginLabelKey(relation: SessionInfo["relation"]): string {
+  if (relation?.kind !== "fork") return "sessionActivity.forkedSession";
+  if (relation.originStatus === "deleted") return "sessionActivity.forkOriginDeleted";
+  if (relation.originStatus === "archived") return "sessionActivity.forkOriginArchived";
+  if (relation.originStatus === "unavailable") return "sessionActivity.forkOriginUnavailable";
+  return "sessionActivity.forkedSession";
 }
 
 export interface SessionFamily {

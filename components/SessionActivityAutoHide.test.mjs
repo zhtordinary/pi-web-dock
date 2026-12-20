@@ -18,9 +18,15 @@ test("project headers expose the existing auto-hide policy control", () => {
   assert.equal((sidebar.match(/<AutoHideEmptySubprojectsButton/g) ?? []).length, 1);
 });
 
-test("header policy control is limited to active activity views with subprojects", () => {
-  assert.match(panel, /groupSubprojects\.length > 0[\s\S]*?activityScope === "all"[\s\S]*?state\.archiveView === "active"[\s\S]*?<AutoHideEmptySubprojectsButton/);
-  assert.match(sidebar, /groupSubprojects\.length > 0[\s\S]*?activityScope === "all"[\s\S]*?filters\.archiveView === "active"[\s\S]*?<AutoHideEmptySubprojectsButton/);
+test("header and project-menu policy controls cover active, collection, and archived views", () => {
+  assert.match(panel, /groupSubprojects\.length > 0[\s\S]*?groupProject[\s\S]*?<AutoHideEmptySubprojectsButton/);
+  assert.match(sidebar, /groupSubprojects\.length > 0[\s\S]*?groupProject[\s\S]*?<AutoHideEmptySubprojectsButton/);
+  assert.equal((source.match(/^\s+allowEmptySubprojectActions\s*$/gm) ?? []).length, 2);
+  assert.match(panel, /onToggleAutoHideEmptySubprojects=\{state\.group === "project" && groupDeviceId && groupProject/);
+  assert.match(sidebar, /onToggleAutoHideEmptySubprojects=\{filters\.group === "project" && groupDeviceId && groupProject/);
+  assert.equal((source.match(/\(activityScope === "all" \|\| activityScope === "local"\)/g) ?? []).length, 0);
+  assert.doesNotMatch(panel, /onToggleAutoHideEmptySubprojects=\{state\.group === "project" && state\.archiveView/);
+  assert.doesNotMatch(sidebar, /onToggleAutoHideEmptySubprojects=\{filters\.group === "project" && filters\.archiveView/);
 });
 
 test("header policy control catches failed writes and prevents duplicate clicks", () => {

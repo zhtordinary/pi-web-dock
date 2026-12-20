@@ -1,5 +1,5 @@
 import { localDeviceId } from "./activity-peers";
-import { archiveIntentOwnerStatus, isStructuralBlockedReason, listArchiveIntents, subscribeArchiveIntents, type ArchiveIntent } from "./session-archive-intent";
+import { archiveIntentOwnerStatus, isStructuralBlockedReason, listSessionMoveIntents, subscribeArchiveIntents, type ArchiveIntent } from "./session-archive-intent";
 import { archiveRecoveryRetryDelayMs, recoverArchiveIntent } from "./session-archive-recovery";
 import { advanceArchiveIntent } from "./session-archive-coordinator";
 import { retryArchiveIntent } from "./session-archive-retry";
@@ -52,7 +52,7 @@ function syncArchiveLiveness(runtime: ArchiveRecoveryRuntime, intents: readonly 
   for (const sessionId of needed) {
     if (runtime.liveness.has(sessionId)) continue;
     runtime.liveness.set(sessionId, registerSessionLivenessProvider({
-      name: "pi-web-archive-pending",
+      name: "pi-web-session-move-pending",
       sessionId,
       isActive: () => true,
     }));
@@ -92,7 +92,7 @@ function syncArchiveRuntimeState(runtime: ArchiveRecoveryRuntime, deviceId = loc
     return;
   }
   let intents: ArchiveIntent[];
-  try { intents = listArchiveIntents(deviceId); }
+  try { intents = listSessionMoveIntents(deviceId); }
   catch {
     // Preserve active liveness and arm a bounded fallback retry when the store is temporarily unavailable.
     if (!runtime.recheckTimer) scheduleRecheckTimer(runtime, ARCHIVE_WAITING_RECHECK_MS);
@@ -104,7 +104,7 @@ function syncArchiveRuntimeState(runtime: ArchiveRecoveryRuntime, deviceId = loc
 
 /** Reconcile persisted archive intents across waiting, moving, verifying, and recoverable blocks. */
 export async function recoverPendingArchives(deviceId: string): Promise<void> {
-  for (const intent of listArchiveIntents(deviceId)) {
+  for (const intent of listSessionMoveIntents(deviceId)) {
     if (intent.phase === "waiting" && archiveIntentOwnerStatus(intent) === "current") {
       await advanceArchiveIntent(deviceId, intent.operationId);
     } else if (intent.phase === "waiting" && archiveIntentOwnerStatus(intent) === "gone") {

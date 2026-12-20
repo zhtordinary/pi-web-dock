@@ -37,11 +37,12 @@ import {
   writeTextFileAtomicSync,
 } from "@/lib/file-edit";
 import { filePathFromApiSegments, samePath } from "@/lib/paths";
-import { isPathWithinRoots } from "@/lib/path-security";
+import { hasWindowsStreamSegment, isPathWithinRoots } from "@/lib/path-security";
 import { assertWorktreeDirectoryIdentity, linkedWorktreeForTrash, listWorktrees, resolveProject, unregisterTrashedWorktree } from "@/lib/worktree";
 import { assertWorktreeRemovalSafe } from "@/lib/worktree-removal-safety";
 import { assertFileRenameGitSafe, renamePathNoClobberSync } from "@/lib/file-rename";
 import { isBinaryTextFile, readTextPreviewChunk } from "@/lib/text-preview";
+import { encodeEditedText, sha256Hex, textEditInfo } from "@/lib/text-edit";
 import {
   createReaderStreamWriter,
   registerReaderStreamCloser,
@@ -137,6 +138,9 @@ async function getUploadDirectory(segments: string[]): Promise<
   if (hasParentDirectorySegment(directory)) {
     return { response: NextResponse.json({ error: "Invalid path" }, { status: 400 }) };
   }
+  if (hasWindowsStreamSegment(directory)) {
+    return { response: NextResponse.json({ error: "Access denied" }, { status: 403 }) };
+  }
 
   let stat: fs.BigIntStats;
   try {
@@ -209,11 +213,15 @@ async function readJsonWithinLimit(request: Request, maxBytes: number): Promise<
   }
 }
 
-function parseFileEditBody(value: unknown): { content: string; version: string } | null {
+function parseFileEditBody(value: unknown): { content: string; version?: string; base?: string } | null {
   if (!value || typeof value !== "object") return null;
-  const body = value as { content?: unknown; version?: unknown };
-  if (typeof body.content !== "string" || typeof body.version !== "string") return null;
-  if (body.version.length === 0 || body.version.length > 1024) return null;
+  const body = value as { content?: unknown; version?: unknown; base?: unknown };
+  if (typeof body.content !== "string") return null;
+  if (typeof body.base === "string") {
+    if (!/^[0-9a-f]{64}$/.test(body.base)) return null;
+    return { content: body.content, base: body.base };
+  }
+  if (typeof body.version !== "string" || body.version.length === 0 || body.version.length > 1024) return null;
   return { content: body.content, version: body.version };
 }
 
@@ -343,7 +351,9 @@ export async function POST(
       return NextResponse.json({ error: "Uploads must total 100MB or less" }, { status: 413 });
     }
     const fileNames = files.map((file) => file.name);
-    const validationError = validateUploadFileNames(fileNames);
+    // Duplicate names are valid input for batch conflict handling; the loop below
+    // reports later same-target writes instead of rejecting the whole request.
+    const validationError = validateUploadFileNames([...new Set(fileNames)]);
     if (validationError) {
       return NextResponse.json({ error: validationError }, { status: 400 });
     }
@@ -366,6 +376,23 @@ export async function POST(
     const uploaded: string[] = [];
     const skipped: string[] = [];
     const errors: Array<{ name: string; error: string }> = [];
+    // Track targets this request has published. Device/inode identity catches
+    // case-folded aliases on case-insensitive filesystems; the normalized path
+    // remains a safe fallback when a mocked or transient lstat has no inode.
+    const writtenTargets = new Set<string>();
+    const writtenTargetPaths = new Set<string>();
+    const destinationKey = (target: string): string => {
+      const normalized = path.resolve(target);
+      return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+    };
+    const fileKey = (target: string): string | undefined => {
+      try {
+        const stat = fs.lstatSync(target);
+        return `${stat.dev}:${stat.ino}`;
+      } catch {
+        return undefined;
+      }
+    };
 
     for (const file of files) {
       const destination = path.join(directory, file.name);
@@ -397,11 +424,21 @@ export async function POST(
       }
 
       try {
+        const replacing = conflictSet.has(file.name);
+        if (replacing) {
+          const key = fileKey(destination);
+          if (writtenTargetPaths.has(destinationKey(destination)) || (key && writtenTargets.has(key))) {
+            throw Object.assign(new Error("Already exists"), { code: "EEXIST" });
+          }
+        }
         // Large writes yield to the event loop; the helper keeps the final
         // destination check and same-directory rename atomic.
         await writeUploadFileAtomic(destination, bytes, {
-          replaceExisting: conflictSet.has(file.name),
+          replaceExisting: replacing,
         });
+        const key = fileKey(destination);
+        writtenTargetPaths.add(destinationKey(destination));
+        if (key) writtenTargets.add(key);
         uploaded.push(file.name);
       } catch (error) {
         errors.push({ name: file.name, error: error instanceof Error ? error.message : String(error) });
@@ -429,6 +466,7 @@ export async function PATCH(
     const { path: segments } = await params;
     const filePath = filePathFromApiSegments(segments);
     if (hasParentDirectorySegment(filePath)) return NextResponse.json({ error: "Invalid path" }, { status: 400 });
+    if (hasWindowsStreamSegment(filePath)) return NextResponse.json({ error: "Access denied" }, { status: 403 });
 
     let renameBody: unknown;
     try {
@@ -504,6 +542,7 @@ export async function PUT(
     const { path: segments } = await params;
     const filePath = filePathFromApiSegments(segments);
     if (hasParentDirectorySegment(filePath)) return NextResponse.json({ error: "Invalid path" }, { status: 400 });
+    if (hasWindowsStreamSegment(filePath)) return NextResponse.json({ error: "Access denied" }, { status: 403 });
 
     let stat: fs.Stats;
     try {
@@ -529,10 +568,33 @@ export async function PUT(
     }
     const body = parseFileEditBody(parsed);
     if (!body) {
-      return NextResponse.json({ error: "content and version are required" }, { status: 400 });
+      return NextResponse.json({ error: "content and version or base are required" }, { status: 400 });
     }
     if (Buffer.byteLength(body.content, "utf8") > TEXT_EDIT_MAX_BYTES) {
       return NextResponse.json({ error: "Edited file must be 2MB or smaller" }, { status: 413 });
+    }
+
+    // New editor clients use the SHA-256 of the exact bytes read. Preserve the
+    // existing version protocol for older Reader clients below.
+    if (body.base) {
+      if (
+        getImageMime(filePath) || getAudioMime(filePath) || getVideoMime(filePath)
+        || getDocumentMime(filePath) || isBinaryTextFile(filePath)
+      ) return NextResponse.json({ error: "Binary files cannot be edited" }, { status: 415 });
+      let current: Buffer;
+      try { current = fs.readFileSync(filePath); } catch { return NextResponse.json({ error: "File changed on disk. Reload before saving." }, { status: 409 }); }
+      if (sha256Hex(current) !== body.base) return NextResponse.json({ error: "File changed on disk. Reload before saving." }, { status: 409 });
+      if (!textEditInfo(current).editable) return NextResponse.json({ error: "The file can no longer be edited here" }, { status: 409 });
+      try {
+        const encoded = encodeEditedText(body.content, current);
+        writeTextFileAtomicSync(filePath, encoded.toString("utf8"));
+        const nextStat = fs.statSync(filePath);
+        return NextResponse.json({ path: filePath, language: getLanguage(filePath), size: nextStat.size, version: fileVersion(nextStat), base: sha256Hex(encoded) });
+      } catch (error) {
+        const status = typeof error === "object" && error !== null && "status" in error && typeof (error as { status?: unknown }).status === "number"
+          ? (error as { status: number }).status : 500;
+        return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status });
+      }
     }
 
     try {
@@ -637,16 +699,32 @@ function getContentDisposition(filePath: string, asDownload = false): string {
   return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encodeHeaderValue(fileName)}`;
 }
 
-function streamFile(filePath: string, stat: fs.Stats, contentType: string, rangeHeader: string | null, asDownload = false): Response {
+function fileEtag(stat: fs.Stats): string {
+  return `"${sha256Hex(Buffer.from(fileVersion(stat), "utf8"))}"`;
+}
+
+function ifNoneMatchMatches(value: string | null, etag: string): boolean {
+  if (!value) return false;
+  return value.split(",").some((candidate) => {
+    const token = candidate.trim();
+    return token === "*" || token === etag || token === `W/${etag}`;
+  });
+}
+
+function streamFile(filePath: string, stat: fs.Stats, contentType: string, rangeHeader: string | null, asDownload = false, ifNoneMatch: string | null = null): Response {
+  const image = contentType.startsWith("image/");
+  const etag = image ? fileEtag(stat) : null;
   const headers: Record<string, string> = {
     "Content-Type": contentType,
     // Next can gzip compressible route responses; file bytes, especially 206 ranges,
     // must be sent exactly as stored.
-    "Cache-Control": "no-cache, no-transform",
+    "Cache-Control": image ? "private, max-age=0, must-revalidate" : "no-cache, no-transform",
     "Accept-Ranges": "bytes",
     "Content-Disposition": getContentDisposition(filePath, asDownload),
     "X-Content-Type-Options": "nosniff",
+    ...(etag ? { ETag: etag } : {}),
   };
+  if (etag && ifNoneMatchMatches(ifNoneMatch, etag)) return new Response(null, { status: 304, headers });
   // SVG is the only preview type a browser executes as a document. A
   // Repo-controlled SVG opened directly as a document must not execute script
   // in the Pi Web origin, where it could call any /api route. These headers do
@@ -777,6 +855,7 @@ export async function DELETE(
     const { path: segments } = await params;
     const filePath = filePathFromApiSegments(segments);
     if (hasParentDirectorySegment(filePath)) return NextResponse.json({ error: "Invalid path" }, { status: 400 });
+    if (hasWindowsStreamSegment(filePath)) return NextResponse.json({ error: "Access denied" }, { status: 403 });
 
     let stat: fs.Stats;
     try {
@@ -832,6 +911,9 @@ export async function GET(
     if (hasParentDirectorySegment(filePath)) {
       return NextResponse.json({ error: "Invalid path" }, { status: 400 });
     }
+    if (hasWindowsStreamSegment(filePath)) {
+      return NextResponse.json({ error: "Access denied" }, { status: 403 });
+    }
     const rawType = request.nextUrl.searchParams.get("type") ?? "list";
     const type = parseFileRequestType(rawType);
     if (!type) {
@@ -855,19 +937,19 @@ export async function GET(
         if (stat.size > IMAGE_PREVIEW_MAX_BYTES) {
           return NextResponse.json({ error: "Image too large (>10MB)" }, { status: 413 });
         }
-        return streamFile(filePath, stat, imageMime, request.headers.get("range"));
+        return streamFile(filePath, stat, imageMime, request.headers.get("range"), false, request.headers.get("if-none-match"));
       }
       const audioMime = getAudioMime(filePath);
       if (audioMime) {
-        return streamFile(filePath, stat, audioMime, request.headers.get("range"));
+        return streamFile(filePath, stat, audioMime, request.headers.get("range"), false, request.headers.get("if-none-match"));
       }
       const videoMime = getVideoMime(filePath);
       if (videoMime) {
-        return streamFile(filePath, stat, videoMime, request.headers.get("range"));
+        return streamFile(filePath, stat, videoMime, request.headers.get("range"), false, request.headers.get("if-none-match"));
       }
       const documentMime = getDocumentMime(filePath);
       if (documentMime) {
-        return streamFile(filePath, stat, documentMime, request.headers.get("range"));
+        return streamFile(filePath, stat, documentMime, request.headers.get("range"), false, request.headers.get("if-none-match"));
       }
       const rawOffset = request.nextUrl.searchParams.get("offset");
       if (rawOffset !== null && !/^\d+$/.test(rawOffset)) {
@@ -884,9 +966,11 @@ export async function GET(
         language,
         size: stat.size,
         version: fileVersion(stat),
-        // A binary file has no text round-trip: editing it would write the
-        // decoded replacement characters back over the user's bytes.
-        editable: !chunk.binary && (offset === 0 || !isBinaryTextFile(filePath)),
+        sha256: chunk.edit?.editable ? chunk.edit.sha256 : undefined,
+        // A binary file or a non-round-trippable encoding must never be sent
+        // into the text editor. The legacy fallback remains for later chunks.
+        editable: !chunk.binary && (offset === 0 || !isBinaryTextFile(filePath))
+          && (chunk.edit?.editable ?? true),
       });
     }
 
@@ -895,7 +979,7 @@ export async function GET(
         return NextResponse.json({ error: "Not a file" }, { status: 400 });
       }
       const mime = getImageMime(filePath) || getAudioMime(filePath) || getVideoMime(filePath) || getDocumentMime(filePath) || "application/octet-stream";
-      return streamFile(filePath, stat, mime, request.headers.get("range"), true);
+      return streamFile(filePath, stat, mime, request.headers.get("range"), true, request.headers.get("if-none-match"));
     }
 
     if (type === "meta") {

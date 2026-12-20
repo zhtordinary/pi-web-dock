@@ -315,7 +315,7 @@ function sidekickHistory(info) {
   };
 }
 
-async function mountDrawer({ messagesInfo = sideInfo, sessionId = "parent-session", fetchImpl, agentFetchImpl, eventSourceClass, busy = false, remotePeer = null, modelList = [{ id: "fixture-model", name: "Fixture model", provider: "fixture" }], defaultModel = { provider: "fixture", modelId: "fixture-model" }, defaultThinkingLevel = "low", storage = null, indexedDb = null, locks = sideDraftLocks }) {
+async function mountDrawer({ messagesInfo = sideInfo, historyImpl = sidekickHistory, sessionId = "parent-session", fetchImpl, agentFetchImpl, eventSourceClass, busy = false, remotePeer = null, modelList = [{ id: "fixture-model", name: "Fixture model", provider: "fixture" }], defaultModel = { provider: "fixture", modelId: "fixture-model" }, defaultThinkingLevel = "low", storage = null, indexedDb = null, locks = sideDraftLocks }) {
   const restoreDom = installDom();
   if (storage) Object.defineProperty(window, "localStorage", { configurable: true, value: storage });
   if (indexedDb) Object.defineProperty(window, "indexedDB", { configurable: true, value: indexedDb });
@@ -334,7 +334,7 @@ async function mountDrawer({ messagesInfo = sideInfo, sessionId = "parent-sessio
     const url = String(input);
     calls.push({ url, method: init.method ?? "GET", body: init.body });
     if (/\/sessions\/[^/]+\/side(?:[/?]|$)/u.test(url)) return fetchImpl(input, init);
-    if (url.includes(`/sessions/${messagesInfo.id}/history?`)) return jsonResponse(sidekickHistory(messagesInfo));
+    if (url.includes(`/sessions/${messagesInfo.id}/history?`)) return jsonResponse(historyImpl(messagesInfo));
     if (url.includes(`/sessions/${messagesInfo.id}/state`)) return jsonResponse({ running: true, state });
     if (url.includes(`/sessions/${messagesInfo.id}?`)) return jsonResponse({
       sessionId: messagesInfo.id, leafId: null, tree: [], context: { messages: [], entryIds: [], model: null, thinkingLevel: "auto" },
@@ -919,6 +919,36 @@ test("Sidekick keeps ChatWindow quotes through deferred empty-list hydration and
     await waitForDom(() => mounted.container.querySelector("textarea")?.value === "deferred quote one\n\ndeferred quote two\n\nquote while closed", "reopening lost a quote that arrived while the drawer was closed");
     assert.equal(mounted.calls.filter((call) => call.method === "POST").length, 0);
   } finally {
+    await mounted.unmount();
+  }
+});
+
+test("Sidekick quote focuses the composer, places the caret at the end, and reveals the final line", { timeout: 15_000 }, async () => {
+  const sharedStorage = createSharedStorage();
+  const mounted = await mountDrawer({
+    storage: sharedStorage,
+    fetchImpl: async (_input, init = {}) => (init.method ?? "GET") === "GET"
+      ? jsonResponse({ sessions: [] })
+      : jsonResponse({ error: "unexpected POST" }, false, 500),
+  });
+  const outside = document.createElement("button");
+  outside.type = "button";
+  mounted.container.append(outside);
+  try {
+    await waitForDom(() => mounted.container.querySelector("textarea"), "the Side composer did not mount");
+    const textarea = mounted.container.querySelector("textarea");
+    assert.ok(textarea);
+    Object.defineProperty(textarea, "scrollHeight", { configurable: true, value: 240 });
+    outside.focus();
+    assert.equal(document.activeElement, outside, "the focus probe must start outside the Side composer");
+    await React.act(async () => { quoteIntoSidekick("selected text", { sessionId: "parent-session", remotePeer: null }); await tick(); });
+    await waitForDom(() => textarea.value === "selected text" && document.activeElement === textarea,
+      "a quoted Side question must focus its composer after the text is inserted");
+    assert.equal(textarea.selectionStart, textarea.value.length, "the quoted Side question must place the caret at the end");
+    assert.equal(textarea.selectionEnd, textarea.value.length, "the quoted Side question must leave a collapsed caret");
+    assert.equal(textarea.scrollTop, textarea.scrollHeight, "the quoted Side question must reveal its final line");
+  } finally {
+    outside.remove();
     await mounted.unmount();
   }
 });
@@ -2922,5 +2952,93 @@ test("two real windows submit one Side operation identity through receipt dedup"
     second.close();
     if (previousFetch) Object.defineProperty(globalThis, "fetch", previousFetch);
     else delete globalThis.fetch;
+  }
+});
+
+test("Sidekick omits synthetic agy-bridge cache hit rates while displaying real stop usage rates", { timeout: 15_000 }, async () => {
+  const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+  const makeHistory = (answerMessage) => (info) => {
+    const base = sidekickHistory(info);
+    return {
+      ...base,
+      items: base.items.map((item) => item.entryId === "side-answer"
+        ? { ...item, message: { ...item.message, ...answerMessage } }
+        : item),
+    };
+  };
+
+  const syntheticMounted = await mountDrawer({
+    storage: createSharedStorage(),
+    fetchImpl: async () => jsonResponse({ sessions: [sideInfo] }),
+    historyImpl: makeHistory({
+      provider: "antigravity",
+      api: "agy-bridge",
+      model: "gemini-4-hydrogen",
+      stopReason: "toolUse",
+      usage: { input: 13930, output: 73, cacheRead: 0, cacheWrite: 0, cost: zeroCost },
+    }),
+  });
+  try {
+    await waitForDom(() => syntheticMounted.container.textContent.includes("persisted answer"), "synthetic side answer did not render");
+    assert.doesNotMatch(syntheticMounted.container.textContent, /Cache hit rate|0\.0%/);
+  } finally {
+    await syntheticMounted.unmount();
+  }
+
+  const realMounted = await mountDrawer({
+    storage: createSharedStorage(),
+    fetchImpl: async () => jsonResponse({ sessions: [sideInfo] }),
+    historyImpl: makeHistory({
+      provider: "antigravity",
+      api: "agy-bridge",
+      model: "gemini-4-hydrogen",
+      stopReason: "stop",
+      usage: { input: 44354, output: 5365, cacheRead: 170519, cacheWrite: 0, cost: zeroCost },
+    }),
+  });
+  try {
+    await waitForDom(() => realMounted.container.textContent.includes("Cache hit rate 79.4%"), "real side answer cache hit rate did not render");
+    assert.match(realMounted.container.textContent, /Cache hit rate 79\.4%/);
+  } finally {
+    await realMounted.unmount();
+  }
+});
+
+test("Sidekick ignores a synchronous double click on an existing session and keeps the textarea cleared", async () => {
+  const promptPosts = [];
+  const pendingPrompt = (() => {
+    let resolve;
+    const promise = new Promise((done) => { resolve = done; });
+    return { promise, resolve };
+  })();
+  const mounted = await mountDrawer({
+    storage: createSharedStorage(),
+    fetchImpl: async () => jsonResponse({ sessions: [sideInfo] }),
+    agentFetchImpl: async (_input, init = {}) => {
+      const body = JSON.parse(init.body || "{}");
+      if (body.type === "prompt") {
+        promptPosts.push(body);
+        return pendingPrompt.promise;
+      }
+      return jsonResponse({ running: true, state: { isStreaming: false, isPromptRunning: false, isBashRunning: false, isCompacting: false, branchPosition: { leafId: null, pending: false } }, success: true, data: {} });
+    },
+  });
+  try {
+    await waitForDom(() => mounted.container.textContent.includes("persisted answer"), "existing side session did not mount");
+    const textarea = () => mounted.container.querySelector("textarea");
+    const send = () => mounted.container.querySelector('button[aria-label="Send"]');
+    await editComposerText(mounted.container, "follow up question");
+    assert.equal(textarea().value, "follow up question");
+    await React.act(async () => { send().click(); send().click(); await tick(); });
+    await waitForDom(() => promptPosts.length === 1, "first side prompt was not sent");
+    assert.equal(promptPosts.length, 1);
+    assert.equal(textarea().value, "");
+    pendingPrompt.resolve(jsonResponse({ success: true, accepted: true, outcome: "accepted", data: { accepted: true }, receipt: { outcome: "running" } }));
+    await React.act(async () => { await tick(); await tick(); });
+    assert.equal(promptPosts.length, 1);
+    assert.equal(textarea().value, "");
+  } finally {
+    pendingPrompt.resolve(jsonResponse({ success: true, accepted: true, outcome: "accepted", data: { accepted: true }, receipt: { outcome: "running" } }));
+    await mounted.unmount();
   }
 });

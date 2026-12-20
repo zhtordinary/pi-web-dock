@@ -3,6 +3,11 @@ import type { HistoryScope } from "./session-history-types";
 
 export interface HistoryBase64Image { data: string; mime: string }
 
+// Session entries are append-only: session + entry + block identifies one image
+// permanently. Bump this when the media response representation changes.
+export const HISTORY_IMAGE_CACHE_VERSION = "1";
+export const HISTORY_IMAGE_CACHE_CONTROL = "private, max-age=31536000, immutable";
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -25,7 +30,7 @@ export function decodeBoundedSessionImage(data: string): Uint8Array | null {
 }
 
 export function historyImageUrl(scope: HistoryScope, entryId: string, blockIndex: number, leafId?: string | null): string {
-  const query = new URLSearchParams({ blockIndex: String(blockIndex) });
+  const query = new URLSearchParams({ blockIndex: String(blockIndex), v: HISTORY_IMAGE_CACHE_VERSION });
   if (leafId !== undefined) query.set("leafId", leafId ?? "");
   return `/api/sessions/${encodeURIComponent(scope.sessionId)}/entries/${encodeURIComponent(entryId)}/image?${query}`;
 }

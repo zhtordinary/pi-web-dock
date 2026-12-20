@@ -3,6 +3,7 @@ import type { McpImportNote } from "./mcp-import-core";
 import type { SubagentProfile } from "./subagents";
 
 export const SKILL_TRIGGER_ANALYSIS_PLUGIN_ID = "pi-web:skill-trigger-analysis";
+export const QUESTION_ANALYSIS_PLUGIN_ID = "pi-web:question-analysis";
 
 export interface SubagentProfilesResponse {
   profiles: SubagentProfile[];

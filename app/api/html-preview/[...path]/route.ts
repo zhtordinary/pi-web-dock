@@ -95,7 +95,11 @@ export async function GET(
       return NextResponse.json({ error: "Invalid HTML preview resource path" }, { status: 400 });
     }
 
-    const [, ...fileSegments] = segments;
+    const [sessionSegment, ...fileSegments] = segments;
+    const unsafeSegment = (segment: string) => !segment || segment === "." || segment === ".." || /[\\/\0-\x1f\x7f"']/.test(segment);
+    if (unsafeSegment(sessionSegment) || fileSegments.some(unsafeSegment)) {
+      return NextResponse.json({ error: "Invalid HTML preview resource path" }, { status: 403 });
+    }
     const filePath = filePathFromSegments(fileSegments);
     let stat: fs.Stats;
     try {

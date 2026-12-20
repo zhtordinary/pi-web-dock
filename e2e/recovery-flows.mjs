@@ -16,11 +16,14 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createJiti } from 'jiti';
+import { cleanupQaTempRoots } from './qa-temp-cleanup.mjs';
 
 const root=dirname(dirname(fileURLToPath(import.meta.url)));
+const keepArtifacts=Boolean(process.env.RECOVERY_QA_ARTIFACTS);
 const artifacts=process.env.RECOVERY_QA_ARTIFACTS || mkdtempSync(join(tmpdir(),'reader-recovery-browser-artifacts-'));
 mkdirSync(artifacts,{recursive:true});
 const home=mkdtempSync(join(tmpdir(),'reader-recovery-browser-home-'));
+let qaFailed=false;
 const agentDir=join(home,'agent'),project=join(home,'fixture-project'),sessions=join(agentDir,'sessions','fixture');
 for(const dir of [agentDir,project,sessions])mkdirSync(dir,{recursive:true});
 Object.assign(process.env,{HOME:home,PI_CODING_AGENT_DIR:agentDir,PI_WEB_QUEUE_RECALL_ROOT:join(home,'queue-recalls')});
@@ -156,5 +159,5 @@ window.addEventListener('message',e=>{if(e.source!==frame.contentWindow)return;c
   return route.continue();
  });
  if(serverOnly){writeFileSync(join(artifacts,'fixture.json'),JSON.stringify({url:`http://127.0.0.1:${proxyServer.address().port}`,home,agentDir},null,2));console.log(`QA_READY http://127.0.0.1:${proxyServer.address().port}`);await new Promise(resolve=>{process.once('SIGTERM',resolve);process.once('SIGINT',resolve);});proxyServer.closeAllConnections();proxyServer.close();}
-} catch(error){writeFileSync(join(artifacts,'failure.json'),JSON.stringify({...evidence,error:String(error)},null,2));throw error;}
-finally{server.kill('SIGTERM');await Promise.race([once(server,'exit'),delay(5000)]);log.end();}
+} catch(error){qaFailed=true;writeFileSync(join(artifacts,'failure.json'),JSON.stringify({...evidence,error:String(error)},null,2));throw error;}
+finally{server.kill('SIGTERM');await Promise.race([once(server,'exit'),delay(5000)]);log.end();if(!keepArtifacts&&!qaFailed)cleanupQaTempRoots({roots:[home,artifacts]});else console.log(`QA fixture retained: ${artifacts}`);}

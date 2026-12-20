@@ -26,7 +26,7 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npx tsc --noEmit
-      - run: npm test
+      - run: npm run test:all
         env:
           PI_READER_TEST_CONCURRENCY: 1
 
@@ -41,7 +41,7 @@ jobs:
         with:
           node-version: 26.4.0
       - run: npm ci
-      - run: npm test
+      - run: npm run test:all
         env:
           PI_READER_TEST_CONCURRENCY: 1
 
@@ -86,7 +86,7 @@ jobs:
         with:
           node-version: 26.4.0
       - run: npm ci
-      - run: npm test -- --test-reporter=tap
+      - run: npm run test:all -- --test-reporter=tap
         env:
           PI_READER_TEST_CONCURRENCY: 1
       - run: npm run build

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { DefaultPackageManager, getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { mutateResourceDocument, readResourceDocument, ResourceSettingsError } from "./resource-config-file";
 import { parseFastModeSelection, type FastModeSelection } from "./fast-mode";
+import { DEFAULT_MODEL_MAX_RETRIES, MAX_MODEL_MAX_RETRIES, parseModelMaxRetries } from "./model-retry";
 
 export type PluginModelSelection = { provider: string; modelId: string } | null;
 export interface PluginModelSettingsRow {
@@ -11,6 +12,7 @@ export interface PluginModelSettingsRow {
   revision: string;
   model: PluginModelSelection | "mixed";
   thinking: string;
+  maxRetries?: number | "mixed";
   thinkingOptions: string[];
   thinkingAutoBehavior?: "model" | "session";
   /** Present only when the package consumes the setting at its request boundary. */
@@ -26,9 +28,10 @@ type PluginDescriptor = {
   model: ReferenceModel | SplitModel;
   thinking: { paths: string[]; fallback: string; options: string[]; autoBehavior?: "model" | "session" };
   speed?: { paths: string[] };
+  retry?: { paths: string[]; fallback: number };
 };
 
-type PluginModelPatch = { model?: PluginModelSelection; thinking?: string; fastMode?: FastModeSelection };
+type PluginModelPatch = { model?: PluginModelSelection; thinking?: string; fastMode?: FastModeSelection; maxRetries?: number };
 
 const LEVELS = new Set(["session-default", "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const CONCRETE_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -70,10 +73,16 @@ export function parsePluginModelDescriptor(packageName: unknown, value: unknown)
   const speed = value.speed;
   if (speed !== undefined && (!isRecord(speed) || !validPaths(speed.paths))) return null;
   const speedPaths = speed === undefined ? undefined : (speed as { paths: string[] }).paths;
-  const paths = [...modelPaths, ...thinking.paths, ...(speedPaths ?? [])];
+  const retry = value.retry;
+  if (retry !== undefined && (!isRecord(retry) || !validPaths(retry.paths)
+    || typeof retry.fallback !== "number" || !Number.isInteger(retry.fallback)
+    || retry.fallback < 0 || retry.fallback > MAX_MODEL_MAX_RETRIES)) return null;
+  const retryDescriptor = retry === undefined ? undefined : { paths: retry.paths as string[], fallback: retry.fallback as number };
+  const paths = [...modelPaths, ...thinking.paths, ...(speedPaths ?? []), ...(retryDescriptor?.paths ?? [])];
   if (paths.some((path, index) => paths.some((other, otherIndex) => index !== otherIndex && (path === other || path.startsWith(`${other}.`))))) return null;
   return { id: packageName.trim(), label: value.label.trim(), directory: value.directory, model,
     ...(speedPaths ? { speed: { paths: speedPaths } } : {}),
+    ...(retryDescriptor ? { retry: retryDescriptor } : {}),
     thinking: { paths: thinking.paths, fallback: thinking.fallback, options: thinking.options as string[],
       ...(thinking.autoBehavior ? { autoBehavior: thinking.autoBehavior as "model" | "session" } : {}) } };
 }
@@ -87,7 +96,7 @@ function getPath(document: Record<string, unknown>, path: string): unknown {
   return current;
 }
 
-function setPath(document: Record<string, unknown>, path: string, value: string): void {
+function setPath(document: Record<string, unknown>, path: string, value: string | number): void {
   const parts = path.split(".");
   let current = document;
   for (const part of parts.slice(0, -1)) {
@@ -132,7 +141,9 @@ export function projectPluginModelSettings(descriptor: PluginDescriptor, documen
     if (!mode) throw new ResourceSettingsError("invalid_configuration", "Invalid plugin response speed", 409);
     return mode;
   });
+  const retries = descriptor.retry?.paths.map((path) => parseModelMaxRetries(getPath(document, path), descriptor.retry?.fallback ?? DEFAULT_MODEL_MAX_RETRIES));
   return { id: descriptor.id, label: descriptor.label, revision, model,
+    ...(retries ? { maxRetries: retries.every((retry) => retry === retries[0]) ? retries[0] : "mixed" } : {}),
     ...(speeds ? { fastMode: speeds.every((speed) => speed === speeds[0]) ? speeds[0] : "mixed" } : {}),
     thinking: levels.every((level) => level === levels[0]) ? levels[0] as string : "mixed",
     thinkingOptions: descriptor.thinking.options,
@@ -159,6 +170,11 @@ export function applyPluginModelSettings(descriptor: PluginDescriptor, document:
         setPath(document, selection.model, model.modelId);
       }
     }
+  }
+  if (patch.maxRetries !== undefined) {
+    if (!descriptor.retry) throw new ResourceSettingsError("invalid_retries", "This plugin does not declare retry support");
+    const maxRetries = parseModelMaxRetries(patch.maxRetries);
+    for (const path of descriptor.retry.paths) setPath(document, path, maxRetries);
   }
   if (patch.thinking !== undefined) {
     if (!LEVELS.has(patch.thinking) || !allowsThinkingValue(descriptor, patch.thinking)) throw new ResourceSettingsError("invalid_thinking", "Unsupported plugin thinking level");
@@ -191,7 +207,7 @@ export function readPluginModelSettings(descriptor: PluginDescriptor, agentDir: 
 }
 
 export function writePluginModelSettings(descriptor: PluginDescriptor, agentDir: string, revision: string, patch: PluginModelPatch): PluginModelSettingsRow {
-  if (!validValue(revision) || (patch.model === undefined && patch.thinking === undefined && patch.fastMode === undefined)) {
+  if (!validValue(revision) || (patch.model === undefined && patch.thinking === undefined && patch.fastMode === undefined && patch.maxRetries === undefined)) {
     throw new ResourceSettingsError("invalid_request", "A revision and at least one setting are required");
   }
   const path = configPath(agentDir, descriptor.directory, true);

@@ -1,4 +1,5 @@
 import { skillExpansionToCommand } from "./slash-display";
+import { truncateGraphemes } from "./text-truncate.ts";
 
 /**
  * The name the sidebar's Fork gives its copy: the title the sidebar shows for
@@ -27,10 +28,9 @@ export function sessionDisplayTitle(session: { id: string; name?: string; firstM
     || session.id.slice(0, 12);
 }
 
-/** `text` cut to at most `max` code points, the last an ellipsis; a surrogate pair is never split. */
+/** `text` cut to at most `max` grapheme clusters, the last an ellipsis. */
 export function shortenToCodePoints(text: string, max: number): string {
-  const points = Array.from(text);
-  return points.length <= max ? text : `${points.slice(0, max - 1).join("").trimEnd()}…`;
+  return truncateGraphemes(text, Math.max(0, max - 1), { ellipsis: "…" });
 }
 
 /**

@@ -17,7 +17,8 @@ function harness({ useRealFs = false } = {}) {
   const fields = { size: "genSize", resolution: "genResolution", quality: "genQuality", version: "genVersion" };
   const contract = {
     DEFAULT_OUTPUT_DIR: "fixture-output", GEN_OPTION_KEYS: fields,
-    genProviderModels: (provider) => provider.models,
+    genProviderModels: (provider) => provider.models.map((model) => typeof model === "string" ? model : model.id),
+    genPublicPricingFallback: (config, provider, model) => config?.publicPricing?.[`${provider}/${model}`] ?? config?.publicPricing?.[model],
     generationPanelCapabilities: (...args) => {
       calls.push({ capabilityArgs: args });
       return { "fixture-model": { note: `package:${args[0]}`, resolutions: ["fixture-resolution"] } };
@@ -158,6 +159,29 @@ test("quote requests match registered provider labels without case-sensitive UI 
   const result = await h.route.GET(new Request("https://reader.test/api/image-gen?quote=1&provider=CPA%20GPT%20IMAGE&model=gpt-image-2.5-flare"));
   assert.equal(result.status, 200);
   assert.equal(h.calls.at(-1).quote[4], "CPA GPT Image");
+});
+
+test("quote requests pass the configured manual fallback to the pricing resolver", async () => {
+  const h = harness();
+  h.files["/agent/image-generation.json"].publicPricing = {
+    "fixture/fixture-model": { unit: "million-tokens", rows: [{ name: "text_input", amount: 5 }], source: "Fixture manual fallback" },
+  };
+  const result = await h.route.GET(new Request("https://reader.test/api/image-gen?quote=1&provider=fixture&model=fixture-model"));
+  assert.equal(result.status, 200);
+  assert.deepEqual(h.calls.at(-1).quote[5], {
+    unit: "million-tokens",
+    rows: [{ name: "text_input", amount: 5 }],
+    source: "Fixture manual fallback",
+  });
+});
+
+test("provider edits preserve configured public pricing fallbacks", async () => {
+  const h = harness();
+  const prices = { "fixture/fixture-model": { unit: "million-tokens", rows: [{ name: "text_input", amount: 5 }], source: "Fixture manual fallback" } };
+  h.files["/agent/image-generation.json"].publicPricing = prices;
+  assert.equal((await post(h.route, { action: "saveGenProvider", providerName: "fixture", provider: { models: ["fixture-model"] } })).status, 200);
+  assert.deepEqual(h.files["/agent/image-generation.json"].providers.fixture.models, ["fixture-model"]);
+  assert.deepEqual(h.files["/agent/image-generation.json"].publicPricing, prices);
 });
 
 test("an unavailable package fails honestly without writing settings or inventing fallback rules", async () => {

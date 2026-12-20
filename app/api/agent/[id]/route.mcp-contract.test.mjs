@@ -201,6 +201,7 @@ function routeFixture({ uiError, retryError, raceQueue = false, failPersistence 
       return missingSession ? null : "/tmp/reader-managed-fixture.jsonl";
     } },
     "@/lib/rpc-manager": {
+      evictStaleRpcSession: () => false,
       getRpcSession: () => { if (lookupRejection) throw new Error("/tmp/private-fixture-error"); return session; },
       assertRpcSessionRuntimeBinding: async () => { if (bindingRejection) throw new Error("/tmp/private-fixture-error"); },
       startRpcSession: async (id, file) => { startCalls.push({ id, file }); if (startError) throw startError; sessionInactive = false; return { session, realSessionId: id }; },

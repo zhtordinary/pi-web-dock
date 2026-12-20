@@ -11,6 +11,9 @@ const SOUND_URLS = {
 
 export type SoundKey = keyof typeof SOUND_URLS;
 
+/** Prewarm after a quiet page period, without resuming audio before a gesture. */
+export const AUDIO_PREWARM_QUIET_MS = 2_000;
+
 // 模块级共享 AudioContext 单例：所有 ChatWindow 实例（含后台会话）共用。
 // 它是浏览器借给页面的租约，不是“解锁一次就永久有效”：输出设备断开、系统休眠或音频
 // 中断、页面被切走都会让浏览器把它收回，个别情形下 resume() 还会一直失败。页面生命
@@ -252,8 +255,9 @@ export function markSessionDialogInteracted(sessionId: string | undefined | null
       const targetOrigin = parentTargetOrigin();
       if (targetOrigin) window.parent.postMessage({ type: SOUND_DIALOG_INTERACTION_EVENT, requestId: normalized }, targetOrigin);
     }
-  } catch {
-    // 忽略
+  } catch (error) {
+    // Cross-document notifications are best effort.
+    void error;
   }
 }
 
@@ -323,8 +327,9 @@ export function readSoundSettings(): SoundSettings {
         enabled: legacy !== "false",
       };
     }
-  } catch {
-    // localStorage 不可用时退回默认值
+  } catch (error) {
+    // localStorage 不可用时退回默认值。
+    void error;
   }
   return { ...DEFAULT_SOUND_SETTINGS };
 }
@@ -333,8 +338,9 @@ export function writeSoundSettings(settings: SoundSettings): void {
   try {
     window.localStorage.setItem(SOUND_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
     window.localStorage.setItem(SOUND_ENABLED_STORAGE_KEY, String(settings.enabled));
-  } catch {
-    // 降级
+  } catch (error) {
+    // localStorage 不可用时保留内存设置。
+    void error;
   }
   setModuleSoundSettings(settings);
 }
@@ -762,6 +768,23 @@ function playBuffer(ctx: AudioContext, key: SoundKey): Promise<boolean> {
   return playBufferWhenRunning(ctx, key);
 }
 
+// 试听必须从点击手势直接进入媒体元素播放；Web Audio 在部分浏览器/WebView 中
+// 即使 context 看起来 running 也可能不出声，状态音仍保留共享 AudioContext 路径。
+let previewAudio: HTMLAudioElement | null = null;
+
+function playNativePreview(key: SoundKey): Promise<boolean> | null {
+  if (typeof Audio !== "function") return null;
+  try {
+    previewAudio?.pause();
+    const audio = new Audio(SOUND_URLS[key]);
+    audio.volume = 1;
+    previewAudio = audio;
+    return audio.play().then(() => true, () => false);
+  } catch {
+    return null;
+  }
+}
+
 export function useAudio() {
   const [settings, setSettings] = useState<SoundSettings>(() => readModuleSoundSettings());
 
@@ -791,6 +814,41 @@ export function useAudio() {
     return createSharedContext();
   }, []);
 
+  // Create the first context during an idle window so a send gesture only
+  // resumes it. Activity pushes the window back; the context remains suspended.
+  useEffect(() => {
+    if (!enabled || typeof window === "undefined") return;
+    let lastActivity = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let idle: number | undefined;
+    const inputs = ["pointerdown", "keydown", "wheel"] as const;
+    const onActivity = () => { lastActivity = Date.now(); };
+    for (const type of inputs) window.addEventListener(type, onActivity, { capture: true, passive: true });
+    const prewarm = () => {
+      idle = undefined;
+      if (!enabledRef.current || sharedCtx) return;
+      const ctx = getCtx();
+      if (ctx?.state === "running") void ctx.suspend().catch(() => {});
+    };
+    const attempt = () => {
+      const quietFor = Date.now() - lastActivity;
+      const ready = typeof document === "undefined" || document.readyState === "complete";
+      if (quietFor < AUDIO_PREWARM_QUIET_MS || !ready) {
+        timer = setTimeout(attempt, Math.max(100, AUDIO_PREWARM_QUIET_MS - quietFor));
+        return;
+      }
+      const callback = (window as Window & { requestIdleCallback?: (fn: () => void, options?: { timeout: number }) => number }).requestIdleCallback;
+      if (typeof callback === "function") idle = callback(prewarm, { timeout: 1_000 });
+      else prewarm();
+    };
+    timer = setTimeout(attempt, AUDIO_PREWARM_QUIET_MS);
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (idle !== undefined) (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(idle);
+      for (const type of inputs) window.removeEventListener(type, onActivity, { capture: true });
+    };
+  }, [enabled, getCtx]);
+
   // 手势入口（发送消息、打开声音开关等）；全局手势监听也走同一个 ensureAudioReady。
   const unlockAudio = useCallback((force = false) => {
     if (!force && !readModuleSoundEnabled()) return;
@@ -811,9 +869,12 @@ export function useAudio() {
     updateSoundSettings({ enabled: !current.enabled });
   }, [updateSoundSettings]);
 
-  // 试听来自一次点击：先把 context 恢复到可用（必要时换新），再播。
+  // 先走点击手势直接触发的媒体元素；旧 WebView 没有 Audio 时回退到 Web Audio。
   const playPreviewSound = useCallback(async (key: SoundKey): Promise<boolean> => {
-    await ensureAudioReady();
+    const audioReady = ensureAudioReady();
+    const nativePlayback = playNativePreview(key);
+    if (nativePlayback && await nativePlayback) return true;
+    await audioReady;
     const ctx = getCtx();
     if (!ctx) return false;
     return playBuffer(ctx, key).catch(() => false);

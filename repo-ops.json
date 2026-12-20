@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 2,
+  "mainBranch": "main",
+  "governance": { "mode": "none" },
+  "delivery": {
+    "mode": "builtin",
+    "checks": [
+      ["secret-scan"],
+      ["npm", "run", "lint"],
+      ["npx", "tsc", "--noEmit"],
+      ["npm", "run", "test:all"],
+      ["npm", "run", "build"]
+    ],
+    "pushPolicy": "confirm"
+  }
+}

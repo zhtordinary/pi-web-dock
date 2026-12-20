@@ -124,6 +124,19 @@ test("plugin model save reloads the latest revision after a CAS conflict", () =>
   assert.match(pluginSource, /setRevision\(\(value\) => value \+ 1\)/);
 });
 
+test("plugin model settings exposes Question analysis and follows the session by default", () => {
+  assert.match(pluginSource, /QUESTION_ANALYSIS_PLUGIN_ID/);
+  assert.match(pluginSource, /pluginModels\.questionAnalysis/);
+  assert.match(pluginSource, /pluginModels\.followSession/);
+});
+
+test("plugin model settings expose a compact retry-count column", () => {
+  assert.match(pluginSource, /pluginModels\.retryCount/);
+  assert.match(pluginSource, /MAX_MODEL_MAX_RETRIES/);
+  assert.match(pluginSource, /row\.maxRetries/);
+  assert.match(pluginSource, /gridTemplateColumns: PLUGIN_MODEL_FIELDS/);
+});
+
 test("model save requires an explicit success response and reports refresh issues", () => {
   const mainSaveStart = source.indexOf("const handleSave = useCallback(async (): Promise<boolean>");
   const mainSave = source.slice(mainSaveStart, source.indexOf("const isMainDirty", mainSaveStart));
@@ -153,12 +166,14 @@ test("keeps Recap and auxiliary vision settings out of the model settings UI", (
   assert.doesNotMatch(source, /mode=\{modelTab === "vision"/);
 });
 
-test("keeps the default thinking level label and select on one responsive row", () => {
+test("keeps default response speed and reasoning level in one two-column grid", () => {
   const modelDetailStart = source.indexOf("function ModelDetail");
   const detail = source.slice(modelDetailStart, source.indexOf("function OAuthDetail", modelDetailStart));
-  assert.match(detail, /<div style=\{\{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" \}\}>[\s\S]*?\{defaultThinkingLabel\}[\s\S]*?<Select/);
-  assert.match(detail, /flex: "1 1 260px", minWidth: 0/);
-  assert.doesNotMatch(detail, /<Field label=\{defaultThinkingLabel\}>/);
+  assert.match(detail, /defaultSpeedLabel = t\("models\.defaultResponseSpeed"\)/);
+  assert.match(detail, /defaultThinkingLabel = t\("models\.defaultThinkingLevel"\)/);
+  assert.match(detail, /gridTemplateColumns: "repeat\(2, minmax\(0, 1fr\)\)"/);
+  assert.match(detail, /<Field label=\{defaultSpeedLabel\}>/);
+  assert.match(detail, /<Field label=\{defaultThinkingLabel\}>/);
 });
 
 test("keeps visited model-setting tabs mounted without saving on tab switch", () => {
@@ -213,11 +228,6 @@ test("custom model config separates API-fixed and configurable system prompt rol
   assert.match(source, /models\.roleApiFixed/);
   assert.match(source, /models\.roleEffective/);
   assert.doesNotMatch(source, /effectiveCompat\(provider, model\)\["supportsDeveloperRole"\] !== false/);
-});
-
-test("compatibility summary names explicit overrides instead of an unexplained score", () => {
-  assert.match(source, /models\.compatSummary/);
-  assert.match(source, /if \(promptRole\.editable\) compatibilityOverrideCount \+= 1/);
 });
 
 test("effective API provenance distinguishes adapter fallback from provider settings", () => {
@@ -347,9 +357,9 @@ test("model endpoint and adaptive thinking preserve inheritance and explicit ove
 });
 
 test("model defaults use the shared speed picker and preserve unrelated sampling parameters", () => {
-  assert.match(source, /samplingParams\?: Record<string, unknown>/);
+  assert.match(source, /samplingParams\?: unknown/);
   assert.match(source, /<ResponseSpeedSelect value=\{getModelResponseSpeedSelection\(speedModel\)\}/);
-  assert.match(source, /setModelResponseSpeed\(model, mode\)/);
+  assert.match(source, /setModelResponseSpeed\(\{\s*\.\.\.model,\s*samplingParams:/);
 });
 
 test("disabling the developer role writes an explicit false override", () => {
@@ -389,6 +399,17 @@ test("blank header drafts are omitted until they have a name", () => {
   );
 });
 
+
+test("model details show advanced settings without an expand step", () => {
+  const modelDetail = source.slice(
+    source.indexOf("function ModelDetail"),
+    source.indexOf("// ── OAuth detail"),
+  );
+
+  assert.match(modelDetail, /<SectionTitle>\{t\("models\.advancedSettings"\)\}<\/SectionTitle>/);
+  assert.match(modelDetail, /<Field label=\{t\("models\.apiOverride"\)\}>/);
+  assert.doesNotMatch(modelDetail, /advancedOpen|setAdvancedOpen|aria-expanded/);
+});
 
 test("model specs do not expose independent prices", () => {
   const modelDetail = source.slice(

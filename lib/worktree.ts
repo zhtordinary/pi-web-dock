@@ -17,6 +17,7 @@ import {
   type WorktreeGraph,
   type WorktreeInspection,
   type WorktreeInspectionCommitMode,
+  WORKTREE_INSPECTION_COMMIT_PAGE_SIZE,
 } from "./worktree-graph-types";
 
 const execFileAsync = promisify(execFile);
@@ -64,6 +65,20 @@ const PROJECT_CACHE_TTL_MS = 60_000;
 const PROJECT_RETRY_MS = 1_000;
 const PROJECT_CACHE_MAX_ENTRIES = 256;
 const WORKTREE_GRAPH_CACHE_TTL_MS = 60_000;
+const WORKTREE_INSPECTION_COMMIT_MAX_LIMIT = 50;
+
+interface WorktreeInspectionOptions {
+  commitLimit?: number;
+  commitSkip?: number;
+}
+
+function normalizeInspectionCommitLimit(value: number | undefined): number {
+  return Math.max(1, Math.min(WORKTREE_INSPECTION_COMMIT_MAX_LIMIT, Math.floor(value ?? WORKTREE_INSPECTION_COMMIT_PAGE_SIZE) || WORKTREE_INSPECTION_COMMIT_PAGE_SIZE));
+}
+
+function normalizeInspectionCommitSkip(value: number | undefined): number {
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value ?? 0)) : 0;
+}
 
 function cacheProject(cache: Map<string, { info: ProjectInfo; expiresAt: number }>, cwd: string, info: ProjectInfo): void {
   const now = Date.now();
@@ -434,6 +449,12 @@ async function repoRootFromCommonDir(commonDir: string): Promise<string> {
   return commonDir;
 }
 
+async function inferRemovedWorktreeAsync(cwd: string): Promise<ProjectInfo | null> {
+  // The synchronous inference is based only on the task-owned worktree layout
+  // and repository markers, so it is safe to use after Git rejects a stale cwd.
+  return inferRemovedWorktree(cwd);
+}
+
 async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
   let info: ProjectInfo;
   try {
@@ -477,7 +498,14 @@ async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
     };
   } catch (error) {
     if (isTransientGitError(error)) throw error;
-    info = { projectRoot: canonicalizeCaseOnlyPath(cwd), isGit: false, branch: null, isWorktree: false, isTopLevel: false };
+    // A linked checkout whose `.git` pointer was removed is still grouped with
+    // its repository. A real `.git` directory is an independent repository and
+    // must remain a fallback even when Git refuses it.
+    const ownRepository = (() => {
+      try { return lstatSync(join(cwd, ".git")).isDirectory(); } catch { return false; }
+    })();
+    info = (ownRepository ? null : await inferRemovedWorktreeAsync(cwd))
+      ?? { projectRoot: canonicalizeCaseOnlyPath(cwd), isGit: false, branch: null, isWorktree: false, isTopLevel: false };
   }
 
   return info;
@@ -497,7 +525,7 @@ async function getRepoRoot(cwd: string): Promise<string> {
   return realPathOrSelf(await repoRootFromCommonDir(toNativePath(commonDir)));
 }
 
-async function listRawWorktrees(cwd: string): Promise<RawWorktreeRecord[]> {
+export async function listRawWorktrees(cwd: string): Promise<RawWorktreeRecord[]> {
   const out = await git(cwd, ["worktree", "list", "--porcelain"]);
   const worktrees: RawWorktreeRecord[] = [];
   let current: { path?: string; branch?: string | null; head?: string; prunable?: boolean } | null = null;
@@ -552,7 +580,7 @@ export async function listWorktrees(cwd: string): Promise<WorktreeInfo[]> {
 
 export async function buildWorktreeGraph(
   cwd: string,
-  options?: { forceRefresh?: boolean },
+  options?: { forceRefresh?: boolean; worktrees?: readonly RawWorktreeRecord[] },
 ): Promise<WorktreeGraph> {
   const effectiveCwd = existsSync(cwd) ? cwd : (await resolveProject(cwd)).projectRoot;
   const commonDirRaw = await git(effectiveCwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
@@ -561,17 +589,17 @@ export async function buildWorktreeGraph(
 
   const cache = getGraphCache();
   const cached = cache.get(projectRoot);
-  if (
-    !options?.forceRefresh
-    && cached
-    && cached.expiresAt > Date.now()
-    // Hot reload can leave a pre-projection graph in the process cache.
-    && cached.graph.worktrees.every((worktree) => worktree.dirtySummary !== undefined)
-  ) {
+  const cachedWorktrees = new Map(cached?.graph.worktrees.map((worktree) => [worktree.path, worktree]));
+  const sameInventory = !options?.worktrees || (cachedWorktrees.size === options.worktrees.length
+    && options.worktrees.every((worktree) => {
+      const cachedWorktree = cachedWorktrees.get(worktree.path);
+      return cachedWorktree?.head === worktree.head && cachedWorktree.branch === worktree.branch && cachedWorktree.isMain === worktree.isMain;
+    }));
+  if (!options?.forceRefresh && cached && cached.expiresAt > Date.now() && sameInventory) {
     return cached.graph;
   }
 
-  const rawWorktrees = await listRawWorktrees(projectRoot);
+  const rawWorktrees = options?.worktrees ?? await listRawWorktrees(projectRoot);
   const mainHead = rawWorktrees.find((w) => w.isMain)?.head ?? rawWorktrees[0]?.head ?? "";
 
   const headSet = new Set<string>();
@@ -710,21 +738,24 @@ function redactStatusPath(path: string): string {
 export async function inspectWorktreeNode(
   cwd: string,
   targetWorktreePath: string,
+  options: WorktreeInspectionOptions = {},
 ): Promise<WorktreeInspection> {
   const effectiveCwd = existsSync(cwd) ? cwd : (await resolveProject(cwd)).projectRoot;
-  const worktrees = await listWorktrees(effectiveCwd);
+  const worktrees = await listRawWorktrees(effectiveCwd);
   const target = findWorktreeByPath(worktrees, realPathOrSelf(targetWorktreePath));
   if (!target) {
     throw new Error(`Not a worktree of this repository: ${targetWorktreePath}`);
   }
 
-  const graph = await buildWorktreeGraph(effectiveCwd);
+  const graph = await buildWorktreeGraph(effectiveCwd, { worktrees });
   const graphItem = graph.worktrees.find((worktree) => samePath(worktree.path, target.path));
   const commitMode: WorktreeInspectionCommitMode = graphItem?.isMain ? "head-history" : "since-base";
+  const commitLimit = normalizeInspectionCommitLimit(options.commitLimit);
+  const commitSkip = normalizeInspectionCommitSkip(options.commitSkip);
   const logArgs = graphItem?.isMain
-    ? ["log", "-n", "8", "--format=%H%x09%cI%x09%an%x09%s"]
+    ? ["log", `--max-count=${commitLimit + 1}`, `--skip=${commitSkip}`, "--format=%H%x09%cI%x09%an%x09%s"]
     : graphItem && graphItem.baseCommit !== graphItem.head
-      ? ["log", "-n", "8", "--format=%H%x09%cI%x09%an%x09%s", `${graphItem.baseCommit}..HEAD`]
+      ? ["log", `--max-count=${commitLimit + 1}`, `--skip=${commitSkip}`, "--format=%H%x09%cI%x09%an%x09%s", `${graphItem.baseCommit}..HEAD`]
       : null;
   const [statusOut, logOut] = await Promise.all([
     gitRaw(target.path, ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"], 8_000),
@@ -758,7 +789,7 @@ export async function inspectWorktreeNode(
     })
     .slice(0, 40);
 
-  const commits = logOut
+  const parsedCommits = logOut
     ? logOut
         .split("\n")
         .filter((l) => l.trim().length > 0)
@@ -773,12 +804,14 @@ export async function inspectWorktreeNode(
           };
         })
     : [];
+  const commits = parsedCommits.slice(0, commitLimit);
 
   return {
     path: target.path,
     dirtyCount: dirtyEntries.length,
     dirtyFiles,
     commitMode,
+    hasMoreCommits: parsedCommits.length > commitLimit,
     commits,
   };
 }

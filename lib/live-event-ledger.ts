@@ -59,7 +59,10 @@ export type DurableLiveEventRecord = LiveAgentEventRecord & {
   recordedAt: string;
 };
 
-export function liveEventLedgerRoot(): string {
+export function liveEventLedgerRoot(agentDir?: string): string {
+  // A runtime with an explicit agent directory must not follow mutable process
+  // environment state from another concurrent runtime or test fixture.
+  if (agentDir !== undefined) return join(agentDir, "live-event-ledger");
   return process.env.PI_WEB_LIVE_EVENT_STATE_ROOT?.trim()
     || join(getAgentDir(), "live-event-ledger");
 }
@@ -298,6 +301,6 @@ export function readDurableLiveEventRecords(
   }
 }
 
-export function liveEventLedgerPath(sessionId: string, deviceId = "local"): string {
-  return ledgerPath(sessionId, deviceId);
+export function liveEventLedgerPath(sessionId: string, deviceId = "local", root = liveEventLedgerRoot()): string {
+  return ledgerPath(sessionId, deviceId, root);
 }

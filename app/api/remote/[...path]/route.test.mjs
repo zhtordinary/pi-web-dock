@@ -205,7 +205,7 @@ test("GET forwards Range and preserves 206 file metadata without a short timeout
   });
   try {
     const request = new Request("http://x/api/remote/files/video.mp4?peer=debian&type=download", {
-      headers: { Range: "bytes=0-9", "If-Range": "etag-1", "Last-Event-ID": "event-9" },
+      headers: { Range: "bytes=0-9", "If-Range": "etag-1", "If-None-Match": "etag-0", "Last-Event-ID": "event-9" },
     });
     const res = await GET(request, {
       params: Promise.resolve({ path: ["files", "video.mp4"] }),
@@ -214,11 +214,35 @@ test("GET forwards Range and preserves 206 file metadata without a short timeout
     assert.equal(captured.init && captured.init.signal, request.signal);
     assert.equal(captured.init && captured.init.headers.get("range"), "bytes=0-9");
     assert.equal(captured.init && captured.init.headers.get("if-range"), "etag-1");
+    assert.equal(captured.init && captured.init.headers.get("if-none-match"), "etag-0");
     assert.equal(captured.init && captured.init.headers.get("last-event-id"), "event-9");
     assert.equal(res.headers.get("content-length"), "10");
     assert.equal(res.headers.get("content-range"), "bytes 0-9/100");
     assert.equal(res.headers.get("accept-ranges"), "bytes");
     assert.equal(await res.text(), "0123456789");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("remote image responses preserve cache validators and private cache policy", async () => {
+  let captured = {};
+  const mock = mockFetch((url, init) => {
+    captured = { url, init };
+    return new Response(null, { status: 304, headers: {
+      "content-type": "image/png",
+      "cache-control": "private, max-age=0, must-revalidate",
+      etag: "\"image-v1\"",
+    } });
+  });
+  try {
+    const response = await GET(new Request("http://x/api/remote/files/photo.png?peer=debian&type=read", {
+      headers: { "If-None-Match": "\"image-v1\"" },
+    }), { params: Promise.resolve({ path: ["files", "photo.png"] }) });
+    assert.equal(response.status, 304);
+    assert.equal(captured.init.headers.get("if-none-match"), "\"image-v1\"");
+    assert.equal(response.headers.get("cache-control"), "private, max-age=0, must-revalidate");
+    assert.equal(response.headers.get("etag"), "\"image-v1\"");
   } finally {
     mock.restore();
   }

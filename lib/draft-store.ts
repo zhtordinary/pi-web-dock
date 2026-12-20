@@ -42,7 +42,30 @@ export function samePromptDraft(draft: ChatDraft, current: ChatDraft): boolean {
   return Boolean(draft.intentId) && draft.intentId === current.intentId && sameDraftContent(draft, current);
 }
 
+export function sameSubmittedDraft(draft: ChatDraft | null | undefined, text: string, images: ChatDraftImage[] | undefined, quotes: QuoteContextItem[] | undefined, intentId: string): boolean {
+  return Boolean(draft && samePromptDraft(draft, { value: text, images: images ?? [], quotes, intentId }));
+}
+
 export type DraftKey = string | { kind: "session" | "history"; sessionId: string; peer: string | null };
+
+export const DRAFT_PERSISTENCE_EVENT = "pi-web:draft-persistence";
+
+type DraftPersistenceIssue = "conflict" | "unavailable";
+
+const durableDraftRaw = new Map<string, string | null>();
+const draftPersistenceIssues = new Map<string, DraftPersistenceIssue>();
+
+export function getDraftPersistenceIssue(key: DraftKey): DraftPersistenceIssue | undefined {
+  return draftPersistenceIssues.get(draftKeyIdentity(key));
+}
+
+function reportDraftPersistenceIssue(key: DraftKey, issue: DraftPersistenceIssue): void {
+  const identity = draftKeyIdentity(key);
+  draftPersistenceIssues.set(identity, issue);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(DRAFT_PERSISTENCE_EVENT, { detail: { key: identity, issue } }));
+  }
+}
 
 export function sessionDraftKey(sessionId: string, peer?: string | null): DraftKey {
   return { kind: "session", sessionId, peer: peer ?? null };
@@ -66,20 +89,6 @@ export function hasMemoryDraftContent(): boolean {
 // 持久化后同源重载可读回；图片 data URL 可能超 5MB 配额，写失败时静默回退内存。
 const STORAGE_PREFIX = "pi-web-draft:";
 const SESSION_STORAGE_PREFIX = "pi-web-owned-draft:";
-const NEW_DRAFT_INSTANCE_KEY = "pi-web-new-draft-instance";
-
-export function initialNewDraftInstance(): number {
-  try {
-    const value = Number(sessionStorage.getItem(NEW_DRAFT_INSTANCE_KEY));
-    return Number.isSafeInteger(value) && value > 0 ? value : 1;
-  } catch { return 1; }
-}
-
-export function advanceNewDraftInstance(ref: { current: number }): number {
-  const value = ++ref.current;
-  try { sessionStorage.setItem(NEW_DRAFT_INSTANCE_KEY, String(value)); } catch { /* The outbox remains authoritative. */ }
-  return value;
-}
 
 export function draftKeyIdentity(key: DraftKey): string {
   return typeof key === "string"
@@ -89,6 +98,12 @@ export function draftKeyIdentity(key: DraftKey): string {
 
 export function sameDraftKey(a: DraftKey | undefined, b: DraftKey | undefined): boolean {
   return a === undefined || b === undefined ? a === b : draftKeyIdentity(a) === draftKeyIdentity(b);
+}
+
+export function releaseSubmittedDraft(submitted: ChatDraft, current: ChatDraft, submittedKey: DraftKey | undefined, currentKey: DraftKey | undefined, ready: boolean, clear: () => boolean, released: () => void): boolean {
+  if (!ready || !sameDraftKey(currentKey, submittedKey) || !samePromptDraft(submitted, current)) return true;
+  if (clear() === false) return false;
+  released(); return true;
 }
 
 function cloneDraft(draft: ChatDraft): ChatDraft {
@@ -120,19 +135,9 @@ function isEmptyDraft(draft: ChatDraft): boolean {
   );
 }
 
-function readStorage(key: DraftKey): ChatDraft | null {
+function parseStoredDraft(raw: string | null): ChatDraft | null {
+  if (!raw) return null;
   try {
-    let raw = localStorage.getItem(draftKeyIdentity(key));
-    // Keep the pre-Reader draft as a read-only migration source. Do not delete
-    // it until the user has seen and replaced it with the current format.
-    if (!raw && typeof key !== "string" && key.kind === "session" && !key.peer) {
-      raw = localStorage.getItem(`pi-web:draft:${key.sessionId}`);
-      if (raw) {
-        const legacy = JSON.parse(raw) as { text?: unknown };
-        if (typeof legacy.text === "string") return { value: legacy.text, images: [] };
-      }
-    }
-    if (!raw) return null;
     const parsed = JSON.parse(raw) as ChatDraft;
     if (!Array.isArray(parsed.images) || typeof parsed.value !== "string") return null;
     if (parsed.quotes && !Array.isArray(parsed.quotes)) return null;
@@ -142,15 +147,69 @@ function readStorage(key: DraftKey): ChatDraft | null {
   }
 }
 
-function writeStorage(key: DraftKey, draft: ChatDraft | null): boolean {
+function readStorage(key: DraftKey): ChatDraft | null {
+  const identity = draftKeyIdentity(key);
   try {
-    if (draft) localStorage.setItem(draftKeyIdentity(key), JSON.stringify(draft));
-    else localStorage.removeItem(draftKeyIdentity(key));
+    const raw = localStorage.getItem(identity);
+    durableDraftRaw.set(identity, raw);
+    const stored = parseStoredDraft(raw);
+    if (stored) return stored;
+    // Keep the pre-Reader draft as a read-only migration source. Do not delete
+    // it until the user has seen and replaced it with the current format.
+    if (!raw && typeof key !== "string" && key.kind === "session" && !key.peer) {
+      const legacy = localStorage.getItem(`pi-web:draft:${key.sessionId}`);
+      if (legacy) {
+        const parsed = JSON.parse(legacy) as { text?: unknown };
+        if (typeof parsed.text === "string") return { value: parsed.text, images: [] };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function readLegacyNewSessionDraft(key: string): { storageKey: string; draft: ChatDraft } | null {
+  const prefix = `${STORAGE_PREFIX}${key}:instance:`;
+  const candidates: Array<{ storageKey: string; draft: ChatDraft }> = [];
+  try {
+    if (typeof localStorage.length !== "number" || typeof localStorage.key !== "function") return null;
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const storageKey = localStorage.key(index);
+      if (!storageKey?.startsWith(prefix) || !/^\d+$/.test(storageKey.slice(prefix.length))) continue;
+      const draft = parseStoredDraft(localStorage.getItem(storageKey));
+      if (draft) candidates.push({ storageKey, draft });
+    }
+  } catch {
+    return null;
+  }
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+function writeStorage(key: DraftKey, draft: ChatDraft | null): boolean {
+  const identity = draftKeyIdentity(key);
+  try {
+    const currentRaw = localStorage.getItem(identity);
+    // localStorage has no atomic compare-and-set; re-read to catch a synchronous cross-tab interleave before committing.
+    const stableRaw = localStorage.getItem(identity);
+    const expectedRaw = durableDraftRaw.get(identity);
+    if (stableRaw !== currentRaw || currentRaw !== expectedRaw) {
+      reportDraftPersistenceIssue(key, "conflict");
+      return false;
+    }
+    if (draft) {
+      const raw = JSON.stringify(draft);
+      localStorage.setItem(identity, raw);
+      durableDraftRaw.set(identity, raw);
+    } else {
+      localStorage.removeItem(identity);
+      durableDraftRaw.set(identity, null);
+    }
+    draftPersistenceIssues.delete(identity);
     return true;
   } catch {
-    // Never leave an older durable draft that can masquerade as the current
-    // value after reload. The in-memory copy remains available for this view.
-    try { localStorage.removeItem(draftKeyIdentity(key)); } catch { /* best effort */ }
+    // Keep the last durable copy. The in-memory draft remains available for this view.
+    reportDraftPersistenceIssue(key, "unavailable");
     return false;
   }
 }
@@ -160,10 +219,32 @@ export function getDraft(key: DraftKey): ChatDraft | null {
   const mem = drafts.get(identity);
   if (mem) return cloneDraft(mem);
   if (typeof localStorage !== "undefined") {
+    if (durableDraftRaw.has(identity)) {
+      try {
+        if (localStorage.getItem(identity) !== durableDraftRaw.get(identity)) {
+          reportDraftPersistenceIssue(key, "conflict");
+          return null;
+        }
+      } catch {
+        reportDraftPersistenceIssue(key, "unavailable");
+        return null;
+      }
+    }
     const stored = readStorage(key);
     if (stored) {
       drafts.set(identity, cloneDraft(stored));
       return cloneDraft(stored);
+    }
+    if (typeof key === "string" && key.startsWith("new:")) {
+      const migrated = readLegacyNewSessionDraft(key);
+      if (migrated) {
+        const draft = cloneDraft(migrated.draft);
+        drafts.set(identity, draft);
+        if (writeStorage(key, draft)) {
+          try { localStorage.removeItem(migrated.storageKey); } catch { /* best effort */ }
+        }
+        return cloneDraft(draft);
+      }
     }
   }
   return null;
@@ -212,10 +293,7 @@ export function setRecalledDraft(key: DraftKey, draft: ChatDraft, operationId: s
     ...(typeof previous?.autoCompactionEnabled === "boolean" ? { autoCompactionEnabled: previous.autoCompactionEnabled } : {}),
     recalledQueueOperations: operations,
   });
-  let durable = false;
-  try {
-    if (typeof localStorage !== "undefined") { localStorage.setItem(draftKeyIdentity(key), JSON.stringify(saved)); durable = true; }
-  } catch { /* The server recovery inbox remains the durable attachment owner. */ }
+  const durable = typeof localStorage !== "undefined" ? writeStorage(key, saved) : false;
   drafts.set(draftKeyIdentity(key), saved);
   return { durable };
 }
@@ -224,9 +302,35 @@ export function isRecalledDraftDurable(key: DraftKey, operationId: string): bool
   return readStorage(key)?.recalledQueueOperations?.includes(operationId) === true;
 }
 
-export function clearDraft(key: DraftKey): void {
+export function clearDraft(key: DraftKey): boolean {
+  const identity = draftKeyIdentity(key);
+  if (typeof localStorage !== "undefined") {
+    if (draftPersistenceIssues.get(identity) === "unavailable" && durableDraftRaw.get(identity)) return false;
+    if (!durableDraftRaw.has(identity)) readStorage(key);
+    if (!writeStorage(key, null)) return false;
+  }
   drafts.delete(draftKeyIdentity(key));
-  if (typeof localStorage !== "undefined") writeStorage(key, null);
+  return true;
+}
+
+export function consumeSubmittedDraft(key: DraftKey, submitted: ChatDraft): boolean {
+  const identity = draftKeyIdentity(key);
+  const memory = drafts.get(identity);
+  if (typeof localStorage !== "undefined") {
+    try {
+      const raw = localStorage.getItem(identity);
+      const stored = parseStoredDraft(raw);
+      if (raw && !stored) return false;
+      if (stored && !samePromptDraft(stored, submitted)) return false;
+      if (stored && !writeStorage(key, null)) return false;
+    } catch {
+      reportDraftPersistenceIssue(key, "unavailable");
+      return false;
+    }
+  }
+  if (memory && !samePromptDraft(memory, submitted)) return false;
+  if (memory) drafts.delete(identity);
+  return true;
 }
 
 export function mergeRestoredSubmissionText(submitted: string, current: string): string {
@@ -277,8 +381,13 @@ export function restoreDraftSubmission(
   text: string,
   images?: ChatDraftImage[],
   quotes?: QuoteContextItem[],
-): ChatDraft {
-  const current = getDraft(key) ?? { value: "", images: [] };
+  intentId?: string,
+): ChatDraft | null {
+  const stored = getDraft(key);
+  if (intentId) {
+    return stored && samePromptDraft(stored, { value: text, images: images ?? [], quotes, intentId }) ? stored : null;
+  }
+  const current = stored ?? { value: "", images: [] };
   const restored = mergeRestoredSubmissionDraft(
     text,
     images,

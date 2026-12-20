@@ -2,6 +2,7 @@
 
 import Image from "next/image";
 import { useState, type FormEvent } from "react";
+import { EyeIcon, EyeOffIcon } from "@/components/PasswordIcons";
 import { useI18n } from "@/hooks/useI18n";
 import { safeLoginDestination } from "@/lib/login-destination";
 
@@ -13,6 +14,7 @@ function safeDestination(): string {
 export default function LoginPage() {
   const { t } = useI18n();
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -22,6 +24,8 @@ export default function LoginPage() {
     const seconds = Number(response.headers.get("retry-after"));
     return t("auth.tooManyAttempts", { seconds: Number.isFinite(seconds) && seconds > 0 ? seconds : 1 });
   };
+
+  const visibilityLabel = showPassword ? t("auth.hidePassword") : t("auth.showPassword");
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -60,15 +64,29 @@ export default function LoginPage() {
             <label className="web-login-label" htmlFor="web-login-password">{t("auth.password")}</label>
             <input
               id="web-login-password"
-              type="password"
+              type={showPassword ? "text" : "password"}
               value={password}
-              onChange={(event) => setPassword(event.target.value)}
+              onChange={(event) => {
+                setPassword(event.target.value);
+                if (!event.target.value) setShowPassword(false);
+              }}
               placeholder={t("auth.password")}
               autoComplete="current-password"
               autoFocus
               required
               disabled={busy}
             />
+            <button
+              type="button"
+              className="web-login-reveal"
+              aria-label={visibilityLabel}
+              title={visibilityLabel}
+              onPointerDown={(event) => event.preventDefault()}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => setShowPassword((visible) => !visible)}
+            >
+              {showPassword ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
+            </button>
             <button type="submit" disabled={busy || !password}>
               <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <line x1="2" y1="7" x2="11" y2="7" />

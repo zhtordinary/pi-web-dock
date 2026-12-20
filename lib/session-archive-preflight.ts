@@ -4,13 +4,14 @@ import { getRpcSession, getRpcSessionTree } from "./rpc-manager";
 import { getSessionBackgroundRunIds } from "./subagent-activity";
 import { readSiblingExecution, readSiblingRuntimeGeneration } from "./session-channel-control";
 import { getPiSessionRoots, readSessionArchiveMembers } from "./session-archive";
-import { reserveArchiveIntent, type ArchiveInitialRuntime } from "./session-archive-intent";
+import { reserveArchiveIntent, type ArchiveInitialRuntime, type SessionMoveDestination } from "./session-archive-intent";
 
 /** Capture live owners before acknowledging admission; absent files stay locked until commit. */
-export async function reserveObservedArchiveIntent(input: { operationId: string; deviceId: string; sessionId: string; source: string }) {
+export async function reserveObservedSessionMoveIntent(input: { operationId: string; deviceId: string; sessionId: string; source: string; destination?: SessionMoveDestination; allowReaderOwnedRecentWrite?: boolean }) {
   const roots = getPiSessionRoots();
   const releases: Array<() => void> = [];
   const shared = new Set<string>();
+  const reason = (suffix: string) => `${input.destination === "delete" ? "delete" : "archive"}_${suffix}`;
   const lease = (id: string) => {
     try { releases.push(acquireSessionLifecycleLease(roots.agentDir, id, "exclusive")); }
     catch (error) {
@@ -31,15 +32,15 @@ export async function reserveObservedArchiveIntent(input: { operationId: string;
     for (const id of [...ids].filter((id) => id !== input.sessionId).sort()) {
       lease(id);
     }
-    let pendingReason: string | undefined = getRpcSessionTree(input.source).some((session) => !ids.has(session.sessionId)) ? "archive_child_runtime_not_persisted" : undefined;
+    let pendingReason: string | undefined = getRpcSessionTree(input.source).some((session) => !ids.has(session.sessionId)) ? reason("child_runtime_not_persisted") : undefined;
     const locked = new Set<string>();
     for (const [path, id] of members) {
-      if (getSessionBackgroundRunIds({ id, path }).length) pendingReason = "archive_session_busy";
+      if (getSessionBackgroundRunIds({ id, path }).length) pendingReason = reason("session_busy");
       try { releases.push(acquireStateWriteLock(path)); locked.add(id); }
       catch (error) { if ((error as { code?: string }).code !== "ELOCKED") throw error; }
     }
     const sibling = await readSiblingExecution();
-    if (!sibling.complete) pendingReason ??= "archive_coordination_unavailable";
+    if (!sibling.complete) pendingReason ??= reason("coordination_unavailable");
     const initialRuntimes: ArchiveInitialRuntime[] = [];
     for (const id of ids) {
       const local = getRpcSession(id);
@@ -53,18 +54,22 @@ export async function reserveObservedArchiveIntent(input: { operationId: string;
         try {
           const generation = await readSiblingRuntimeGeneration(id);
           if (generation) initialRuntimes.push({ sessionId: id, location: "sibling", runtimeGeneration: generation });
-          else pendingReason ??= "archive_coordination_unavailable";
-        } catch { pendingReason ??= "archive_coordination_unavailable"; }
+          else pendingReason ??= reason("coordination_unavailable");
+        } catch { pendingReason ??= reason("coordination_unavailable"); }
       } else if (!localAlive) {
-        pendingReason ??= "archive_session_busy";
+        pendingReason ??= reason("session_busy");
       }
     }
-    if ([...shared].some((id) => !initialRuntimes.some((runtime) => runtime.sessionId === id))) pendingReason ??= "archive_session_busy";
+    if ([...shared].some((id) => !initialRuntimes.some((runtime) => runtime.sessionId === id))) pendingReason ??= reason("session_busy");
     return await reserveArchiveIntent({ operationId: input.operationId, deviceId: input.deviceId, sessionId: input.sessionId,
-      initialRuntimes, ...(pendingReason ? { reason: pendingReason } : {}) });
+      initialRuntimes, destination: input.destination, allowReaderOwnedRecentWrite: input.allowReaderOwnedRecentWrite, ...(pendingReason ? { reason: pendingReason } : {}) });
   } catch (error) {
     if ((error as { code?: string }).code !== "archive_lifecycle_unavailable") throw error;
     return await reserveArchiveIntent({ operationId: input.operationId, deviceId: input.deviceId, sessionId: input.sessionId,
-      initialRuntimes: [], reason: "archive_session_busy" });
+      initialRuntimes: [], destination: input.destination, allowReaderOwnedRecentWrite: input.allowReaderOwnedRecentWrite, reason: reason("session_busy") });
   } finally { for (const release of releases.reverse()) release(); }
+}
+
+export async function reserveObservedArchiveIntent(input: { operationId: string; deviceId: string; sessionId: string; source: string }) {
+  return reserveObservedSessionMoveIntent({ ...input, destination: "archive" });
 }

@@ -16,13 +16,13 @@ test("file editing uses one native textarea surface", () => {
   assert.match(source, /editDraftRef\.current = nextDirty/);
   assert.match(source, /initialEditDraftRef/);
   assert.match(source, /nextState\.editDraft = editDraftRef\.current/);
-  assert.match(source, /setDirty\(draft\.content !== loaded\.content\)/);
+  assert.match(source, /setDirty\(isFileDraftDirty\(draft\)\)/);
   assert.match(source, /method: "PUT"/);
   assert.match(source, /onDirtyChange\?: \(dirty: boolean\) => void/);
 });
 
 test("a restored draft remains visible but cannot overwrite a non-editable file", () => {
-  assert.match(source, /setEditText\(draft\.content\)/);
+  assert.match(source, /setEditText\(draft\.text\)/);
   assert.match(source, /displayedEditError = data && !data\.editable \? t\("files\.editUnavailable"\) : editError/);
   assert.match(source, /if \(!data\.editable\) \{\s*setEditError\(t\("files\.editUnavailable"\)\);\s*return;/);
   assert.match(source, /disabled=\{!dirty \|\| isSaving \|\| !data\?\.editable\}/);

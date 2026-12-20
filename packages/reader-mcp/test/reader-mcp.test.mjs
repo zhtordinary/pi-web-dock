@@ -3166,20 +3166,15 @@ test("ask_user_question manual input follows its new request instead of replayin
   assert.deepEqual(reader.requests.filter((item) => item.method === "POST").map((item) => item.body.questionId), ["select-1", "manual-input-2"]);
 });
 
-test("UI snapshots preserve unsupported custom UI while closed runtimes expose no stale requests", async (t) => {
+test("UI snapshots reject custom UI requests and expose no stale requests after close", async (t) => {
   const custom = { ...fixtureUiRequest("custom-1", "custom"), responseSchema: { kind: "custom", supported: false, allowFreeText: false } };
   const reader = await createMockReaderServer({ uiSnapshot: fixtureUiSnapshot({ requests: [fixtureUiRequest(), custom] }) }); t.after(() => reader.close());
   const client = await managedClient(t, reader);
-  assert.deepEqual((await client.tool("reader_read_live_events", { sessionId: "active-001", mode: "ui_requests" })).requests[1], custom);
-  await Promise.all([client.call("resources/subscribe", { uri: UI_URI }), client.call("resources/subscribe", { uri: UI_URI })]);
-  assert.equal(reader.requests.filter((item) => item.query.stream === "1").length, 1);
+  const result = await client.tool("reader_read_live_events", { sessionId: "active-001", mode: "ui_requests" });
+  assert.match(result.error, /contract mismatch/);
   reader.updateUiSnapshot(fixtureUiSnapshot({ revision: 2, runtimeStatus: "closed", requests: [] }));
-  await client.nextNotification();
-  reader.endUiStreams();
-  const closed = JSON.parse((await client.call("resources/read", { uri: UI_URI })).contents[0].text);
-  assert.equal(closed.subscription.status, "closed");
+  const closed = await client.tool("reader_read_live_events", { sessionId: "active-001", mode: "ui_requests" });
   assert.deepEqual(closed.requests, []);
-  assert.equal(client.notifications.length, 0);
 });
 
 test("UI SSE tolerates UTF-8/multiline framing and rejects a revision regression", async (t) => {

@@ -1,8 +1,16 @@
 import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { createJiti } from "jiti";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { GenCapability } from "./gen-capabilities";
 
+export interface GenerationPublicPricingFallback {
+  unit: "image" | "call" | "million-tokens";
+  rows: { name: string; amount: number; unit?: "image" | "call" | "million-tokens" }[];
+  source: string;
+  sourceUrl?: string;
+  effectiveAt?: string;
+}
 interface GenerationProvider { baseUrl?: string; backend?: "sync" | "async-task" | "chat-completions"; models?: (string | { id?: string; name?: string })[] }
 interface GenerationConfig {
   genEnabled: "on" | "off";
@@ -17,6 +25,7 @@ interface GenerationConfig {
   outputDirGlobal?: string;
   outputDirProject?: string;
   providers: Record<string, GenerationProvider>;
+  publicPricing?: Record<string, GenerationPublicPricingFallback>;
 }
 type OptionField = "size" | "resolution" | "quality" | "version";
 export interface ImageGenerationPackage {
@@ -25,6 +34,7 @@ export interface ImageGenerationPackage {
   OPENAI_IMAGE_MODELS: string[];
   GEN_OPTION_KEYS: Record<OptionField, string>;
   genProviderModels(provider: GenerationProvider): string[];
+  genPublicPricingFallback?(config: Pick<GenerationConfig, "publicPricing"> | undefined, provider: string, model: string): GenerationPublicPricingFallback | undefined;
   generationPanelCapabilities(provider?: string, agentDir?: string, cwd?: string, backend?: "sync" | "async-task" | "chat-completions"): Record<string, GenCapability>;
   generationSessionConfig(entries: unknown[]): Record<string, unknown>;
   resolveEffectiveConfig(entries: unknown[], cwd: string, agentDir?: string): GenerationConfig;
@@ -41,9 +51,22 @@ export function loadImageGenerationPackage(agentDir = getAgentDir()): ImageGener
       join(agentDir, "packages", "pi-image-generation", "config.ts"),
     ) as ImageGenerationPackage;
     if (loaded.IMAGE_GENERATION_CONFIG_API_VERSION !== 1 || !["resolveEffectiveConfig", "generationPanelCapabilities", "generationSessionConfig", "projectGenerationConfigPath", "genProviderModels", "readGenOptionUnsets", "mergeSessionGenOptions", "clearSessionGenOptions"]
+      // SAFETY: the API-version and function checks above establish the runtime package contract.
       .every((key) => typeof (loaded as unknown as Record<string, unknown>)[key] === "function")) throw new Error("Incompatible image package contract");
     return loaded;
   } catch {
     throw new Error("Image generation package is unavailable or incompatible. Install or update pi-image-generation; Reader cannot substitute generation rules.");
   }
+}
+
+/** Configured manual public rates, or nothing when the file is unreadable. */
+export function readPublicPricingConfig(agentDir = getAgentDir()): Pick<GenerationConfig, "publicPricing"> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(agentDir, "image-generation.json"), "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const pricing = (parsed as { publicPricing?: unknown }).publicPricing;
+    return pricing && typeof pricing === "object" && !Array.isArray(pricing)
+      ? { publicPricing: pricing as Record<string, GenerationPublicPricingFallback> }
+      : undefined;
+  } catch { return undefined; }
 }

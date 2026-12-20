@@ -21,6 +21,8 @@ export interface SessionTailRead {
   readonly fileIno: number;
   readonly header: SessionHeader;
   readonly entries: SessionEntry[];
+  /** Whether the bounded read includes every entry in the file. */
+  readonly coversEntireFile: boolean;
   /** The last complete entry before the bounded tail, when it is available. */
   readonly beforeEntryId: string | null;
   /** The physically latest parsed entry in the tail. */
@@ -810,6 +812,7 @@ function readTailOnce(path: string, includeHistoryMetadata = false): SessionTail
       fileIno: before.ino,
       header,
       entries,
+      coversEntireFile: start === 0,
       beforeEntryId: startsAtBoundary && start > 0 ? parsePreviousEntry(fd, start) : null,
       rawLeafId: entries.at(-1)?.id ?? null,
       effectiveLeafId: metadata?.effectiveLeafId ?? entries.at(-1)?.id ?? null,
@@ -878,6 +881,7 @@ async function readTailOnceAsync(path: string, includeHistoryMetadata: boolean):
       fileIno: before.ino,
       header,
       entries,
+      coversEntireFile: start === 0,
       beforeEntryId,
       rawLeafId: entries.at(-1)?.id ?? null,
       effectiveLeafId: metadata?.effectiveLeafId ?? entries.at(-1)?.id ?? null,

@@ -10,10 +10,11 @@ import { agentEndErrorMessage, agentEndWasAborted, isNestedToolExecutionEvent } 
 import { AgentCommandError, isPromptRejectedError } from "../lib/agent-client.ts";
 const jiti = createJiti(import.meta.url, { fsCache: false });
 const { TranscriptReader } = await jiti.import("../lib/transcript-reader.ts");
+const { normalizeFastModeSelection } = await jiti.import("../lib/fast-mode.ts");
 const { resetHistoryViewCacheForTests } = await jiti.import("../lib/session-view-cache.ts");
 import { BranchNavigation, canWriteBranch, promptWritePosition } from "../lib/branch-navigation.ts";
 import { CONFIGURED_TOOL_PRESET, getPresetFromToolNames } from "../lib/tool-presets.ts";
-import { QueuedDraftProjection, readQueuedDraftState, recalledQueuedDrafts, getPendingQueueRecall, savePendingQueueRecall, clearPendingQueueRecall, queuedImageCount, getQueueRecallOperation, beginQueueRecallOperation, markQueueRecallRestored, assertUserQueueRecall, clearQueueRecallOperation } from "../lib/queued-draft.ts";
+import { QueuedDraftProjection, readQueuedDraftState, recalledQueuedDrafts, getPendingQueueRecall, savePendingQueueRecall, clearPendingQueueRecall, queuedImageCount, getQueueRecallOperation, beginQueueRecallOperation, markQueueRecallRestored, clearQueueRecallOperation } from "../lib/queued-draft.ts";
 
 const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
 const route = await readFile(new URL("../app/api/sessions/[id]/route.ts", import.meta.url), "utf8");
@@ -119,6 +120,14 @@ const handleAgentEventSource = source.slice(
   source.indexOf("  const handleAgentEvent = useCallback"),
   source.indexOf("  handleAgentEventRef.current = handleAgentEvent"),
 );
+
+test("session info events refresh the visible session title", () => {
+  assert.match(handleAgentEventSource, /case "session_info_changed": \{[\s\S]*?onSessionInfoChanged\?\.\(\)/);
+  assert.match(chatWindowSource, /onSessionInfoChanged\?: \(\) => void/);
+  assert.match(chatWindowSource, /onSessionInfoChanged, onAttentionNeeded/);
+  assert.match(appShellSource, /onSessionInfoChanged=\{handleSessionInfoChanged\}/);
+});
+
 function extractHistorySources(hookSource) {
   return {
     loadSessionSource: hookSource.slice(
@@ -142,6 +151,7 @@ function extractHistorySources(hookSource) {
 
 function installRuntimeState(ctx) {
   ctx.useCallback ??= fn => fn;
+  ctx.onSessionInfoChanged ??= () => {};
   ctx.canWriteBranch ??= canWriteBranch;
   ctx.crypto ??= globalThis.crypto;
   ctx.AbortSignal ??= AbortSignal;
@@ -157,6 +167,7 @@ function installRuntimeState(ctx) {
   ctx.setAutoCompactionEnabled ??= (value) => { ctx.autoCompactionEnabled = value; };
   ctx.setLiveModel ??= (value) => { ctx.liveModel = value; };
   ctx.setLiveThinkingLevel ??= (value) => { ctx.liveThinkingLevel = value; };
+  ctx.normalizeFastModeSelection ??= normalizeFastModeSelection;
   ctx.branchScopeRef ??= { current: `local:${ctx.sessionIdRef?.current ?? "s"}` };
   ctx.remotePeerRef ??= { current: null };
   ctx.sessionPathRef ??= { current: undefined };
@@ -366,6 +377,7 @@ function createRefreshHarness({ hookSource = source, realTerminalHelpers = false
     sessionLoadGenerationRef: { current: 1 },
     blockingLoadOwnerRef: { current: null },
     pendingSessionLoadRef: { current: null },
+    loadSessionRef: { current: null },
     sessionViewValidationPendingRef: { current: false },
     fullHistoryExpandedRef: { current: false },
     modelSwitchPendingRef: { current: false },
@@ -461,6 +473,7 @@ function createRefreshHarness({ hookSource = source, realTerminalHelpers = false
     queuedDraftProjectionRef: { current: new QueuedDraftProjection() },
     pendingUserMessageCountsRef: { current: new Map() },
     sessionStatePendingRef: { current: false },
+    loadSessionRef: { current: null },
     sdkAgentActiveRef: { current: false },
     rpcPromptPendingRef: { current: false },
     agentRunningRef: { current: false },
@@ -1368,6 +1381,7 @@ test("late agent_end transcript reload cannot overwrite a newer run", async () =
     sessionLoadGenerationRef: { current: 0 },
     blockingLoadOwnerRef: { current: null },
     pendingSessionLoadRef: { current: null },
+    loadSessionRef: { current: null },
     transcriptMutationRevisionRef: { current: 0 },
     branchRef: { current: { observeRuntime() {}, state: { phase: "current" } } },
     stateRunRevisionRef: { current: 7 },
@@ -1470,6 +1484,7 @@ test("keeps a readable transcript when remote branch position is temporarily unk
     sessionLoadGenerationRef: { current: 0 },
     blockingLoadOwnerRef: { current: null },
     pendingSessionLoadRef: { current: null },
+    loadSessionRef: { current: null },
     transcriptMutationRevisionRef: { current: 0 },
     branchRef: { current: { observeRuntime() {}, state: { phase: "unknown" } } },
     stateRunRevisionRef: { current: 0 },
@@ -1610,6 +1625,8 @@ test("new-session promotion rekeys drafts before publishing the real session", (
     source.indexOf("  const ensureNewSession = useCallback"),
   );
 
+  assert.match(promoteSource, /pendingPromptMatchesDraft\(/);
+  assert.match(promoteSource, /draftIntentId: owner\?\.draftIntentId/);
   assert.match(promoteSource, /const ownedDraftKey = sessionDraftKey\(sid, promotionPeer\)/);
   assert.match(promoteSource, /draftKeyAliasesRef\.current\.set\(provisionalDraftKey, ownedDraftKey\)/);
   assert.match(promoteSource, /for \(let attempt = 0; attempt < 3; attempt \+= 1\)/);
@@ -1770,21 +1787,17 @@ test("fresh-session drafts are preserved across session navigation and rejected 
   );
 
   assert.match(restoreSource, /destinationDraftKey/);
-  assert.match(restoreSource, /restoreDraftSubmission\(destinationDraftKey, text, draftImages, quotes\)/);
+  assert.match(restoreSource, /restoreDraftSubmission\(destinationDraftKey, text, draftImages, quotes, intentId\)/);
 });
 
-test("archive-created new drafts do not adopt prompts already attached to another session", () => {
+test("new sessions only automatically recover prompts owned by the current session or draft", () => {
   const refreshStart = source.indexOf("        const entries = all.filter((entry) =>");
   const refreshEnd = source.indexOf("        const next =", refreshStart);
   assert.ok(refreshStart >= 0 && refreshEnd > refreshStart);
   const refreshSource = source.slice(refreshStart, refreshEnd);
-  assert.match(refreshSource, /isNew && !sid && newSessionCwd && !entry\.sessionId && entry\.createCwd === newSessionCwd/);
-
-  const matchesNewDraftCwd = (entry, isNew, sid, cwd) => Boolean(
-    isNew && !sid && cwd && !entry.sessionId && entry.createCwd === cwd,
-  );
-  assert.equal(matchesNewDraftCwd({ sessionId: "archived-session", createCwd: "/project" }, true, null, "/project"), false);
-  assert.equal(matchesNewDraftCwd({ createCwd: "/project" }, true, null, "/project"), true);
+  assert.match(refreshSource, /entry\.peer === peer && \(belongs\(entry\) \|\| sameComposerSlot\(entry\)\)/);
+  assert.match(source, /pendingPromptMatchesDraft\(entry, composerDraftKey, currentDraft\)/);
+  assert.match(source, /if \(!belongs\(entry\)/);
 });
 
 test("streaming submissions cannot be stranded in an idle direct queue", () => {
@@ -1817,7 +1830,7 @@ function createQueueHarness({ hookSource = source, command, ack } = {}) {
   Object.assign(h.ctx, {
     composerDraftKey: "s", editEntryId: null,
     cancelInitialLanding() {}, setPromptAnchorActive() {},
-    QueuedDraftProjection, readQueuedDraftState, recalledQueuedDrafts, getPendingQueueRecall, savePendingQueueRecall, clearPendingQueueRecall, queuedImageCount, getQueueRecallOperation, beginQueueRecallOperation, markQueueRecallRestored, assertUserQueueRecall, clearQueueRecallOperation,
+    QueuedDraftProjection, readQueuedDraftState, recalledQueuedDrafts, getPendingQueueRecall, savePendingQueueRecall, clearPendingQueueRecall, queuedImageCount, getQueueRecallOperation, beginQueueRecallOperation, markQueueRecallRestored, clearQueueRecallOperation,
     queuedDraftProjectionRef: { current: projection },
     queueRecallInFlightRef: { current: false }, serverCopyOperationRef: { current: null },
     setQueueRecallState() {}, refreshQueueRecovery() {}, async ensureQueueRecoveryAvailable() {},
@@ -1982,11 +1995,9 @@ test("plays the wait sound once per request id across ChatWindow mounts", () => 
   // 等待音按 extension UI 请求 id 模块级去重：同一弹窗跨实例挂载
   // （进入/离开会话、后台重挂载、SSE 重连回放）只播报一次。
   assert.match(chatWindowSource, /tryPlaySoundRequest\(waitSoundRequestId\(extensionDialog\.id\), playWaitSoundRef\.current, \(\) => canPlayLocalSound\("wait"\)\)/);
-  assert.match(chatWindowSource, /tryPlaySoundRequest\(waitSoundRequestId\(extensionCustomUi\.id\), playWaitSoundRef\.current, \(\) => canPlayLocalSound\("wait"\)\)/);
   assert.match(chatWindowSource, /playWaitSoundRef\.current/);
   assert.match(chatWindowSource, /statusSoundRequestId\(session\?\.id, "done", serverRunId\)/);
   assert.doesNotMatch(chatWindowSource, /soundedExtensionDialogIdRef/);
-  assert.doesNotMatch(chatWindowSource, /soundedExtensionCustomUiIdRef/);
 });
 
 test("uses one absolute agent-readiness deadline instead of a five-second transport deadline", () => {
@@ -2154,7 +2165,7 @@ test("plays the enabled sound once for each extension dialog", () => {
   assert.match(chatWindowSource, /serverUnattended \?\? unattendedRef\.current/);
 });
 
-test("defers early wait sounds and suppresses custom-ui follow-up after interaction", () => {
+test("defers early wait sounds after an extension dialog interaction", () => {
   assert.match(chatWindowSource, /const \[waitSoundRetry, setWaitSoundRetry\] = useState\(0\)/);
   assert.match(chatWindowSource, /window\.setTimeout\(\(\) => setWaitSoundRetry/);
   assert.match(chatWindowSource, /wasSessionDialogRecentlyInteracted\(session\.id\)/);
@@ -2205,21 +2216,6 @@ test("background sessions delegate completion sounds to the sidebar owner", () =
   assert.match(chatWindowSource, /const ownsCompletionSound = ownsStatusSounds && !background/);
   assert.match(chatWindowSource, /if \(soundEnabledRef\.current && ownsCompletionSound\) \{/);
   assert.match(chatWindowSource, /if \(!ownsStatusSounds \|\| !soundEnabledRef\.current \|\| \(serverUnattended \?\? unattendedRef\.current\)\) return/);
-});
-
-test("keeps extension custom panel text selectable and copyable", () => {
-  assert.match(chatWindowSource, /\.closest\("button"\)/);
-  assert.match(chatWindowSource, /userSelect: "text"/);
-  assert.match(chatWindowSource, /WebkitUserSelect: "text"/);
-  assert.match(chatWindowSource, /copyText\(text \?\? getPanelText\(\)\)/);
-  assert.match(chatWindowSource, /stripAnsi/);
-  assert.match(chatWindowSource, /lines\.map\(stripAnsi\)\.join/);
-  assert.match(chatWindowSource, /event\.key\.toLowerCase\(\) === "c"/);
-  assert.match(chatWindowSource, /onMouseUp=\{\(event\) =>/);
-  assert.match(chatWindowSource, /restoreInputFocus/);
-  assert.match(chatWindowSource, /\.finally\(restoreInputFocus\)/);
-  assert.match(chatWindowSource, /selectedTextRef/);
-  assert.match(chatWindowSource, /getSelectedPanelText/);
 });
 
 test("routes blocking extension requests through deduplicated browser attention notifications", () => {
@@ -2355,7 +2351,7 @@ test("keeps prompt anchor measurement outside the React update cycle", () => {
 });
 
 test("uses the prompt anchor as the only trailing message spacer", () => {
-  assert.match(chatWindowSource, /<div ref=\{promptAnchorSpacerRef\} aria-hidden="true" \/>/);
+  assert.match(chatWindowSource, /<div ref=\{promptAnchorSpacerRef\} data-chat-opening-spacer aria-hidden="true" \/>/);
   assert.doesNotMatch(chatWindowSource, /<div ref=\{messagesEndRef\} \/>/);
   assert.doesNotMatch(chatWindowSource, /bottomComposer(?:Ref|Height|ScrollFrameRef)/);
   assert.doesNotMatch(chatWindowSource, /new ResizeObserver\(updateBottomComposerHeight\)/);
@@ -2386,7 +2382,7 @@ test("gates completion notifications once per prompt run", () => {
 
 test("publishes complete session metrics and refreshes the matching details cache key", () => {
   assert.match(chatWindowSource, /const statsKey = sessionStats \? JSON\.stringify\(sessionStats\) : null;/);
-  assert.match(chatWindowSource, /sessionStatsRefreshRef,/);
+  assert.doesNotMatch(chatWindowSource, /sessionStatsRefreshRef/);
 
   const refreshSource = source.slice(
     source.indexOf("const refreshSessionStats"),
@@ -2394,7 +2390,7 @@ test("publishes complete session metrics and refreshes the matching details cach
   );
   assert.match(refreshSource, /sendAgentCommandR<SessionStatsInfo>\(sid, \{ type: "get_session_stats" \}\)/);
   assert.match(refreshSource, /requestGeneration === sessionStatsRequestGenerationRef\.current/);
-  assert.match(refreshSource, /sessionStatsRefreshRef\.current = refresh/);
+  assert.doesNotMatch(refreshSource, /sessionStatsRefreshRef/);
   assert.match(refreshSource, /modelConfigRevision: modelsRefreshKey/);
   assert.match(refreshSource, /invalidateSessionDetails\(request\)/);
   assert.match(refreshSource, /if \((\(modelsRefreshKey \?\? 0\) > 0)\) \{\s+invalidateSessionDetails\(\{ \.\.\.request, modelConfigRevision: undefined \}\)/);
@@ -2404,8 +2400,13 @@ test("publishes complete session metrics and refreshes the matching details cach
   assert.match(statsSource, /input: sessionUsageTotals\.inputTokens/);
   assert.match(statsSource, /data\?\.stats/);
   assert.match(statsSource, /: baseStats\.tokens/);
+  assert.match(statsSource, /isSyntheticAgyBridgeUsage\(assistant\)/);
   assert.match(refreshSource, /\}, \[ensureSessionCost, invalidateSessionDetailsForSession, modelsRefreshKey, refreshSessionStats, session\?\.id, sessionDetailsVersion\]\)/);
   assert.doesNotMatch(source, /setSessionStatsOverride\(null\);\s+\}, \[messages,/);
+
+  const sessionCommandSource = source.slice(source.indexOf('case "session":'), source.indexOf('case "mcp":'));
+  assert.match(sessionCommandSource, /onSessionStatsPanelOpen\?\.\(\)/);
+  assert.doesNotMatch(sessionCommandSource, /refreshSessionCost|refreshSessionStats|refreshSessionTiming/);
 });
 
 test("wires the current-session automatic compaction toggle", () => {
@@ -2571,16 +2572,17 @@ test("recovering an old-boot recall never rewinds the current runtime queue", as
 });
 
 
-test("mixed custom/user queues are preserved rather than forged into user input", async () => {
-  const h = createQueueHarness();
-  h.ctx.handleAgentEvent({ type: "queue_update", queueSnapshot: queueSnapshot(1, [
+test("mixed custom/user queues recall only the user messages and drop the peer ones", async () => {
+  const mixed = queueSnapshot(1, [
     { itemId: "user", text: "same", hasImages: false },
     { itemId: "peer", role: "custom", customType: "reader.peer-message", text: "peer context", hasImages: false },
-  ]) });
+  ]);
+  const h = createQueueHarness({ command: async () => ({ clearedQueue: mixed, queueSnapshot: queueSnapshot(2) }) });
+  h.ctx.handleAgentEvent({ type: "queue_update", queueSnapshot: mixed });
   await h.ctx.recall();
-  assert.equal(h.calls.length, 0);
-  assert.equal(h.queue.steering.length, 2);
-  assert.equal(h.restored.length, 0);
+  assert.equal(h.calls.filter(call => call.type === "clear_queue").length, 1);
+  assert.deepEqual(h.restored[0].slice(0, 2), ["same", []]);
+  assert.equal(h.queue.steering.length, 0);
 });
 
 test("lost ack response retries ack only without duplicating the restored draft", async () => {

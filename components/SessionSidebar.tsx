@@ -14,7 +14,10 @@ import { openReaderEventSource } from "@/lib/reader-events-client";
 import { loadExplorerOpen } from "@/lib/file-explorer-state";
 import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
 import { sessionDisplayTitle } from "@/lib/session-display";
+import { takeGraphemes, truncateGraphemes } from "@/lib/text-truncate";
 import { useI18n } from "@/hooks/useI18n";
+import { missingCwdFromBody } from "@/lib/missing-cwd";
+import { newSessionCwdIsGone, newSessionCwdOf } from "@/lib/new-session-context";
 import { useScrollbarVisibility } from "@/hooks/useScrollbarVisibility";
 import { isWithinActivityTimeRange } from "@/lib/session-activity-filters";
 import { SessionSearchMatchFilterSelect, SubprojectContextMenu, useSharedActivityFilters } from "./SessionActivityPanel";
@@ -29,7 +32,8 @@ import { useSubagentVisibility, setSubagentVisibility } from "@/hooks/useSubagen
 import { SessionSubprojectMenu } from "./SessionSubprojectMenu";
 import { isSubprojectReorderDragBlocked, useSessionSubprojectPointerDrag } from "@/lib/session-subproject-pointer-dnd";
 import { lineageParentId } from "@/lib/session-lineage";
-import { isHiddenRelation } from "@/lib/session-family";
+import { forkOriginLabelKey, isHiddenRelation } from "@/lib/session-family";
+import { SELECT_WAIT_MS, cancelHoverPrefetch, prefetchSessionView, prefetchSessionViewOnHover, selectWhenSessionViewReady } from "@/lib/session-view-prefetch";
 export { ToolbarIconButton } from "./ToolbarIconButton";
 
 declare global {
@@ -102,6 +106,7 @@ interface WorktreeState {
   /** Canonical path of the checkout containing forCwd, resolved server-side. */
   currentWorktreePath: string | null;
   worktrees: WorktreeEntry[];
+  removedWorktree?: boolean;
 }
 
 interface ValidatedProject {
@@ -489,6 +494,7 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
   const [projectFilter, setProjectFilter] = useState("");
   const [wtFilter, setWtFilter] = useState("");
   const [customPathOpen, setCustomPathOpen] = useState(false);
+  const [newSessionFolderPickerOpen, setNewSessionFolderPickerOpen] = useState(false);
   const [customPathValue, setCustomPathValue] = useState(loadLastCustomCwd);
   const [customPathError, setCustomPathError] = useState<string | null>(null);
   const [customPathValidating, setCustomPathValidating] = useState(false);
@@ -528,6 +534,7 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
   const [wtBusy, setWtBusy] = useState(false);
   const [wtDeletePath, setWtDeletePath] = useState<string | null>(null);
   const [worktreeLoadingCwd, setWorktreeLoadingCwd] = useState<string | null>(null);
+  const [removedCwd, setRemovedCwd] = useState<string | null>(null);
   const wtDropdownRef = useRef<HTMLDivElement>(null);
   const wtNewInputRef = useRef<HTMLInputElement>(null);
   const [internalSessionsOpen, setInternalSessionsOpen] = useState(true);
@@ -629,6 +636,8 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
   const [unreadSessionIds, setUnreadSessionIds] = useState<Set<string>>(() => loadUnreadSessionIds());
   const externalUnreadUpdateRef = useRef<Set<string> | null>(null);
   const previousRunningSessionIdsRef = useRef<Set<string>>(new Set());
+  const pendingRunningRefreshRef = useRef<{ view: boolean; ids: Set<string> }>({ view: showArchived, ids: new Set() });
+  const pendingBackgroundDoneRef = useRef<{ view: boolean; ids: Set<string> }>({ view: showArchived, ids: new Set() });
   const sessionLoadRequestRef = useRef(0);
   const activityLoadRequestRef = useRef(0);
   const sessionLoadInFlightRef = useRef<{ view: boolean; promise: Promise<void> } | null>(null);
@@ -681,7 +690,7 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
     }
   }, [showArchived]);
 
-  const loadSessions = useCallback(async (showLoading = false, force = false) => {
+  const loadSessions = useCallback(async (showLoading = false, force = false, summary = false) => {
     if (currentArchiveViewRef.current !== showArchived) return;
     const previous = sessionLoadInFlightRef.current;
     if (previous?.view === showArchived && !force) return previous.promise;
@@ -691,9 +700,12 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
       if (currentArchiveViewRef.current !== showArchived) return;
       try {
         if (showLoading) setLoading(true);
-        const res = await fetch(showArchived ? `/api/sessions?archived=1${force ? "&force=1" : ""}` : force ? "/api/sessions?force=1" : "/api/sessions", {
-          cache: "no-store",
-        });
+        const params = new URLSearchParams();
+        if (showArchived) params.set("archived", "1");
+        if (force) params.set("force", "1");
+        if (summary && !showArchived) params.set("summary", "1");
+        const query = params.toString();
+        const res = await fetch(`/api/sessions${query ? `?${query}` : ""}`, { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json() as { sessions: SessionInfo[] };
         if (!shouldApplySessionListResponse(requestId, sessionLoadRequestRef.current) || currentArchiveViewRef.current !== showArchived) return;
@@ -752,7 +764,7 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
     previousShowArchivedRef.current = showArchived;
     // Active/Archived is a dataset switch, not a freshness request. Reuse the
     // server list cache here; explicit refreshes and mutations still force it.
-    loadSessions(isFirst || viewChanged, !isFirst && !viewChanged);
+    loadSessions(isFirst || viewChanged, !isFirst && !viewChanged, isFirst && !showArchived);
   }, [loadSessions, refreshKey, showArchived]);
 
   // Browser storage is unavailable during server rendering. Restore the panel
@@ -869,6 +881,18 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
   );
 
   useEffect(() => {
+    const snapshotReady = !loading && sessionListSnapshotView === showArchived;
+    const pendingRunning = pendingRunningRefreshRef.current;
+    const pendingCompleted = pendingBackgroundDoneRef.current;
+    if (pendingRunning.view !== showArchived) {
+      pendingRunning.view = showArchived;
+      pendingRunning.ids.clear();
+    }
+    if (pendingCompleted.view !== showArchived) {
+      pendingCompleted.view = showArchived;
+      pendingCompleted.ids.clear();
+    }
+
     const previous = previousRunningSessionIdsRef.current;
     const completedInBackground = [...previous].filter((id) => !effectiveRunningSessionIds.has(id) && id !== selectedSessionId);
     const newlyRunning = [...effectiveRunningSessionIds].filter((id) => !previous.has(id));
@@ -881,18 +905,35 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
         return next;
       });
     }
-    const hasUnlistedRunningSession = newlyRunning.some(
-      (id) => !allSessions.some((session) => session.id === id),
-    );
-    if (completedInBackground.length > 0 || hasUnlistedRunningSession) {
-      loadSessions(false, true);
+
+    // Running/activity state can arrive before the first list response. Keep
+    // the transition, but do not turn the initial empty snapshot into a forced
+    // disk scan. The pending IDs are reconciled as soon as this view has a
+    // committed first response.
+    if (!snapshotReady) {
+      newlyRunning.forEach((id) => pendingRunning.ids.add(id));
+      completedInBackground.forEach((id) => pendingCompleted.ids.add(id));
     }
-    if (completedInBackground.length > 0) {
-      onBackgroundTaskDone?.(completedInBackground);
+
+    const newlyUnlisted = newlyRunning.some((id) => !allSessions.some((session) => session.id === id));
+    const pendingUnlisted = [...pendingRunning.ids].some((id) => !allSessions.some((session) => session.id === id));
+    const completedForRefresh = snapshotReady
+      ? [...new Set([...completedInBackground, ...pendingCompleted.ids])]
+      : [];
+    const hasUnlistedRunningSession = snapshotReady && (newlyUnlisted || pendingUnlisted);
+    if (snapshotReady && (completedForRefresh.length > 0 || hasUnlistedRunningSession)) {
+      void loadSessions(false, true);
+    }
+    if (snapshotReady) {
+      pendingRunning.ids.clear();
+      pendingCompleted.ids.clear();
+    }
+    if (snapshotReady && completedForRefresh.length > 0) {
+      onBackgroundTaskDone?.(completedForRefresh);
     }
 
     previousRunningSessionIdsRef.current = effectiveRunningSessionIds;
-  }, [effectiveRunningSessionIds, selectedSessionId, allSessions, loadSessions, onBackgroundTaskDone]);
+  }, [effectiveRunningSessionIds, selectedSessionId, allSessions, loadSessions, onBackgroundTaskDone, loading, sessionListSnapshotView, showArchived]);
 
   useEffect(() => {
     if (!selectedSessionId) return;
@@ -1000,9 +1041,10 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
     setWorktreeLoadingCwd(selectedCwd);
     fetch(`/api/worktrees?cwd=${encodeURIComponent(selectedCwd)}`)
       .then((r) => r.json())
-      .then((d: { projectRoot?: string; isGit?: boolean; isTopLevel?: boolean; currentWorktreePath?: string | null; worktrees?: WorktreeEntry[]; error?: string }) => {
+      .then((d: { projectRoot?: string; isGit?: boolean; isTopLevel?: boolean; currentWorktreePath?: string | null; worktrees?: WorktreeEntry[]; removedWorktree?: boolean; reason?: unknown; cwd?: unknown; error?: string }) => {
         if (cancelled) return;
         setWorktreeLoadingCwd(null);
+        setRemovedCwd(d.removedWorktree === true || missingCwdFromBody(d) === selectedCwd ? selectedCwd : null);
         if (d.error || !d.projectRoot) {
           setWorktreeState(null);
           return;
@@ -1014,6 +1056,7 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
           isTopLevel: d.isTopLevel ?? false,
           currentWorktreePath: d.currentWorktreePath ?? null,
           worktrees: d.worktrees ?? [],
+          removedWorktree: d.removedWorktree,
         });
       })
       .catch(() => {
@@ -1191,10 +1234,21 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
   // open session after manually switching worktrees.
   const [sessionRefreshDone, setSessionRefreshDone] = useState(false);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const newSessionProjectRoot = worktreeState?.projectRoot ?? selectedSessionInfo?.projectRoot;
+  const newSessionCwd = newSessionCwdOf(selectedCwd, removedCwd, newSessionProjectRoot);
+  const newSessionCwdGone = newSessionCwdIsGone(selectedCwd, removedCwd, newSessionProjectRoot);
   const handleNewSession = useCallback(async () => {
-    if (!selectedCwd) return;
-    onNewSession?.(`new-${Date.now()}`, selectedCwd, selectedSessionInfo?.subprojectId);
-  }, [onNewSession, selectedCwd, selectedSessionInfo?.subprojectId]);
+    if (!newSessionCwd) return;
+    if (newSessionCwdGone) {
+      setNewSessionFolderPickerOpen(true);
+      return;
+    }
+    onNewSession?.(`new-${Date.now()}`, newSessionCwd, selectedSessionInfo?.subprojectId);
+  }, [newSessionCwd, newSessionCwdGone, onNewSession, selectedSessionInfo?.subprojectId]);
+  const handlePickedNewSessionFolder = useCallback((path: string) => {
+    setNewSessionFolderPickerOpen(false);
+    onNewSession?.(`new-${Date.now()}`, path, selectedSessionInfo?.subprojectId);
+  }, [onNewSession, selectedSessionInfo?.subprojectId]);
   const handleRefreshSessions = useCallback(() => {
     void loadSessions(false, true);
     setSessionRefreshDone(true);
@@ -1203,9 +1257,26 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
   }, [loadSessions]);
 
   const handleSelectSessionFromList = useCallback((s: SessionInfo, searchTerm?: string) => {
-    if (s.cwd && !preserveExplorerContextOnSessionSelect) setSelectedCwd(s.cwd);
-    onSelectSession(s, false, searchTerm);
-  }, [onSelectSession, preserveExplorerContextOnSessionSelect]);
+    const select = () => {
+      if (s.cwd && !preserveExplorerContextOnSessionSelect) setSelectedCwd(s.cwd);
+      onSelectSession(s, false, searchTerm);
+    };
+    if (s.id === selectedSessionId) select();
+    else {
+      const lastActivityMs = Date.parse(s.modified);
+      selectWhenSessionViewReady(
+        s.id,
+        select,
+        SELECT_WAIT_MS,
+        undefined,
+        Number.isFinite(lastActivityMs) ? lastActivityMs : undefined,
+      );
+    }
+  }, [onSelectSession, preserveExplorerContextOnSessionSelect, selectedSessionId]);
+
+  const handleSessionPointerEnter = useCallback((session: SessionInfo) => {
+    if (session.id !== selectedSessionId) prefetchSessionViewOnHover(session.id);
+  }, [selectedSessionId]);
 
   const selectedProject = projectRootFor(selectedCwd);
   const sessionsForDisplay = mergeSelectedSession(allSessions, selectedSessionInfo, showArchived, selectedProject, sessionListSnapshotView === showArchived)
@@ -1567,6 +1638,9 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
       runningSessionIds={effectiveRunningSessionIds}
       unreadSessionIds={unreadSessionIds}
       onSelectSession={handleSelectSessionFromList}
+      onPrefetchSession={handleSessionPointerEnter}
+      onCancelPrefetch={cancelHoverPrefetch}
+      onPrefetchImmediate={(session) => { if (session.id !== selectedSessionId) void prefetchSessionView(session.id); }}
       onRenamed={() => loadSessions(false, true)}
       onSessionDeleted={(id) => { handleSessionDeleted(id); loadSessions(false, true); }}
       onSessionArchived={(id) => { onSessionDeleted?.(id); loadSessions(false, true); }}
@@ -1656,6 +1730,13 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden", cursor: "pointer" }}>
+      {newSessionFolderPickerOpen && (
+        <DirectoryPicker
+          initialPath={undefined}
+          onCancel={() => setNewSessionFolderPickerOpen(false)}
+          onSelect={handlePickedNewSessionFolder}
+        />
+      )}
       {customPathOpen && (
         <DirectoryPicker
           initialPath={customPathValue}
@@ -1682,13 +1763,13 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
           <div style={{ display: "flex", gap: 6 }}>
             <button
               onClick={handleNewSession}
-              disabled={!selectedCwd}
+              disabled={!newSessionCwd}
               style={{
                 display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
                 background: "var(--bg-hover)",
                 border: "1px solid var(--border)",
-                color: selectedCwd ? "var(--text-muted)" : "var(--text-dim)",
-                cursor: selectedCwd ? "pointer" : "not-allowed",
+                color: newSessionCwd ? "var(--text-muted)" : "var(--text-dim)",
+                cursor: newSessionCwd ? "pointer" : "not-allowed",
                 height: 32,
                 paddingLeft: 10,
                 paddingRight: 12,
@@ -1699,16 +1780,18 @@ export function SessionSidebar({ selectedSessionId, selectedSession: selectedSes
                 flexShrink: 0,
                 transition: "background 0.12s, color 0.12s, border-color 0.12s",
               }}
-             title={selectedCwd ? t("sidebar.newSessionTitle", { path: selectedCwd }) : t("sidebar.selectProject")}
+              title={newSessionCwd
+                ? t(newSessionCwdGone ? "sidebar.newSessionFolderGone" : "sidebar.newSessionTitle", { path: newSessionCwd })
+                : t("sidebar.selectProject")}
               onMouseEnter={(e) => {
-                if (!selectedCwd) return;
+                if (!newSessionCwd) return;
                 e.currentTarget.style.background = "var(--bg-selected)";
                 e.currentTarget.style.color = "var(--accent)";
                 e.currentTarget.style.borderColor = "rgba(37,99,235,0.35)";
               }}
               onMouseLeave={(e) => {
                 e.currentTarget.style.background = "var(--bg-hover)";
-                e.currentTarget.style.color = selectedCwd ? "var(--text-muted)" : "var(--text-dim)";
+                e.currentTarget.style.color = newSessionCwd ? "var(--text-muted)" : "var(--text-dim)";
                 e.currentTarget.style.borderColor = "var(--border)";
               }}
             >
@@ -2546,6 +2629,9 @@ function SessionTreeItem({
   runningSessionIds,
   unreadSessionIds,
   onSelectSession,
+  onPrefetchSession,
+  onCancelPrefetch,
+  onPrefetchImmediate,
   onRenamed,
   onSessionDeleted,
   onSessionArchived,
@@ -2567,6 +2653,9 @@ function SessionTreeItem({
   runningSessionIds: Set<string>;
   unreadSessionIds: Set<string>;
   onSelectSession: (s: SessionInfo) => void;
+  onPrefetchSession?: (s: SessionInfo) => void;
+  onCancelPrefetch?: () => void;
+  onPrefetchImmediate?: (s: SessionInfo) => void;
   onRenamed?: () => void;
   onSessionDeleted?: (id: string) => void;
   onSessionArchived?: (id: string) => void;
@@ -2607,6 +2696,9 @@ function SessionTreeItem({
           isRunning={runningSessionIds.has(node.session.id)}
           isUnread={unreadSessionIds.has(node.session.id)}
           onClick={() => onSelectSession(node.session)}
+          onPrefetchSession={onPrefetchSession}
+          onCancelPrefetch={onCancelPrefetch}
+          onPrefetchImmediate={onPrefetchImmediate}
           onRenamed={onRenamed}
           onDeleted={(id) => onSessionDeleted?.(id)}
           onArchived={(id) => onSessionArchived?.(id)}
@@ -2636,6 +2728,9 @@ function SessionTreeItem({
               runningSessionIds={runningSessionIds}
               unreadSessionIds={unreadSessionIds}
               onSelectSession={onSelectSession}
+              onPrefetchSession={onPrefetchSession}
+              onCancelPrefetch={onCancelPrefetch}
+              onPrefetchImmediate={onPrefetchImmediate}
               onRenamed={onRenamed}
               onSessionDeleted={onSessionDeleted}
               onSessionArchived={onSessionArchived}
@@ -2703,6 +2798,9 @@ function SessionItem({
   isRunning,
   isUnread,
   onClick,
+  onPrefetchSession,
+  onCancelPrefetch,
+  onPrefetchImmediate,
   onRenamed,
   onDeleted,
   onArchived,
@@ -2723,6 +2821,9 @@ function SessionItem({
   isRunning?: boolean;
   isUnread?: boolean;
   onClick: () => void;
+  onPrefetchSession?: (s: SessionInfo) => void;
+  onCancelPrefetch?: () => void;
+  onPrefetchImmediate?: (s: SessionInfo) => void;
   onRenamed?: () => void;
   onDeleted?: (id: string) => void;
   onArchived?: (id: string) => void;
@@ -2820,6 +2921,7 @@ function SessionItem({
       onDeleted?.(session.id);
     } catch (error) {
       setDeleteError(error instanceof Error ? error.message : String(error));
+    } finally {
       setDeleting(false);
     }
   }, [lifecycleManagedByParent, session.id, session.transient, onDeleted]);
@@ -2893,13 +2995,18 @@ function SessionItem({
 
   return (
     <div
-      onPointerDown={pointerDrag.onPointerDown}
+      onPointerDown={(event) => {
+        pointerDrag.onPointerDown(event);
+        if (!confirmDelete && !renaming) onPrefetchImmediate?.(session);
+      }}
       onPointerMove={pointerDrag.onPointerMove}
       onPointerUp={pointerDrag.onPointerUp}
       onPointerCancel={pointerDrag.onPointerCancel}
       onClickCapture={pointerDrag.onClickCapture}
       onClick={confirmDelete || renaming ? undefined : () => { setArchiveError(null); setDeleteError(null); onClick(); }}
       onContextMenu={confirmDelete || renaming ? undefined : handleContextMenu}
+      onPointerEnter={confirmDelete || renaming ? undefined : () => onPrefetchSession?.(session)}
+      onPointerLeave={confirmDelete || renaming ? undefined : onCancelPrefetch}
       data-talk-map-highlighted={isHighlighted ? "true" : undefined}
       ref={rowRef}
       onMouseEnter={hover.enter}
@@ -2927,7 +3034,7 @@ function SessionItem({
         /* ── Delete confirmation: same height, two flat buttons ── */
         <>
           <div style={{ flex: 1, minWidth: 0, fontSize: 12, color: "var(--text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {t("sidebar.deleteSession", { title: title.slice(0, 22) + (title.length > 22 ? "…" : "") })}
+            {t("sidebar.deleteSession", { title: truncateGraphemes(title, 22, { ellipsis: "…" }) })}
           </div>
           <div style={{ display: "flex", gap: 5, flexShrink: 0 }}>
             <button
@@ -3004,8 +3111,9 @@ function SessionItem({
               <rect x="5" y="7" width="14" height="11" rx="2" />
               <path d="M9 11h.01M15 11h.01M9 15h6M12 7V4M10 4h4" />
             </svg>
-          ) : (session.parentSessionId || (!session.contextSourceSessionId && depth > 0)) ? (
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-label={t("sessionActivity.forkedSession")} style={{ flexShrink: 0 }}>
+          ) : (session.parentSessionId || session.relation?.kind === "fork" || (!session.contextSourceSessionId && depth > 0)) ? (
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-label={t(forkOriginLabelKey(session.relation))} style={{ flexShrink: 0 }}>
+              <title>{t(forkOriginLabelKey(session.relation))}</title>
               <line x1="6" y1="3" x2="6" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" />
             </svg>
           ) : null}
@@ -3201,7 +3309,9 @@ function SearchResultItem({
     onInteractionChange?.(hit.id, renaming || confirmDelete || busy || Boolean(archiveError));
   }, [archiveError, busy, confirmDelete, hit.id, onInteractionChange, renaming]);
   // Same title source as SessionTreeItem rows.
-  const title = hit.name?.trim() || hit.firstMessage?.trim().split("\n")[0]?.slice(0, 50) || hit.id.slice(0, 12);
+  const title = hit.name?.trim()
+    || takeGraphemes(hit.firstMessage?.trim().split("\n")[0] ?? "", 50)
+    || hit.id.slice(0, 12);
   const lifecycleManagedByParent = hit.relation?.kind === "subagent";
   const archiveTitle = archiveError ?? (lifecycleManagedByParent ? t("sessionActivity.subagentLifecycleRequiresParent") : isRunning ? "Stop the agent before archiving" : (hit.archived ? "Unarchive" : "Archive"));
   const searchLabels = sessionSearchResultSources(hit).map((source) => source === "content"
@@ -3281,7 +3391,7 @@ function SearchResultItem({
       {confirmDelete ? (
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <span style={{ flex: 1, minWidth: 0, fontSize: 11, color: "var(--text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {t("sidebar.deleteSession", { title: title.slice(0, 22) + (title.length > 22 ? "…" : "") })}
+            {t("sidebar.deleteSession", { title: truncateGraphemes(title, 22, { ellipsis: "…" }) })}
           </span>
           <button
             onClick={remove}

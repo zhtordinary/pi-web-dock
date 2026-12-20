@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import { generateSessionTitle } from "@/lib/session-title";
+import { generateSessionTitle, SESSION_TITLE_SOURCE_CUSTOM_TYPE } from "@/lib/session-title";
 import { getRpcSession, startRpcSession } from "@/lib/rpc-manager";
 import { invalidateSessionListCache, resolveSessionPath } from "@/lib/session-reader";
 
@@ -34,6 +34,11 @@ export async function POST(
     }
 
     session.inner.setSessionName(result.title);
+    session.inner.sessionManager.appendCustomEntry(SESSION_TITLE_SOURCE_CUSTOM_TYPE, {
+      version: 1,
+      source: "reader-auto",
+      title: result.title,
+    });
     invalidateSessionListCache({ contentOnly: true });
     return NextResponse.json({ title: result.title, usage: result.usage ?? null });
   } catch (error) {

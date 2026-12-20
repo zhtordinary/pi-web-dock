@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto";
 import fs from "fs";
 import path from "path";
 
+/** Git's metadata directory, including Windows/NTFS spellings. */
+export function isGitName(name: string): boolean {
+  return /^(?:\.git|git~1)[. ]*(?::|$)/i.test(name);
+}
+
 export const UPLOAD_CONFLICT_STRATEGIES = ["error", "overwrite", "skip"] as const;
 export type UploadConflictStrategy = typeof UPLOAD_CONFLICT_STRATEGIES[number];
 
@@ -29,6 +34,10 @@ export function validateUploadFileNames(fileNames: string[]): string | null {
     }
     if (fileName.includes("/") || fileName.includes("\\") || path.basename(fileName) !== fileName) {
       return `File names must not contain a path: ${fileName}`;
+    }
+    if (isGitName(fileName)) return `Cannot upload into .git: ${fileName}`;
+    if (process.platform === "win32" && fileName.includes(":")) {
+      return `Invalid file name: ${fileName}`;
     }
     if (seen.has(fileName)) return `Duplicate file name in upload: ${fileName}`;
     seen.add(fileName);

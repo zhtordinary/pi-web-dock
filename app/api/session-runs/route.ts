@@ -3,11 +3,12 @@ import { projectSessionRuns } from "@/lib/session-run-projection";
 import { readActivityConfig, localDeviceIdentity, configuredPeerList, peerUrlForChannel } from "@/lib/activity-peers";
 import { NextResponse } from "next/server";
 import { attachSessionProjectInfo, mergeSessionLists, readSessionCatalogRows, readSessionIdentityLookup, readSessionInfoReadOnly, resolveParentSessionIdReadOnly, SessionInventoryError, SessionPathConflictError } from "@/lib/session-reader";
-import { listArchiveIntents, projectArchiveIntent } from "@/lib/session-archive-intent";
+import { listSessionMoveIntents, projectSessionMoveIntent } from "@/lib/session-archive-intent";
 import { pendingArchiveSessionIds } from "@/lib/session-archive-visibility";
-import { isSessionArchiveIntentView } from "@/lib/session-activity-types";
+import { isSessionArchiveIntentView, type SessionArchiveStatusUnavailableReason } from "@/lib/session-activity-types";
 import { recordScannedSessionActivityMetadata, type ScannedSessionActivityMetadata } from "@/lib/session-list-scanner";
 import { getSessionTailReadAsync } from "@/lib/session-tail-reader";
+import { compactSessionListInfo } from "@/lib/session-list-payload";
 import { lineageParentId, resolveNearestLineageAncestorAsync } from "@/lib/session-lineage";
 import { isHiddenRelation } from "@/lib/session-family";
 import { getRpcSession, getRpcSessionInfos, getWaitingForUserRpcSessionIds, getWaitingForUserRequests, getRunningRpcSessionIds, restorePersistedQuestionAnalysisJobs } from "@/lib/rpc-manager";
@@ -25,7 +26,7 @@ import { filterSessionsByCategory, readSessionCategoryState, sessionCategoryFrom
 import { isSessionStorageCategory, sessionStorageScopeFor, type SessionStorageScope } from "@/lib/session-storage-scope";
 import { readViewedState } from "@/lib/viewed-state";
 import { applySubprojectAssignments, listSubprojectSortSettings, listSubprojects } from "@/lib/subproject-state";
-import { readSessionRecap } from "@/lib/session-recap";
+import { readEffectiveSessionRecap } from "@/lib/session-recap-branch";
 import { isContinuationPrompt, textContent } from "@/lib/user-question";
 import { startServerPerf } from "@/lib/perf";
 import type {
@@ -34,7 +35,6 @@ import type {
   SessionActivityItem,
   SessionActivityResponse,
   SessionArchiveIntentView,
-  SessionRecapSummary,
   SessionRunRecord,
   SessionActivitySubproject,
 } from "@/lib/session-activity-types";
@@ -50,12 +50,19 @@ interface PeerResult {
   device: SessionActivityDevice;
   sessions: SessionActivityItem[];
   archiveIntents: SessionArchiveIntentView[];
-  archiveStatusUnavailable?: boolean;
+  archiveStatusUnavailable?: SessionArchiveStatusUnavailableReason;
   knownProjects: KnownProjectEntry[];
   subprojects: SessionActivitySubproject[];
   subprojectSortSettings: NonNullable<SessionActivityResponse["subprojectSortSettings"]>;
   /** 该 peer 自述的隐藏清单（含设备自身是否被隐藏）。 */
   hidden?: HiddenState;
+}
+
+type PeerResponseFailureReason = "protocol_unavailable" | "invalid_response";
+type PeerResponseError = Error & { peerReason: PeerResponseFailureReason };
+
+function peerResponseError(reason: PeerResponseFailureReason, message: string): PeerResponseError {
+  return Object.assign(new Error(message), { peerReason: reason });
 }
 
 const readConfig = readActivityConfig;
@@ -91,7 +98,6 @@ async function sessionMetadata(session: SessionInfo, persist: boolean, scanned?:
   let modelName: string | undefined;
   let lastUserMessage: string | undefined;
   let lastAskedAt: string | undefined;
-  let lastRecap: SessionRecapSummary | undefined;
   let newestMessageRole: string | undefined;
   let hasErrorTail = false;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -109,7 +115,6 @@ async function sessionMetadata(session: SessionInfo, persist: boolean, scanned?:
       const model = (entry.data as { model?: unknown }).model;
       if (typeof model === "string" && model.trim()) modelName = model.trim();
     }
-    if (!lastRecap) lastRecap = readSessionRecap(entry);
     if (entry.type !== "message" || !entry.message) continue;
     // The newest message decides whether the session is stuck behind a
     // failed assistant turn: an assistant error entry newer than the last
@@ -127,11 +132,16 @@ async function sessionMetadata(session: SessionInfo, persist: boolean, scanned?:
       }
     }
   }
-  const metadata = { modelName, lastUserMessage, lastAskedAt, lastRecap, hasErrorTail };
-  if (persist) recordScannedSessionActivityMetadata(session.path, {
-    size: tail.fileSize, mtimeMs: tail.fileMtimeMs, ctimeMs: tail.fileCtimeMs, dev: tail.fileDev, ino: tail.fileIno,
-  }, metadata);
-  return metadata;
+  const fingerprint = { size: tail.fileSize, mtimeMs: tail.fileMtimeMs, ctimeMs: tail.fileCtimeMs, dev: tail.fileDev, ino: tail.fileIno };
+  try {
+    const lastRecap = await readEffectiveSessionRecap(session.path, session.id, fingerprint, tail);
+    const metadata = { modelName, lastUserMessage, lastAskedAt, lastRecap, hasErrorTail };
+    if (persist) recordScannedSessionActivityMetadata(session.path, fingerprint, metadata);
+    return metadata;
+  } catch {
+    // A changed or unreadable file cannot safely provide a branch recap.
+    return { modelName, lastUserMessage, lastAskedAt, hasErrorTail };
+  }
 }
 
 function sessionActivity(
@@ -217,9 +227,11 @@ function sessionActivity(
     : unattendedSessionIds.has(session.id));
   return {
     device,
-    session,
-    favorite: favoriteSessionIds.has(session.id),
-    category: categoryBySessionId.get(session.id),
+    // Activity rows only need bounded display/session identity metadata. Keep
+    // the full transcript available through the session history endpoint.
+    session: compactSessionListInfo(session),
+    favorite: !session.archived && favoriteSessionIds.has(session.id),
+    category: session.archived ? undefined : categoryBySessionId.get(session.id),
     // Keep activity project identity aligned with SessionInfo and mutation routes.
     projectKey: session.projectKey ?? project.key,
     projectLabel: project.label,
@@ -242,7 +254,7 @@ function sessionActivity(
   };
 }
 
-type LocalActivityScope = "local" | "hidden" | "favorites" | "to_discuss" | "to_revise" | "completed";
+type LocalActivityScope = "local" | "hidden" | "favorites" | "to_discuss" | "to_revise" | "to_verify" | "completed";
 
 async function buildLocalResponse(includeArchived: boolean, scope: LocalActivityScope, force = false, observeOnly = false, completionView = false, peersSettled?: Promise<unknown>): Promise<SessionActivityResponse> {
   const generatedAt = new Date().toISOString();
@@ -265,6 +277,8 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
     includeArchived ? Promise.resolve([]) : attachSessionProjectInfo(getRpcSessionInfos(), preliminaryFavorites ?? undefined),
   ]);
   const sessions = applySubprojectAssignments(mergeSessionLists(catalog.sessions, runtimeSessions, { includeArchived }));
+  // Context-source lineage is not a native fork parent and must not become one.
+  const canProjectNativeParentSessionId = (session: Pick<SessionInfo, "parentSessionId" | "contextSourceSessionId">): boolean => Boolean(session.parentSessionId) || !session.contextSourceSessionId;
   const loadMetadata = (session: SessionInfo) => sessionMetadata(session, !observeOnly, catalog.activity.get(session.path));
 
   // Reparent orphaned active sessions to their nearest active ancestor if the
@@ -291,7 +305,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
       nearestAncestorByMissingId.set(directParentId, nearest);
     }
     const nearest = nearestAncestorByMissingId.get(directParentId);
-    if (nearest) {
+    if (nearest && canProjectNativeParentSessionId(session)) {
       session.parentSessionId = nearest;
       if (session.relation?.kind === "fork") {
         session.relation.originSessionId = nearest;
@@ -323,21 +337,23 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   const archiveLookup = storedParents && await storedParents;
   if (archiveLookup && !await archiveLookup.isCurrent()) throw new SessionInventoryError("changed");
   await catalog.verify();
-  const intents = listArchiveIntents(device.id);
+  const intents = listSessionMoveIntents(device.id);
   const pendingIds = pendingArchiveSessionIds(intents, sessions);
   // Complete asynchronous enrichment before taking the runtime/queue/run-history cut.
   const siblingExecution = siblingObservation.execution;
   const categoryState = metadata.categories;
   const categoryBySessionId = new Map<string, SessionStorageCategory>();
-  const categorizedIds = new Set([...(categoryState?.to_discuss ?? []), ...(categoryState?.to_revise ?? []), ...(categoryState?.completed ?? [])]);
+  const categorizedIds = new Set([...(categoryState?.to_discuss ?? []), ...(categoryState?.to_revise ?? []), ...(categoryState?.to_verify ?? []), ...(categoryState?.completed ?? [])]);
   for (const id of categorizedIds) {
     const category = sessionCategoryFromState(categoryState, id);
     if (category) categoryBySessionId.set(id, category);
   }
   const categoryScope: SessionStorageCategory | null | undefined = scope === "local"
-    ? null : scope === "to_discuss" || scope === "to_revise" || scope === "completed" ? scope : undefined;
+    ? null : scope === "to_discuss" || scope === "to_revise" || scope === "to_verify" || scope === "completed" ? scope : undefined;
   const storageScope: SessionStorageScope = scope === "local" ? "normal" : scope;
-  const scopedSessions = completionView || categoryScope === undefined ? sessions : filterSessionsByCategory(sessions, categoryState, categoryScope);
+  const scopedSessions = includeArchived || completionView || categoryScope === undefined
+    ? sessions
+    : filterSessionsByCategory(sessions, categoryState, categoryScope);
   const scopedIds = new Set(scopedSessions.map(session => session.id));
   const byId = new Map(sessions.map(session => [session.id, session]));
   for (const session of scopedSessions) {
@@ -349,7 +365,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
       if (!parent) break;
       parentId = lineageParentId(parent);
     }
-    if (parentId && scopedIds.has(parentId)) {
+    if (parentId && scopedIds.has(parentId) && canProjectNativeParentSessionId(session)) {
       session.parentSessionId = parentId;
       if (session.relation?.kind === "fork") session.relation.originSessionId = parentId;
     }
@@ -363,23 +379,25 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   const waitingRequestIdsBySession = new Map(getWaitingForUserRequests().map((entry) => [entry.sessionId, entry.requestIds]));
   const subagentActivityBySession = getSubagentActivityForSessions(sessions);
   const nowMs = Date.now();
-  // 隐藏语义（联动）：设备被隐藏 → 全部会话隐藏；项目 key 被隐藏 → 该项目全部会话隐藏。
+  // 隐藏语义（联动）：设备被隐藏 → 全部活动会话隐藏；项目 key 被隐藏 → 该项目活动会话隐藏。
+  // 归档会话独立于这些收纳状态，只在归档视图按生命周期展示。
   // scope=local 只返回未隐藏项；scope=hidden 只返回被隐藏项；scope=favorites 只返回收藏会话；
-  // scope=to_discuss / to_revise / completed 返回对应收纳分类会话。
+  // scope=to_discuss / to_revise / to_verify / completed 返回对应收纳分类会话。
   const activitySessions = preliminaryFavorites ? scopedSessions.filter((session) => favoriteSessionIds.has(session.id)) : scopedSessions;
   const activities = activitySessions.map((session) => {
     const item = sessionActivity(session, device, records, runningSessionIds, waitingForUserSessionIds, waitingRequestIdsBySession, subagentActivityBySession.get(session.id), nowMs, favoriteSessionIds, categoryBySessionId, metadataById.get(session.id)!, siblingExecution[session.id], unattendedSessionIds);
     const classification = sessionStorageScopeFor({
+      archived: item.session.archived,
       category: item.category,
       favorite: item.favorite === true,
-      hidden: isHiddenInState(hidden, device.id, item.session.id, item.projectKey),
+      hidden: isHiddenInState(hidden, device.id, item.session.id, item.projectKey, item.session.archived),
     });
     return { item, classification };
   })
     .filter(({ item, classification }) => !pendingIds.has(item.session.id) && visibilityAvailable && (completionView || classification === storageScope))
     .map(({ item, classification }) => ({
       ...item,
-      projectHidden: hidden.projects.includes(item.projectKey),
+      projectHidden: !item.session.archived && hidden.projects.includes(item.projectKey),
       favorite: classification === "favorites",
       category: isSessionStorageCategory(classification) ? classification : undefined,
     }))
@@ -388,10 +406,12 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   const archiveIntents = (await Promise.all(intents.map(async (intent): Promise<SessionArchiveIntentView | null> => {
     const session = byId.get(intent.sessionId) ?? await readSessionInfoReadOnly(intent.sessionId).catch(() => null);
     const projectKey = session?.projectKey ?? (session?.cwd ? projectIdentityKey(session.cwd) : "");
-    const classification = sessionStorageScopeFor({ category: categoryBySessionId.get(intent.sessionId),
-      favorite: favoriteSessionIds.has(intent.sessionId), hidden: isHiddenInState(hidden, device.id, intent.sessionId, projectKey) });
+    const classification = sessionStorageScopeFor({ archived: session?.archived,
+      category: categoryBySessionId.get(intent.sessionId),
+      favorite: favoriteSessionIds.has(intent.sessionId),
+      hidden: isHiddenInState(hidden, device.id, intent.sessionId, projectKey, session?.archived) });
     if (!visibilityAvailable || (!completionView && classification !== storageScope)) return null;
-    return { ...projectArchiveIntent(intent), session, device };
+    return { ...projectSessionMoveIntent(intent), session: session ? compactSessionListInfo(session) : null, device };
   }))).filter((intent): intent is SessionArchiveIntentView => intent !== null);
 
   const scopedProjectKeys = new Set(
@@ -406,7 +426,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
     if (!visibilityAvailable) return false;
     const keys = projectPathIdentityKeys(project.path);
     if (scope === "hidden") return deviceHidden || keys.some((candidate) => hidden.projects.includes(candidate));
-    if (scope === "favorites" || scope === "to_discuss" || scope === "to_revise" || scope === "completed") {
+    if (scope === "favorites" || scope === "to_discuss" || scope === "to_revise" || scope === "to_verify" || scope === "completed") {
       return keys.some((candidate) => scopedProjectKeys.has(candidate));
     }
     return !(deviceHidden || keys.some((candidate) => hidden.projects.includes(candidate)));
@@ -505,9 +525,11 @@ async function fetchPeer(peer: { id: string; name: string; url: string }, fetchU
             ? "to_discuss&local=1"
             : scope === "to_revise"
               ? "to_revise&local=1"
-              : scope === "completed"
-                ? "completed&local=1"
-                : "local";
+              : scope === "to_verify"
+                ? "to_verify&local=1"
+                : scope === "completed"
+                  ? "completed&local=1"
+                  : "local";
       // Older peers cannot prove the observe-only contract. Do not fall back to
       // session-runs: that endpoint may resume pending analysis jobs.
       const route = observeOnly ? "/api/reader/session-catalog" : "/api/session-runs";
@@ -516,26 +538,37 @@ async function fetchPeer(peer: { id: string; name: string; url: string }, fetchU
         signal: controller.signal,
         headers: { Accept: "application/json" },
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const payload = await response.json() as Partial<SessionActivityResponse> & {
+      if (!response.ok) throw peerResponseError("invalid_response", `HTTP ${response.status}`);
+      let payload: Partial<SessionActivityResponse> & {
         observation?: { schemaVersion?: number; readOnly?: boolean; runtimeStartAttempted?: boolean; writeSideEffects?: boolean };
       };
-      if (payload.schemaVersion !== 1 || !Array.isArray(payload.sessions)) throw new Error("invalid response");
-      if (!payload.device || payload.device.id !== peer.id) throw new Error("peer identity mismatch");
-      if (completionView && payload.view !== "completion") throw new Error("peer completion view unavailable");
+      try {
+        payload = await response.json() as Partial<SessionActivityResponse> & {
+          observation?: { schemaVersion?: number; readOnly?: boolean; runtimeStartAttempted?: boolean; writeSideEffects?: boolean };
+        };
+      } catch {
+        throw peerResponseError("invalid_response", "invalid response");
+      }
+      if (payload.schemaVersion !== 1 || !Array.isArray(payload.sessions)) throw peerResponseError("invalid_response", "invalid response");
+      if (!payload.device || payload.device.id !== peer.id) throw peerResponseError("invalid_response", "peer identity mismatch");
+      if (completionView && payload.view !== "completion") throw peerResponseError("protocol_unavailable", "peer completion view unavailable");
       if (observeOnly && (payload.observation?.schemaVersion !== 1 || payload.observation.readOnly !== true
         || payload.observation.runtimeStartAttempted !== false || payload.observation.writeSideEffects !== false)) {
-        throw new Error("peer observe-only contract unavailable");
+        throw peerResponseError("protocol_unavailable", "peer observe-only contract unavailable");
       }
       const onlineDevice = { ...device, online: true, lastSeenAt: new Date().toISOString() };
-      const archiveStatusAvailable = Array.isArray(payload.archiveIntents)
-        && payload.archiveIntents.every((intent) => isSessionArchiveIntentView(intent, peer.id));
+      const archiveStatusUnavailable: SessionArchiveStatusUnavailableReason | undefined = payload.archiveIntents === undefined
+        ? "protocol_unavailable"
+        : !Array.isArray(payload.archiveIntents) || !payload.archiveIntents.every((intent) => isSessionArchiveIntentView(intent, peer.id))
+          ? "invalid_response"
+          : undefined;
+      const archiveStatusAvailable = archiveStatusUnavailable === undefined;
       const result: PeerResult = {
         device: onlineDevice,
         metadataWarnings: (payload.metadataWarnings ?? []).filter(warning => warning.deviceId === peer.id),
         sessions: archiveStatusAvailable ? payload.sessions.map((item) => ({ ...item, device: onlineDevice })) : [],
         archiveIntents: archiveStatusAvailable ? payload.archiveIntents!.map((intent) => ({ ...intent, device: onlineDevice })) : [],
-        ...(!archiveStatusAvailable ? { archiveStatusUnavailable: true } : {}),
+        ...(archiveStatusUnavailable ? { archiveStatusUnavailable } : {}),
         knownProjects: (payload.knownProjects ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
         subprojects: (payload.subprojects ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
         subprojectSortSettings: (payload.subprojectSortSettings ?? []).map((entry) => ({ ...entry, deviceId: device.id })),
@@ -544,21 +577,26 @@ async function fetchPeer(peer: { id: string; name: string; url: string }, fetchU
       peerResultCache.set(cacheKey, { fetchedAt: Date.now(), result });
       return result;
     } catch (error) {
+      const peerReason = error instanceof Error && "peerReason" in error
+        && (error.peerReason === "protocol_unavailable" || error.peerReason === "invalid_response")
+        ? error.peerReason
+        : undefined;
+      const reason: SessionArchiveStatusUnavailableReason = peerReason
+        ?? (error instanceof Error && error.name === "AbortError" ? "timeout" : "offline");
+      const online = reason === "protocol_unavailable" || reason === "invalid_response";
       const result: PeerResult = {
-        device: {
-          ...device,
-          online: false,
-          error: error instanceof Error && error.name === "AbortError" ? "timeout" : "offline",
-        },
+        device: online
+          ? { ...device, online: true, lastSeenAt: new Date().toISOString() }
+          : { ...device, online: false, error: reason === "timeout" ? "timeout" : "offline" },
         sessions: [],
         archiveIntents: [],
-        archiveStatusUnavailable: true,
+        archiveStatusUnavailable: reason,
         knownProjects: [],
         subprojects: [],
         subprojectSortSettings: [],
         hidden: { sessions: [], projects: [], devices: [], visibleSessions: [] },
       };
-      peerResultCache.set(cacheKey, { fetchedAt: Date.now(), result, failed: true });
+      peerResultCache.set(cacheKey, { fetchedAt: Date.now(), result, failed: !online });
       return result;
     } finally {
       clearTimeout(timeout);
@@ -607,10 +645,10 @@ export async function GET(req: Request) {
       }
     }
     const scopeParam = params.get("scope");
-    const validScopes: LocalActivityScope[] = ["local", "hidden", "favorites", "to_discuss", "to_revise", "completed"];
+    const validScopes: LocalActivityScope[] = ["local", "hidden", "favorites", "to_discuss", "to_revise", "to_verify", "completed"];
     const scope = validScopes.includes(scopeParam as LocalActivityScope) ? (scopeParam as LocalActivityScope) : "all";
     const hiddenScope = scope === "hidden";
-    const collectionScope = hiddenScope || scope === "favorites" || scope === "to_discuss" || scope === "to_revise" || scope === "completed";
+    const collectionScope = hiddenScope || scope === "favorites" || scope === "to_discuss" || scope === "to_revise" || scope === "to_verify" || scope === "completed";
     const localScope: LocalActivityScope = hiddenScope ? "hidden" : collectionScope ? (scope as LocalActivityScope) : "local";
     const localOnly = params.get("local") === "1";
     const aggregatePeers = scope !== "local" && !localOnly;
@@ -655,7 +693,7 @@ export async function GET(req: Request) {
         device: { id: peer.id, name: peer.name, url: peer.url, online: false, error: "offline" },
         sessions: [],
         archiveIntents: [],
-        archiveStatusUnavailable: true,
+        archiveStatusUnavailable: "offline",
         knownProjects: [],
         subprojects: [],
         subprojectSortSettings: [],
@@ -699,7 +737,9 @@ export async function GET(req: Request) {
       devices,
       sessions,
       archiveIntents: [...(local.archiveIntents ?? []), ...normalizedPeerResults.flatMap((result) => result.archiveIntents)],
-      archiveStatusUnavailable: normalizedPeerResults.filter((result) => result.archiveStatusUnavailable).map((result) => result.device.id),
+      archiveStatusUnavailable: normalizedPeerResults.flatMap((result) => result.archiveStatusUnavailable
+        ? [{ deviceId: result.device.id, reason: result.archiveStatusUnavailable }]
+        : []),
       knownProjects,
       subprojects,
       subprojectSortSettings,

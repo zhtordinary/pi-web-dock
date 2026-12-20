@@ -13,19 +13,26 @@ after(() => rm(root, { recursive: true, force: true }));
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
 const settings = await jiti.import("../../../lib/plugin-model-settings.ts");
 const analysisId = "pi-web:skill-trigger-analysis";
+const questionAnalysisId = "pi-web:question-analysis";
 let analysisModel = null;
 let analysisThinking = "auto";
 let analysisRevision = "analysis-0";
+let analysisMaxRetries = 1;
+let questionAnalysisModel = null;
+let questionAnalysisThinking = "off";
+let questionAnalysisRevision = "question-analysis-0";
+let questionAnalysisMaxRetries = 1;
 const descriptor = settings.parsePluginModelDescriptor("fixture", {
   version: 1, label: "Fixture", directory: "fixture",
   model: { kind: "reference", paths: ["inference.suggesterModel", "inference.seederModel"], follow: "session-default" },
   thinking: { paths: ["inference.suggesterThinking", "inference.seederThinking"], fallback: "session-default", options: ["session-default", "auto", "off", "low", "high"] },
   speed: { paths: ["inference.suggesterResponseSpeed", "inference.seederResponseSpeed"] },
+  retry: { paths: ["inference.suggesterMaxRetries", "inference.seederMaxRetries"], fallback: 1 },
 });
 let disposed = 0;
 const resourceConfig = await jiti.import("../../../lib/resource-config-file.ts");
 const mocks = {
-  "@/lib/api-types": { SKILL_TRIGGER_ANALYSIS_PLUGIN_ID: analysisId },
+  "@/lib/api-types": { SKILL_TRIGGER_ANALYSIS_PLUGIN_ID: analysisId, QUESTION_ANALYSIS_PLUGIN_ID: questionAnalysisId },
   "@/lib/plugin-model-settings": { ...settings, discoverPluginModelSettings: () => [descriptor] },
   "@/lib/skill-trigger-analysis": {
     parseSkillTriggerAnalysisModel(value) {
@@ -39,16 +46,42 @@ const mocks = {
       }
       return value.trim();
     },
-    async readSkillTriggerAnalysisModelSetting() { return { model: analysisModel, thinking: analysisThinking, revision: analysisRevision }; },
-    async writeSkillTriggerAnalysisModelSetting(_agentDir, revision, model, thinking = "auto") {
+    async readSkillTriggerAnalysisModelSetting() { return { model: analysisModel, thinking: analysisThinking, fastMode: "default", maxRetries: analysisMaxRetries, revision: analysisRevision }; },
+    async writeSkillTriggerAnalysisModelSetting(_agentDir, revision, model, thinking = "auto", _fastMode = "default", maxRetries = 1) {
       if (revision !== analysisRevision) { const error = new Error("Configuration revision changed"); error.status = 409; throw error; }
       analysisModel = model;
       analysisThinking = thinking;
+      analysisMaxRetries = maxRetries;
       analysisRevision = `analysis-${Date.now()}`;
-      return { model: analysisModel, thinking: analysisThinking, revision: analysisRevision };
+      return { model: analysisModel, thinking: analysisThinking, fastMode: "default", maxRetries: analysisMaxRetries, revision: analysisRevision };
+    },
+  },
+  "@/lib/question-analysis-model-settings": {
+    parseQuestionAnalysisModel(value) {
+      if (value === null) return null;
+      if (!value || typeof value !== "object" || typeof value.provider !== "string" || typeof value.modelId !== "string") throw new Error("Invalid question analysis model setting");
+      return { provider: value.provider.trim(), modelId: value.modelId.trim() };
+    },
+    parseQuestionAnalysisThinking(value) {
+      if (typeof value !== "string" || !["off", "low", "high", "max"].includes(value)) {
+        throw new resourceConfig.ResourceSettingsError("invalid_thinking", "Invalid question analysis thinking level", 400);
+      }
+      return value;
+    },
+    async readQuestionAnalysisModelSetting() {
+      return { model: questionAnalysisModel, thinking: questionAnalysisThinking, fastMode: "default", maxRetries: questionAnalysisMaxRetries, revision: questionAnalysisRevision };
+    },
+    async writeQuestionAnalysisModelSetting(_agentDir, revision, model, thinking = "off", _fastMode = "default", maxRetries = 1) {
+      if (revision !== questionAnalysisRevision) { const error = new Error("Configuration revision changed"); error.status = 409; throw error; }
+      questionAnalysisModel = model;
+      questionAnalysisThinking = thinking;
+      questionAnalysisMaxRetries = maxRetries;
+      questionAnalysisRevision = `question-analysis-${Date.now()}`;
+      return { model: questionAnalysisModel, thinking: questionAnalysisThinking, fastMode: "default", maxRetries: questionAnalysisMaxRetries, revision: questionAnalysisRevision };
     },
   },
   "@/lib/resource-config-file": resourceConfig,
+  "@/lib/model-retry": await jiti.import("../../../lib/model-retry.ts"),
   "@/lib/fast-mode": await jiti.import("../../../lib/fast-mode.ts"),
   "@/lib/request-security": await jiti.import("../../../lib/request-security.ts"),
   "@/lib/model-runtime": { createModelRuntimeWithExtensions: async () => ({ getAvailable: async () => [
@@ -70,7 +103,7 @@ const request = (body, headers = {}) => new Request("http://localhost/api/plugin
 
 test("lists and saves the configured plugin once, with explicit concurrency protection", async () => {
   const initial = await (await GET()).json();
-  assert.equal(initial.rows.length, 2);
+  assert.equal(initial.rows.length, 3);
   const row = initial.rows.find((item) => item.id === "fixture");
   assert.ok(row);
   const response = await PUT(request({ id: row.id, revision: row.revision, model: { provider: "fixture", modelId: "model" }, thinking: "low" }));
@@ -116,6 +149,33 @@ test("lists and saves the built-in skill analysis model row", async () => {
   row = (await response.json()).row;
   assert.equal(row.thinking, "low");
   assert.equal((await PUT(request({ id: row.id, revision: row.revision, thinking: "maximum" }))).status, 400);
+  response = await PUT(request({ id: row.id, revision: row.revision, maxRetries: 3 }));
+  assert.equal(response.status, 200);
+  row = (await response.json()).row;
+  assert.equal(row.maxRetries, 3);
+  response = await PUT(request({ id: row.id, revision: row.revision, model: null }));
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).row.model, null);
+});
+
+test("lists and saves the built-in question analysis model row", async () => {
+  let row = (await (await GET()).json()).rows.find((item) => item.id === questionAnalysisId);
+  assert.ok(row);
+  assert.equal(row.model, null);
+  assert.equal(row.thinking, "off");
+  assert.deepEqual(row.thinkingOptions, ["off"]);
+  let response = await PUT(request({ id: row.id, revision: row.revision, model: { provider: "fixture", modelId: "model" } }));
+  assert.equal(response.status, 200);
+  row = (await response.json()).row;
+  assert.deepEqual(row.model, { provider: "fixture", modelId: "model" });
+  response = await PUT(request({ id: row.id, revision: row.revision, thinking: "low" }));
+  assert.equal(response.status, 200);
+  row = (await response.json()).row;
+  assert.equal(row.thinking, "low");
+  response = await PUT(request({ id: row.id, revision: row.revision, maxRetries: 2 }));
+  assert.equal(response.status, 200);
+  row = (await response.json()).row;
+  assert.equal(row.maxRetries, 2);
   response = await PUT(request({ id: row.id, revision: row.revision, model: null }));
   assert.equal(response.status, 200);
   assert.equal((await response.json()).row.model, null);

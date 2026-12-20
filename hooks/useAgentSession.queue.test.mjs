@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
-import { QueuedDraftProjection, readQueuedDraftState, recalledQueuedDrafts, getPendingQueueRecall, savePendingQueueRecall, clearPendingQueueRecall, queuedImageCount, getQueueRecallOperation, beginQueueRecallOperation, markQueueRecallRestored, assertUserQueueRecall, clearQueueRecallOperation } from "../lib/queued-draft.ts";
+import { QueuedDraftProjection, readQueuedDraftState, recalledQueuedDrafts, getPendingQueueRecall, savePendingQueueRecall, clearPendingQueueRecall, queuedImageCount, isUserQueuedItem, getQueueRecallOperation, beginQueueRecallOperation, markQueueRecallRestored, clearQueueRecallOperation } from "../lib/queued-draft.ts";
 import { isSessionPeerAgentMessage } from "../lib/session-peer-message.ts";
 import { AgentCommandError, isPromptRejectedError, isSessionMissingError, sendAgentCommand } from "../lib/agent-client.ts";
 import { appendPersisted, emptyTranscript, upsertMessage, removeMessage, occurrenceId, withOccurrence } from "../lib/transcript-store.ts";
@@ -28,8 +28,8 @@ function createQueueHarness({ hookSource = source, command, fresh = false } = {}
     isSessionPeerAgentMessage,
     removeMessage, occurrenceId, upsertMessage, withOccurrence,
     QueuedDraftProjection, readQueuedDraftState, recalledQueuedDrafts, getPendingQueueRecall,
-    savePendingQueueRecall, clearPendingQueueRecall, queuedImageCount, getQueueRecallOperation,
-    beginQueueRecallOperation, markQueueRecallRestored, assertUserQueueRecall, clearQueueRecallOperation,
+    savePendingQueueRecall, clearPendingQueueRecall, queuedImageCount, isUserQueuedItem, getQueueRecallOperation,
+    beginQueueRecallOperation, markQueueRecallRestored, clearQueueRecallOperation,
     cacheKeyForSession: sid => sid,
     queuedDraftProjectionRef: { current: projection },
     queueRecallInFlightRef: { current: false }, serverCopyOperationRef: { current: null },
@@ -55,7 +55,7 @@ function createQueueHarness({ hookSource = source, command, fresh = false } = {}
     isBranchPositionError: () => false,
     sessionStatePendingRef: { current: false }, agentRunningRef: { current: false }, activeToolIdsRef: { current: new Set() }, toolEventRevisionRef: { current: 0 },
     lastAgentErrorRef: { current: false }, lastAgentAbortedRef: { current: false },
-    pendingScrollToUserRef: { current: false }, displayedLiveTailRef: { current: true }, readingIntentRef: { current: "reading" },
+    pendingScrollToUserRef: { current: false }, openingLandingPendingRef: { current: false }, displayedLiveTailRef: { current: true }, readingIntentRef: { current: "reading" },
     liveFollowFrameRef: { current: null }, transcriptMutationRevisionRef: { current: 0 },
     pendingUserMessageOccurrencesRef: { current: new Map() }, pendingPeerMessageIdsRef: { current: new Set() },
     pendingQueuedUserMessagesRef: { current: [] },
@@ -79,6 +79,17 @@ function createQueueHarness({ hookSource = source, command, fresh = false } = {}
       calls.push({ sid, ...request });
       if (command) return command(request, { ctx });
       if (request.type === "ack_queue_recall") return { acknowledged: true };
+      if (request.type === "recall_queue_item") {
+        assert.equal(request.expectedQueueIdentity.bootId, server.bootId);
+        assert.equal(request.expectedQueueIdentity.queueRevision, server.queueRevision);
+        const kind = request.queueItemKind;
+        const selected = server[kind].find(item => item.itemId === request.queueItemId);
+        assert.ok(selected);
+        const clearedQueue = { ...server, steering: kind === "steering" ? [selected] : [], followUp: kind === "followUp" ? [selected] : [] };
+        server = { ...server, queueRevision: server.queueRevision + 1, [kind]: server[kind].filter(item => item.itemId !== request.queueItemId) };
+        ctx.handleAgentEvent({ type: "queue_update", queueSnapshot: server });
+        return { clearedQueue, queueSnapshot: server };
+      }
       if (request.type === "clear_queue") {
         assert.equal(request.expectedQueueIdentity.bootId, server.bootId);
         assert.equal(request.expectedQueueIdentity.queueRevision, server.queueRevision);
@@ -127,7 +138,7 @@ function createQueueHarness({ hookSource = source, command, fresh = false } = {}
   });
   const eventSource = source.slice(source.indexOf("  const handleAgentEvent = useCallback"), source.indexOf("  handleAgentEventRef.current = handleAgentEvent"));
   const sendSource = hookSource.slice(hookSource.indexOf("  const sendStreamingPrompt"), hookSource.indexOf("  const handleSteer"));
-  const recallSource = source.slice(source.indexOf("  const handleRecallQueue"), source.indexOf("  // Continue button"));
+  const recallSource = source.slice(source.indexOf("  const handleRecallItem"), source.indexOf("  // Continue button"));
   const directSource = source.slice(source.indexOf("  const handleSend = useCallback"), source.indexOf("  const handleRetryContinue"));
   const normalizeSource = source.slice(source.indexOf("function normalizeQueuedMessages("), source.indexOf("type ExtensionUiDialogRequest"));
   const syncSource = source.slice(source.indexOf("  const syncQueuedDrafts ="), source.indexOf("  const eventConnectionRef"));
@@ -141,7 +152,7 @@ function createQueueHarness({ hookSource = source, command, fresh = false } = {}
     }
   }
   vm.createContext(ctx);
-  vm.runInContext(stripTypeScriptTypes(code + "\nglobalThis.handleAgentEvent = handleAgentEvent; globalThis.send = sendStreamingPrompt; globalThis.recall = handleRecallQueue; globalThis.sendDirect = handleSend; globalThis.settleUiStage = settleUiStage;"), ctx);
+  vm.runInContext(stripTypeScriptTypes(code + "\nglobalThis.handleAgentEvent = handleAgentEvent; globalThis.send = sendStreamingPrompt; globalThis.recall = handleRecallQueue; globalThis.recallItem = handleRecallItem; globalThis.sendDirect = handleSend; globalThis.settleUiStage = settleUiStage;"), ctx);
   const direct = ctx.sendDirect;
   ctx.sendDirect = (...args) => {
     ctx.branchRef.current.state = { ...ctx.branchRef.current.state, phase: "current", viewedLeafId: "runtime" };
@@ -208,6 +219,19 @@ test("queue recall restores images without modifying transcript", async () => {
   assert.equal(h.restored[0][2], h.calls[1].queueRecallOperationId);
   assert.equal(getPendingQueueRecall("s"), null);
   assert.equal(getQueueRecallOperation("s"), null);
+});
+
+test("individual queue recall restores only the clicked user item", async () => {
+  const h = createQueueHarness();
+  await h.ctx.send("first", "steer", [{ data: "AAAA", mimeType: "image/png" }]);
+  await h.ctx.send("second", "steer", [{ data: "BBBB", mimeType: "image/png" }]);
+  const itemId = h.queue.steering[0].itemId;
+  await h.ctx.recallItem("steering", itemId);
+  assert.deepEqual(h.queue.steering.map(item => item.text), ["second"]);
+  assert.equal(h.restored.at(-1)[0], "first");
+  assert.equal(h.restored.at(-1)[1][0].data, "AAAA");
+  assert.deepEqual(h.calls.slice(-2).map(call => call.type), ["recall_queue_item", "ack_queue_recall"]);
+  assert.equal(h.calls.at(-2).queueItemId, itemId);
 });
 
 for (const rejected of [true, false]) {

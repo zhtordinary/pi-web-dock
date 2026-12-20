@@ -8,11 +8,14 @@ import { mkdirSync, mkdtempSync, writeFileSync, createWriteStream } from 'node:f
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { cleanupQaTempRoots } from './qa-temp-cleanup.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 const root=dirname(dirname(fileURLToPath(import.meta.url)));
+const keepArtifacts=Boolean(process.env.HISTORY_QA_ARTIFACTS);
 const artifacts=process.env.HISTORY_QA_ARTIFACTS || mkdtempSync(join(tmpdir(),'reader-history-browser-'));
 mkdirSync(artifacts,{recursive:true});
 const home=mkdtempSync(join(tmpdir(),'reader-history-home-')),agent=join(home,'agent'),project=join(home,'project'),sessions=join(agent,'sessions','fixture');
+let qaFailed=false;
 for(const path of [agent,project,sessions])mkdirSync(path,{recursive:true});
 const id='qa-history',timestamp='2026-10-19T06:00:00.000Z';
 const entries=Array.from({length:64},(_,i)=>({type:'message',id:`e${i}`,parentId:i?`e${i-1}`:null,timestamp,message:{role:'user',content:[{type:'text',text:`QA row ${String(i).padStart(2,'0')} ${i>=60?'bounded preview '+('padding '.repeat(1600))+` needle-${i}`:'saved history'} `}],timestamp:Date.parse(timestamp)}}));
@@ -55,7 +58,11 @@ try{
  proxy.listen(Number(process.env.HISTORY_QA_PORT||31590),'127.0.0.1');await once(proxy,'listening');
  const url=`http://127.0.0.1:${proxy.address().port}/?session=${id}`;writeFileSync(join(artifacts,'fixture.json'),JSON.stringify({url,home,artifacts},null,2));save();console.log(`QA_READY ${url}`);
  await new Promise(resolve=>{process.once('SIGINT',resolve);process.once('SIGTERM',resolve);});
+}catch(error){
+ qaFailed=true;writeFileSync(join(artifacts,'failure.json'),String(error.stack||error));throw error;
 }finally{
  for(const client of clients)client.end();proxy?.closeAllConnections();proxy?.close();
  const exited=once(child,'exit');child.kill('SIGTERM');const timer=setTimeout(()=>child.kill('SIGKILL'),5000);await exited;clearTimeout(timer);log.end();save();
+ if(!keepArtifacts&&!qaFailed)cleanupQaTempRoots({roots:[home,artifacts]});
+ else console.log(`QA fixture retained: ${artifacts}`);
 }

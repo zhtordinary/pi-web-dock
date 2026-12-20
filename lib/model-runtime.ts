@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import {
   createAgentSessionServices,
   getAgentDir,
@@ -8,6 +10,7 @@ import {
 import { installCpaTransport } from "./cpa-responses-transport";
 import { serializeByKey } from "./key-serializer";
 import { createReaderChildExtensions } from "./reader-child-extensions";
+import { getProjectTrustStatus } from "./project-trust";
 
 /** The common SDK boundary for Reader sessions and child runtimes. */
 export async function createReaderAgentSessionServices(options: Parameters<typeof createAgentSessionServices>[0]) {
@@ -46,6 +49,106 @@ export async function createModelRuntimeWithExtensions(): Promise<ModelRuntime> 
   const extensionRuntime = services.resourceLoader.getExtensions().runtime;
   temporaryRuntimeCleanups.set(services.modelRuntime, () => extensionRuntime.invalidate());
   return services.modelRuntime;
+}
+
+const PROJECT_SETTINGS_MAX_BYTES = 1024 * 1024;
+
+function hasProjectExtensionResources(cwd: string): boolean {
+  try {
+    const extensionDir = join(cwd, ".pi", "extensions");
+    if (statSync(extensionDir).isDirectory() && readdirSync(extensionDir).some((name) => !name.startsWith("."))) return true;
+  } catch {
+    // A missing or unreadable project extension directory is not a reason to
+    // construct a cwd-specific runtime.
+  }
+  try {
+    const settingsPath = join(cwd, ".pi", "settings.json");
+    const stat = statSync(settingsPath);
+    if (!stat.isFile() || stat.size > PROJECT_SETTINGS_MAX_BYTES) return false;
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+      extensions?: unknown;
+      packages?: unknown;
+    };
+    if (Array.isArray(settings.extensions) && settings.extensions.some((entry) => typeof entry === "string" && entry.trim() && !entry.startsWith("-"))) return true;
+    return Array.isArray(settings.packages) && settings.packages.some((entry) => (
+      (typeof entry === "string" && entry.trim() && !entry.startsWith("-"))
+      || (entry && typeof entry === "object" && typeof (entry as { source?: unknown }).source === "string")
+    ));
+  } catch {
+    return false;
+  }
+}
+
+export interface CwdModelRuntimeLease {
+  modelRuntime: ModelRuntime;
+  settingsManager: SettingsManager;
+  /** True only when a trusted project extension resource was loaded. */
+  projectExtensionsLoaded: boolean;
+  release(): void;
+}
+
+/**
+ * Select the least-privileged model runtime for a read-only cwd request.
+ * Untrusted projects never become the cwd of a resource loader. A trusted
+ * project only gets a temporary cwd runtime when it actually contains a
+ * project extension resource; otherwise the agent-dir shared runtime is reused.
+ */
+export async function getModelRuntimeForCwd(
+  cwd: string,
+  agentDir = getAgentDir(),
+  resourceLoaderReloadOptions?: { resolveProjectTrust: () => Promise<boolean> },
+): Promise<CwdModelRuntimeLease> {
+  const projectTrust = getProjectTrustStatus(cwd, agentDir);
+  const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: projectTrust.trusted });
+  const projectExtensionsLoaded = projectTrust.trusted && hasProjectExtensionResources(cwd);
+  if (!projectExtensionsLoaded) {
+    const modelRuntime = await getModelRuntimeWithExtensions();
+    return { modelRuntime, settingsManager, projectExtensionsLoaded: false, release: () => {} };
+  }
+
+  const services = await createReaderAgentSessionServices({
+    cwd,
+    agentDir,
+    settingsManager,
+    ...(resourceLoaderReloadOptions ? { resourceLoaderReloadOptions } : {}),
+  });
+  const extensionRuntime = services.resourceLoader.getExtensions().runtime;
+  temporaryRuntimeCleanups.set(services.modelRuntime, () => extensionRuntime.invalidate());
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    disposeModelRuntime(services.modelRuntime);
+  };
+  try {
+    await services.modelRuntime.refresh({ allowNetwork: false });
+  } catch (error) {
+    release();
+    throw error;
+  }
+  return {
+    modelRuntime: services.modelRuntime,
+    settingsManager: services.settingsManager,
+    projectExtensionsLoaded: true,
+    release,
+  };
+}
+
+/** Alias used by callers that describe this as creating a scoped runtime. */
+export const createModelRuntimeForCwd = getModelRuntimeForCwd;
+
+export async function withModelRuntimeForCwd<T>(
+  cwd: string,
+  action: (lease: CwdModelRuntimeLease) => Promise<T> | T,
+  agentDir = getAgentDir(),
+  resourceLoaderReloadOptions?: { resolveProjectTrust: () => Promise<boolean> },
+): Promise<T> {
+  const lease = await getModelRuntimeForCwd(cwd, agentDir, resourceLoaderReloadOptions);
+  try {
+    return await action(lease);
+  } finally {
+    lease.release();
+  }
 }
 
 interface SharedModelRuntime {

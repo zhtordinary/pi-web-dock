@@ -140,6 +140,7 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
     workspaceRef.current = { peer: remotePeer, initialPath, generation: workspaceRef.current.generation + 1 };
   }
   const navigationRequestRef = useRef(0);
+  const editRef = useRef(0);
   const backdropPressed = useRef(false);
   const createBackdropPressed = useRef(false);
 
@@ -153,6 +154,7 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
   const navigateTo = useCallback(async (directory?: string) => {
     const generation = workspaceRef.current.generation;
     const requestId = ++navigationRequestRef.current;
+    const edit = editRef.current;
     const isCurrent = () => generation === workspaceRef.current.generation && requestId === navigationRequestRef.current;
     setLoading(true);
     setLoadError(null);
@@ -162,7 +164,7 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
       const nextPath = data.path ?? directory ?? "/";
       setCurrentPath(nextPath);
       setParentDirectory(data.parentPath ?? null);
-      setPathInput(nextPath);
+      if (edit === editRef.current) setPathInput(nextPath);
       setDirectories(data.directories ?? []);
       setDrives(data.drives ?? null);
     } catch (cause) {
@@ -223,7 +225,7 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
 
   return createPortal(
     <div
-      className="directory-picker-backdrop"
+      className="directory-picker-backdrop motion-open-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label={t("directoryPicker.selectDirectory")}
@@ -237,9 +239,9 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
       onKeyDown={(event) => {
         if (event.key === "Escape" && !busy) onCancel();
       }}
-      style={{ position: "fixed", inset: 0, zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.35)" }}
+      style={{ position: "fixed", inset: 0, zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.35)" }}
     >
-      <div className="directory-picker-panel" style={{ ...panelSurfaceStyle, position: "relative", width: 520, maxWidth: "calc(100vw - 16px)", height: "min(620px, calc(100dvh - 16px))", maxHeight: "calc(100dvh - 16px)", display: "flex", flexDirection: "column" }}>
+      <div className="directory-picker-panel motion-open-dialog" onPointerDown={(event) => event.stopPropagation()} style={{ ...panelSurfaceStyle, position: "relative", width: 520, maxWidth: "calc(100vw - 16px)", height: "min(620px, calc(100dvh - 16px))", maxHeight: "calc(100dvh - 16px)", display: "flex", flexDirection: "column" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexShrink: 0, padding: "12px 18px", borderBottom: "1px solid var(--border)" }}>
           <div style={{ minWidth: 0, flex: 1 }}>
             <div style={{ color: "var(--text)", fontWeight: 700, fontSize: 15 }}>{t("directoryPicker.selectDirectory")}</div>
@@ -275,6 +277,7 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
             autoComplete="off"
             spellCheck={false}
             onChange={(event) => {
+              editRef.current += 1;
               setPathInput(event.target.value);
               setLoadError(null);
             }}
@@ -362,6 +365,7 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
 
         {createOpen && (
           <div
+            className="motion-open-backdrop"
             style={{ position: "absolute", inset: 0, zIndex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 12, background: "rgba(0,0,0,0.35)" }}
             onPointerDown={(event) => { createBackdropPressed.current = event.target === event.currentTarget; }}
             onPointerCancel={() => { createBackdropPressed.current = false; }}
@@ -383,6 +387,7 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
                 event.preventDefault();
                 void handleCreateDirectory();
               }}
+              className="motion-open-dialog"
               style={{ ...panelSurfaceStyle, width: 400, maxWidth: "100%" }}
             >
               <div style={{ padding: "12px 18px", borderBottom: "1px solid var(--border)", color: "var(--text)", fontSize: 15, fontWeight: 700 }}>

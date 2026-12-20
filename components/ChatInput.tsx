@@ -2,10 +2,12 @@
 
 import { QueueRecoveryPanel } from "./QueueRecoveryPanel";
 import { ChatInputRecoveryStatus } from "./ChatInputRecovery";
+import { useLongPressDraggable } from "./chat-input-long-press-dnd";
 import React, { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useImperativeHandle, forwardRef, KeyboardEvent } from "react";
 import { ChevronDown, Info, Paperclip, Search, Star, X } from "lucide-react";
 import { sendAgentCommand } from "@/lib/agent-client";
 import type { BuiltinSlashCommandResult, CompactResultInfo, PromptSendResult, QueuedMessages, SlashCommandInfo } from "@/hooks/useAgentSession";
+import type { QueuedDraftKind, QueuedMessageSource } from "@/lib/queued-draft";
 import type { ContinueUiState } from "@/hooks/useContinueController";
 import type { SkillsResponse } from "@/lib/api-types";
 import { CUSTOM_PROMPTS_CHANGED_EVENT } from "@/lib/custom-prompt-types";
@@ -14,8 +16,10 @@ import type { TextContent, UserMessage } from "@/lib/types";
 import type { QuestionAnalysisMode, QuestionAnalysisPromptMetadata, QuestionRewriteResult } from "@/lib/question-analysis";
 import {
   clearDraft,
+  DRAFT_PERSISTENCE_EVENT,
   draftKeyIdentity,
   getDraft,
+  getDraftPersistenceIssue,
   historyDraftKey,
   legacyHistoryDraftKey,
   mergeRestoredSubmissionDraft,
@@ -26,7 +30,7 @@ import {
   isRecalledDraftDurable,
   sameDraftKey,
   sameDraftContent,
-  samePromptDraft,
+  samePromptDraft, sameSubmittedDraft, releaseSubmittedDraft,
   sessionDraftKey,
   type DraftKey,
   type ChatDraftImage,
@@ -40,7 +44,7 @@ import {
   compressImageFile,
 } from "@/lib/image-attachments";
 import {
-  buildEntriesFromFiles, buildAtInsertText, extractAtQuery, filterFileEntries,
+  buildEntriesFromFiles, buildAtInsertText, extractAtQuery, filterFileEntries, isExplicitPathLikeQuery,
   type AtQueryMatch, type FileIndexEntry,
 } from "@/lib/file-fuzzy";
 import { EXPLORER_FILTER_CHANGED_EVENT, loadStoredExplorerFilter } from "@/lib/explorer-filter";
@@ -56,15 +60,15 @@ import { useEnterSendMode } from "@/hooks/useEnterSendMode";
 import { ArgumentCompletionMenu, getEditorSuggestionSuffix, handleArgumentCompletionKey, useChatInputArgumentCompletions, type ChatInputArgumentCompletionProps } from "./chat-input-argument-completions";
 import { QuoteCardGroup } from "./QuoteCardGroup";
 import { type QuoteContextItem, formatQuoteItemsToMarkdown } from "@/lib/quote-context";
-import { getMarkdownListContinuation as getMarkdownListEdit } from "@/lib/markdown-list-continuation";
+import { getMarkdownListContinuation as getMarkdownListEdit, getMarkdownListIndentEdit } from "@/lib/markdown-list-continuation";
 import { isBareMcpCommand, isBuiltinMcpCommand } from "@/lib/mcp-command";
 import { SelectorRow } from "./SelectorRow";
-import { ChatResponseSpeed } from "./ChatResponseSpeed";
+import { ChatResponseSpeedMenu } from "./ChatResponseSpeed";
 import { useI18n } from "@/hooks/useI18n";
 import { useChatAppearance } from "@/hooks/useChatAppearance";
 import { apiPathForPeer, fileApiPath } from "@/lib/file-api";
 import { EMBEDDED_SLASH_DETAILS_CLOSE_EVENT, EMBEDDED_SLASH_DETAILS_EVENT, prepareEmbeddedModal } from "@/lib/embedded-modal";
-import { SlashCommandDetailsSurface } from "./SlashCommandDetailsSurface";
+import { isSlashDetailInteractionTarget, SlashCommandDetailsSurface } from "./SlashCommandDetailsSurface";
 import { useHiddenModelProviders } from "@/hooks/useHiddenModelProviders";
 import type { ModelErrorInfo } from "@/lib/models-cache";
 import type { FastModeSelection, FastModeStatus } from "@/lib/fast-mode";
@@ -76,7 +80,6 @@ export interface AttachedImage {
   mimeType: string;
   previewUrl: string; // object URL for display
 }
-
 
 interface ModelOption {
   provider: string;
@@ -95,8 +98,10 @@ export { appendTermsToDraft, createDraftPromptRequestController, resetDraftPromp
 export { getEditorSuggestionSuffix } from "./chat-input-argument-completions";
 export type { DraftAnalysisState, DraftRewriteState } from "./chat-input-draft-prompts";
 
+type DraftDurabilityResult = true | false | "conflict" | "unavailable";
+
 interface Props extends ChatInputArgumentCompletionProps {
-  onSend: (message: string, images?: AttachedImage[], questionAnalysis?: QuestionAnalysisPromptMetadata, draft?: ChatDraft) => Promise<PromptSendResult | false>;
+  onSend: (message: string, images?: AttachedImage[], questionAnalysis?: QuestionAnalysisPromptMetadata, draft?: ChatDraft, onDurable?: () => DraftDurabilityResult, canConsumeDraft?: () => boolean) => Promise<PromptSendResult | false>;
   onAbort: () => void;
   onSteer?: (message: string, images?: AttachedImage[]) => void | Promise<boolean | void>;
   onFollowUp?: (message: string, images?: AttachedImage[]) => void | Promise<boolean | void>;
@@ -149,7 +154,8 @@ interface Props extends ChatInputArgumentCompletionProps {
   onUnattendedChange?: () => void;
   queuedMessages?: QueuedMessages | null;
   inputHistory?: string[];
-  onRecallQueue?: () => void;
+  onRecallQueuedItem?: (kind: QueuedDraftKind, itemId: string) => void;
+  onOpenRelatedSession?: (device: { id: string; name: string; url?: string }, sessionId: string) => void;
   slashCommands?: SlashCommandInfo[];
   slashCommandsLoading?: boolean;
   slashCommandsReloadKey?: number;
@@ -181,6 +187,8 @@ interface Props extends ChatInputArgumentCompletionProps {
   onQuotesChange?: (quotes: QuoteContextItem[]) => void;
   onEditQuote?: (quote: QuoteContextItem) => void;
   onJumpToQuote?: (id: string) => void;
+  /** An extension panel owns Esc while it waits for user input. */
+  extensionUiWaiting?: boolean;
 }
 
 export interface ChatInputHandle {
@@ -202,7 +210,7 @@ export interface ChatInputHandle {
   prependQueuedDraft: (text: string, images: ChatDraftImage[], operationId?: string) => boolean;
   addImages: (files: File[]) => void;
   rekeyDraft: (previousKey: DraftKey, nextKey: DraftKey) => void;
-  restoreSubmission: (text: string, images?: ChatDraftImage[], targetDraftKey?: DraftKey, quotes?: QuoteContextItem[]) => void;
+  restoreSubmission: (text: string, images?: ChatDraftImage[], targetDraftKey?: DraftKey, quotes?: QuoteContextItem[], intentId?: string) => boolean;
 }
 
 interface ImageGenState {
@@ -399,12 +407,17 @@ const MODEL_OPTION_COLLATOR = new Intl.Collator(undefined, { numeric: true, sens
 const ANCHORED_MENU_GAP = 8;
 
 function resizeChatInput(textarea: HTMLTextAreaElement, keepCaretVisible = false): void {
+  function chatInputMaxHeight(input: HTMLTextAreaElement): number {
+    const maxHeight = input.ownerDocument?.defaultView?.getComputedStyle(input).maxHeight;
+    const resolved = maxHeight ? Number.parseFloat(maxHeight) : Number.NaN;
+    return Number.isFinite(resolved) ? resolved : CHAT_INPUT_MAX_HEIGHT;
+  }
   const composer = textarea.closest<HTMLElement>(".chat-input-shell");
   const minHeight = composer?.style.minHeight ?? "";
   // Keep the transcript's scroll range stable while measuring a shorter field.
   if (composer) composer.style.minHeight = `${composer.offsetHeight}px`;
   textarea.style.height = "auto";
-  textarea.style.height = `${Math.min(textarea.scrollHeight, CHAT_INPUT_MAX_HEIGHT)}px`;
+  textarea.style.height = `${Math.min(textarea.scrollHeight, chatInputMaxHeight(textarea))}px`;
   if (composer) composer.style.minHeight = minHeight;
   // When the caret is at the end, keep the newly inserted final line visible
   // after the controlled value rerender. Browsers do not all preserve this
@@ -678,7 +691,7 @@ export function getSlashCommandTrigger(
     return { placement: "start", query: "", draft: value.slice(1) };
   }
   const trailingSlash = value.lastIndexOf("/");
-  if (trailingSlash > 0 && caret === value.length && !value.startsWith("/")) {
+  if (trailingSlash > 0 && caret === value.length && (!value.startsWith("/") || /^\/skill:\S+\s/.test(value.trimStart()))) {
     const query = value.slice(trailingSlash + 1);
     const normalizedQuery = query.toLowerCase();
     const matchesCommand = normalizedQuery.length === 0
@@ -701,18 +714,25 @@ export function isAsciiSlashKey(
 }
 
 export function isSlashCommandInsertionPoint(value: string, start: number, end: number): boolean {
-  return (start === 0 && end === value.length) || (end === value.length && !value.startsWith("/"));
+  return (start === 0 && end === value.length) || (end === value.length && (!value.startsWith("/") || /^\/skill:\S+\s/.test(value.trimStart())));
 }
 
 export function buildSlashCommandValue(commandName: string, trigger: SlashCommandTrigger | null): string {
   const draft = trigger?.draft.trim() ?? "";
   return `/${commandName}${draft ? ` ${draft}` : " "}`;
 }
-
+function appendSkillCommandValue(commandName: string, draft: string): string {
+  const leading = draft.match(/^((?:\/skill:\S+(?: |$))+)/)?.[1]; if (!leading) return buildSlashCommandValue(commandName, { placement: "start", query: "", draft });
+  const rest = draft.slice(leading.length).trimStart(), skillName = commandName.startsWith("skill:") ? commandName.slice(6) : commandName;
+  return `${leading}/skill:${skillName}${rest ? ` ${rest}` : " "}`;
+}
+export function leadingSkillCommandNames(value: string, skillNames: readonly string[]): string[] {
+  const known = new Set(skillNames), names: string[] = [];
+  for (let rest = value.trimStart(); rest.startsWith("/skill:");) { const match = rest.match(/^\/skill:([^\s]+)(?: |$)/); if (!match || !known.has(match[1])) break; names.push(match[1]); rest = rest.slice(match[0].length).trimStart(); }
+  return names;
+}
 type SlashCommandSource = SlashCommandPaletteItem["source"];
-
 type BuiltinSlashCommand = Extract<SlashCommandPaletteItem, { source: "builtin" }>;
-
 const BUILTIN_SLASH_COMMANDS: BuiltinSlashCommand[] = [
   { name: "compact", description: "chat.commandCompact", source: "builtin" },
   { name: "auto-compact", description: "chat.commandAutoCompact", source: "builtin" },
@@ -872,9 +892,8 @@ export function buildCustomPromptValue(content: string, trigger: SlashCommandTri
 }
 
 export function buildSlashCommandSelectionValue(command: SlashCommandPaletteItem, trigger: SlashCommandTrigger | null): string {
-  return command.source === "customPrompt"
-    ? buildCustomPromptValue(command.content, trigger)
-    : buildSlashCommandValue(command.name, trigger);
+  if (command.source === "customPrompt") return buildCustomPromptValue(command.content, trigger);
+  return command.source === "skill" && trigger?.draft.trimStart().startsWith("/skill:") ? appendSkillCommandValue(command.name, trigger.draft) : buildSlashCommandValue(command.name, trigger);
 }
 
 function slashMatchRank(command: SlashCommandPaletteItem, query: string, t: (key: string) => string): number {
@@ -1013,22 +1032,29 @@ function revokeImagePreview(image: AttachedImage): void {
   }
 }
 
-function QueuedMessageRow({ kind, text, hasImages }: { kind: "steer" | "follow-up"; text: string; hasImages?: boolean }) {
+function QueuedMessageRow({
+  kind,
+  queueKind,
+  message,
+  onRecall,
+  onOpenRelatedSession,
+  disabled,
+}: {
+  kind: "steer" | "follow-up";
+  queueKind: QueuedDraftKind;
+  message: { itemId?: string; role?: string; customType?: string; text: string; hasImages?: boolean; source?: QueuedMessageSource };
+  onRecall?: (kind: QueuedDraftKind, itemId: string) => void;
+  onOpenRelatedSession?: (device: { id: string; name: string; url?: string }, sessionId: string) => void;
+  disabled?: boolean;
+}) {
   const { t } = useI18n();
   useChatAppearance();
-  return (
-    <div
-      title={text}
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 8,
-        padding: "3px 10px",
-        fontSize: 12,
-        color: "var(--text-muted)",
-        minWidth: 0,
-      }}
-    >
+  const source = message.source;
+  const isUser = message.role === "user" && message.customType === undefined;
+  const canOpenSource = Boolean(source && onOpenRelatedSession);
+  const sourceLabel = source ? `${source.title || source.sessionId.slice(0, 8)} · ${source.deviceName}` : "";
+  const content = (
+    <>
       <span
         style={{
           flexShrink: 0,
@@ -1042,7 +1068,8 @@ function QueuedMessageRow({ kind, text, hasImages }: { kind: "steer" | "follow-u
       >
         {kind}
       </span>
-      {hasImages && (
+      {source && <span style={{ flexShrink: 0, color: "var(--text-dim)", fontSize: 11 }}>{sourceLabel}</span>}
+      {message.hasImages && (
         <svg
           width="12"
           height="12"
@@ -1061,7 +1088,38 @@ function QueuedMessageRow({ kind, text, hasImages }: { kind: "steer" | "follow-u
           <polyline points="21 15 16 10 5 21" />
         </svg>
       )}
-      <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{text}</span>
+      <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>{message.text}</span>
+    </>
+  );
+  if (canOpenSource) {
+    return (
+      <button
+        type="button"
+        data-queued-item-id={message.itemId}
+        data-queued-source-session={source?.sessionId}
+        title={t("chat.openQueuedPeer", { source: sourceLabel })}
+        onClick={() => source && onOpenRelatedSession?.({ id: source.deviceId, name: source.deviceName, ...(source.url ? { url: source.url } : {}) }, source.sessionId)}
+        style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", padding: "3px 10px", border: 0, background: "transparent", color: "var(--text-muted)", fontSize: 12, textAlign: "left", cursor: "pointer", minWidth: 0 }}
+      >
+        {content}
+      </button>
+    );
+  }
+  return (
+    <div data-queued-item-id={message.itemId} style={{ display: "flex", alignItems: "center", gap: 8, padding: "3px 10px", fontSize: 12, color: "var(--text-muted)", minWidth: 0 }} title={message.text}>
+      {content}
+      {isUser && message.itemId && onRecall && (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => onRecall(queueKind, message.itemId!)}
+          title={t("chat.recallItemTitle")}
+          aria-label={t("chat.recallItem")}
+          style={{ flexShrink: 0, padding: "2px 7px", border: "1px solid var(--border)", borderRadius: 5, background: "transparent", color: "var(--text-muted)", cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.5 : 1, fontSize: 11 }}
+        >
+          {t("chat.recallItem")}
+        </button>
+      )}
     </div>
   );
 }
@@ -1276,10 +1334,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   thinkingLevel, isAutoThinkingSelection = false, onThinkingLevelChange, availableThinkingLevels, thinkingLevelMap,
   savedDefaultThinkingLevel, onSetDefaultThinkingLevel,
   fastMode, onFastModeChange,
-  retryInfo, queuedMessages, inputHistory = [], onRecallQueue,
+  retryInfo, queuedMessages, inputHistory = [], onRecallQueuedItem, onOpenRelatedSession,
   continueUi, unattended, onContinue, onUnattendedChange,
   slashCommands, slashCommandsLoading, slashCommandsReloadKey = 0, onLoadSlashCommands, onGetArgumentCompletions,
-  argumentCompletionScope, getArgumentCompletionScope, extensionUiOpen = false,
+  argumentCompletionScope, getArgumentCompletionScope, extensionUiOpen = false, extensionUiWaiting = false,
   onBuiltinCommand,
   soundEnabled, onSoundToggle, onAudioUnlock,
   onPromptWithStreamingBehavior,
@@ -1311,6 +1369,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const apiPath = useCallback((path: string) => apiPathForPeer(remotePeer, path), [remotePeer]);
   const [value, setValue] = useState(() => (draftKey ? getDraft(draftKey)?.value ?? "" : ""));
   const [draftAnalysis, setDraftAnalysis] = useState<DraftAnalysisState>({ status: "idle" });
+  const [draftPersistenceIssue, setDraftPersistenceIssue] = useState<"conflict" | "unavailable" | null>(null);
   const [draftRewrite, setDraftRewrite] = useState<DraftRewriteState>({ status: "idle" });
   const [draftSte100Rewrite, setDraftSte100Rewrite] = useState<DraftRewriteState>({ status: "idle" });
   const [draftAnalysisDialogOpen, setDraftAnalysisDialogOpen] = useState(false);
@@ -1324,7 +1383,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const [builtinCommandPending, setBuiltinCommandPending] = useState(false);
   const builtinCommandPendingRef = useRef(false);
   const [controlsMenuOpen, setControlsMenuOpen] = useState(false);
-  const mobileControlsVisible = isMobile && (controlsMenuOpen || isStreaming || canStop);
+  const mobileControlsVisible = isMobile && (controlsMenuOpen || isStreaming || canStop || isCompacting);
   useReaderMenuDismiss((id) => {
     if (id !== "chat-model") {
       setModelDropdownOpen(false);
@@ -1383,6 +1442,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const genWriteQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const [pendingGenEnabled, setPendingGenEnabled] = useState<boolean | null>(null);
   const trimmedValue = value.trimStart();
+  const skillCommandNames = (slashCommands ?? []).filter((command) => command.source === "skill" && command.name.startsWith("skill:")).map((command) => command.name.slice(6));
+  const activeSkillNames = leadingSkillCommandNames(value, skillCommandNames);
   const bashMode = attachedImages.length === 0 && trimmedValue.startsWith("!");
   const bashExcluded = bashMode && trimmedValue.startsWith("!!");
   const draftQuestion = value.trim();
@@ -1413,7 +1474,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const [slashDraggedFavoriteKey, setSlashDraggedFavoriteKey] = useState<string | null>(null);
   const [slashDragOverFavoriteKey, setSlashDragOverFavoriteKey] = useState<string | null>(null);
   const [slashDraggedPromptId, setSlashDraggedPromptId] = useState<string | null>(null);
-  const [slashDragOverPromptId, setSlashDragOverPromptId] = useState<string | null>(null);
+  const [slashDragOverPromptId, setSlashDragOverPromptId] = useState<string | null>(null); const [mobileDragReadyKey, setMobileDragReadyKey] = useState<string | null>(null);
   const [slashMenuOpenedByButton, setSlashMenuOpenedByButton] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [slashCaret, setSlashCaret] = useState<number | null>(null);
@@ -1473,8 +1534,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const serverSearchAbortRef = useRef<AbortController | null>(null);
   const explorerFilterRequestIdRef = useRef(0);
   const explorerFilterAbortRef = useRef<AbortController | null>(null);
-  const draftKeyRef = useRef(draftKey);
-  const draftIntentRef = useRef(draftKey ? getDraft(draftKey)?.intentId ?? crypto.randomUUID() : crypto.randomUUID());
+  const draftKeyRef = useRef(draftKey), draftIntentRef = useRef(draftKey ? getDraft(draftKey)?.intentId ?? crypto.randomUUID() : crypto.randomUUID());
+  const submittingIntentRef = useRef<string | null>(null); const [submittingIntent, setSubmittingIntent] = useState<string | null>(null);
+  const pendingSentIntentRef = useRef<string | null>(null), composerMountedRef = useRef(true); useEffect(() => () => { composerMountedRef.current = false; }, []);
   const valueRef = useRef(value);
   const pendingDraftFocusRef = useRef<{ key: DraftKey | undefined; value: string } | null>(null);
   const attachedImagesRef = useRef(attachedImages);
@@ -1482,6 +1544,23 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const draftAnalysisQuestionRef = useRef<string | null>(null);
   const draftPromptRequestRef = useRef(0);
   const pendingImageCountRef = useRef(0);
+  useEffect(() => {
+    setDraftPersistenceIssue(null); if (!draftKey || typeof window === "undefined") return;
+    const identity = draftKeyIdentity(draftKey);
+    const onPersistenceIssue = (event: Event) => {
+      const detail = (event as CustomEvent<{ key?: string; issue?: "conflict" | "unavailable" }>).detail;
+      if (detail?.key === identity && (detail.issue === "conflict" || detail.issue === "unavailable")) setDraftPersistenceIssue(detail.issue);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== identity) return;
+      const current = getDraft(draftKey);
+      if (event.newValue !== JSON.stringify(current)) setDraftPersistenceIssue("conflict");
+    };
+    window.addEventListener(DRAFT_PERSISTENCE_EVENT, onPersistenceIssue); window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(DRAFT_PERSISTENCE_EVENT, onPersistenceIssue); window.removeEventListener("storage", onStorage);
+    };
+  }, [draftKey]);
   valueRef.current = value;
   const applyArgumentValue = useCallback((next: string) => {
     valueRef.current = next;
@@ -1893,6 +1972,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     setSlashDragOverFavoriteKey(null);
   }, [persistSlashFavorites, slashDraggedFavoriteKey, slashFavoriteKeys]);
 
+  const mobileSlashDrag = useLongPressDraggable({ enabled: isMobile, onReady: setMobileDragReadyKey });
   const handleCustomPromptDrop = useCallback((targetPromptId: string, fallbackDraggedId = "") => {
     const draggedId = slashDraggedPromptId ?? fallbackDraggedId;
     if (!draggedId || draggedId === targetPromptId) {
@@ -2198,8 +2278,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       setAtQuery(null);
       setHistoryMenuOpen(false);
     },
-    restoreSubmission(text: string, images?: ChatDraftImage[], targetDraftKey?: DraftKey, submittedQuotes?: QuoteContextItem[]) {
-      if (!text.trim() && !images?.length && !submittedQuotes?.length) return;
+    restoreSubmission(text: string, images?: ChatDraftImage[], targetDraftKey?: DraftKey, submittedQuotes?: QuoteContextItem[], submittedIntentId?: string) {
+      if (!text.trim() && !images?.length && !submittedQuotes?.length) return false;
 
       // Persist synchronously so a rejected or detached submission can recover
       // even when this composer is about to unmount.
@@ -2208,15 +2288,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       const targetsCurrentComposer = sameDraftKey(destinationDraftKey, currentDraftKey);
       const storedDraft = !targetsCurrentComposer && destinationDraftKey
         ? getDraft(destinationDraftKey)
-        : null;
+        : null; const ownsClearedSubmission = targetsCurrentComposer && pendingSentIntentRef.current === submittedIntentId && !valueRef.current && !attachedImagesRef.current.length && !quotesRef.current.length;
+      if (submittedIntentId && !ownsClearedSubmission && !sameSubmittedDraft(targetsCurrentComposer ? { value: valueRef.current, images: attachedImagesRef.current, quotes: quotesRef.current, intentId: draftIntentRef.current } : storedDraft, text, images, submittedQuotes, submittedIntentId)) return false;
+      if (submittedIntentId && !targetsCurrentComposer) return false; if (ownsClearedSubmission && submittedIntentId) { draftIntentRef.current = submittedIntentId; pendingSentIntentRef.current = null; }
       const sameCurrentSubmission = targetsCurrentComposer
         && valueRef.current.trim() === text.trim()
         && (images?.length ?? 0) === attachedImagesRef.current.length
         && (images ?? []).every((image, index) => image.data === attachedImagesRef.current[index]?.data && image.mimeType === attachedImagesRef.current[index]?.mimeType)
         && (!submittedQuotes || JSON.stringify(submittedQuotes) === JSON.stringify(quotesRef.current));
       if (sameCurrentSubmission) {
-        if (destinationDraftKey) setDraft(destinationDraftKey, { value: valueRef.current, images: attachedImagesRef.current.map(imageToDraftImage), quotes: quotesRef.current });
-        return;
+        return destinationDraftKey
+          ? setDraft(destinationDraftKey, { value: valueRef.current, images: attachedImagesRef.current.map(imageToDraftImage), quotes: quotesRef.current })
+          : true;
       }
       const restoredDraft = mergeRestoredSubmissionDraft(
         text,
@@ -2230,8 +2313,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       );
       // Persist synchronously so recovery is not lost if this instance is the
       // one being unmounted while the server resolves the submission.
-      if (destinationDraftKey) setDraft(destinationDraftKey, restoredDraft);
-      if (!targetsCurrentComposer) return;
+      const durable = destinationDraftKey ? setDraft(destinationDraftKey, restoredDraft) : false;
+      if (!targetsCurrentComposer) return durable;
       const restoredImages = images?.length
         ? [...draftImagesToAttachedImages(images), ...attachedImagesRef.current]
         : attachedImagesRef.current;
@@ -2267,6 +2350,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         ta.setSelectionRange(ta.value.length, ta.value.length);
         resizeChatInput(ta);
       });
+      return durable;
     },
     addQuote(text: string, sourceTurnId?: string, reply?: string) {
       if (!text.trim()) return;
@@ -2313,10 +2397,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       return draftKeyRef.current ? setDraft(draftKeyRef.current, { ...draft, intentId: draftIntentRef.current }) : false;
     },
     confirmPendingDraft(draft: ChatDraft) {
-      if (!samePromptDraft(draft, { intentId: draftIntentRef.current, value: valueRef.current, images: attachedImagesRef.current, quotes: quotesRef.current })) return false;
+      if (!samePromptDraft(draft, { intentId: draftIntentRef.current, value: valueRef.current, images: attachedImagesRef.current, quotes: quotesRef.current })) return false; if (clearInput() === false) return false;
       quotesRef.current = [];
       setQuotes([]);
-      clearInput();
       return true;
     },
     insertText(text: string) {
@@ -2398,9 +2481,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       return [];
     });
   }, []);
-
   const clearInput = useCallback(() => {
-    draftIntentRef.current = crypto.randomUUID();
+    if (draftKeyRef.current && !clearDraft(draftKeyRef.current)) return false; draftIntentRef.current = crypto.randomUUID();
     valueRef.current = "";
     setValue("");
     setSlashMenuOpenedByButton(false);
@@ -2408,14 +2490,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     resetDraftPromptTools();
     setAtQuery(null);
     setHistoryMenuOpen(false);
-    if (draftKey) clearDraft(draftKey);
-    if (draftKeyRef.current && !sameDraftKey(draftKeyRef.current, draftKey)) clearDraft(draftKeyRef.current);
     clearImages();
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
+    return true;
   }, [clearImages, draftKey, resetDraftPromptTools]);
-
   const resolveDraftSessionId = useCallback(async () => {
     const sid = sessionId ?? await onEnsureSession?.();
     if (!sid) throw new Error(t("chat.promptToolsSessionUnavailable"));
@@ -2729,33 +2809,34 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     if (typeof ResizeObserver === "undefined") return;
     let width = ta.getBoundingClientRect().width;
     const observer = new ResizeObserver(([entry]) => {
-      if (entry.contentRect.width === width) return;
+      const clipped = Boolean(ta.value) && ta.style.overflowY === "hidden" && ta.scrollHeight > ta.clientHeight;
+      if (entry.contentRect.width === width && !clipped) return;
       width = entry.contentRect.width;
       resize();
     });
     observer.observe(ta);
-    return () => observer.disconnect();
+    const view = ta.ownerDocument?.defaultView;
+    view?.addEventListener("resize", resize);
+    return () => {
+      observer.disconnect();
+      view?.removeEventListener("resize", resize);
+    };
   }, [value, draftKey, isMobile, inputPlaceholder, showEditorSuggestion]);
 
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    // Shift+Enter on desktop, Enter on mobile keyboards: every newline the
-    // textarea inserts arrives here, while IME confirmations and sends do not.
+    // Shift+Enter on desktop, Enter on mobile keyboards; IME confirmations and sends do not arrive here.
     const continueList = (event: InputEvent) => {
-      if (event.inputType !== "insertLineBreak" || event.isComposing) return;
-      const edit = getMarkdownListEdit(ta.value, ta.selectionStart, ta.selectionEnd);
-      if (!edit) return;
+      if (event.inputType !== "insertLineBreak" || event.cancelable === false || event.defaultPrevented || event.isComposing || (typeof isComposingRef !== "undefined" && isComposingRef.current)) return;
+      const { selectionStart, selectionEnd } = ta; const edit = getMarkdownListEdit(ta.value, selectionStart, selectionEnd);
+      if (!edit) return; ta.setSelectionRange(edit.start, edit.end);
+      if (document.execCommand(edit.text ? "insertText" : "delete", false, edit.text) === false) { ta.setSelectionRange(selectionStart, selectionEnd); return; }
       event.preventDefault();
-      ta.setSelectionRange(edit.start, edit.end);
-      // insertText keeps the edit on the native undo stack and fires the input
-      // event that updates the controlled value.
-      document.execCommand(edit.text ? "insertText" : "delete", false, edit.text);
     };
     ta.addEventListener("beforeinput", continueList);
     return () => ta.removeEventListener("beforeinput", continueList);
   }, []);
-
   useEffect(() => {
     return () => {
       attachedImagesRef.current.forEach(revokeImagePreview);
@@ -2783,6 +2864,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     const submittedIntentId = draftIntentRef.current;
     if (!msg && !attachedImages.length && !quotes.length) return;
     if (statePending || builtinCommandPendingRef.current) return;
+    // One draft intent is one submission: the text stays visible until it is durable, so a repeated click must not send it again.
+    if (submittingIntentRef.current === submittedIntentId) return;
+    submittingIntentRef.current = submittedIntentId; setSubmittingIntent(submittedIntentId);
+    try {
     onAudioUnlock?.();
     // Image-generation config persistence must not gate ordinary prompt admission.
     const builtinAllowed = !isStreaming || offersBuiltinSlashCommandWhileStreaming(msg);
@@ -2806,14 +2891,17 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         };
       }
     }
-    const submittedDraft = { value, images: attachedImages.map(imageToDraftImage), quotes, intentId: submittedIntentId };
-    if (submittedDraftKey) setDraft(submittedDraftKey, submittedDraft);
-    quotesRef.current = [];
-    setQuotes([]);
-    clearInput();
-    await onSend(effectiveMsg, submittedImages, questionAnalysis, submittedDraft);
+    const submittedDraft = { value, images: attachedImages.map(imageToDraftImage), quotes, intentId: submittedIntentId }; if (submittedDraftKey && !setDraft(submittedDraftKey, submittedDraft) && getDraftPersistenceIssue(submittedDraftKey) === "conflict") return;
+    let released = false; const releaseDraft = (): DraftDurabilityResult => {
+      const cleared = releaseSubmittedDraft(submittedDraft, { value: valueRef.current, images: attachedImagesRef.current, quotes: quotesRef.current, intentId: draftIntentRef.current }, submittedDraftKey, draftKeyRef.current, !released && composerMountedRef.current, clearInput, () => { released = true; pendingSentIntentRef.current = submittedIntentId; quotesRef.current = []; setQuotes([]); });
+      if (cleared) return true;
+      const issueKey = submittedDraftKey ?? draftKeyRef.current; return issueKey && getDraftPersistenceIssue(issueKey) === "conflict" ? "conflict" : "unavailable";
+    }; const result = await onSend(effectiveMsg, submittedImages, questionAnalysis, submittedDraft, releaseDraft, () => composerMountedRef.current && sameDraftKey(draftKeyRef.current, submittedDraftKey));
+    if (result && result.status === "confirmed") { releaseDraft(); if (pendingSentIntentRef.current === submittedIntentId) pendingSentIntentRef.current = null; }
+    } finally {
+      if (submittingIntentRef.current === submittedIntentId) { submittingIntentRef.current = null; setSubmittingIntent(null); }
+    }
   }, [value, attachedImages, quotes, statePending, onAudioUnlock, isStreaming, runBuiltinCommand, draftAnalysis, draftRewrite, clearInput, onSend, t]);
-
   const slashCommandCandidates = [
     ...BUILTIN_SLASH_COMMANDS.filter((command) => !isStreaming || (command.source === "builtin" && command.availableWhileStreaming === true)),
     ...customPrompts.map(customPromptToSlashCommand),
@@ -3004,7 +3092,11 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     ? t(slashMenuQuery ? "chat.match" : "chat.command")
     : t(slashMenuQuery ? "chat.matches" : "chat.commands", { count: displayedSlashCommands.length });
   const canAttachImages = !isStreaming || Boolean(onSteer || onFollowUp || onPromptWithStreamingBehavior);
-  const canQueueStreamingMessage = hasStreamingMessagePayload(value, attachedImages.length, quotes.length);
+  const submitInFlight = submittingIntent !== null && submittingIntent === draftIntentRef.current;
+  const canQueueStreamingMessage = !statePending && !builtinCommandPending && !submitInFlight && hasStreamingMessagePayload(value, attachedImages.length, quotes.length);
+  const continueAction = continueUi && continueUi.kind !== "idle" && !value.trim() ? continueUi : null;
+  const sendBlocked = builtinCommandPending || submitInFlight || Boolean(readOnlyReason) || (!continueAction && !value.trim() && !attachedImages.length && !quotes.length);
+  const sendDisabled = Boolean(statePending || sendBlocked);
 
   // ── @ file autocomplete ──────────────────────────────────────────────────
   // Recomputed from the text before the caret on every change/caret move.
@@ -3102,14 +3194,13 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       resizeChatInput(currentTextarea);
     });
   }, [updateAtQuery]);
-
   const atQueryText = atQuery?.query ?? null;
+  const explicitAtPath = atQueryText !== null && isExplicitPathLikeQuery(atQueryText);
   const atLocalMatches: FileIndexEntry[] = React.useMemo(() => (
-    atQueryText !== null && fileIndex && fileIndex.cwd === cwd && fileIndex.hideGitIgnored === hideGitIgnored
+    !explicitAtPath && atQueryText !== null && fileIndex && fileIndex.cwd === cwd && fileIndex.hideGitIgnored === hideGitIgnored
       ? filterFileEntries(fileIndex.entries, atQueryText)
       : []
-  ), [atQueryText, fileIndex, cwd, hideGitIgnored]);
-
+  ), [atQueryText, explicitAtPath, fileIndex, cwd, hideGitIgnored]);
   // When the client index is truncated (repo larger than the index cap),
   // local filtering cannot see deep files, so queries are also ranked
   // server-side against the full listing. Local matches render immediately
@@ -3117,9 +3208,11 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   // query arrives; stale responses are ignored via the query/cwd tag.
   const needsServerSearch = Boolean(
     atQueryText
-    && fileIndex?.truncated
-    && fileIndex.cwd === cwd
-    && fileIndex.hideGitIgnored === hideGitIgnored,
+    && (explicitAtPath || (
+      fileIndex?.truncated
+      && fileIndex.cwd === cwd
+      && fileIndex.hideGitIgnored === hideGitIgnored
+    )),
   );
   useEffect(() => {
     serverSearchAbortRef.current?.abort();
@@ -3153,7 +3246,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       if (serverSearchAbortRef.current === controller) serverSearchAbortRef.current = null;
     };
   }, [needsServerSearch, atQueryText, cwd, hideGitIgnored, apiPath]);
-
   const serverResultInUse = needsServerSearch
     && atServerResult !== null
     && atServerResult.cwd === cwd
@@ -3178,7 +3270,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   // ~10s, so re-opening refreshes cheaply; while typing nothing refetches.
   const atTokenActive = atQuery !== null;
   useEffect(() => {
-    if (!atTokenActive || !cwd || !fileVisibilityReady) return;
+    if (!atTokenActive || explicitAtPath || !cwd || !fileVisibilityReady) return;
     const meta = fileIndexMetaRef.current;
     if (meta && meta.cwd === cwd && meta.hideGitIgnored === hideGitIgnored && Date.now() - meta.fetchedAt < 10_000) return;
     fileIndexAbortRef.current?.abort();
@@ -3220,7 +3312,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       fileIndexFetchingRef.current = null;
       setFileIndexLoading(false);
     };
-  }, [atTokenActive, cwd, fileVisibilityReady, hideGitIgnored, apiPath]);
+  }, [atTokenActive, explicitAtPath, cwd, fileVisibilityReady, hideGitIgnored, apiPath]);
 
   const applyAtCompletion = useCallback((entry: FileIndexEntry) => {
     if (!atQuery) return;
@@ -3333,54 +3425,55 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const sendQueued = useCallback((mode: "steer" | "followup") => {
     const msg = value.trim();
     if (!hasStreamingMessagePayload(msg, attachedImages.length, quotes.length)) return;
+    if (statePending || builtinCommandPendingRef?.current) return;
+    const submittedDraftKey = draftKeyRef.current;
+    const submittedIntentId = draftIntentRef.current;
+    if (submittingIntentRef.current === submittedIntentId) return;
     onAudioUnlock?.();
     const images = attachedImages.length ? attachedImages : undefined;
-    const submittedDraftKey = draftKeyRef.current;
     const clearQueuedInput = () => {
       if (!sameDraftKey(draftKeyRef.current, submittedDraftKey)) return;
       const unchanged = valueRef.current.trim() === msg
         && attachedImagesRef.current === attachedImages
-        && quotesRef.current === quotes;
+        && quotesRef.current === quotes; if (unchanged && clearInput() === false) return;
       if (quotes.length) {
         quotesRef.current = quotesRef.current.filter((quote) => !quotes.includes(quote));
         setQuotes((current) => current.filter((quote) => !quotes.includes(quote)));
       }
-      if (unchanged) clearInput();
     };
     const queue = async () => {
-      const streamingBehavior = mode === "steer" ? "steer" : "followUp";
-      const quoteMarkdown = quotes.length > 0 ? formatQuoteItemsToMarkdown(quotes, t) : "";
-      const effectiveMsg = withQuoteContext(msg, quoteMarkdown);
-      const submit = msg.startsWith("/") && onPromptWithStreamingBehavior
-        ? onPromptWithStreamingBehavior(effectiveMsg, streamingBehavior, images)
-        : mode === "steer" && onSteer
-          ? onSteer(effectiveMsg, images)
-          : mode === "followup" && onFollowUp
-            ? onFollowUp(effectiveMsg, images)
-            : undefined;
-      // Keep the local copy until admission is acknowledged. A transport
-      // failure is ambiguous; the handler restores it instead of replaying.
-      if (submit && typeof (submit as Promise<boolean | void>).then === "function") {
-        const accepted = await submit;
-        if (accepted !== false) clearQueuedInput();
-      } else {
-        clearQueuedInput();
+      // The local copy stays until admission is acknowledged, so a repeated click must not queue it again.
+      if (submittingIntentRef.current === submittedIntentId || draftIntentRef.current !== submittedIntentId || !sameDraftKey(draftKeyRef.current, submittedDraftKey)) return;
+      submittingIntentRef.current = submittedIntentId; setSubmittingIntent(submittedIntentId);
+      try {
+        const streamingBehavior = mode === "steer" ? "steer" : "followUp";
+        const quoteMarkdown = quotes.length > 0 ? formatQuoteItemsToMarkdown(quotes, t) : "";
+        const effectiveMsg = withQuoteContext(msg, quoteMarkdown);
+        const submit = msg.startsWith("/") && onPromptWithStreamingBehavior
+          ? onPromptWithStreamingBehavior(effectiveMsg, streamingBehavior, images)
+          : mode === "steer" && onSteer ? onSteer(effectiveMsg, images)
+            : mode === "followup" && onFollowUp ? onFollowUp(effectiveMsg, images) : undefined;
+        // Keep the local copy until admission is acknowledged. A transport
+        // failure is ambiguous; the handler restores it instead of replaying.
+        if (submit && typeof (submit as Promise<boolean | void>).then === "function") {
+          const accepted = await submit;
+          if (accepted !== false) clearQueuedInput();
+        } else {
+          clearQueuedInput();
+        }
+      } finally {
+        if (submittingIntentRef.current === submittedIntentId) { submittingIntentRef.current = null; setSubmittingIntent(null); }
       }
     };
-    if (!attachedImages.length && onBuiltinCommand && canRunBuiltinSlashCommandWhileStreaming(msg)) {
-      void runBuiltinCommand(msg);
-      return;
-    }
+    if (!attachedImages.length && onBuiltinCommand && canRunBuiltinSlashCommandWhileStreaming(msg)) { void runBuiltinCommand(msg); return; }
     if (!attachedImages.length && onBuiltinCommand && isBareMcpCommand(msg)) {
       // Settings › MCP opens when pi's built-in MCP extension owns /mcp; another
       // extension's /mcp is queued as before. The composer is disabled meanwhile.
-      void runBuiltinCommand(msg).then((handled) => {
-        if (!handled) void queue();
-      }, () => void queue());
+      void runBuiltinCommand(msg).then((handled) => { if (!handled) void queue(); }, () => void queue());
       return;
     }
     void queue();
-  }, [value, attachedImages, quotes, onBuiltinCommand, onPromptWithStreamingBehavior, onSteer, onFollowUp, clearInput, onAudioUnlock, runBuiltinCommand, setQuotes, t]);
+  }, [value, attachedImages, quotes, statePending, onBuiltinCommand, onPromptWithStreamingBehavior, onSteer, onFollowUp, clearInput, onAudioUnlock, runBuiltinCommand, setQuotes, t]);
 
   const getNextSlashIndex = useCallback((direction: "up" | "down" | "left" | "right") => {
     const lastIndex = displayedSlashCommands.length - 1;
@@ -3442,9 +3535,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       setSlashActiveIndex(getNextSlashIndex("down"));
       return;
     }
-    if (event.key === "ArrowUp") {
+    const input = event.currentTarget, horizontalBoundary = input.selectionStart === input.selectionEnd && (input.value.length === 0 || input.selectionStart === 0 || input.selectionEnd === input.value.length); if (event.key === "ArrowUp" || (horizontalBoundary && (event.key === "ArrowLeft" || event.key === "ArrowRight"))) {
       event.preventDefault();
-      setSlashActiveIndex(getNextSlashIndex("up"));
+      setSlashActiveIndex(getNextSlashIndex(event.key === "ArrowUp" ? "up" : event.key === "ArrowLeft" ? "left" : "right"));
       return;
     }
     if ((event.key === "Enter" || event.key === "Tab") && displayedSlashCommands[slashActiveIndex]) {
@@ -3477,12 +3570,11 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
       const nativeEvent = e.nativeEvent;
       const enterKey = e.key === "Enter" && !e.shiftKey;
-      const sendShortcut = isMobile || enterSendMode === "ctrlEnter"
+      const sendShortcut = enterSendMode === "ctrlEnter"
         ? enterKey && (e.ctrlKey || e.metaKey)
         : enterKey;
-      // Popup menus and the IME guard take plain Enter in either send mode on a
-      // desktop keyboard. Mobile keyboards insert a line break on Enter, so they
-      // keep using the send shortcut there.
+      // Popup menus and the IME guard take plain Enter on desktop. On a phone
+      // they take the active send shortcut so plain Enter remains a line break.
       const acceptShortcut = isMobile ? sendShortcut : enterKey;
       const recentlyComposed = Date.now() - lastCompositionEndAtRef.current < COMPOSITION_END_ENTER_GRACE_MS;
       const isComposing =
@@ -3542,8 +3634,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           return;
         }
       }
-
       if (slashMenuOpen && slashMenuQuery !== null) {
+        // A typed query with no result is prose: do not steal caret arrows.
+        if (!slashCommandsLoading && displayedSlashCommands.length === 0 && slashMenuQuery.trim() && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
         if (e.key === "ArrowDown") {
           e.preventDefault();
           setSlashActiveIndex(getNextSlashIndex("down"));
@@ -3581,7 +3674,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           return;
         }
       }
-
       // @ file menu — skip while composing so IME candidate navigation
       // (arrows/Enter/Tab) is never intercepted.
       if (atMenuOpen && atQuery !== null && !isComposing) {
@@ -3606,13 +3698,22 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           return;
         }
       }
-
       if (e.key === "Enter" && e.shiftKey && !isComposing) {
         e.preventDefault();
         insertNewline();
         return;
       }
-
+      if (e.key === "Tab" && !isComposing && !extensionUiOpen && !slashMenuOpen && !atMenuOpen && !historyMenuOpen
+        && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const ta = textareaRef.current;
+        if (ta) {
+          const indentEdit = getMarkdownListIndentEdit(ta.value, ta.selectionStart, ta.selectionEnd, e.shiftKey ? "outdent" : "indent");
+          if (indentEdit) {
+            e.preventDefault(); replaceTextareaRange(ta, indentEdit.start, indentEdit.end, indentEdit.text);
+            ta.setSelectionRange(indentEdit.selectionStart, indentEdit.selectionEnd); ta.focus(); return;
+          }
+        }
+      }
       if (e.key === "ArrowUp" && !isComposing && !isStreaming && inputHistory.length > 0 && value.trim().length === 0) {
         e.preventDefault();
         setSlashMenuOpen(false);
@@ -3621,14 +3722,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         setHistoryMenuOpen(true);
         return;
       }
-
-      // Esc stops the agent when no slash/@/history menu or IME composition is active.
-      if (e.key === "Escape" && !isComposing && canStop && !stopping && onAbort) {
+      // Esc stops the agent only when no extension panel owns the key.
+      if (e.key === "Escape" && !isComposing && canStop && !stopping && onAbort && !extensionUiWaiting) {
         e.preventDefault();
         onAbort();
         return;
       }
-
       if (sendShortcut) {
         e.preventDefault();
         if (isStreaming && (onSteer || onFollowUp)) {
@@ -3639,7 +3738,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         }
       }
     },
-    [isMobile, enterSendMode, isStreaming, canStop, stopping, onSteer, onFollowUp, onAbort, extensionUiOpen, argumentCompletion, closeSlashCommandMenu, slashMenuOpen, slashMenuQuery, slashMenuOpenedByButton, displayedSlashCommands, slashActiveIndex, applySlashCommand, sendQueued, handleSend, getNextSlashIndex, atMenuOpen, atQuery, atMatches, atActiveIndex, applyAtCompletion, historyMenuOpen, inputHistory, historyActiveIndex, applyHistoryInput, value, insertAsciiSlash, insertNewline, acceptEditorSuggestion, showEditorSuggestion]
+    [isMobile, enterSendMode, isStreaming, canStop, stopping, onSteer, onFollowUp, onAbort, extensionUiOpen, extensionUiWaiting, argumentCompletion, closeSlashCommandMenu, slashCommandsLoading, slashMenuOpen, slashMenuQuery, slashMenuOpenedByButton, displayedSlashCommands, slashActiveIndex, applySlashCommand, sendQueued, handleSend, getNextSlashIndex, atMenuOpen, atQuery, atMatches, atActiveIndex, applyAtCompletion, historyMenuOpen, inputHistory, historyActiveIndex, applyHistoryInput, value, insertAsciiSlash, insertNewline, acceptEditorSuggestion, showEditorSuggestion]
   );
 
   const handleInput = useCallback(() => {
@@ -3887,8 +3986,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     if (lvl === "auto" || !thinkingLevelMap) return lvl;
     return thinkingLevelMap[lvl] ?? lvl;
   })();
-  const showFastModeSetting = Boolean(fastMode && (fastMode.supported || fastMode.mode !== "default") && onFastModeChange);
-  const showUltrafastMode = showFastModeSetting && fastMode?.ultrafastSupported === true;
+  const showFastModeSetting = Boolean(fastMode && (model?.provider === "openai-codex" || fastMode.supported || fastMode.mode !== "default") && onFastModeChange);
   const toolPresetKey = Object.entries(TOOL_PRESET_MAP).find(([, v]) => v === (toolPreset ?? "default"))?.[0] ?? "default";
   const toolPresetLabel = toolPresetKey === "configured" ? t("chat.configuredTools") : toolPresetKey;
 
@@ -3917,7 +4015,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         setControlsMenuOpen(false);
       }
       if (slashMenuOpen && slashMenuRef.current && !slashMenuRef.current.contains(e.target as Node) && !slashToggleButtonRef.current?.contains(e.target as Node)
-        && !slashDetailDialogRef.current?.contains(e.target as Node)) {
+        && !isSlashDetailInteractionTarget(e.target, slashDetailDialogRef.current)) {
         closeSlashCommandMenu();
       }
       if (historyMenuRef.current && !historyMenuRef.current.contains(e.target as Node) && !textareaRef.current?.contains(e.target as Node)) {
@@ -3950,7 +4048,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         flexShrink: 0,
         background: "transparent",
         padding: "0 16px 8px",
-        paddingRight: isMobile ? 16 : 52, // desktop: 16px base + 36px for ChatMinimap alignment
+        paddingRight: `calc(${isMobile ? 16 : 52}px + var(--chat-scrollbar, 0px))`, // align with the transcript column
       }}
     >
       {/* Hidden file input */}
@@ -4018,6 +4116,13 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           />
         )}
         <ModelScopeWarningBanner warnings={modelScopeWarnings} />
+        {draftPersistenceIssue && (
+          <ModelNoticeBanner
+            tone="warning"
+            title={t("chat.draftPersistenceTitle")}
+            body={t(draftPersistenceIssue === "conflict" ? "chat.draftPersistenceConflict" : "chat.draftPersistenceUnavailable")}
+          />
+        )}
         {hasLegacyDraft && legacyRecoveryKey !== dismissedLegacyDraft && (
           <div role="status" style={{ marginBottom: 8, padding: "6px 10px", border: "1px solid var(--border)", borderRadius: 6, fontSize: 12 }}>
             <span>{t("chat.legacyDraftNotice")}</span>{" "}
@@ -4056,43 +4161,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               }}>
                 {queuedMessages?.recallPending ? t("chat.recallPending") : t("chat.queued", { count: (queuedMessages?.steering.length ?? 0) + (queuedMessages?.followUp.length ?? 0) })}
               </span>
-              {onRecallQueue && (
-                <button
-                  onClick={onRecallQueue}
-                  disabled={queuedMessages?.recallState === "recalling" || queuedMessages?.recallState === "confirming" || Boolean(queuedMessages?.recallBlocked)}
-                   title={t("chat.recallTitle")}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    padding: "4px 12px",
-                    fontSize: 12,
-                    color: "var(--text)",
-                    background: "transparent",
-                    border: "1px solid var(--border)",
-                    borderRadius: 7,
-                    cursor: "pointer",
-                    transition: "background 0.12s, border-color 0.12s",
-                    whiteSpace: "nowrap",
-                  }}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.background = "var(--bg-hover)";
-                    e.currentTarget.style.borderColor = "color-mix(in srgb, var(--accent) 45%, var(--border))";
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.background = "transparent";
-                    e.currentTarget.style.borderColor = "var(--border)";
-                  }}
-                >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <polyline points="9 14 4 9 9 4" />
-                    <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
-                  </svg>
-                   {t(queuedMessages?.recallState === "recalling" ? "chat.queueRecalling" : queuedMessages?.recallState === "confirming" ? "chat.queueConfirming" : queuedMessages?.recallState === "confirm_retry" ? "chat.queueConfirmRetry" : "chat.recall")}
-                </button>
-              )}
+
             </div>
-            {queuedMessages?.recallBlocked && <p style={{ fontSize: 12, padding: "0 10px", color: "var(--text-dim)" }}>{t(queuedMessages.recallBlocked === "non_user" ? "chat.queueMixedRoles" : "chat.queueTooManyImages")}</p>}
             <div
               role="region"
               aria-label={t("chat.queued", { count: (queuedMessages?.steering.length ?? 0) + (queuedMessages?.followUp.length ?? 0) })}
@@ -4100,10 +4170,26 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               style={{ maxHeight: "min(180px, calc(var(--app-viewport-height, 100dvh) * 0.25))", overflowY: "auto", overscrollBehavior: "contain" }}
             >
               {queuedMessages?.steering.map((message, i) => (
-                <QueuedMessageRow key={message.itemId ?? `steer-${i}`} kind="steer" text={message.text} hasImages={message.hasImages} />
+                <QueuedMessageRow
+                  key={message.itemId ?? `steer-${i}`}
+                  kind="steer"
+                  queueKind="steering"
+                  message={message}
+                  onRecall={onRecallQueuedItem}
+                  onOpenRelatedSession={onOpenRelatedSession}
+                  disabled={queuedMessages.recallState === "recalling" || queuedMessages.recallState === "confirming"}
+                />
               ))}
               {queuedMessages?.followUp.map((message, i) => (
-                <QueuedMessageRow key={message.itemId ?? `followup-${i}`} kind="follow-up" text={message.text} hasImages={message.hasImages} />
+                <QueuedMessageRow
+                  key={message.itemId ?? `followup-${i}`}
+                  kind="follow-up"
+                  queueKind="followUp"
+                  message={message}
+                  onRecall={onRecallQueuedItem}
+                  onOpenRelatedSession={onOpenRelatedSession}
+                  disabled={queuedMessages.recallState === "recalling" || queuedMessages.recallState === "confirming"}
+                />
               ))}
             </div>
           </div>
@@ -4384,6 +4470,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           {historyMenuOpen && inputHistory.length > 0 && (
             <div
               ref={historyMenuRef}
+              className="motion-open-up"
               style={{
                 position: "absolute",
                 left: 0,
@@ -4472,6 +4559,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           {slashMenuOpen && slashMenuQuery !== null && (
             <div
               ref={slashMenuRef}
+              className="motion-open-up"
               style={{
                 position: "absolute",
                 left: 0,
@@ -4656,7 +4744,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                   })}
                 </div>
               )}
-              <div style={{ flex: "1 1 auto", minHeight: 0, overflowY: "auto", padding: 10 }}>
+              <div style={{ flex: "1 1 auto", minHeight: 0, overflowY: "auto", overscrollBehavior: "contain", touchAction: "pan-y", WebkitOverflowScrolling: "touch", padding: 10 }} {...mobileSlashDrag.handlers}>
                 {!slashCommandsLoading && displayedSlashCommands.length === 0 ? (
                   <div style={{ padding: "2px 2px 4px", fontSize: 12, color: "var(--text-dim)" }}>
                      {activeSlashTab === "favorites" ? t("chat.noFavoriteCommands") : t("chat.noCommands")}
@@ -4710,8 +4798,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                             || (slashDetailCommand ? getSlashCommandFavoriteKey(slashDetailCommand) === favoriteKey : false);
                           return (
                             <div
-                              key={favoriteKey}
-                              draggable={canDrag}
+                              key={favoriteKey} data-slash-drag-key={canDrag ? favoriteKey : undefined} draggable={canDrag && (!isMobile || mobileDragReadyKey === favoriteKey)}
                               title={canDrag ? t("chat.dragFavorite") : undefined}
                               aria-grabbed={isDragging}
                               onDragStart={(event) => {
@@ -4749,7 +4836,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                                 }
                               }}
                               onDragEnd={() => {
-                                setSlashDraggedFavoriteKey(null);
+                                mobileSlashDrag.cancel(); setSlashDraggedFavoriteKey(null);
                                 setSlashDragOverFavoriteKey(null);
                                 setSlashDraggedPromptId(null);
                                 setSlashDragOverPromptId(null);
@@ -4765,16 +4852,16 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                               }}
                               style={{
                                 position: "relative",
-                                minWidth: 0,
+                                minWidth: 0, userSelect: "none", WebkitUserSelect: "none", touchAction: "pan-y",
                                 opacity: isDragging ? 0.55 : 1,
                                 outline: isDragOver ? "2px dashed var(--accent)" : "none",
                                 outlineOffset: 2,
                               }}
                             >
-                              <button
+                                <button
                                 ref={(node) => {
                                   slashItemRefs.current[index] = node;
-                                }}
+                                }} data-slash-drag-origin={canDrag ? "true" : undefined}
                                 type="button"
                                 onClick={() => applySlashCommand(command)}
                                 onMouseEnter={() => setSlashActiveIndex(index)}
@@ -4791,8 +4878,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                                   border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
                                   borderRadius: 7,
                                   background: active ? "var(--bg-selected)" : "var(--bg-panel)",
-                                  color: "var(--text)",
-                                  cursor: canDragFavorite ? "grab" : "pointer",
+                                  color: "var(--text)", userSelect: "none", WebkitUserSelect: "none", touchAction: "pan-y",
+                                  cursor: canDrag ? "grab" : "pointer",
                                   textAlign: "left",
                                   boxShadow: active ? "0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent)" : "none",
                                 }}
@@ -5033,6 +5120,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             <textarea
             ref={textareaRef}
             className="chat-input-textarea"
+            dir="auto"
             value={value}
             onChange={(e) => {
               const input = e.nativeEvent as InputEvent;
@@ -5107,9 +5195,11 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               fontFamily: "inherit",
               padding: "2px 0",
               minHeight: 24,
-              maxHeight: 200,
+              // Desktop follows 30% of the visual viewport; a mobile keyboard
+              // keeps the composer at the existing 200px cap.
+              maxHeight: isMobile ? 200 : "max(200px, calc(var(--app-viewport-height, 100dvh) * 0.3))",
               overflowX: "hidden",
-              overflowY: "auto",
+              overflowY: "hidden",
               position: "relative",
               zIndex: 1,
             }}
@@ -5124,19 +5214,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             onPointerDown={(event) => event.preventDefault()}
             onClick={insertNewline}
             style={{
-              flexShrink: 0,
-              display: "flex",
-              alignItems: "center",
-              gap: 4,
-              padding: "7px 9px",
-              background: "transparent",
-              border: "1px solid var(--border)",
-              borderRadius: 8,
-              color: "var(--text-muted)",
-              cursor: "pointer",
-              fontSize: 12,
-              fontWeight: 600,
-              whiteSpace: "nowrap",
+              flexShrink: 0, display: "flex", alignItems: "center", gap: 4, padding: "7px 9px",
+              background: "transparent", border: "1px solid var(--border)", borderRadius: 8,
+              color: "var(--text-muted)", cursor: "pointer", fontSize: 12, fontWeight: 600, whiteSpace: "nowrap",
             }}
           >
             <span aria-hidden="true" style={{ fontFamily: "var(--font-mono)" }}>⇧↵</span>
@@ -5147,10 +5227,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             <div
               data-testid="chat-input-stream-actions"
               style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                flexShrink: 0,
+                display: "flex", alignItems: "center", gap: 6, flexShrink: 0,
                 flexBasis: isMobile && (onSteer || onFollowUp) ? "100%" : undefined,
                 width: isMobile && (onSteer || onFollowUp) ? "100%" : undefined,
                 justifyContent: isMobile && (onSteer || onFollowUp) ? "flex-end" : undefined,
@@ -5163,20 +5240,15 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                   disabled={!canQueueStreamingMessage}
                   title="Interrupt the current run and inject this message now"
                   style={{
-                    display: "flex", alignItems: "center", gap: 5,
-                    padding: "7px 12px",
+                    display: "flex", alignItems: "center", gap: 5, padding: "7px 12px",
                     background: canQueueStreamingMessage ? "rgba(234,179,8,0.12)" : "none",
-                    border: "1px solid rgba(234,179,8,0.35)",
-                    borderRadius: 8,
+                    border: "1px solid rgba(234,179,8,0.35)", borderRadius: 8,
                     color: canQueueStreamingMessage ? "rgba(180,130,0,1)" : "var(--text-dim)",
                     cursor: canQueueStreamingMessage ? "pointer" : "not-allowed",
-                    fontSize: 13, fontWeight: 600, letterSpacing: "-0.01em",
-                    transition: "background 0.12s",
+                    fontSize: 13, fontWeight: 600, letterSpacing: "-0.01em", transition: "background 0.12s",
                   }}
                 >
-                  <svg width="12" height="12" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M5 1 L9 5 L5 9" /><line x1="1" y1="5" x2="9" y2="5" />
-                  </svg>
+                  <svg width="12" height="12" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M5 1 L9 5 L5 9" /><line x1="1" y1="5" x2="9" y2="5" /></svg>
                   {t("chat.steer")}
                 </button>
               )}
@@ -5186,95 +5258,67 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                   disabled={!canQueueStreamingMessage}
                   title="Queue this message after the agent finishes"
                   style={{
-                    display: "flex", alignItems: "center", gap: 5,
-                    padding: "7px 12px",
+                    display: "flex", alignItems: "center", gap: 5, padding: "7px 12px",
                     background: canQueueStreamingMessage ? "rgba(129,140,248,0.12)" : "none",
-                    border: "1px solid rgba(129,140,248,0.35)",
-                    borderRadius: 8,
+                    border: "1px solid rgba(129,140,248,0.35)", borderRadius: 8,
                     color: canQueueStreamingMessage ? "rgba(99,102,241,1)" : "var(--text-dim)",
                     cursor: canQueueStreamingMessage ? "pointer" : "not-allowed",
-                    fontSize: 13, fontWeight: 600, letterSpacing: "-0.01em",
-                    transition: "background 0.12s",
+                    fontSize: 13, fontWeight: 600, letterSpacing: "-0.01em", transition: "background 0.12s",
                   }}
                 >
-                  <svg width="12" height="12" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                    <line x1="5" y1="1" x2="5" y2="6" /><polyline points="2.5 3.5 5 1 7.5 3.5" />
-                    <line x1="2" y1="9" x2="8" y2="9" />
-                  </svg>
+                  <svg width="12" height="12" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><line x1="5" y1="1" x2="5" y2="6" /><polyline points="2.5 3.5 5 1 7.5 3.5" /><line x1="2" y1="9" x2="8" y2="9" /></svg>
                   {t("chat.followUp")}
                 </button>
               )}
             </div>
           ) : (
-            <>
             <button
-              onClick={continueUi && continueUi.kind !== "idle" && !value.trim() ? onContinue : handleSend}
-              disabled={statePending || Boolean(readOnlyReason) || (!(continueUi && continueUi.kind !== "idle" && !value.trim()) && !value.trim() && !attachedImages.length && !quotes.length)}
-              title={
-                continueUi && continueUi.kind !== "idle" && !value.trim()
-                  ? (continueUi.errorText ? t("chat.continueAiError", { error: continueUi.errorText }) : t("chat.continueLastTask"))
-                  : t("chat.send")
-              }
-              aria-label={continueUi && continueUi.kind !== "idle" && !value.trim() ? t("chat.continueLastTask") : t("chat.send")}
+              onClick={continueAction ? onContinue : handleSend}
+              disabled={statePending || sendBlocked}
+              title={continueAction ? (continueAction.errorText ? t("chat.continueAiError", { error: continueAction.errorText }) : t("chat.continueLastTask")) : t("chat.send")}
+              aria-label={continueAction ? t("chat.continueLastTask") : t("chat.send")}
               style={{
-                flexShrink: 0,
-                display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
-                ...(isMobile && !(continueUi && continueUi.kind !== "idle" && !value.trim()) ? { width: 44, height: 44, padding: 0 } : { padding: "7px 14px" }),
-                ...(continueUi && continueUi.kind !== "idle" && !value.trim()
+                flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
+                border: "none", borderRadius: 8, fontSize: 13, fontWeight: 600, letterSpacing: "-0.01em",
+                ...(isMobile && !continueAction ? { width: 44, height: 44, padding: 0 } : { padding: "7px 14px" }),
+                ...(continueAction
                   ? {
-                      background: "rgba(234,88,12,0.9)",
-                      border: "none",
-                      borderRadius: 8,
-                      color: "#fff",
-                      cursor: "pointer",
-                      fontSize: 13,
-                      fontWeight: 600,
+                      background: !sendDisabled ? "rgba(234,88,12,0.9)" : "var(--bg-panel)",
+                      color: !sendDisabled ? "#fff" : "var(--text-dim)",
+                      cursor: !sendDisabled ? "pointer" : "not-allowed",
                       fontVariantNumeric: "tabular-nums",
-                      letterSpacing: "-0.01em",
-                      boxShadow: "0 1px 3px rgba(234,88,12,0.35)",
+                      boxShadow: !sendDisabled ? "0 1px 3px rgba(234,88,12,0.35)" : "none",
                     }
                   : {
-                      background: (value.trim() || attachedImages.length || quotes.length) ? "var(--accent)" : "var(--bg-panel)",
-                      border: "none",
-                      borderRadius: 8,
-                      color: (value.trim() || attachedImages.length || quotes.length) ? "#fff" : "var(--text-dim)",
-                      cursor: (value.trim() || attachedImages.length || quotes.length) ? "pointer" : "not-allowed",
-                      fontSize: 13,
-                      fontWeight: 600,
-                      letterSpacing: "-0.01em",
-                      boxShadow: (value.trim() || attachedImages.length) ? "0 1px 3px rgba(37,99,235,0.25)" : "none",
+                      background: !sendDisabled ? "var(--accent)" : "var(--bg-panel)",
+                      color: !sendDisabled ? "#fff" : "var(--text-dim)",
+                      cursor: !sendDisabled ? "pointer" : "not-allowed",
+                      boxShadow: !sendDisabled && (value.trim() || attachedImages.length) ? "0 1px 3px rgba(37,99,235,0.25)" : "none",
                     }),
                 transition: "background 0.15s, box-shadow 0.15s",
               }}
             >
-              {continueUi && continueUi.kind !== "idle" && !value.trim() ? (
+              {continueAction ? (
                 <>
-                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <polyline points="5 2 11 7 5 12" />
-                    <line x1="2" y1="7" x2="10" y2="7" />
-                  </svg>
-                  {continueUi.kind === "running"
-                    ? (continueUi.nextDelayMs !== null
-                      ? t("chat.continueCountdown", { seconds: Math.ceil(continueUi.nextDelayMs / 1000) })
-                      : t("chat.continueAction"))
-                    : continueUi.kind === "stopped"
-                      ? (continueUi.reason === "limit" ? t("chat.continueLimitManual") : t("chat.continueManual"))
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="5 2 11 7 5 12" /><line x1="2" y1="7" x2="10" y2="7" /></svg>
+                  {continueAction.kind === "running"
+                    ? (continueAction.nextDelayMs !== null ? t("chat.continueCountdown", { seconds: Math.ceil(continueAction.nextDelayMs / 1000) }) : t("chat.continueAction"))
+                    : continueAction.kind === "stopped"
+                      ? (continueAction.reason === "limit" ? t("chat.continueLimitManual") : t("chat.continueManual"))
                       : t("chat.continueAction")}
                 </>
               ) : (
                 <>
-                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <line x1="2" y1="7" x2="11" y2="7" />
-                    <polyline points="7.5 3 12 7 7.5 11" />
-                  </svg>
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="2" y1="7" x2="11" y2="7" /><polyline points="7.5 3 12 7 7.5 11" /></svg>
                   {!isMobile && t("chat.send")}
                 </>
               )}
             </button>
-            </>
           )}
           </div>
         </div>
+
+        {activeSkillNames.length > 1 && <div role="status" style={{ display: "flex", flexWrap: "wrap", gap: 5, marginTop: 5, padding: "4px 8px", color: "var(--text-muted)", fontSize: 11 }}>{t("chat.activeSkills", { count: activeSkillNames.length })} {activeSkillNames.map((name) => <code key={name} style={{ color: "var(--accent)", fontFamily: "var(--font-mono)" }}>/skill:{name}</code>)} {t("chat.activeSkillsHint")}</div>}
 
         {/* Bash mode status label */}
         {bashMode && (
@@ -5654,7 +5698,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               } : null),
             }}>
             {onThinkingLevelChange && (
-              <div ref={thinkingDropdownRef} style={{ position: isMobile && showUltrafastMode ? "static" : "relative" }}>
+              <div ref={thinkingDropdownRef} style={{ position: isMobile ? "static" : "relative" }}>
                 <ChatInputSelectTrigger
                   label={thinkingDisplayLabel}
                   icon={
@@ -5679,7 +5723,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                     });
                   }}
                   isMobile={isMobile}
-                  showLabel={!isMobile || controlsMenuOpen || isStreaming}
+                  showLabel={!isMobile || mobileControlsVisible}
                 />
                 {thinkingDropdownOpen && (
                   <div
@@ -5687,15 +5731,14 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                     aria-label={t("chat.changeReasoningLabel")}
                     style={{
                       position: "absolute", bottom: "calc(100% + 6px)",
-                      ...(isMobile && !showUltrafastMode ? { left: 0 } : { right: 0 }),
+                      ...(isMobile ? { left: 0 } : { right: 0 }),
                       zIndex: 100, background: "var(--bg)", border: "1px solid var(--border)",
                       borderRadius: 8, boxShadow: "0 -4px 16px rgba(0,0,0,0.10)",
                       overflow: "hidden",
-                      minWidth: showUltrafastMode ? (isMobile ? "min(240px, 100%)" : 240) : showFastModeSetting ? 190 : 110,
-                      ...(isMobile && showUltrafastMode ? { maxWidth: "100%" } : null),
+                      minWidth: showFastModeSetting ? 190 : 110,
                     }}>
                     {showFastModeSetting && fastMode && onFastModeChange && (
-                      <ChatResponseSpeed status={fastMode} onChange={(mode) => {
+                      <ChatResponseSpeedMenu status={fastMode} model={model} sessionId={sessionId} remotePeer={remotePeer} onChange={(mode) => {
                         setThinkingDropdownOpen(false);
                         onFastModeChange(mode);
                       }} />
@@ -5847,12 +5890,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                   aria-label={isCompacting ? t("chat.stopCompaction") : t("chat.compactContext")}
                 >
                   {isCompacting ? (
-                    <><svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="2" y="2" width="6" height="6" rx="1" fill="currentColor" /></svg>{(!isMobile || controlsMenuOpen) && <span style={{ whiteSpace: "nowrap" }}>{t("chat.compacting")}</span>}</>
+                    <><svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="2" y="2" width="6" height="6" rx="1" fill="currentColor" /></svg>{(!isMobile || mobileControlsVisible) && <span style={{ whiteSpace: "nowrap" }}>{t("chat.compacting")}</span>}</>
                   ) : (
                     <><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                       <polyline points="4 14 10 14 10 20" /><polyline points="20 10 14 10 14 4" />
                       <line x1="10" y1="14" x2="3" y2="21" /><line x1="21" y1="3" x2="14" y2="10" />
-                    </svg>{(!isMobile || controlsMenuOpen) && <span style={{ whiteSpace: "nowrap" }}>{t("chat.compact")}</span>}</>
+                    </svg>{(!isMobile || mobileControlsVisible) && <span style={{ whiteSpace: "nowrap" }}>{t("chat.compact")}</span>}</>
                   )}
                 </button>}
                 {onAutoCompactionChange && (
@@ -5870,7 +5913,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                     style={{
                       display: "flex", alignItems: "center", justifyContent: "center", gap: 4,
                       padding: isMobile ? "0 6px" : "8px 10px",
-                      width: isMobile && !controlsMenuOpen ? 44 : "auto",
+                      width: isMobile && !mobileControlsVisible ? 44 : "auto",
                       height: controlHeight,
                       background: autoCompactionEnabled ? "var(--bg-selected, rgba(59, 130, 246, 0.10))" : "rgba(128,128,128,0.06)",
                       border: autoCompactionEnabled ? "1px solid rgba(59, 130, 246, 0.32)" : "1px solid rgba(128,128,128,0.25)",
@@ -5898,7 +5941,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                     }}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 4, opacity: isCompacting || autoCompactionEnabled == null ? 0.6 : 1 }}>
-                      {(!isMobile || controlsMenuOpen) && <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{runtimeSettingsRead?.status === "error" ? runtimeSettingsErrorLabel : t("chat.autoCompaction")}</span>}
+                      {(!isMobile || mobileControlsVisible) && <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{runtimeSettingsRead?.status === "error" ? runtimeSettingsErrorLabel : t("chat.autoCompaction")}</span>}
                       <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                       {autoCompactionEnabled
                         ? <polyline points="2.2 6.2 4.8 8.5 9.8 3.5" />
@@ -5917,8 +5960,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 aria-pressed={!!unattended}
                 style={{
                   display: "flex", alignItems: "center", gap: 6,
-                  padding: isMobile ? "8px 10px" : "8px 14px",
-                  height: isMobile ? "auto" : controlHeight,
+                  padding: isMobile ? "0 10px" : "8px 14px",
+                  height: controlHeight,
                   marginRight: isMobile ? 2 : 4,
                   background: unattended ? "rgba(16,185,129,0.12)" : "rgba(128,128,128,0.06)",
                   border: unattended ? "1px solid rgba(16,185,129,0.4)" : "1px solid rgba(128,128,128,0.25)",
@@ -5949,8 +5992,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 title={t("chat.stopAllDescription")}
                 style={{
                   display: "flex", alignItems: "center", gap: 6,
-                  padding: isMobile ? "8px 10px" : "8px 14px",
-                  height: isMobile ? "auto" : controlHeight,
+                  padding: isMobile ? "0 10px" : "8px 14px",
+                  height: controlHeight,
                   background: "rgba(239,68,68,0.08)",
                   border: "1px solid rgba(239,68,68,0.3)",
                   borderRadius: 9,

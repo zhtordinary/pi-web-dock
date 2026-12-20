@@ -7,7 +7,7 @@ import { ImagePreview } from "./ImagePreview";
 import { imageSource } from "./MessageView";
 import { MarkdownBody } from "./MarkdownBody";
 import { SelectorRow } from "./SelectorRow";
-import { ChatResponseSpeed } from "./ChatResponseSpeed";
+import { ChatResponseSpeedMenu } from "./ChatResponseSpeed";
 import { allowsResponseSpeed, fastModeStatusForCapabilities, parseFastModeSelection, type FastModeSelection, type FastModeStatus, type ResponseSpeed, type ResponseSpeedCapabilities } from "@/lib/fast-mode";
 import { copyText } from "@/lib/clipboard";
 import {
@@ -33,6 +33,7 @@ import {
 import type { ChatInputHandle } from "./ChatInput";
 import { useStreamingSelector, selectIsStreaming, selectStreamingMessage } from "@/hooks/useStreamingSelector";
 import { turnCacheHitRate } from "@/lib/turn-resources";
+import { isSyntheticAgyBridgeUsage } from "@/lib/turn-usage";
 import { formatMessageTime } from "@/lib/i18n/format";
 import { clearDraft as clearStoredSessionDraft, getDraft as getStoredSessionDraft, sessionDraftKey, setDraft as setStoredSessionDraft } from "@/lib/draft-store";
 import type { AgentMessage, AssistantMessage, SessionInfo, UserMessage } from "@/lib/types";
@@ -197,14 +198,22 @@ function messageText(message: UserMessage): string {
     .join("\n");
 }
 
-function messageImages(message: UserMessage, remotePeer?: string | null, sessionId?: string): SidekickDisplayImage[] {
+export function messageImages(message: UserMessage, remotePeer?: string | null, sessionId?: string): SidekickDisplayImage[] {
   if (typeof message.content === "string") return [];
   return message.content.flatMap((block) => {
     if (block.type !== "image") return [];
-    if (block.source.type === "base64") {
-      if (!block.source.data || !block.source.media_type) return [];
-      const image = { data: block.source.data, mimeType: block.source.media_type };
-      if (!isBase64ImageWithinLimits(image)) return [];
+    // Live SDK events may use the flat { data, mimeType } image shape while
+    // history projection uses { source }. Never dereference source blindly.
+    const candidate = block as unknown as {
+      source?: { type?: unknown; data?: unknown; media_type?: unknown; url?: unknown };
+      data?: unknown;
+      mimeType?: unknown;
+    };
+    if (candidate.source?.type === "base64") {
+      if (typeof candidate.source.data !== "string" || typeof candidate.source.media_type !== "string") return [];
+      if (!isBase64ImageWithinLimits({ data: candidate.source.data, mimeType: candidate.source.media_type })) return [];
+    } else if (!candidate.source && !isBase64ImageWithinLimits(candidate)) {
+      return [];
     }
     const previewUrl = imageSource(block, remotePeer ?? undefined, sessionId);
     return previewUrl ? [{ previewUrl }] : [];
@@ -996,6 +1005,8 @@ function SidekickComposer({
   modelList,
   modelNames,
   currentModel,
+  sessionId,
+  remotePeer,
   thinkingLevels,
   thinkingLevel,
   fastMode,
@@ -1003,6 +1014,7 @@ function SidekickComposer({
   onModelChange,
   onThinkingChange,
   onStop,
+  focusRequest = null,
 }: {
   draft: string;
   setDraft: (value: string) => void;
@@ -1015,6 +1027,8 @@ function SidekickComposer({
   modelList?: ModelOption[];
   modelNames?: Record<string, string>;
   currentModel?: { provider: string; modelId: string } | null;
+  sessionId?: string | null;
+  remotePeer?: string | null;
   thinkingLevels?: Record<string, string[]>;
   thinkingLevel?: string | null;
   fastMode?: FastModeStatus;
@@ -1022,6 +1036,7 @@ function SidekickComposer({
   onModelChange?: (provider: string, modelId: string) => void;
   onThinkingChange?: (level: ThinkingLevelOption) => void;
   onStop?: () => void;
+  focusRequest?: string | null;
 }) {
   const { t } = useI18n();
   const hiddenProviders = useHiddenModelProviders();
@@ -1033,6 +1048,7 @@ function SidekickComposer({
   const thinkingPanelRef = useRef<HTMLDivElement>(null);
   const compositionActiveRef = useRef(false);
   const compositionEndAtRef = useRef(0);
+  const appliedFocusRequestRef = useRef<string | null>(null);
   const [processingImages, setProcessingImages] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [thinkingOpen, setThinkingOpen] = useState(false);
@@ -1061,13 +1077,23 @@ function SidekickComposer({
     ? modelOptions.find((option) => option.provider === currentModel.provider && option.modelId === currentModel.modelId)?.name ?? currentModel.modelId
     : t("sidekick.selectModel");
 
-  const resize = useCallback(() => {
+  const resize = useCallback((keepCaretVisible = false) => {
     const textarea = textareaRef.current;
     if (!textarea) return;
     textarea.style.height = "auto";
     textarea.style.height = `${Math.max(56, Math.min(textarea.scrollHeight, 220))}px`;
+    if (keepCaretVisible && textarea.selectionStart === textarea.value.length) textarea.scrollTop = textarea.scrollHeight;
   }, []);
   useLayoutEffect(() => { resize(); }, [draft, resize]);
+  useLayoutEffect(() => {
+    if (!focusRequest || focusRequest === appliedFocusRequestRef.current || disabled) return;
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    appliedFocusRequestRef.current = focusRequest;
+    textarea.focus();
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    resize(true);
+  }, [disabled, draft, focusRequest, resize]);
   useEffect(() => { const handler = () => resize(); window.addEventListener("resize", handler); return () => window.removeEventListener("resize", handler); }, [resize]);
   useEffect(() => {
     if (!modelOpen && !thinkingOpen) return;
@@ -1132,11 +1158,11 @@ function SidekickComposer({
       </div>
     </div>, document.body,
   ) : null;
-  const speedAvailable = fastMode && (fastMode.supported || fastMode.mode !== "default") && onFastModeChange;
+  const speedAvailable = fastMode && (currentModel?.provider === "openai-codex" || fastMode.supported || fastMode.mode !== "default") && onFastModeChange;
   const thinkingWidth = speedAvailable ? 248 : 124;
   const thinkingPortal = thinkingOpen && thinkingMenuPos && typeof document !== "undefined" ? createPortal(
     <div ref={thinkingPanelRef} data-sidekick-interaction="true" style={{ position: "fixed", bottom: thinkingMenuPos.bottom, left: Math.max(4, Math.min(thinkingMenuPos.left, window.innerWidth - thinkingWidth - 8)), width: thinkingWidth, maxWidth: "calc(100vw - 8px)", boxSizing: "border-box", maxHeight: "55dvh", overflowY: "auto", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 6, boxShadow: "0 -4px 16px rgba(0,0,0,0.15)", zIndex: 10000, padding: 4 }}>
-      {speedAvailable && fastMode && <ChatResponseSpeed status={fastMode} onChange={(mode) => { onFastModeChange(mode); setThinkingOpen(false); }} />}
+      {speedAvailable && fastMode && <ChatResponseSpeedMenu status={fastMode} model={currentModel} sessionId={sessionId} remotePeer={remotePeer} onChange={(mode) => { onFastModeChange(mode); setThinkingOpen(false); }} />}
       <div role="listbox" aria-label={t("sidekick.selectThinkingLevel")}>
       {availableThinkingLevels.map((level) => <button key={level} type="button" role="option" aria-selected={selectedThinkingLevel === level} data-sidekick-interaction="true" onClick={() => { onThinkingChange?.(level as ThinkingLevelOption); setThinkingOpen(false); }} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", padding: "5px 8px", fontSize: 11, textAlign: "left", border: 0, borderRadius: 4, background: selectedThinkingLevel === level ? "var(--bg-selected)" : "transparent", color: selectedThinkingLevel === level ? "var(--accent)" : "var(--text)", cursor: "pointer" }}>{level}{selectedThinkingLevel === level && <Check size={11} />}</button>)}
       </div>
@@ -1148,7 +1174,7 @@ function SidekickComposer({
       {modelPortal}{thinkingPortal}
       <div data-sidekick-composer="true" style={{ padding: "6px 8px 8px", background: "var(--bg)", display: "flex", flexDirection: "column", flex: "0 1 auto", minHeight: 0, maxHeight: "min(44%, 50dvh)", overflow: "hidden" }}>
         <div style={{ display: "flex", flexDirection: "column", gap: 6, flex: "1 1 auto", minHeight: 64, overflow: "hidden", background: "var(--bg-panel)", border: "1px solid var(--border)", borderRadius: 6, padding: "8px 8px 6px", position: "relative" }}>
-          <textarea className="chat-input-textarea" ref={textareaRef} value={draft} onChange={(event) => { setDraft(event.target.value); onError(null); }} onInput={resize} onPaste={(event) => { const files = Array.from(event.clipboardData?.items ?? []).filter((item) => item.type.startsWith("image/")).map((item) => item.getAsFile()).filter((file): file is File => Boolean(file)); if (!files.length) return; event.preventDefault(); void addFiles(files); }} onKeyDown={(event) => { if (event.key !== "Enter" || event.shiftKey) return; handleExtensionDialogInputKeyDown(event.nativeEvent, compositionActiveRef.current, compositionEndAtRef.current, onSend); }} onCompositionStart={() => { compositionActiveRef.current = true; }} onCompositionEnd={() => { compositionActiveRef.current = false; compositionEndAtRef.current = Date.now(); }} onBlur={() => { compositionEndAtRef.current = getExtensionDialogInputCompositionEndAtOnBlur(compositionActiveRef.current, compositionEndAtRef.current); compositionActiveRef.current = false; }} placeholder="" rows={2} disabled={disabled} style={{ display: "block", flex: "1 1 auto", width: "100%", minWidth: 0, background: "transparent", border: 0, outline: 0, resize: "none", boxSizing: "border-box", minHeight: 56, maxHeight: 220, overflowY: "auto", overflowWrap: "anywhere", whiteSpace: "pre-wrap", fontSize: "var(--chat-content-font-size, 14px)", color: "var(--text)", lineHeight: 1.7 }} />
+          <textarea className="chat-input-textarea" ref={textareaRef} value={draft} onChange={(event) => { setDraft(event.target.value); onError(null); }} onInput={() => resize()} onPaste={(event) => { const files = Array.from(event.clipboardData?.items ?? []).filter((item) => item.type.startsWith("image/")).map((item) => item.getAsFile()).filter((file): file is File => Boolean(file)); if (!files.length) return; event.preventDefault(); void addFiles(files); }} onKeyDown={(event) => { if (event.key !== "Enter" || event.shiftKey) return; handleExtensionDialogInputKeyDown(event.nativeEvent, compositionActiveRef.current, compositionEndAtRef.current, onSend); }} onCompositionStart={() => { compositionActiveRef.current = true; }} onCompositionEnd={() => { compositionActiveRef.current = false; compositionEndAtRef.current = Date.now(); }} onBlur={() => { compositionEndAtRef.current = getExtensionDialogInputCompositionEndAtOnBlur(compositionActiveRef.current, compositionEndAtRef.current); compositionActiveRef.current = false; }} placeholder="" rows={2} disabled={disabled} style={{ display: "block", flex: "1 1 auto", width: "100%", minWidth: 0, background: "transparent", border: 0, outline: 0, resize: "none", boxSizing: "border-box", minHeight: 56, maxHeight: 220, overflowY: "auto", overflowWrap: "anywhere", whiteSpace: "pre-wrap", fontSize: "var(--chat-content-font-size, 14px)", color: "var(--text)", lineHeight: 1.7 }} />
           <ImageAttachments images={images} onRemove={disabled ? undefined : (index) => setImages(images.filter((_, imageIndex) => imageIndex !== index))} />
           {error && <div role="alert" style={{ color: "#ef4444", fontSize: 10 }}>{error}</div>}
           <input ref={fileInputRef} type="file" accept="image/*" multiple tabIndex={-1} aria-hidden="true" style={{ display: "none" }} onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ""; void addFiles(files); }} />
@@ -1208,6 +1234,7 @@ function SideSessionThread({
   remotePeer,
   onQuoteToComposer,
   onBusyChange,
+  focusRequest,
 }: {
   isCurrent: () => boolean;
   info: SideSessionInfo;
@@ -1221,6 +1248,7 @@ function SideSessionThread({
   remotePeer?: string | null;
   onQuoteToComposer?: (text: string) => boolean | undefined;
   onBusyChange: (busy: boolean) => void;
+  focusRequest?: string | null;
 }) {
   const { locale, t } = useI18n();
   const chatInputRef = useRef<ChatInputHandle | null>(null);
@@ -1252,6 +1280,7 @@ function SideSessionThread({
       restoreSubmission: (text, nextImages) => {
         setDraft(text);
         setImages((nextImages ?? []).map((image) => ({ ...image, previewUrl: imageDataUrl(image) })));
+        return true;
       },
     };
   }
@@ -1261,6 +1290,7 @@ function SideSessionThread({
   const draftRef = useRef(draft);
   const imagesRef = useRef(images);
   const submissionGenerationRef = useRef(0);
+  const submittingRef = useRef(false);
   draftRef.current = draft;
   imagesRef.current = images;
   chatInputRef.current.restorePendingDraft = (saved) => {
@@ -1279,6 +1309,7 @@ function SideSessionThread({
     return setStoredSessionDraft(key, saved);
   };
   chatInputRef.current.confirmPendingDraft = (saved) => {
+    if (!mountedRef.current || !submissionGenerationRef.current) return false;
     const current = getStoredSessionDraft(sessionDraftKey(info.id, remotePeer));
     const matchesComposer = draftRef.current === saved.value && sameSideImages(imagesRef.current, saved.images);
     if (!saved.intentId || current?.intentId !== saved.intentId
@@ -1319,9 +1350,10 @@ function SideSessionThread({
     const text = draft.trim();
     const submittedDraft = draft;
     const submittedImages = images;
+    if ((!text && !submittedImages.length) || busy || submittingRef.current) return;
+    submittingRef.current = true;
     const submissionGeneration = submissionGenerationRef.current + 1;
     submissionGenerationRef.current = submissionGeneration;
-    if ((!text && !submittedImages.length) || busy) return;
     const draftKey = sessionDraftKey(info.id, remotePeer);
     const submissionDraft = {
       value: submittedDraft,
@@ -1340,7 +1372,14 @@ function SideSessionThread({
     setDraft("");
     setImages([]);
     try {
-      const result = await agent.handleSend(text, submittedImages, undefined, submissionDraft);
+      const result = await agent.handleSend(
+        text,
+        submittedImages,
+        undefined,
+        submissionDraft,
+        () => true,
+        () => mountedRef.current && isCurrent() && submissionGenerationRef.current === submissionGeneration,
+      );
       if (result.status !== "confirmed") return;
       if (!mountedRef.current || !isCurrent() || submissionGenerationRef.current !== submissionGeneration
         || draftRef.current || imagesRef.current.length) return;
@@ -1360,6 +1399,8 @@ function SideSessionThread({
       setDraft(submittedDraft);
       setImages(submittedImages);
       setComposerError(String(error));
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -1378,7 +1419,7 @@ function SideSessionThread({
           const questionTimestamp = turn.user.displayTimestamp ?? turn.user.timestamp;
           const answerTimestamp = answer?.displayTimestamp ?? answer?.timestamp;
           const answerTime = formatMessageTime(answerTimestamp, locale);
-          const cacheHitRate = answer?.usage ? turnCacheHitRate(answer.usage) : null;
+          const cacheHitRate = answer?.usage && !isSyntheticAgyBridgeUsage(answer) ? turnCacheHitRate(answer.usage) : null;
           return (
             <div key={`${turn.user.id ?? turn.user.timestamp ?? index}:${index}`} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <SidekickQuestion question={question} timestamp={questionTimestamp} images={messageImages(turn.user, remotePeer, info.id)} onQuote={onQuoteToComposer ? () => onQuoteToComposer(question) === true : undefined} />
@@ -1403,14 +1444,15 @@ function SideSessionThread({
         {agent.error && <div role="alert" style={{ color: "#dc2626", fontSize: 12, whiteSpace: "pre-wrap" }}>{String(agent.error)}</div>}
       </div>
       {agent.promptRecoveryError && <div role="alert" style={{ color: "var(--error)", fontSize: 12 }}>{agent.promptRecoveryError} <button type="button" onClick={agent.dismissPromptRecoveryErrors}>{t("chat.close")}</button></div>}
-      {agent.promptRecoveries.filter((entry) => entry.error || entry.foreign || entry.needsAssignment || entry.phase === "rejected").map((entry) => <div key={entry.id} role="status" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+      {agent.promptRecoveries.filter((entry) => entry.error || entry.needsAssignment || entry.phase === "rejected").map((entry) => <div key={entry.id} role="status" style={{ fontSize: 12, color: "var(--text-muted)" }}>
         {entry.phase === "rejected" && t("chat.promptRejectedSaved")}
         {entry.preview && ` · ${entry.preview}`}
-        {entry.error && <span role="alert">{entry.error}</span>}
+        {entry.error && entry.phase !== "rejected" && <span role="alert">{entry.error}</span>}
         {entry.needsAssignment && t("chat.promptSubprojectNeedsReview")}
-        {(entry.phase === "rejected" || entry.foreign || entry.needsAssignment) && <button type="button" onClick={() => void agent.retryPromptRecovery(entry.id)}>{t(entry.foreign ? "chat.promptOpenSaved" : entry.needsAssignment ? "chat.promptCheckAssignment" : "chat.promptRestoreSaved")}</button>}
+        {entry.phase === "rejected" && <button type="button" onClick={() => void agent.restorePromptRecovery(entry.id)}>{t("chat.promptRestoreSaved")}</button>}
+        {entry.needsAssignment && <button type="button" onClick={() => void agent.retryPromptRecovery(entry.id)}>{t("chat.promptCheckAssignment")}</button>}
       </div>)}
-      <SidekickComposer draft={draft} setDraft={setDraft} images={images} setImages={setImages} error={composerError} onError={setComposerError} onSend={() => void send()} disabled={busy} modelList={agent.modelList as ModelOption[]} modelNames={agent.modelNames} currentModel={agent.currentModel} thinkingLevels={agent.modelThinkingLevels} thinkingLevel={agent.thinkingLevel} onModelChange={(provider, modelId) => void agent.handleModelChange(provider, modelId)} onThinkingChange={(level) => void agent.handleThinkingLevelChange(level)} fastMode={agent.fastMode} onFastModeChange={(mode) => void agent.handleFastModeChange(mode)} onStop={() => void agent.handleAbort()} />
+      <SidekickComposer draft={draft} setDraft={setDraft} focusRequest={focusRequest} images={images} setImages={setImages} error={composerError} onError={setComposerError} onSend={() => void send()} disabled={busy} modelList={agent.modelList as ModelOption[]} modelNames={agent.modelNames} currentModel={agent.currentModel} sessionId={info.id} remotePeer={remotePeer} thinkingLevels={agent.modelThinkingLevels} thinkingLevel={agent.thinkingLevel} onModelChange={(provider, modelId) => void agent.handleModelChange(provider, modelId)} onThinkingChange={(level) => void agent.handleThinkingLevelChange(level)} fastMode={agent.fastMode} onFastModeChange={(mode) => void agent.handleFastModeChange(mode)} onStop={() => void agent.handleAbort()} />
     </div>
   );
 }
@@ -1468,6 +1510,7 @@ export function SidekickDrawer({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [images, setImages] = useState<SidekickImage[]>([]);
+  const [composerFocusRequest, setComposerFocusRequest] = useState<string | null>(null);
   const [composerError, setComposerErrorState] = useState<string | null>(null);
   const [errorPersistenceRevision, setErrorPersistenceRevision] = useState(0);
   const [busyThreads, setBusyThreads] = useState<Set<string>>(new Set());
@@ -1723,6 +1766,7 @@ export function SidekickDrawer({
     setSideSessionCount(0);
     setDraft("");
     setImages([]);
+    setComposerFocusRequest(null);
     setComposerErrorState(null);
     setErrorPersistenceRevision(0);
     setBusyThreads(new Set());
@@ -1812,6 +1856,7 @@ export function SidekickDrawer({
         if (pendingQuoteScopeRef.current !== sideScopeKey) return;
         pendingQuotesRef.current.push(text);
       }
+      setComposerFocusRequest(crypto.randomUUID());
       setDraft((current) => current ? `${current}\n\n${text}` : text);
     };
     window.addEventListener("pi-sidekick-quote", handleQuote);
@@ -2356,6 +2401,7 @@ export function SidekickDrawer({
       onInfoChange={(info) => setThreads((previous) => previous.map((thread) => thread.id === activeThread.id ? { ...thread, info, count: info.sideMessageCount ?? thread.count } : thread))}
       draft={draft}
       setDraft={setDraft}
+      focusRequest={composerFocusRequest}
       images={images}
       setImages={setImages}
       composerError={composerError}
@@ -2374,6 +2420,7 @@ export function SidekickDrawer({
       <SidekickComposer
         draft={draft}
         setDraft={setDraft}
+        focusRequest={composerFocusRequest}
         images={images}
         setImages={setImages}
         error={composerError}
@@ -2383,6 +2430,7 @@ export function SidekickDrawer({
         modelList={modelList}
         modelNames={modelNames}
         currentModel={activeModel}
+        remotePeer={remotePeer}
         thinkingLevels={modelThinkingLevels}
         thinkingLevel={selectedThinkingLevel}
         fastMode={draftSpeed}

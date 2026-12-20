@@ -6,13 +6,18 @@ import { closeIdleSession } from "./session-close";
 import { getSessionBackgroundRunIds } from "./subagent-activity";
 import { getRpcSession, getRpcSessionTree } from "./rpc-manager";
 import { resolvePiSubagentBundleRoot } from "./session-child-tree";
-import { getPiSessionRoots, prepareArchiveManifest, readSessionArchiveMembers, SessionArchiveConflictError } from "./session-archive";
+import { getPiSessionRoots, prepareSessionMoveManifest, readNativeSubagentOwner, readSessionArchiveMembers, SessionArchiveConflictError } from "./session-archive";
 import { resolveSessionPath, SessionPathConflictError } from "./session-reader";
 import { emitActivityEvent } from "./activity-events";
-import { archiveIntentOwnerStatus, readArchiveIntent, transitionArchiveIntent, type ArchiveBackgroundWork, type ArchiveInitialRuntime, type ArchiveIntent } from "./session-archive-intent";
+import { archiveIntentOwnerStatus, readArchiveIntent, sessionMoveDestination, transitionArchiveIntent, type ArchiveBackgroundWork, type ArchiveInitialRuntime, type ArchiveIntent } from "./session-archive-intent";
 import { recoverArchiveIntent } from "./session-archive-recovery";
 
 export const ARCHIVE_BACKGROUND_WAIT_TIMEOUT_MS = 210_000;
+
+function pathInside(path: string, root: string): boolean {
+  const rel = relative(resolve(root), resolve(path));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
 
 const inFlight = new Map<string, { promise: Promise<void>; rerun: boolean }>();
 
@@ -44,15 +49,17 @@ export function advanceArchiveIntent(deviceId: string, operationId: string): Pro
 async function advanceArchiveIntentOnce(deviceId: string, operationId: string): Promise<void> {
   let intent = readArchiveIntent(operationId, deviceId);
   if (!intent || intent.phase !== "waiting" || archiveIntentOwnerStatus(intent) !== "current") return;
+  let destination = sessionMoveDestination(intent);
   const roots = getPiSessionRoots();
   let releaseOperation: () => void;
   try { releaseOperation = acquireSessionLifecycleLease(roots.agentDir, `archive-intent:${operationId}`, "exclusive"); }
   catch (error) { if ((error as { code?: string }).code === "ELOCKED") return; throw error; }
   const update = async (phase: "waiting" | "blocked", reason: string, backgroundWork?: ArchiveBackgroundWork | null, initialRuntimes?: ArchiveInitialRuntime[]) => {
-    if (!intent || (intent.phase === phase && intent.reason === reason
+    const normalizedReason = destination === "delete" ? reason.replace(/^archive_/, "delete_") : reason;
+    if (!intent || (intent.phase === phase && intent.reason === normalizedReason
       && (backgroundWork === undefined || JSON.stringify(intent.backgroundWork ?? null) === JSON.stringify(backgroundWork))
       && (initialRuntimes === undefined || JSON.stringify(intent.initialRuntimes) === JSON.stringify(initialRuntimes)))) return;
-    const next = await transitionArchiveIntent({ deviceId, operationId, expectedRevision: intent.revision, phase, reason,
+    const next = await transitionArchiveIntent({ deviceId, operationId, expectedRevision: intent.revision, phase, reason: normalizedReason,
       ...(backgroundWork !== undefined ? { backgroundWork } : {}), ...(initialRuntimes ? { initialRuntimes } : {}) });
     intent = next ?? readArchiveIntent(operationId, deviceId);
     if (next) emitActivityEvent({ kind: "session", sessionId: next.sessionId });
@@ -64,21 +71,31 @@ async function advanceArchiveIntentOnce(deviceId: string, operationId: string): 
   try {
     intent = readArchiveIntent(operationId, deviceId);
     if (!intent || intent.phase !== "waiting" || archiveIntentOwnerStatus(intent) !== "current") return;
-    const source = await resolveSessionPath(intent.sessionId, { archived: false });
-    if (!source) { await update("blocked", "archive_source_unavailable"); return; }
-    const sourceRelative = relative(roots.sessionsDir, source);
+    destination = sessionMoveDestination(intent);
+    const source = destination === "delete"
+      ? await resolveSessionPath(intent.sessionId)
+      : await resolveSessionPath(intent.sessionId, { archived: false });
+    if (!source) { await update("blocked", destination === "delete" ? "delete_source_unavailable" : "archive_source_unavailable"); return; }
+    const sourceRoot = destination === "delete" && pathInside(source, roots.archivedSessionsDir)
+      ? roots.archivedSessionsDir
+      : roots.sessionsDir;
+    const targetRoot = destination === "delete" ? roots.deletedSessionsDir : roots.archivedSessionsDir;
+    const sourceRelative = relative(resolve(sourceRoot), resolve(source));
     if (!sourceRelative || sourceRelative === ".." || sourceRelative.startsWith(`..${sep}`) || isAbsolute(sourceRelative)) {
-      await update("blocked", "archive_source_outside_session_root"); return;
+      await update("blocked", destination === "delete" ? "delete_source_outside_session_root" : "archive_source_outside_session_root"); return;
     }
-    if (resolve(resolvePiSubagentBundleRoot(source, roots)) !== resolve(source)) {
+    const bundleRoot = resolvePiSubagentBundleRoot(source, roots);
+    if (resolve(bundleRoot) !== resolve(source) || readNativeSubagentOwner(source)) {
       await update("blocked", "archive_child_requires_parent"); return;
     }
-    const members = readSessionArchiveMembers(source, intent.sessionId);
-    if (members.get(source) !== intent.sessionId || new Set(members.values()).size !== members.size) {
+    const parentSessionId = intent.sessionId;
+    const members = readSessionArchiveMembers(source, parentSessionId);
+    if (members.get(source) !== parentSessionId || new Set(members.values()).size !== members.size) {
       await update("blocked", "archive_bundle_identity_changed"); return;
     }
     const runtimeIds = new Set([...members.values()]);
-    if (getRpcSessionTree(source).some((session) => !runtimeIds.has(session.sessionId))) {
+    const runtimeTree = getRpcSessionTree(source);
+    if (runtimeTree.some((session) => !runtimeIds.has(session.sessionId))) {
       await update("waiting", "archive_child_runtime_not_persisted"); return;
     }
     const allowUnready = new Set<string>();
@@ -243,8 +260,8 @@ async function advanceArchiveIntentOnce(deviceId: string, operationId: string): 
       for (const path of [...members.keys()].sort()) releases.push(acquireStateWriteLock(path));
       if ([...members].some(([path, id]) => getSessionBackgroundRunIds({ id, path }).length)) { await update("waiting", "archive_session_busy"); return; }
       if (!current()) return;
-      const target = join(roots.archivedSessionsDir, sourceRelative);
-      const manifest = prepareArchiveManifest(source, target);
+      const target = join(targetRoot, sourceRelative);
+      const manifest = prepareSessionMoveManifest(source, target, destination);
       moving = await transitionArchiveIntent({ deviceId, operationId, expectedRevision: intent.revision, phase: "moving", reason: null, initialRuntimes: [], backgroundWork: null, manifest });
       if (moving) emitActivityEvent({ kind: "session", sessionId: moving.sessionId });
     } finally { for (const release of releases.reverse()) release(); }

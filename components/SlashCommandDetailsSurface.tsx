@@ -29,6 +29,15 @@ export interface SlashCommandDetailsSurfaceProps extends SlashCommandDetailsView
   onCustomPromptSaved?: (prompt: CustomPromptEditValue) => void;
 }
 
+export function isSlashDetailInteractionTarget(
+  target: EventTarget | null,
+  detailDialog: HTMLElement | null,
+): boolean {
+  if (target && typeof (target as Node).nodeType === "number" && detailDialog?.contains(target as Node)) return true;
+  const element = target as Element | null;
+  return Boolean(element && typeof element.closest === "function" && element.closest("[data-custom-prompt-editor]"));
+}
+
 interface CustomPromptEditorProps {
   initialValue: CustomPromptEditValue;
   onSave: (prompt: CustomPromptEditValue) => Promise<void>;
@@ -111,6 +120,8 @@ function CustomPromptEditor({ initialValue, onSave, onClose }: CustomPromptEdito
       data-custom-prompt-editor
       role="presentation"
       style={{ zIndex: 1500 }}
+      onPointerDown={(event) => event.stopPropagation()}
+      onMouseDown={(event) => event.stopPropagation()}
       onClick={(event) => {
         if (event.target === event.currentTarget) requestClose();
       }}

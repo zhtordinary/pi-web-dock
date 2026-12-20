@@ -1,5 +1,6 @@
 import { getGlobalSettingsPath, readGlobalSettings, updateGlobalSettings } from "./global-settings-file";
-import { COMPACTION_MODEL_SETTING, COMPACTION_SPEED_SETTING, COMPACTION_THINKING_SETTING, parseCompactionModel, parseCompactionThinking, type CompactionModelSelection } from "./compaction-model";
+import { COMPACTION_MODEL_SETTING, COMPACTION_RETRY_SETTING, COMPACTION_SPEED_SETTING, COMPACTION_THINKING_SETTING, parseCompactionModel, parseCompactionThinking, type CompactionModelSelection } from "./compaction-model";
+import { DEFAULT_MODEL_MAX_RETRIES, parseModelMaxRetries } from "./model-retry";
 import { readResponseSpeedSetting, type FastModeSelection } from "./fast-mode";
 import type { ThinkingSelection } from "./thinking-level";
 
@@ -8,6 +9,7 @@ function projectCompactionSettings(settings: Record<string, unknown>) {
     model: parseCompactionModel(settings[COMPACTION_MODEL_SETTING]),
     thinkingLevel: parseCompactionThinking(settings[COMPACTION_THINKING_SETTING]),
     fastMode: readResponseSpeedSetting(settings[COMPACTION_SPEED_SETTING]),
+    maxRetries: parseModelMaxRetries(settings[COMPACTION_RETRY_SETTING]),
   };
 }
 
@@ -29,6 +31,7 @@ export function writeCompactionSettings(
   model: CompactionModelSelection | null,
   thinking: ThinkingSelection | null,
   fastMode: FastModeSelection,
+  maxRetries: number,
   expected: ReturnType<typeof projectCompactionSettings>,
 ) {
   return updateGlobalSettings(getGlobalSettingsPath(), (settings) => {
@@ -40,6 +43,9 @@ export function writeCompactionSettings(
     else delete settings[COMPACTION_THINKING_SETTING];
     if (fastMode !== "default") settings[COMPACTION_SPEED_SETTING] = fastMode;
     else delete settings[COMPACTION_SPEED_SETTING];
+    const normalizedRetries = parseModelMaxRetries(maxRetries);
+    if (normalizedRetries !== DEFAULT_MODEL_MAX_RETRIES) settings[COMPACTION_RETRY_SETTING] = normalizedRetries;
+    else delete settings[COMPACTION_RETRY_SETTING];
   });
 }
 

@@ -86,3 +86,8 @@ test('archiveView URL sync uses history.replaceState without router.replace or t
  assert.deepEqual(outer.replaced,['/?view=archived','/']);
  assert.deepEqual(outer.routerCalls,[]);
 });
+
+test('shared activity filters keep the server and hydration snapshots deterministic',()=>{
+ assert.match(source,/const DEFAULT_SHARED_FILTERS: SharedActivityFilters/);
+ assert.match(source,/useSyncExternalStore\(subscribeSharedFilters, readSharedFilters, \(\) => DEFAULT_SHARED_FILTERS\)/);
+});

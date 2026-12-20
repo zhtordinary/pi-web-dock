@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { emitActivityEvent } from "./activity-events.ts";
+import { takeGraphemes } from "./text-truncate.ts";
 import type { SchedulerState } from "./continue-logic";
 import type { SessionRunRecord, SessionRunStatus } from "./session-activity-types";
 export { agentEndErrorMessage } from "./agent-event-wire.ts";
@@ -17,6 +18,8 @@ export interface PersistedUnattendedState {
   enabled: boolean;
   schedulerState: SchedulerState | null;
   updatedAt: string;
+  /** Stop pauses unattended retries until the next explicit input. */
+  suspendedByStop?: boolean;
 }
 
 interface RuntimeState {
@@ -86,7 +89,8 @@ function validUnattendedState(value: unknown): value is PersistedUnattendedState
   const state = value as Partial<PersistedUnattendedState>;
   return typeof state.enabled === "boolean"
     && (state.schedulerState === null || validSchedulerState(state.schedulerState))
-    && typeof state.updatedAt === "string";
+    && typeof state.updatedAt === "string"
+    && (state.suspendedByStop === undefined || typeof state.suspendedByStop === "boolean");
 }
 
 function cloneSchedulerState(state: SchedulerState | null): SchedulerState | null {
@@ -160,6 +164,7 @@ export function setPersistedUnattendedState(
   sessionId: string,
   enabled: boolean,
   schedulerState: SchedulerState | null,
+  suspendedByStop = false,
 ): void {
   return withStateFileTransaction(ACTIVITY_FILE, () => {
   const state = load();
@@ -167,6 +172,7 @@ export function setPersistedUnattendedState(
     enabled,
     schedulerState: cloneSchedulerState(schedulerState),
     updatedAt: now(),
+    ...(suspendedByStop ? { suspendedByStop: true } : {}),
   });
   pruneUnattended(state.unattended);
   persist(state);
@@ -253,7 +259,7 @@ function updateActive(sessionId: string, status: SessionRunStatus, error?: strin
   const timestamp = now();
   record.status = status;
   record.updatedAt = timestamp;
-  if (error?.trim()) record.error = error.trim().slice(0, 280);
+  if (error?.trim()) record.error = takeGraphemes(error.trim(), 280);
   if (status !== "running") {
     record.completedAt = timestamp;
     if (state.activeBySession.get(sessionId) === record.runId) state.activeBySession.delete(sessionId);

@@ -17,6 +17,81 @@ export interface FileIndexEntry {
   isDir: boolean;
 }
 
+export type ExplicitPathKind = "relative" | "home" | "posix" | "windows" | "unc";
+
+export interface ExplicitPathQuery {
+  raw: string;
+  /** Prefix retained in each completion value, including its original separators. */
+  prefix: string;
+  /** Current path segment used for direct-child filtering. */
+  segment: string;
+  kind: ExplicitPathKind;
+  separator: "/" | "\\";
+}
+
+const EXPLICIT_PATH_MAX_LENGTH = 4096;
+const CONTROL_CHARACTER_RE = /[\u0000-\u001f\u007f]/;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+const UNC_RE = /^[\\/]{2}/;
+
+function pathLikePrefix(query: string): boolean {
+  return query === "~"
+    || query.startsWith("~/")
+    || query.startsWith("~\\")
+    || query.startsWith("./")
+    || query.startsWith(".\\")
+    || query.startsWith("../")
+    || query.startsWith("..\\")
+    || query.startsWith("/")
+    || WINDOWS_DRIVE_RE.test(query)
+    || UNC_RE.test(query);
+}
+
+/** Whether an @ query is an explicit path completion rather than fuzzy project search. */
+export function isExplicitPathQuery(query: string): boolean {
+  return parseExplicitPathQuery(query) !== null;
+}
+
+/** Whether the query should be sent to the guarded direct-child path endpoint. */
+export function isExplicitPathLikeQuery(query: string): boolean {
+  return pathLikePrefix(query);
+}
+
+/**
+ * Parse a path-shaped @ query without touching the filesystem. Invalid or
+ * unsafe path forms return null so the API can fail closed instead of falling
+ * back to a recursive project search.
+ */
+export function parseExplicitPathQuery(query: string): ExplicitPathQuery | null {
+  if (!pathLikePrefix(query) || !query || query.length > EXPLICIT_PATH_MAX_LENGTH || CONTROL_CHARACTER_RE.test(query)) return null;
+  const isWindows = WINDOWS_DRIVE_RE.test(query) || UNC_RE.test(query) || query.startsWith("~\\");
+  if (UNC_RE.test(query)) {
+    const roots = query.slice(2).split(/[\\/]+/).filter(Boolean);
+    if (roots.length < 2) return null;
+  }
+  const withoutDrive = /^[A-Za-z]:/.test(query) ? query.slice(2) : query;
+  if (isWindows && withoutDrive.includes(":")) return null;
+  const separatorIndex = Math.max(query.lastIndexOf("/"), query.lastIndexOf("\\"));
+  const prefix = separatorIndex >= 0 ? query.slice(0, separatorIndex + 1) : query === "~" ? "~" : "";
+  const segment = separatorIndex >= 0 ? query.slice(separatorIndex + 1) : "";
+  const kind: ExplicitPathKind = UNC_RE.test(query)
+    ? "unc"
+      : WINDOWS_DRIVE_RE.test(query)
+        ? "windows"
+        : query === "~" || query.startsWith("~/") || query.startsWith("~\\")
+          ? "home"
+        : query.startsWith("/")
+          ? "posix"
+          : "relative";
+  return {
+    raw: query,
+    prefix,
+    segment,
+    kind,
+    separator: (query.includes("\\") && !query.includes("/") ? "\\" : "/"),
+  };
+}
+
 /**
  * Detect an @ file token immediately before the cursor. The @ must be at the
  * start of the text or preceded by whitespace (same rule as the TUI), so
@@ -147,15 +222,21 @@ export interface AtInsertion {
 /**
  * Replacement for the @token when a suggestion is confirmed. Mirrors the
  * TUI's buildCompletionValue/applyCompletion:
- * - Files close the token: "@path " (quoted when the path contains spaces),
+ * - Files close the token and add a trailing space (quoted when the path
+ *   contains spaces),
  *   caret after the trailing space.
  * - Directories keep the menu open for drill-down: "@dir/" with no trailing
  *   space. Quoted directories are inserted CLOSED (@"my dir/") with the caret
  *   placed before the closing quote, so both further typing and manual
  *   completion keep the token well-formed.
  */
+function pathSeparator(path: string): "/" | "\\" {
+  return path.includes("\\") && !path.includes("/") ? "\\" : "/";
+}
+
 export function buildAtInsertText(entryPath: string, isDir: boolean, forceQuotes = false): AtInsertion {
-  const p = isDir ? `${entryPath}/` : entryPath;
+  const separator = pathSeparator(entryPath);
+  const p = isDir && !entryPath.endsWith("/") && !entryPath.endsWith("\\") ? `${entryPath}${separator}` : entryPath;
   const needsQuotes = forceQuotes || p.includes(" ");
   if (isDir) {
     const text = needsQuotes ? `@"${p}"` : `@${p}`;
@@ -171,7 +252,8 @@ export function buildAtInsertText(entryPath: string, isDir: boolean, forceQuotes
  * too, with a trailing "/" and a trailing space.
  */
 export function buildAtMentionText(entryPath: string, isDir: boolean): string {
-  const p = isDir ? `${entryPath}/` : entryPath;
+  const separator = pathSeparator(entryPath);
+  const p = isDir && !entryPath.endsWith("/") && !entryPath.endsWith("\\") ? `${entryPath}${separator}` : entryPath;
   return p.includes(" ") ? `@"${p}" ` : `@${p} `;
 }
 

@@ -11,6 +11,7 @@ const jiti = createJiti(import.meta.url, {
   moduleCache: false,
 });
 const { POST: sessionStatsRoute } = await jiti.import("./stats/route.ts");
+const { MAX_SESSION_STATS_IDS, SESSION_STATS_BATCH_SIZE } = await jiti.import("../../../lib/session-stats.ts");
 const { invalidateSessionListCache, invalidateSessionPathCache } = await jiti.import("../../../lib/session-reader.ts");
 
 const JSON_HEADERS = { host: "localhost", "Content-Type": "application/json" };
@@ -95,10 +96,29 @@ test("answers each session's tokens, cost, tool calls and active time, leaving o
   assert.equal(again.stats["stats-child"].totalActiveMs, 60_000);
 });
 
+test("yields between fixed-size groups without changing the stats result", async () => {
+  const originalSetImmediate = globalThis.setImmediate;
+  for (const count of [1, 19, 20, 21, 40, 200]) {
+    let yields = 0;
+    globalThis.setImmediate = (callback, ...args) => {
+      yields += 1;
+      return originalSetImmediate(callback, ...args);
+    };
+    try {
+      const response = await post({ ids: Array.from({ length: count }, (_, i) => `missing-${i}`) });
+      assert.equal(response.status, 200);
+      assert.deepEqual((await response.json()).stats, {});
+    } finally {
+      globalThis.setImmediate = originalSetImmediate;
+    }
+    assert.equal(yields, Math.floor((count - 1) / SESSION_STATS_BATCH_SIZE), `count=${count}`);
+  }
+});
+
 test("refuses malformed requests", async () => {
   assert.equal((await post({ ids: [] })).status, 400);
   assert.equal((await post({ ids: ["../etc"] })).status, 400);
-  assert.equal((await post({ ids: Array.from({ length: 201 }, (_, i) => `s${i}`) })).status, 400);
+  assert.equal((await post({ ids: Array.from({ length: MAX_SESSION_STATS_IDS + 1 }, (_, i) => `s${i}`) })).status, 400);
   assert.equal((await post("{")).status, 400);
   assert.equal((await post({ ids: ["a"] }, { host: "localhost", "Content-Type": "text/plain" })).status, 415);
 });

@@ -1,4 +1,4 @@
-import { realpathSync } from "fs";
+import { realpathSync, statSync } from "fs";
 import path from "path";
 import { isWindowsAbsolutePath } from "./paths";
 
@@ -47,6 +47,18 @@ export function hasParentDirectorySegment(target: string): boolean {
   return target.split(separator).includes("..");
 }
 
+/**
+ * Detect an NTFS alternate data stream or attribute selector. A colon after
+ * the drive prefix is a stream separator on Windows; on POSIX it remains a
+ * legal filename character, so POSIX paths are left unchanged.
+ */
+export function hasWindowsStreamSegment(target: string): boolean {
+  if (process.platform !== "win32" && !isWindowsAbsolutePath(target)) return false;
+  const withoutPrefix = target.replace(/^[\\/]{2}[?.][\\/]/, "");
+  const afterDrive = /^[a-zA-Z]:/.test(withoutPrefix) ? withoutPrefix.slice(2) : withoutPrefix;
+  return afterDrive.includes(":");
+}
+
 export function isExistingPathWithinRoots(target: string, roots: Set<string>): boolean {
   if (hasParentDirectorySegment(target)) return false;
   let realTarget: string;
@@ -56,4 +68,37 @@ export function isExistingPathWithinRoots(target: string, roots: Set<string>): b
     return false;
   }
   return isPathWithinRoots(realTarget, resolveRealRoots(roots));
+}
+
+export const EXPLICIT_PATH_PROBE_MAX_LENGTH = 500;
+export type ExplicitPathProbeAdmission =
+  | { allowed: true; target: string }
+  | { allowed: false; reason: "cwd-not-absolute" | "cwd-not-directory" | "cwd-outside-allow-list" | "target-empty" | "target-too-long" | "parent-segment" | "stream-segment" | "target-not-directory" | "target-outside-allow-list" };
+
+/**
+ * Conservative admission probe for a future explicit-path browser. It is not
+ * a browse route: only an existing canonical directory inside the already
+ * admitted roots can pass, and parent/stream syntax is rejected up front.
+ */
+export function admitExplicitPathProbe(cwd: string, target: string, roots: Set<string>): ExplicitPathProbeAdmission {
+  if (!path.isAbsolute(cwd) && !isWindowsAbsolutePath(cwd)) return { allowed: false, reason: "cwd-not-absolute" };
+  if (!target) return { allowed: false, reason: "target-empty" };
+  if (target.length > EXPLICIT_PATH_PROBE_MAX_LENGTH) return { allowed: false, reason: "target-too-long" };
+  if (hasParentDirectorySegment(target)) return { allowed: false, reason: "parent-segment" };
+  if (hasWindowsStreamSegment(target)) return { allowed: false, reason: "stream-segment" };
+  try {
+    if (!statSync(cwd).isDirectory()) return { allowed: false, reason: "cwd-not-directory" };
+  } catch {
+    return { allowed: false, reason: "cwd-not-directory" };
+  }
+  if (!isExistingPathWithinRoots(cwd, roots)) return { allowed: false, reason: "cwd-outside-allow-list" };
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(target);
+    if (!statSync(realTarget).isDirectory()) return { allowed: false, reason: "target-not-directory" };
+  } catch {
+    return { allowed: false, reason: "target-not-directory" };
+  }
+  if (!isExistingPathWithinRoots(target, roots)) return { allowed: false, reason: "target-outside-allow-list" };
+  return { allowed: true, target: realTarget };
 }

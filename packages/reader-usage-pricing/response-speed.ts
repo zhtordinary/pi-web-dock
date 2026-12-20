@@ -47,7 +47,7 @@ export function isUltrafastSupported(model: FastModeModelLike | null | undefined
 export type ResponseSpeedCapabilities = { fastModeSupported?: boolean; ultrafastSupported?: boolean };
 
 export function modelResponseSpeedCapabilities(model: FastModeModelLike | null | undefined): ResponseSpeedCapabilities {
-  return { fastModeSupported: isFastModeSupported(model), ultrafastSupported: isUltrafastSupported(model) };
+  return { fastModeSupported: isFastModeSupported(model), ultrafastSupported: model?.provider !== "CPA GPT" && isUltrafastSupported(model) };
 }
 
 export function allowsResponseSpeed(mode: FastModeSelection | undefined, capabilities: ResponseSpeedCapabilities | undefined): boolean {
@@ -60,8 +60,8 @@ export function assertFastModeAvailable(
   mode: FastModeSelection | undefined,
   model: FastModeModelLike | null | undefined,
 ): void {
-  if (mode === "ultrafast" && !isUltrafastSupported(model)) {
-    throw new Error("Ultrafast mode is not available for this model");
+  if (mode === "ultrafast" && !modelResponseSpeedCapabilities(model).ultrafastSupported) {
+    throw new Error("Ultrafast mode is not available or could not be confirmed for this model");
   }
   if (mode === "fast" && !isFastModeSupported(model)) {
     throw new Error("Fast mode is not available for this model");
@@ -83,8 +83,8 @@ export function fastModeStatus(
   mode: FastModeSelection,
   model: FastModeModelLike | null | undefined,
 ): FastModeStatus {
-  const ultrafastSupported = isUltrafastSupported(model);
-  const ultrafastDefault = ultrafastSupported && model?.samplingParams?.service_tier === "ultrafast";
+  const ultrafastSupported = modelResponseSpeedCapabilities(model).ultrafastSupported === true;
+  const ultrafastDefault = isUltrafastSupported(model) && model?.samplingParams?.service_tier === "ultrafast";
   return fastModeStatusForCapabilities(mode, {
     supported: isFastModeSupported(model),
     ultrafastSupported,
@@ -128,12 +128,13 @@ export function applyFastModeToPayload<T>(
   mode: FastModeSelection,
   model: FastModeModelLike | null | undefined,
 ): T | Record<string, unknown> {
-  if (!isFastModeSupported(model) || typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+  const codex = model?.provider === "openai-codex" && model.api === "openai-codex-responses";
+  if ((!isFastModeSupported(model) && !codex) || typeof payload !== "object" || payload === null || Array.isArray(payload)) {
     return payload;
   }
   const body = payload as Record<string, unknown>;
   if (mode === "ultrafast") {
-    return isUltrafastSupported(model) && body.model === model?.id ? { ...body, service_tier: "ultrafast" } : payload;
+    return (codex || isUltrafastSupported(model)) && body.model === model?.id ? { ...body, service_tier: "ultrafast" } : payload;
   }
   if (mode === "default") {
     // Pi's Codex adapter doesn't merge model samplingParams into the request.

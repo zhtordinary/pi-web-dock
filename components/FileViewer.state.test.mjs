@@ -126,6 +126,19 @@ test("keeps Markdown preview renderer identities stable across parent re-renders
   assert.match(source, /scrollRef=\{contentRef\}/);
 });
 
+test("Markdown preview isolates fenced SVG and switches sanitizer only for trusted local documents", () => {
+  const previewStart = source.indexOf("function MarkdownPreviewWithToc(");
+  assert.notEqual(previewStart, -1, "MarkdownPreviewWithToc not found");
+  const preview = source.slice(previewStart);
+  assert.match(source, /import \{ SvgBlock \} from "\.\/SvgBlock"/);
+  assert.match(preview, /lang === "svg"/);
+  assert.match(preview, /<SvgBlock code=\{raw\.replace/);
+  assert.match(source, /const canTrustLocalMarkdown = isMarkdown && !remotePeer/);
+  assert.match(source, /window\.confirm\(t\("files\.trustDocumentConfirm"\)\)/);
+  assert.match(preview, /rehypePlugins=\{trustedLocalMarkdown \? markdownTrustedPreviewRehypePlugins : markdownPreviewRehypePlugins\}/);
+  assert.match(source, /trustedLocalMarkdown=\{trustedLocalMarkdown\}/);
+});
+
 test("source view and edit mode default to soft wrap", () => {
   assert.match(source, /initialState\?\.wrapLines \?\? true/);
   assert.match(source, /whiteSpace: wrapLines \? "pre-wrap" : "pre"/);

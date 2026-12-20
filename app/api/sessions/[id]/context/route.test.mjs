@@ -176,6 +176,7 @@ test("deferred context and lazy endpoint bind session/path/entry and reread real
   const { GET: lazyImage } = await routeExports(new URL("../entries/[entryId]/tool-result-image/route.ts", import.meta.url), {
     "next/server": wire,
     "@/lib/session-reader": { resolveSessionPath, getSessionEntry: reader.getSessionEntry },
+    "@/lib/session-history-media": { HISTORY_IMAGE_CACHE_CONTROL: "private, max-age=31536000, immutable" },
     "@/lib/tool-result-images": imageTypes,
   });
   const thinking = await lazyThinking(new Request("http://synthetic/thinking?blockIndex=0"), { params: Promise.resolve({ id: sessionId, entryId: "disk-call" }) });
@@ -184,6 +185,7 @@ test("deferred context and lazy endpoint bind session/path/entry and reread real
   const image = await lazyImage(new Request("http://synthetic/image?blockIndex=2"), { params: Promise.resolve({ id: sessionId, entryId: resultId }) });
   assert.equal(image.status, 200);
   assert.equal(image.headers.get("content-type"), "image/png");
+  assert.match(image.headers.get("cache-control") ?? "", /private.*max-age=31536000.*immutable/);
   assert.equal(Buffer.from(await image.arrayBuffer()).toString(), "abc");
   assert.equal(await readFile(path, "utf8"), originalBytes);
 });

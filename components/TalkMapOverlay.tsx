@@ -185,7 +185,8 @@ function TalkMapCardQuestions({ sessionId, sessionPath, version = "", peer, devi
     loadUserQuestions: true,
   });
   const userQuestions = details.userQuestions;
-  const loading = userQuestions === undefined;
+  const questionError = details.userQuestionsState === "error";
+  const loading = userQuestions === undefined && !questionError;
   const displayQuestions = (userQuestions ?? [])
     .slice()
     .reverse()
@@ -207,7 +208,18 @@ function TalkMapCardQuestions({ sessionId, sessionPath, version = "", peer, devi
             lineHeight: 1.5,
           }}
         >
-          {loading ? (
+          {questionError ? (
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <span>{t("sessionActivity.questionLoadFailed")}</span>
+              <button
+                type="button"
+                onClick={(event) => { event.stopPropagation(); void details.retryUserQuestions(); }}
+                style={{ border: 0, padding: 0, background: "transparent", color: "var(--accent)", cursor: "pointer", font: "inherit", fontSize: 11 }}
+              >
+                {t("sessionActivity.retryQuestionLoad")}
+              </button>
+            </span>
+          ) : loading ? (
             t("sessionActivity.loading")
           ) : displayQuestions.length ? (
             <div style={{ display: "grid", gap: 5 }}>
@@ -602,7 +614,7 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
 
   const fetchActivities = useCallback(async (force = false): Promise<SessionActivityResponse | null> => {
     try {
-      const url = apiPathForPeer(remotePeer, "session-runs?scope=local");
+      const url = apiPathForPeer(remotePeer, "session-runs?scope=all&view=completion");
       if (force) clearSessionActivityCache(url);
       return await fetchSessionActivity<SessionActivityResponse>(url, { force });
     } catch {
@@ -684,40 +696,60 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
       setError(null);
     }
     const activityRequestId = ++activityRequestRef.current;
-    void fetchActivities(options.forceActivity === true).then((activityBody) => {
+    void fetchActivities(options.forceActivity === true).then(async (activityBody) => {
       if (requestId !== boardRequestRef.current || activityRequestId !== activityRequestRef.current || activityRevisionAtRequest !== activityRevisionRef.current) return;
-      setActivities(activityBody?.sessions ?? []);
-      setSubprojects(activityBody?.subprojects ?? []);
-      setSubprojectSortSettings(activityBody?.subprojectSortSettings ?? []);
-      setActivitySnapshotReady(true);
-    }).catch(() => {
-      if (background || requestId !== boardRequestRef.current || activityRequestId !== activityRequestRef.current || activityRevisionAtRequest !== activityRevisionRef.current) return;
-      setActivities([]);
-      setSubprojects([]);
-      setSubprojectSortSettings([]);
-      setActivitySnapshotReady(true);
+      try {
+        let nextSessions: SessionInfo[];
+        if (activityBody) {
+          if (remotePeer && activityBody.archiveStatusUnavailable?.some(({ deviceId }) => deviceId === remotePeer)) {
+            throw new Error(t("archivePending.statusUnavailable"));
+          }
+          nextSessions = (activityBody.sessions ?? [])
+            .map((item) => item.session)
+            .filter((session) => (
+              (session.projectRoot ?? session.cwd) === root
+              && !isHiddenRelation(session.relation)
+            ));
+          setActivities(activityBody.sessions);
+          setSubprojects(activityBody.subprojects ?? []);
+          setSubprojectSortSettings(activityBody.subprojectSortSettings ?? []);
+        } else {
+          const sessionsResponse = await fetch(apiPathForPeer(remotePeer, `sessions?projectRoot=${encodeURIComponent(root)}`), { cache: "no-store" });
+          if (!sessionsResponse.ok) throw new Error(`Session list HTTP ${sessionsResponse.status}`);
+          const sessionsBody = await sessionsResponse.json() as SessionListResponse;
+          if (remotePeer && sessionsBody.archiveIntentProtocol !== 1) throw new Error(t("archivePending.statusUnavailable"));
+          nextSessions = (sessionsBody.sessions ?? []).filter((session) => (
+            (session.projectRoot ?? session.cwd) === root
+            && !isHiddenRelation(session.relation)
+          ));
+          setActivities([]);
+          setSubprojects([]);
+          setSubprojectSortSettings([]);
+        }
+        if (requestId !== boardRequestRef.current || activityRequestId !== activityRequestRef.current || activityRevisionAtRequest !== activityRevisionRef.current) return;
+        setActivitySnapshotReady(true);
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
+      } catch (cause) {
+        if (requestId !== boardRequestRef.current || activityRequestId !== activityRequestRef.current || activityRevisionAtRequest !== activityRevisionRef.current) return;
+        if (!background || remotePeer) setError(cause instanceof Error ? cause.message : String(cause));
+        setActivitySnapshotReady(true);
+        sessionsRef.current = [];
+        setSessions([]);
+        setSubprojects([]);
+        setSubprojectSortSettings([]);
+        setActivities([]);
+      }
     });
     try {
-      const [boardResponse, sessionsResponse] = await Promise.all([
-        fetch(apiPathForPeer(remotePeer, `talk-map?projectRoot=${encodeURIComponent(root)}`), { cache: "no-store" }),
-        fetch(apiPathForPeer(remotePeer, `sessions?projectRoot=${encodeURIComponent(root)}`), { cache: "no-store" }),
-      ]);
+      const boardResponse = await fetch(apiPathForPeer(remotePeer, `talk-map?projectRoot=${encodeURIComponent(root)}`), { cache: "no-store" });
       if (!boardResponse.ok) throw new Error(`Talk Map HTTP ${boardResponse.status}`);
-      if (!sessionsResponse.ok) throw new Error(`Session list HTTP ${sessionsResponse.status}`);
       const boardBody = await boardResponse.json() as TalkMapResponse;
-      const sessionsBody = await sessionsResponse.json() as SessionListResponse;
-      if (remotePeer && sessionsBody.archiveIntentProtocol !== 1) throw new Error(t("archivePending.statusUnavailable"));
       if (!boardBody.board) throw new Error(boardBody.error || "Talk Map board unavailable");
       const nextBoard = boardBody.board;
-      const nextSessions = (sessionsBody.sessions ?? []).filter((session) => (
-        (session.projectRoot ?? session.cwd) === nextBoard.projectRoot
-        && !isHiddenRelation(session.relation)
-      ));
-      // 旧项目请求晚到时不得覆盖当前项目的 board 或会话列表。
+      // 旧项目请求晚到时不得覆盖当前项目的 board；activity 快照独立更新会话列表。
       if (requestId !== boardRequestRef.current) return;
-      sessionsRef.current = nextSessions;
       setBoard(nextBoard);
-      setSessions(nextSessions);
       setRelationEdges(nextBoard.edges);
       setSelectedEdgeId((current) => current && nextBoard.edges.some((edge) => edge.id === current) ? current : null);
       if (background) setError(null);
@@ -889,7 +921,7 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
     if (!mapProjectKey) return;
     const previousSetting = subprojectSortSetting;
     const enabled = !autoHideEmptySubprojects;
-    const activityCacheKey = apiPathForPeer(remotePeer, "session-runs?scope=local");
+    const activityCacheKey = apiPathForPeer(remotePeer, "session-runs?scope=all&view=completion");
     setAutoHideEmptySubprojectsOverride(enabled);
     setError(null);
     const optimisticSetting: SessionActivitySubprojectSortSetting = {
@@ -1659,7 +1691,6 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
 
   const deleteCardSession = useCallback(async (session: SessionInfo) => {
     if (!onDeleteSession || actionKey || session.transient || session.relation?.kind === "subagent") return;
-    if (typeof window !== "undefined" && !window.confirm(t("talkMap.deleteConfirm", { title: sessionTitle(session) }))) return;
     setActionKey(`delete:${session.id}`);
     setError(null);
     try {
@@ -1669,7 +1700,7 @@ export function TalkMapOverlay({ open, projectRoot, deviceName, focusSessionId, 
     } finally {
       setActionKey(null);
     }
-  }, [actionKey, onDeleteSession, t]);
+  }, [actionKey, onDeleteSession, remotePeer, t]);
 
   const moveSessionToSubproject = useCallback(async (session: SessionInfo, subprojectId: string | null): Promise<boolean> => {
     if (session.transient || !session.projectKey) return false;

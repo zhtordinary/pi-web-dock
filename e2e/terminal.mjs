@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { cleanupQaTempRoots } from "./qa-temp-cleanup.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 assert.ok(!existsSync(join(root, ".next/dev/lock")), "Run in a checkout without an active dev server");
@@ -67,6 +68,7 @@ server.stdout.pipe(log, { end: false });
 server.stderr.pipe(log, { end: false });
 const serverExit = once(server, "exit");
 let browser;
+let testFailed = false;
 try {
   for (let i = 0; ; i++) {
     const response = await fetch(`${base}/api/sessions`).catch(() => null);
@@ -219,9 +221,14 @@ try {
       await context.close();
     }
   }
+} catch (error) {
+  testFailed = true;
+  throw error;
 } finally {
   await browser?.close();
   server.kill("SIGTERM");
   await serverExit;
   log.end();
+  if (testFailed) console.error(`E2E fixture retained for failure review: ${artifacts}`);
+  else cleanupQaTempRoots({ roots: [artifacts] });
 }

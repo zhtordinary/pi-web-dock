@@ -39,6 +39,8 @@ export interface SessionDetailsSnapshot {
   costState?: "loading" | "ready" | "error";
   preview?: SessionHoverPreview | null;
   userQuestions?: string[];
+  /** A failed read must not look like a successful empty question list. */
+  userQuestionsState?: "loading" | "ready" | "error";
 }
 
 export interface SessionDetailsRequest {
@@ -73,6 +75,23 @@ const SUMMARY_REQUEST_LIMIT = 4;
 const MAX_ENTRIES = 500;
 const EMPTY_SNAPSHOT: SessionDetailsSnapshot = Object.freeze({});
 const entries = new Map<string, SessionDetailsEntry>();
+const unusedEntries = new Set<string>();
+
+function pruneUnusedEntries(maxSize = MAX_ENTRIES): void {
+  while (entries.size > maxSize) {
+    const key = unusedEntries.values().next().value;
+    if (key === undefined) return;
+    unusedEntries.delete(key);
+    const entry = entries.get(key);
+    if (entry && entry.listeners.size === 0 && entry.costConsumers === 0) entries.delete(key);
+  }
+}
+
+function releaseUnusedEntry(key: string, entry: SessionDetailsEntry): void {
+  if (entries.get(key) !== entry || entry.listeners.size > 0 || entry.costConsumers > 0) return;
+  unusedEntries.add(key);
+  pruneUnusedEntries();
+}
 
 type SummaryQueueItem = {
   run: () => Promise<SessionCostDetails>;
@@ -132,7 +151,7 @@ function entryForKey(key: string, request?: SessionDetailsRequest): SessionDetai
     if (request && !existing.request) existing.request = request;
     return existing;
   }
-  if (entries.size >= MAX_ENTRIES) entries.delete(entries.keys().next().value as string);
+  pruneUnusedEntries(MAX_ENTRIES - 1);
   const created: SessionDetailsEntry = {
     ...(request ? { request } : {}),
     snapshot: {},
@@ -142,6 +161,7 @@ function entryForKey(key: string, request?: SessionDetailsRequest): SessionDetai
     listeners: new Set(),
   };
   entries.set(key, created);
+  unusedEntries.add(key);
   return created;
 }
 
@@ -155,8 +175,12 @@ export function readSessionDetails(key: string): SessionDetailsSnapshot {
 
 export function subscribeSessionDetails(key: string, listener: () => void, request?: SessionDetailsRequest): () => void {
   const entry = entryForKey(key, request);
+  unusedEntries.delete(key);
   entry.listeners.add(listener);
-  return () => entry.listeners.delete(listener);
+  return () => {
+    entry.listeners.delete(listener);
+    releaseUnusedEntry(key, entry);
+  };
 }
 
 export function seedSessionDetails(request: SessionDetailsRequest, seed: SessionDetailsSnapshot): void {
@@ -249,8 +273,10 @@ function readCompactionCosts(value: unknown): Record<string, SessionCompactionCo
 }
 
 function readUserQuestionsResponse(value: unknown): string[] {
-  if (!isRecord(value) || !Array.isArray(value.userQuestions)) return [];
-  return value.userQuestions.filter((question): question is string => typeof question === "string" && question.trim() !== "").map((question) => question.trim());
+  if (!isRecord(value) || !Array.isArray(value.userQuestions)) throw new Error("Invalid user questions response");
+  const questions = value.userQuestions;
+  if (!questions.every((question) => typeof question === "string")) throw new Error("Invalid user questions response");
+  return questions.map((question) => question.trim()).filter(Boolean);
 }
 
 function readUsageTotals(value: unknown): SessionUsageTotals | null {
@@ -480,15 +506,19 @@ export function ensureSessionCost(request: SessionDetailsRequest): Promise<Sessi
 }
 
 export function retainSessionCost(request: SessionDetailsRequest): void {
-  const entry = entryForKey(sessionDetailsKey(request), request);
+  const key = sessionDetailsKey(request);
+  const entry = entryForKey(key, request);
+  unusedEntries.delete(key);
   entry.costConsumers += 1;
 }
 
 export function releaseSessionCost(request: SessionDetailsRequest): void {
-  const entry = entries.get(sessionDetailsKey(request));
+  const key = sessionDetailsKey(request);
+  const entry = entries.get(key);
   if (!entry) return;
   entry.costConsumers = Math.max(0, entry.costConsumers - 1);
   if (entry.costConsumers === 0) entry.cancelCost?.();
+  releaseUnusedEntry(key, entry);
 }
 
 /** Cancel a queued summary only when no mounted consumer still needs it. */
@@ -534,6 +564,10 @@ export function ensureSessionUserQuestions(request: SessionDetailsRequest): Prom
   if (entry.snapshot.userQuestions !== undefined) return Promise.resolve(entry.snapshot.userQuestions);
   if (entry.userQuestionsPromise) return entry.userQuestionsPromise;
 
+  if (entry.snapshot.userQuestionsState !== "loading") {
+    entry.snapshot = { ...entry.snapshot, userQuestionsState: "loading" };
+    notify(entry);
+  }
   const generation = entry.generation;
   const pending = fetch(userQuestionUrl(request), { cache: "no-store" })
     .then(async (response) => {
@@ -541,19 +575,34 @@ export function ensureSessionUserQuestions(request: SessionDetailsRequest): Prom
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       return readUserQuestionsResponse(body);
     })
-    .catch(() => [])
     .then((questions) => {
       if (entries.get(key) === entry && entry.generation === generation) {
-        entry.snapshot = { ...entry.snapshot, userQuestions: questions };
+        entry.snapshot = { ...entry.snapshot, userQuestions: questions, userQuestionsState: "ready" };
         notify(entry);
       }
       return questions;
+    }, () => {
+      if (entries.get(key) === entry && entry.generation === generation) {
+        entry.snapshot = { ...entry.snapshot, userQuestions: undefined, userQuestionsState: "error" };
+        notify(entry);
+      }
+      return [];
     })
     .finally(() => {
       if (entry.userQuestionsPromise === pending) entry.userQuestionsPromise = undefined;
     });
   entry.userQuestionsPromise = pending;
   return pending;
+}
+
+export function retrySessionUserQuestions(request: SessionDetailsRequest): Promise<string[]> {
+  const key = sessionDetailsKey(request);
+  const entry = entryForKey(key, request);
+  entry.generation += 1;
+  entry.userQuestionsPromise = undefined;
+  entry.snapshot = { ...entry.snapshot, userQuestions: undefined, userQuestionsState: "loading" };
+  notify(entry);
+  return ensureSessionUserQuestions(request);
 }
 
 function invalidationKeys(request: SessionDetailsRequest, costView: "full" | "summary"): string[] {
@@ -597,6 +646,7 @@ export function clearSessionDetailsCache(): void {
     entry.costConsumers = 0;
   }
   entries.clear();
+  unusedEntries.clear();
 }
 
 export { EMPTY_SNAPSHOT as emptySessionDetailsSnapshot };

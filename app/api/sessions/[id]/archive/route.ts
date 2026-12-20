@@ -4,7 +4,7 @@ import { POST as admitArchive } from "@/app/api/session-archive-intents/route";
 import { readJsonWithinLimit } from "@/lib/request-body";
 import { assertArchiveRuntimeAllowed } from "@/lib/session-archive-admission";
 import { publishSessionBundleMove, resolveSessionPath, SessionPathConflictError } from "@/lib/session-reader";
-import { getPiSessionRoots, isSessionFileRecentlyChanged, listSideSessionFiles, movePiSessionFile, readSessionId, readSessionArchiveMembers, SessionArchiveConflictError, setTokenMonitorArchivedFlag, verifySessionMove } from "@/lib/session-archive";
+import { getPiSessionRoots, isSessionFileRecentlyChanged, listSideSessionFiles, movePiSessionFile, readNativeSubagentOwner, readSessionId, readSessionArchiveMembers, SessionArchiveConflictError, setTokenMonitorArchivedFlag, verifySessionMove } from "@/lib/session-archive";
 import { acquireSessionLifecycleLease, acquireSessionStorageTransition } from "@/bin/session-lifecycle-lease.cjs";
 import { resolvePiSubagentBundleRoot } from "@/lib/session-child-tree";
 import { getRpcSession } from "@/lib/rpc-manager";
@@ -12,6 +12,9 @@ import { closeIdleSession } from "@/lib/session-close";
 import { controlSiblingSession } from "@/lib/session-channel-control";
 import { acquireStateWriteLock } from "@/lib/state-file-transaction";
 import { emitActivityEvent } from "@/lib/activity-events";
+import { clearSessionHidden } from "@/lib/hidden-state";
+import { setFavorite } from "@/lib/favorite-state";
+import { setSessionCategory } from "@/lib/session-category-state";
 import { clearSessionCaches } from "@/lib/session-caches";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { isAbsolute, join, relative, resolve, sep } from "path";
@@ -50,7 +53,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
 
     const roots = getPiSessionRoots();
     const bundleRoot = resolvePiSubagentBundleRoot(requestedPath, roots);
-    if (resolve(bundleRoot) !== resolve(requestedPath)) {
+    if (resolve(bundleRoot) !== resolve(requestedPath) || readNativeSubagentOwner(requestedPath)) {
       return NextResponse.json({
         error: "Subagent sessions belong to the parent session bundle; archive or restore the parent session instead",
         code: "session_child_lifecycle_requires_parent",
@@ -141,6 +144,13 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       if (oldMembers.size) publishSessionBundleMove([...expected.values()]);
       setTokenMonitorArchivedFlag(targetParent, archived);
       for (const sidePath of listSideSessionFiles(targetParent, bundleId)) setTokenMonitorArchivedFlag(sidePath, archived);
+      if (restoring) {
+        for (const sessionId of sessionIds) {
+          clearSessionHidden(sessionId);
+          setFavorite(sessionId, false);
+          setSessionCategory(sessionId, null);
+        }
+      }
       for (const sessionId of sessionIds) clearSessionCaches(sessionId);
       if (oldMembers.size) emitActivityEvent({ kind: "session", sessionId: bundleId });
       return NextResponse.json({ ok: true, archived, path: targetParent, ...(alreadyAt ? { already: true } : {}), executionClosed: !restoring });

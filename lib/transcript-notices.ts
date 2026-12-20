@@ -46,9 +46,9 @@ export function formatNoticeCost(cost: number): string | undefined {
   return cost >= 0.01 ? `$${cost.toFixed(2)}` : undefined;
 }
 
-/** The TUI's cache-warming cost: six decimals, trailing zeros past the third dropped. */
+/** Two decimals, so a nonzero sub-cent warm cost reads as <$0.01 rather than free. */
 export function formatCacheWarmCost(cost: number): string {
-  return `$${cost.toFixed(6).replace(/(\.\d{3}\d*?)0+$/, "$1")}`;
+  return cost >= 0.01 ? `$${cost.toFixed(2)}` : "<$0.01";
 }
 
 export interface CacheMissSummary {

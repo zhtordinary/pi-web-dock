@@ -1,10 +1,10 @@
 "use client";
 
 import { memo, useEffect, useRef, useState, useCallback, useMemo, type RefObject } from "react";
-import ReactMarkdown, { type Options as ReactMarkdownOptions } from "react-markdown";
-import rehypeKatex from "rehype-katex";
+import ReactMarkdown from "react-markdown";
 import {
   markdownPreviewRemarkPlugins,
+  markdownPreviewRehypePlugins,
   normalizeDisplayMath,
 } from "@/lib/markdown";
 import { splitFinalAssistantBlocks } from "@/lib/message-display";
@@ -68,7 +68,7 @@ function remarkPreviewOutline() {
   };
 }
 const previewRemarkPlugins = [...(markdownPreviewRemarkPlugins ?? []), remarkPreviewOutline];
-const previewRehypePlugins: ReactMarkdownOptions["rehypePlugins"] = [[rehypeKatex, { throwOnError: false, strict: false }]];
+const previewRehypePlugins = markdownPreviewRehypePlugins;
 function getPreviewHeadingIndex(node: unknown): number | null {
   const properties = (node as { properties?: Record<string, unknown> } | undefined)?.properties;
   const value = properties?.dataPreviewHeadingIndex ?? properties?.["data-preview-heading-index"];

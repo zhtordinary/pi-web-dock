@@ -3,6 +3,7 @@
 import { useEffect, useId, useRef, useState, type PointerEvent } from "react";
 import { GripVertical } from "lucide-react";
 import { useI18n } from "@/hooks/useI18n";
+import { getModelResponseSpeedSelection } from "@/lib/fast-mode";
 import type { EnabledModelsProviderView, EnabledModelsView } from "@/lib/enabled-models";
 import {
   moveSubscriptionModel,
@@ -13,7 +14,13 @@ import {
 } from "@/lib/subscription-model-preferences";
 import { filterEnabledModels } from "./enabled-models-helpers";
 import { ConfigButton, ConfigSwitch } from "./SettingsUi";
+import { ResponseSpeedSelect } from "./ChatResponseSpeed";
 import { ModelContextWindow, type ModelContextSettings } from "./ModelContextWindow";
+import { ReaderFloatingSelect } from "./ReaderFloatingSelect";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
 
 export interface SubscriptionSettings {
   preferences: SubscriptionModelPreferences;
@@ -38,6 +45,9 @@ export function SubscriptionModelsSection({ provider, view, settings, contextSet
   const gesture = useRef<{ id: string; pointerId: number; x: number; y: number; currentX: number; currentY: number; active: boolean; frame: number | null } | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const noteId = useId();
+  const importNoteId = `${noteId}-import`;
+  const catalogNoteId = `${noteId}-catalog`;
+  const showDefaultSettings = Boolean(contextSettings?.onDefaultsChange);
   useEffect(() => () => {
     if (gesture.current?.frame != null) cancelAnimationFrame(gesture.current.frame);
     gesture.current = null;
@@ -72,8 +82,17 @@ export function SubscriptionModelsSection({ provider, view, settings, contextSet
   const enabledShown = shown.filter((model) => model.enabled);
   const disabledShown = shown.filter((model) => !model.enabled);
   const targetAt = (x: number, y: number) => {
+    const list = listRef.current;
+    if (!list) return null;
     const row = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-subscription-model-id]");
-    return row && listRef.current?.contains(row) ? row.dataset.subscriptionModelId ?? null : null;
+    if (row && list.contains(row)) return row.dataset.subscriptionModelId ?? null;
+    for (const candidate of list.querySelectorAll<HTMLElement>("[data-subscription-model-id]")) {
+      const rect = candidate.getBoundingClientRect();
+      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+        return candidate.dataset.subscriptionModelId ?? null;
+      }
+    }
+    return null;
   };
   const updateDrag = () => {
     const current = gesture.current;
@@ -125,33 +144,62 @@ export function SubscriptionModelsSection({ provider, view, settings, contextSet
         <ConfigButton size="small" disabled={settings.disabled || enabledShown.length === 0 || totalEnabled - enabledShown.length < 1} onClick={() => setEnabled(enabledShown.map((model) => model.id), false)}>
           {shown.length === models.length ? t("models.disableAll") : t("models.disableShown")}
         </ConfigButton>
-        {onImportModels && <ConfigButton size="small" disabled={settings.disabled || importingModels || catalog.refreshing} onClick={onImportModels}>
+        {onImportModels && <ConfigButton size="small" disabled={settings.disabled || importingModels || catalog.refreshing || provider.modelImportSupported === false}
+          aria-describedby={provider.modelImportSupported === false ? importNoteId : undefined} title={t("models.managedRefreshHint")} onClick={onImportModels}>
           {importingModels ? t("models.managedRefreshing") : t("models.managedRefresh")}
         </ConfigButton>}
-        <ConfigButton size="small" disabled={settings.disabled || catalog.refreshing || importingModels} onClick={catalog.refresh}>
+        <ConfigButton size="small" disabled={settings.disabled || catalog.refreshing || importingModels || provider.catalogRefreshSupported === false}
+          aria-describedby={provider.catalogRefreshSupported === false ? catalogNoteId : undefined} title={t("models.refreshCatalogHint")} onClick={catalog.refresh}>
           {catalog.refreshing ? t("models.refreshingCatalog") : t("models.refreshCatalog")}
         </ConfigButton>
       </div>
+      {onImportModels && <div className="enabled-models-note">{t("models.managedRefreshHint")}</div>}
+      <div className="enabled-models-note">{t("models.refreshCatalogHint")}</div>
+      {onImportModels && provider.modelImportSupported === false && <div id={importNoteId} className="enabled-models-note">{t("models.managedRefreshUnsupported")}</div>}
+      {provider.catalogRefreshSupported === false && <div id={catalogNoteId} className="enabled-models-note">{t("models.catalogUnsupported")}</div>}
       {importError && <div className="enabled-models-error">{importError}</div>}
       {importedModelsCount !== undefined && importedModelsCount !== null && <div className="enabled-models-note">{t("models.managedImported", { count: importedModelsCount })}</div>}
       <div id={`${noteId}-drag`} className="enabled-models-note">{t("models.subscriptionSaveHint")}</div>
       {totalEnabled <= 1 && <div id={`${noteId}-last`} className="enabled-models-note">{t("models.enabledLastModel")}</div>}
-      {catalog.note && <div className="enabled-models-note">{t(catalog.note)}</div>}
+      {catalog.note && (catalog.note !== "models.catalogUnsupported" || provider.catalogRefreshSupported !== false) && <div className="enabled-models-note">{t(catalog.note)}</div>}
       {models.length > 8 && (
         <input value={query} onChange={(event) => setQuery(event.target.value)}
           placeholder={t("models.enabledFilterPlaceholder", { count: models.length })}
           aria-label={t("models.enabledFilter")} className="enabled-models-filter" />
       )}
       {contextSettings && <div id={noteId} className="enabled-models-note">{t("models.contextOverrideHelp")}</div>}
-      <div ref={listRef} className="enabled-models-list">
-        {shown.length === 0 ? <div className="enabled-models-empty">{t("models.enabledNoMatches")}</div> : shown.map((model) => {
+      <div className="enabled-models-subscription-table">
+        <div ref={listRef} className={`enabled-models-list enabled-models-subscription-list ${contextSettings ? "has-context" : "no-context"} ${showDefaultSettings ? "has-defaults" : "no-defaults"}`}>
+          <div className={`enabled-models-subscription-head ${contextSettings ? "has-context" : "no-context"} ${showDefaultSettings ? "has-defaults" : "no-defaults"}`}>
+            <span aria-hidden="true" />
+            <span>{t("i18n.model")}</span>
+            {contextSettings && <span>{t("models.contextWindowColumn")}</span>}
+            {showDefaultSettings && <span>{t("models.defaultResponseSpeed")}</span>}
+            {showDefaultSettings && <span>{t("models.defaultThinkingLevel")}</span>}
+            <span>{t("models.enabledHeader")}</span>
+          </div>
+          {shown.length === 0 ? <div className="enabled-models-empty">{t("models.enabledNoMatches")}</div> : shown.map((model) => {
           const position = enabledModels.findIndex((item) => item.id === model.id);
           const sourcePosition = enabledModels.findIndex((item) => item.id === dragged?.id);
-          const override = contextSettings?.overrides?.[model.id];
-          const contextValue = override && typeof override === "object" && !Array.isArray(override)
-            ? (override as Record<string, unknown>).contextWindow : undefined;
+          const rawOverride = contextSettings?.overrides?.[model.id];
+          const override = isRecord(rawOverride) ? rawOverride : undefined;
+          const contextValue = override?.contextWindow;
+          const speedModel = {
+            id: model.id,
+            provider: provider.id,
+            api: model.api,
+            samplingParams: isRecord(override?.samplingParams) ? override.samplingParams : undefined,
+          };
+          const responseSpeed = override?.samplingParams
+            ? getModelResponseSpeedSelection(speedModel)
+            : model.responseSpeedDefault ?? "default";
+          const thinkingLevel = typeof override?.defaultThinkingLevel === "string"
+            ? override.defaultThinkingLevel
+            : model.defaultThinkingLevel ?? "";
+          const thinkingOptions = [...new Set([...(model.thinkingLevels ?? []), ...(thinkingLevel ? [thinkingLevel] : [])])];
+          const defaultsDisabled = settings.disabled || contextSettings?.disabled === true;
           return (
-            <div key={model.ref} className="enabled-models-row"
+            <div key={model.ref} className="enabled-models-row enabled-models-subscription-row"
               data-subscription-model-id={model.enabled && !settings.disabled ? model.id : undefined}
               data-subscription-dragging={dragged?.id === model.id || undefined}
               data-subscription-drop={dragged?.target === model.id ? (sourcePosition < position ? "after" : "before") : undefined}>
@@ -180,16 +228,52 @@ export function SubscriptionModelsSection({ provider, view, settings, contextSet
               <span className="enabled-models-row-text">
                 <span className="enabled-models-row-name" title={model.name}>{model.name}</span>
                 {model.name !== model.id && <code className="enabled-models-row-id" title={model.id}>{model.id}</code>}
+                {model.thinkingPin && <span className="enabled-models-pin" title={t("models.enabledPinHint")}>{model.thinkingPin}</span>}
               </span>
-              {model.thinkingPin && <span className="enabled-models-pin" title={t("models.enabledPinHint")}>{model.thinkingPin}</span>}
               {contextSettings && <ModelContextWindow modelName={model.name} effective={model.contextWindow} value={contextValue}
                 disabled={contextSettings.disabled} describedBy={noteId} onChange={(value) => contextSettings.onChange(model.id, value)} />}
+              {showDefaultSettings && (
+                model.fastModeSupported ? (
+                  <div className="enabled-models-default-control">
+                    <ResponseSpeedSelect
+                      value={responseSpeed}
+                      capabilities={{ fastModeSupported: model.fastModeSupported, ultrafastSupported: model.ultrafastSupported }}
+                      label={`${t("models.defaultResponseSpeed")}: ${model.name}`}
+                      defaultLabel={t("models.providerDefaults")}
+                      disabled={defaultsDisabled}
+                      containerStyle={{ width: "100%" }}
+                      triggerStyle={{ minHeight: 32, padding: "0 8px", fontSize: 11 }}
+                      onChange={(mode) => contextSettings?.onDefaultsChange?.(model.id, { responseSpeed: mode })}
+                    />
+                  </div>
+                ) : <span className="enabled-models-default-empty">—</span>
+              )}
+              {showDefaultSettings && (
+                thinkingOptions.length > 0 ? (
+                  <div className="enabled-models-default-control">
+                    <ReaderFloatingSelect
+                      appearance="field"
+                      value={thinkingLevel}
+                      ariaLabel={`${t("models.defaultThinkingLevel")}: ${model.name}`}
+                      disabled={defaultsDisabled}
+                      containerStyle={{ width: "100%" }}
+                      triggerStyle={{ minHeight: 32, padding: "0 8px", fontSize: 11 }}
+                      options={[
+                        { value: "", label: `— ${t("i18n.default")} / none —` },
+                        ...thinkingOptions.map((level) => ({ value: level, label: level })),
+                      ]}
+                      onChange={(level) => contextSettings?.onDefaultsChange?.(model.id, { thinkingLevel: level || null })}
+                    />
+                  </div>
+                ) : <span className="enabled-models-default-empty">—</span>
+              )}
               <ConfigSwitch checked={model.enabled} disabled={settings.disabled || (model.enabled && totalEnabled <= 1)}
                 describedBy={model.enabled && totalEnabled <= 1 ? `${noteId}-last` : undefined}
                 label={t("models.enabledToggle", { model: model.name })} onChange={(checked) => setEnabled([model.id], checked)} />
             </div>
           );
         })}
+        </div>
       </div>
     </div>
   );

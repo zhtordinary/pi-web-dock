@@ -11,6 +11,7 @@ import type { AgentMessage as PiAgentMessage } from "@earendil-works/pi-agent-co
 import type { SessionTimingInfo } from "./session-timing";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionUsageItem } from "./types";
+import type { HeadlessExtensionWidgetTui } from "./extension-widget-terminal";
 
 export interface ContextUsage {
   percent: number | null;
@@ -195,6 +196,8 @@ type WidgetOptionsLike = {
   placement?: "aboveEditor" | "belowEditor";
 };
 
+export type ExtensionUiFactory = (tui: HeadlessExtensionWidgetTui, theme: Theme) => unknown;
+
 export interface ExtensionUiContextLike {
   select(title: string, options: string[], opts?: DialogOptionsLike): Promise<string | undefined>;
   confirm(title: string, message: string, opts?: DialogOptionsLike): Promise<boolean>;
@@ -208,10 +211,9 @@ export interface ExtensionUiContextLike {
   setWorkingIndicator(options?: { frames?: string[]; intervalMs?: number }): void;
   setHiddenThinkingLabel(label?: string): void;
   setWidget(key: string, content: string[] | ((...args: never[]) => unknown) | undefined, options?: WidgetOptionsLike): void;
-  setFooter(factory: unknown): void;
-  setHeader(factory: unknown): void;
+  setFooter(factory: ExtensionUiFactory | undefined): void;
+  setHeader(factory: ExtensionUiFactory | undefined): void;
   setTitle(title: string): void;
-  custom<T = unknown>(...args: unknown[]): Promise<T>;
   pasteToEditor(text: string): void;
   setEditorText(text: string): void;
   setEditorSuggestion(text: string | undefined): void;

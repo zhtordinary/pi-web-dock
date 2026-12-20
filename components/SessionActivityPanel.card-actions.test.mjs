@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
 const panelSource = await readFile(new URL("./SessionActivityPanel.tsx", import.meta.url), "utf8");
+const contextMenuSource = await readFile(new URL("./SessionContextMenu.tsx", import.meta.url), "utf8");
 const shellSource = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
 const worktreeShell = await readFile(new URL("./app-shell-worktree.tsx", import.meta.url), "utf8");
 
@@ -54,6 +55,22 @@ test("activity rows put card actions behind More controls while hover previews k
   assert.match(searchRow, /onOpenTalkMapForSession/);
   assert.match(searchRow, /onInjectContext/);
   assert.match(searchRow, /onCopySessionInfo/);
+});
+
+test("collection rows keep their removal action and replace inline delete with archive", () => {
+  const activityRow = section(panelSource, "function SessionActivityRow(", "function SessionActivitySidebarRow(");
+  const sidebarRow = section(panelSource, "function SessionActivitySidebarRow(", "function SessionRowExtraActions");
+  for (const row of [activityRow, sidebarRow]) {
+    const start = row.indexOf(") : actionsVisible");
+    const end = row.indexOf("{contextMenuPoint && (", start);
+    assert.ok(start >= 0 && end > start, "row action section is present");
+    const inlineActions = row.slice(start, end);
+    assert.match(inlineActions, /onUnhide \|\| onRemoveFromCollection/);
+    assert.match(inlineActions, /title=\{archiveTitle\}/);
+    assert.doesNotMatch(inlineActions, /sessionActivity\.delete|onClick=\{requestDelete\}/);
+  }
+  assert.ok(contextMenuSource.includes('<span>{deleteTitle ?? t("sessionActivity.delete")}</span>'));
+  assert.match(panelSource, /onDelete=\{requestDelete\}/);
 });
 
 test("AppShell preserves remote device, project scope, focus session, and source-info semantics", () => {

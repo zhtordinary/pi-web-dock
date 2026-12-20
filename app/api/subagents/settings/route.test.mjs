@@ -33,24 +33,24 @@ function request(body, contentType = "application/json") {
 test("settings route defaults off and persists both switch states", async () => {
   let response = await GET();
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { enabled: false, maxConcurrent: 10, order: [] });
+  assert.deepEqual(await response.json(), { enabled: false, maxConcurrent: 10, retry: { enabled: true, maxRetries: 5 }, order: [] });
 
   response = await PUT(request({ enabled: true }));
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { enabled: true, maxConcurrent: 10, order: [] });
+  assert.deepEqual(await response.json(), { enabled: true, maxConcurrent: 10, retry: { enabled: true, maxRetries: 5 }, order: [] });
   assert.deepEqual(
     JSON.parse(await readFile(join(testAgentDir, "agents", "settings.json"), "utf8")),
     { version: 1, builtInEnabled: true },
   );
 
   response = await PUT(request({ enabled: false }));
-  assert.deepEqual(await response.json(), { enabled: false, maxConcurrent: 10, order: [] });
+  assert.deepEqual(await response.json(), { enabled: false, maxConcurrent: 10, retry: { enabled: true, maxRetries: 5 }, order: [] });
 });
 
 test("settings route persists and validates profile order", async () => {
   let response = await PUT(request({ order: ["global:second", "builtin:plan"] }));
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { enabled: false, maxConcurrent: 10, order: ["global:second", "builtin:plan"] });
+  assert.deepEqual(await response.json(), { enabled: false, maxConcurrent: 10, retry: { enabled: true, maxRetries: 5 }, order: ["global:second", "builtin:plan"] });
   assert.deepEqual(JSON.parse(await readFile(join(testAgentDir, "agents", "settings.json"), "utf8")).profileOrder, ["global:second", "builtin:plan"]);
 
   response = await PUT(request({ order: ["global:second", "global:second"] }));
@@ -68,10 +68,19 @@ test("settings route validates mutations", async () => {
   assert.deepEqual(await response.json(), { error: "Content-Type must be application/json" });
 });
 
+test("settings route validates and persists retry settings", async () => {
+  let response = await PUT(request({ retry: { enabled: false, maxRetries: 7 } }));
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).retry, { enabled: false, maxRetries: 7 });
+  response = await PUT(request({ retry: { maxRetries: 21 } }));
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /between 0 and 20/);
+});
+
 test("settings route validates and persists concurrency", async () => {
   let response = await PUT(request({ maxConcurrent: 2 }));
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { enabled: false, maxConcurrent: 2, order: ["global:second", "builtin:plan"] });
+  assert.deepEqual(await response.json(), { enabled: false, maxConcurrent: 2, retry: { enabled: false, maxRetries: 7 }, order: ["global:second", "builtin:plan"] });
   response = await PUT(request({ maxConcurrent: 0 }));
   assert.equal(response.status, 400);
   assert.match((await response.json()).error, /between 1 and 32/);

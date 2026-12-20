@@ -439,3 +439,61 @@ test("summary and full costs both reprice when the canonical price input changes
     await writeFile(sealed.cachePath, original);
   }
 });
+
+test("cost route excludes synthetic agy-bridge estimates while preserving real cache rate and fee", async () => {
+  const { sessionCacheHitRate } = await jiti.import("../../../../../lib/session-cost.ts");
+  const id = `${sessionId}-agy-synthetic`;
+  const file = join(sessionDir, "agy-synthetic.jsonl");
+  await writeFile(file, [
+    { type: "session", version: 3, id, timestamp: "2026-12-08T14:43:37Z", cwd: sessionDir },
+    { type: "message", id: "u1", parentId: null, timestamp: "2026-12-08T14:43:38Z", message: { role: "user", content: "hi" } },
+    {
+      type: "message", id: "syn1", parentId: "u1", timestamp: "2026-12-08T14:43:39Z",
+      message: { role: "assistant", provider: "antigravity", api: "agy-bridge", model: "gemini-4-hydrogen", stopReason: "toolUse", usage: { input: 13930, output: 73, cacheRead: 0, cacheWrite: 0 } },
+    },
+    {
+      type: "message", id: "syn2", parentId: "syn1", timestamp: "2026-12-08T14:43:40Z",
+      message: { role: "assistant", provider: "antigravity", api: "agy-bridge", model: "gemini-4-hydrogen", stopReason: "toolUse", usage: { input: 13930, output: 458, cacheRead: 0, cacheWrite: 0 } },
+    },
+    {
+      type: "message", id: "real1", parentId: "syn2", timestamp: "2026-12-08T14:43:41Z",
+      message: { role: "assistant", provider: "antigravity", api: "agy-bridge", model: "gemini-4-hydrogen", stopReason: "stop", usage: { input: 44354, output: 5365, cacheRead: 170519, cacheWrite: 0 } },
+    },
+    {
+      type: "message", id: "openai1", parentId: "real1", timestamp: "2026-12-08T14:43:42Z",
+      message: { role: "assistant", provider: "openai", api: "openai-responses", model: "gpt-5.5", stopReason: "stop", usage: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 } },
+    },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n", "utf8");
+  cacheSessionPath(id, file);
+  const body = await fetchCost("full", id);
+  assert.equal(body.usage.inputTokens, 44354 + 100);
+  assert.equal(body.usage.outputTokens, 5365 + 10);
+  assert.equal(body.usage.cachedInputTokens, 170519);
+  assert.equal(body.mainCost.usage.inputTokens, 44354 + 100);
+  assert.equal(body.totalCost.usage.inputTokens, 44354 + 100);
+  assert.equal(body.amount, 0.0008);
+  assert.equal(body.status, "partial");
+  assert.deepEqual(body.missingPriceModels, ["antigravity/gemini-4-hydrogen"]);
+
+  const agyOnlyId = `${sessionId}-agy-only`;
+  const agyOnlyFile = join(sessionDir, "agy-only.jsonl");
+  await writeFile(agyOnlyFile, [
+    { type: "session", version: 3, id: agyOnlyId, timestamp: "2026-12-08T14:43:37Z", cwd: sessionDir },
+    {
+      type: "message", id: "syn1", parentId: null, timestamp: "2026-12-08T14:43:39Z",
+      message: { role: "assistant", provider: "antigravity", api: "agy-bridge", model: "gemini-4-hydrogen", stopReason: "toolUse", usage: { input: 27860, output: 531, cacheRead: 0, cacheWrite: 0 } },
+    },
+    {
+      type: "message", id: "real1", parentId: "syn1", timestamp: "2026-12-08T14:43:41Z",
+      message: { role: "assistant", provider: "antigravity", api: "agy-bridge", model: "gemini-4-hydrogen", stopReason: "stop", usage: { input: 44354, output: 5365, cacheRead: 170519, cacheWrite: 0 } },
+    },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n", "utf8");
+  cacheSessionPath(agyOnlyId, agyOnlyFile);
+  const agyBody = await fetchCost("full", agyOnlyId);
+  assert.equal(agyBody.usage.inputTokens, 44354);
+  assert.equal(agyBody.usage.outputTokens, 5365);
+  assert.equal(agyBody.usage.cachedInputTokens, 170519);
+  assert.equal(sessionCacheHitRate(agyBody.usage.inputTokens, agyBody.usage.cachedInputTokens, agyBody.usage.cacheWriteTokens).toFixed(1), "79.4");
+  assert.equal(agyBody.amount, 0);
+  assert.equal(agyBody.status, "partial");
+});

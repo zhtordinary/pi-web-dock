@@ -8,7 +8,7 @@ import { vs } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import { vscDarkPlus } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import { useTheme } from "@/hooks/useTheme";
 import { useI18n } from "@/hooks/useI18n";
-import { usePrismLanguages } from "@/hooks/usePrismLanguages";
+import { usePrismLanguage } from "@/hooks/usePrismLanguages";
 import { copyText } from "@/lib/clipboard";
 import { takeHighlightBudget, waitForHighlight } from "@/lib/highlight-queue";
 
@@ -25,6 +25,10 @@ const ZOOM_MAX = 3;
 export function downloadMermaidSvg(svg: SVGElement): void {
   // Mermaid's HTML serialization can leave void tags such as <br> unclosed.
   const xml = new XMLSerializer().serializeToString(svg);
+  downloadMermaidSvgText(xml);
+}
+
+function downloadMermaidSvgText(xml: string): void {
   const url = URL.createObjectURL(new Blob([xml], { type: "image/svg+xml;charset=utf-8" }));
   const link = document.createElement("a");
   link.href = url;
@@ -33,10 +37,68 @@ export function downloadMermaidSvg(svg: SVGElement): void {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
+function svgDataUrl(svg: string): string {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
 type RenderState =
   | { key: string; status: "loading" }
   | { key: string; status: "error" }
   | { key: string; status: "ready"; svg: string };
+
+type MermaidApi = {
+  initialize(config: { startOnLoad: boolean; securityLevel: "strict"; suppressErrorRendering: boolean; theme: "dark" | "default" }): void;
+  parse(code: string, options: { suppressErrors: boolean }): Promise<unknown>;
+  render(id: string, code: string): Promise<{ svg: string }>;
+};
+
+const MERMAID_SVG_CACHE_LIMIT = 64;
+const mermaidSvgCache = new Map<string, string>();
+const mermaidInFlight = new Map<string, Promise<string>>();
+let mermaidRenderQueue: Promise<unknown> = Promise.resolve();
+
+async function loadMermaid(): Promise<MermaidApi> {
+  const { default: mermaid } = await import("mermaid");
+  // SAFETY: Mermaid's documented default export has the initialize/parse/render surface used here.
+  return mermaid as unknown as MermaidApi;
+}
+
+export function mermaidSvgCacheKey(isDark: boolean, code: string): string {
+  return `${isDark ? "dark" : "light"}\n${code}`;
+}
+
+export function cacheMermaidSvg(key: string, svg: string): void {
+  if (mermaidSvgCache.has(key)) mermaidSvgCache.delete(key);
+  mermaidSvgCache.set(key, svg);
+  while (mermaidSvgCache.size > MERMAID_SVG_CACHE_LIMIT) mermaidSvgCache.delete(mermaidSvgCache.keys().next().value!);
+}
+
+export function clearMermaidSvgCache(): void {
+  mermaidSvgCache.clear();
+  mermaidInFlight.clear();
+  mermaidRenderQueue = Promise.resolve();
+}
+
+export function renderMermaidSvg(code: string, isDark: boolean, getMermaid: () => Promise<MermaidApi> = loadMermaid): Promise<string> {
+  const key = mermaidSvgCacheKey(isDark, code);
+  const cached = mermaidSvgCache.get(key);
+  if (cached !== undefined) return Promise.resolve(cached);
+  const pending = mermaidInFlight.get(key);
+  if (pending) return pending;
+  const run = mermaidRenderQueue.then(async () => {
+    const mermaid = await getMermaid();
+    mermaid.initialize({ startOnLoad: false, securityLevel: "strict", suppressErrorRendering: true, theme: isDark ? "dark" : "default" });
+    if (!await mermaid.parse(code, { suppressErrors: true })) throw new Error("Invalid Mermaid diagram");
+    const id = typeof crypto !== "undefined" && "randomUUID" in crypto ? `mermaid-${crypto.randomUUID()}` : `mermaid-${Date.now()}`;
+    const result = await mermaid.render(id, code);
+    cacheMermaidSvg(key, result.svg);
+    return result.svg;
+  });
+  mermaidRenderQueue = run.then(() => undefined, () => undefined);
+  const tracked = run.finally(() => { if (mermaidInFlight.get(key) === tracked) mermaidInFlight.delete(key); });
+  mermaidInFlight.set(key, tracked);
+  return tracked;
+}
 
 export function MermaidBlock({ code, isStreaming, defaultPreview = false }: MermaidBlockProps) {
   const { isDark } = useTheme();
@@ -45,44 +107,24 @@ export function MermaidBlock({ code, isStreaming, defaultPreview = false }: Merm
   const [renderState, setRenderState] = useState<RenderState | null>(null);
   const [zoomOpen, setZoomOpen] = useState(false);
   const previewRef = useRef<HTMLButtonElement>(null);
-  const currentKey = `${isDark ? "dark" : "light"}\n${code}`;
+  const currentKey = mermaidSvgCacheKey(isDark, code);
   const previewVisible = showPreview && !isStreaming;
+  const cachedSvg = previewVisible ? mermaidSvgCache.get(currentKey) : undefined;
 
   useEffect(() => {
     if (!previewVisible) return;
-
+    const hit = mermaidSvgCache.get(currentKey);
+    if (hit !== undefined) {
+      setRenderState({ key: currentKey, status: "ready", svg: hit });
+      return;
+    }
     let cancelled = false;
     setRenderState({ key: currentKey, status: "loading" });
-
-    const render = async () => {
-      const { default: mermaid } = await import("mermaid");
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: "strict",
-        suppressErrorRendering: true,
-        theme: isDark ? "dark" : "default",
-      });
-
-      const parsed = await mermaid.parse(code, { suppressErrors: true });
-      if (!parsed) throw new Error("Invalid Mermaid diagram");
-
-      const id =
-        typeof crypto !== "undefined" && "randomUUID" in crypto
-          ? `mermaid-${crypto.randomUUID()}`
-          : `mermaid-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      const result = await mermaid.render(id, code);
-      if (!cancelled) {
-        setRenderState({ key: currentKey, status: "ready", svg: result.svg });
-      }
-    };
-
-    render().catch(() => {
-      if (!cancelled) setRenderState({ key: currentKey, status: "error" });
-    });
-
-    return () => {
-      cancelled = true;
-    };
+    renderMermaidSvg(code, isDark).then(
+      (svg) => { if (!cancelled) setRenderState({ key: currentKey, status: "ready", svg }); },
+      () => { if (!cancelled) setRenderState({ key: currentKey, status: "error" }); },
+    );
+    return () => { cancelled = true; };
   }, [code, currentKey, isDark, previewVisible]);
 
   const previewButton = useMemo(() => (
@@ -115,8 +157,10 @@ export function MermaidBlock({ code, isStreaming, defaultPreview = false }: Merm
             title={t("i18n.openMermaidViewer")}
             aria-label={t("i18n.openMermaidViewer")}
             onClick={() => setZoomOpen(true)}
-            dangerouslySetInnerHTML={{ __html: renderState.svg }}
-          />
+          >
+            {/* Data-image rendering keeps Mermaid output out of the Reader DOM. */}
+            <img src={svgDataUrl(renderState.svg)} alt={t("i18n.mermaidDiagram")} style={{ display: "block", maxWidth: "100%" }} />
+          </button>
         )}
         {zoomOpen && <MermaidZoomDialog svg={renderState.svg} onClose={() => setZoomOpen(false)} />}
       </>
@@ -134,8 +178,7 @@ export function MermaidBlock({ code, isStreaming, defaultPreview = false }: Merm
               title={`${t("i18n.downloadFile")} (SVG)`}
               aria-label={`${t("i18n.downloadFile")} (SVG)`}
               onClick={() => {
-                const svg = previewRef.current?.querySelector("svg");
-                if (svg) downloadMermaidSvg(svg);
+                if (renderState?.key === currentKey && renderState.status === "ready") downloadMermaidSvgText(renderState.svg);
               }}
             >
               SVG
@@ -245,8 +288,9 @@ function MermaidZoomDialog({ svg, onClose }: { svg: string; onClose: () => void 
           <div
             className="mermaid-zoom-canvas"
             style={{ width: `${zoom * 100}%` }}
-            dangerouslySetInnerHTML={{ __html: svg }}
-          />
+          >
+            <img src={svgDataUrl(svg)} alt={t("i18n.mermaidDiagram")} style={{ display: "block", width: "100%" }} />
+          </div>
         </div>
       </div>
     </dialog>
@@ -312,15 +356,15 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, headerAction, isS
   const { isDark } = useTheme();
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
-  const languagesReady = usePrismLanguages();
+  const languageReady = usePrismLanguage(lang);
   const [highlighted, setHighlighted] = useState(false);
   const gutterWidth = `${Math.max(2, String(isStreaming ? 0 : code.split("\n").length).length) + 1}em`;
 
   useEffect(() => {
-    if (isStreaming || highlighted || !languagesReady) return;
+    if (isStreaming || highlighted || !languageReady) return;
     if (takeHighlightBudget(code.length)) { setHighlighted(true); return; }
     return waitForHighlight(() => setHighlighted(true));
-  }, [code.length, isStreaming, highlighted, languagesReady]);
+  }, [code.length, isStreaming, highlighted, languageReady]);
 
   const copy = () => {
     void copyText(code).then(() => {

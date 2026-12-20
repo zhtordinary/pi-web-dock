@@ -2,12 +2,10 @@
 
 import Image from "next/image";
 import { useEffect, useState, useRef, useCallback, useMemo, type CSSProperties, type MouseEvent, type PointerEvent as ReactPointerEvent, type RefObject, type UIEventHandler } from "react";
-import {
-  Prism as SyntaxHighlighter,
-  createElement as renderSyntaxNode,
-  type SyntaxHighlighterProps,
-} from "react-syntax-highlighter";
+import SyntaxHighlighter from "react-syntax-highlighter/dist/esm/prism-light";
+import { createElement as renderSyntaxNode, type SyntaxHighlighterProps } from "react-syntax-highlighter";
 import { vs } from "react-syntax-highlighter/dist/cjs/styles/prism";
+import { usePrismLanguage } from "@/hooks/usePrismLanguages";
 import { vscDarkPlus } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import ReactMarkdown, { type Components } from "react-markdown";
 import { MarkdownTable } from "./MarkdownTable";
@@ -22,8 +20,12 @@ import {
 } from "@/lib/file-types";
 import { TEXT_EDIT_MAX_BYTES } from "@/lib/file-edit-constants";
 import { getFileDirectory, getFileName, getRelativeFilePath } from "@/lib/file-paths";
+import { endFileDraft, fileDraftAfterSave, getFileDraft, isFileDraftDirty, markFileDraftConflict, rebaseFileDraft, setFileDraftText, startFileDraft, useFileDraft } from "@/lib/file-drafts";
+import { editableText } from "@/lib/text-editor";
 import { fileApiPath, apiPathForPeer, htmlPreviewResourceBase } from "@/lib/file-api";
 import { addHtmlPreviewBase } from "@/lib/html-preview";
+import { addHtmlPreviewPicker, tagHtmlSourceLines } from "@/lib/html-preview-pick";
+import { PICK_CANCEL, PICK_DONE, PICK_HELLO, PICK_READY, PICK_SET, parsePickedLines, pickedPagePath } from "@/lib/html-preview-pick-client";
 
 const openMenuItemStyle: CSSProperties = {
   display: "flex",
@@ -45,13 +47,15 @@ import {
   markdownPreviewRehypePlugins,
   markdownPreviewRemarkPlugins,
   markdownSafeUrlTransform,
+  markdownTrustedPreviewRehypePlugins,
   markdownUrlTransform,
   normalizeDisplayMath,
   normalizeMathMarkdown,
 } from "@/lib/markdown";
-import { parseFrontmatter } from "@/lib/frontmatter";
+import { splitMarkdownMetadata } from "@/lib/frontmatter";
 import { scrollToMarkdownAnchor } from "@/lib/scroll-to-heading";
 import { CodeBlock, MermaidBlock } from "./MermaidBlock";
+import { SvgBlock } from "./SvgBlock";
 import { FrontmatterCard } from "./FrontmatterCard";
 import { MarkdownTocPanel, markdownHasToc } from "./MarkdownToc";
 import { SearchReplaceBar } from "./SearchReplaceBar";
@@ -98,6 +102,7 @@ interface FileData {
   language: string;
   size: number;
   version: string;
+  sha256?: string;
   editable: boolean;
   /** The server found binary content and returned no text to display. */
   binary?: boolean;
@@ -582,14 +587,14 @@ function DiffView({ patch }: { patch: string }) {
           }
           const bg =
             line.type === "added"
-              ? "rgba(0,200,80,0.12)"
+              ? "var(--diff-added-bg, rgba(0,200,80,0.12))"
               : line.type === "removed"
-              ? "rgba(240,60,60,0.14)"
+              ? "var(--diff-removed-bg, rgba(240,60,60,0.14))"
               : "transparent";
           const prefix =
             line.type === "added" ? "+" : line.type === "removed" ? "-" : " ";
           const prefixColor =
-            line.type === "added" ? "#4ade80" : line.type === "removed" ? "#f87171" : "var(--text-dim)";
+            line.type === "added" ? "var(--diff-added-text, #4ade80)" : line.type === "removed" ? "var(--diff-removed-text, #f87171)" : "var(--text-dim)";
 
           return (
             <div
@@ -600,9 +605,9 @@ function DiffView({ patch }: { patch: string }) {
                 minWidth: "100%",
                 background: bg,
                 borderLeft: line.type === "added"
-                  ? "3px solid #4ade80"
+                  ? "3px solid var(--diff-added-text, #4ade80)"
                   : line.type === "removed"
-                  ? "3px solid #f87171"
+                  ? "3px solid var(--diff-removed-text, #f87171)"
                   : "3px solid transparent",
               }}
             >
@@ -1539,6 +1544,7 @@ function TextFileViewer({
   const [isSaving, setIsSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const pageDraft = useFileDraft(filePath);
   const displayedEditError = data && !data.editable ? t("files.editUnavailable") : editError;
   const requestedInitialDisplayMode = resolveInitialFileDisplayMode(initialState, initialDisplayMode);
   const initialWrapLines = initialState?.wrapLines ?? true;
@@ -1548,6 +1554,7 @@ function TextFileViewer({
   const [wrapLines, setWrapLines] = useState(initialWrapLines);
   const [watching, setWatching] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
+  const [trustedLocalMarkdown, setTrustedLocalMarkdown] = useState(false);
   // 本地打开操作（数据所属设备 = 本服务实例）：用（偏好）应用打开文件 / 在文件管理器中显示。
   const [openBusy, setOpenBusy] = useState<"open" | "reveal" | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
@@ -1720,6 +1727,7 @@ function TextFileViewer({
   const editDraftRef = useRef<FileEditDraft | undefined>(initialState?.editDraft);
   const editBaselineRef = useRef("");
   const editVersionRef = useRef("");
+  const editBaseRef = useRef<string | undefined>(undefined);
   const savingRef = useRef(false);
   const autoDiffAppliedRef = useRef(false);
   const defaultPreviewEligibleRef = useRef(
@@ -1734,6 +1742,9 @@ function TextFileViewer({
     scrollLeft: initialScrollLeft,
   });
   const onStateChangeRef = useRef(onStateChange);
+  const htmlPreviewFrameRef = useRef<HTMLIFrameElement | null>(null);
+  const [htmlPickerOn, setHtmlPickerOn] = useState(false);
+  const [htmlPickerReady, setHtmlPickerReady] = useState(false);
   const [selectedLineRange, setSelectedLineRange] = useState<SelectedLineRange | null>(null);
 
   onStateChangeRef.current = onStateChange;
@@ -1749,6 +1760,12 @@ function TextFileViewer({
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (!pageDraft) return;
+    const sharedDirty = isFileDraftDirty(pageDraft);
+    if (sharedDirty !== dirty) setDirty(sharedDirty);
+  }, [dirty, pageDraft]);
 
   useEffect(() => {
     if (!isEditing) return;
@@ -1861,22 +1878,30 @@ function TextFileViewer({
 
   const beginEditing = useCallback(() => {
     if (!data?.editable || !data.version || data.size > TEXT_EDIT_MAX_BYTES) return;
-    editBaselineRef.current = data.content;
-    editVersionRef.current = data.version;
-    editDraftRef.current = undefined;
+    const normalizedContent = editableText(data.content);
+    const existing = getFileDraft(filePath);
+    const draft = existing && isFileDraftDirty(existing)
+      ? existing
+      : (startFileDraft(filePath, { text: normalizedContent, base: data.sha256 ?? data.version, returnMode: displayMode }), getFileDraft(filePath));
+    const text = draft?.text ?? normalizedContent;
+    editBaselineRef.current = draft?.original ?? normalizedContent;
+    editVersionRef.current = draft?.base ?? data.version;
+    editBaseRef.current = draft?.base && /^[0-9a-f]{64}$/.test(draft.base) ? draft.base : data.sha256;
+    editDraftRef.current = text !== normalizedContent ? { content: text, version: editVersionRef.current } : undefined;
     setEditError(null);
-    setDirty(false);
-    setEditText(data.content);
+    setDirty(text !== editBaselineRef.current);
+    setEditText(text);
     setIsEditing(true);
-  }, [data]);
+  }, [data, displayMode, filePath]);
 
   const cancelEditing = useCallback(() => {
     if (isSaving) return;
+    endFileDraft(filePath);
     editDraftRef.current = undefined;
     setIsEditing(false);
     setDirty(false);
     setEditError(null);
-  }, [isSaving]);
+  }, [filePath, isSaving]);
 
   const saveEditing = useCallback(async () => {
     if (!data || isSaving || savingRef.current || !dirty) return;
@@ -1897,6 +1922,7 @@ function TextFileViewer({
       setEditError(t("files.editUnavailable"));
       return;
     }
+    const saveRevision = getFileDraft(filePath)?.revision;
 
     savingRef.current = true;
     setIsSaving(true);
@@ -1905,15 +1931,19 @@ function TextFileViewer({
       const response = await fetch(getFileApiUrl(filePath, "write", sourceSessionId, {}, remotePeer), {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: nextContent, version }),
+        body: JSON.stringify({ content: nextContent, ...(editBaseRef.current ? { base: editBaseRef.current } : { version }) }),
       });
       const body = await response.json().catch(() => null) as {
         error?: unknown;
         size?: unknown;
         version?: unknown;
+        base?: unknown;
       } | null;
       if (!response.ok) {
-        if (response.status === 409) throw new Error(t("files.editConflict"));
+        if (response.status === 409) {
+          if (saveRevision !== undefined) markFileDraftConflict(saveRevision);
+          throw new Error(t("files.editConflict"));
+        }
         if (response.status === 413) throw new Error(t("files.editTooLarge"));
         const message = typeof body?.error === "string" ? body.error : `HTTP ${response.status}`;
         throw new Error(message);
@@ -1925,9 +1955,19 @@ function TextFileViewer({
         : current);
       editBaselineRef.current = nextContent;
       editVersionRef.current = body.version;
+      editBaseRef.current = typeof body.base === "string" ? body.base : undefined;
       editDraftRef.current = undefined;
-      setDirty(false);
-      setIsEditing(false);
+      let typedDuringSave = false;
+      if (saveRevision !== undefined) {
+        const outcome = fileDraftAfterSave(saveRevision, nextContent);
+        if (outcome.kind === "done") endFileDraft(outcome.filePath);
+        else if (outcome.kind === "typed") {
+          typedDuringSave = true;
+          rebaseFileDraft(saveRevision, nextContent, typeof body.base === "string" ? body.base : body.version);
+        }
+      }
+      setDirty(typedDuringSave);
+      setIsEditing(typedDuringSave);
     } catch (error) {
       setEditError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -1943,6 +1983,7 @@ function TextFileViewer({
     setLoading(true);
     setError(null);
     setTocOpen(false);
+    setTrustedLocalMarkdown(false);
     setIsEditing(false);
     setIsSaving(false);
     setDirty(false);
@@ -1955,14 +1996,26 @@ function TextFileViewer({
 
     fetchContent(filePath)
       .then((loaded) => {
-        const draft = initialEditDraftRef.current;
-        if (!active || !loaded || !draft) return;
-        editBaselineRef.current = loaded.content;
-        editVersionRef.current = draft.version;
-        editDraftRef.current = draft;
-        setEditText(draft.content);
+        if (!active || !loaded) return;
+        const legacyDraft = initialEditDraftRef.current;
+        const normalizedLoaded = editableText(loaded.content);
+        if (!getFileDraft(filePath) && legacyDraft) {
+          startFileDraft(filePath, {
+            text: legacyDraft.content,
+            original: normalizedLoaded,
+            base: legacyDraft.version,
+            returnMode: requestedInitialDisplayMode,
+          });
+        }
+        const draft = getFileDraft(filePath);
+        if (!draft) return;
+        editBaselineRef.current = draft.original;
+        editVersionRef.current = draft.base;
+        editBaseRef.current = /^[0-9a-f]{64}$/.test(draft.base) ? draft.base : loaded.sha256;
+        editDraftRef.current = draft.text !== normalizedLoaded ? { content: draft.text, version: draft.base } : undefined;
+        setEditText(draft.text);
         setIsEditing(true);
-        setDirty(draft.content !== loaded.content);
+        setDirty(isFileDraftDirty(draft));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -1971,7 +2024,7 @@ function TextFileViewer({
     return () => {
       active = false;
     };
-  }, [filePath, fetchContent, refreshRevision, sourceSessionId]);
+  }, [filePath, fetchContent, refreshRevision, requestedInitialDisplayMode, sourceSessionId]);
 
   useEffect(() => {
     void fetchGitDiff(filePath);
@@ -2046,33 +2099,76 @@ function TextFileViewer({
     }
   }, [requestedInitialDisplayMode, hasGitDiff, updateDisplayMode]);
 
+  const frontmatter = useMemo(
+    () => (!isEditing && data?.language === "markdown" ? splitMarkdownMetadata(data.content) : null),
+    [data, isEditing],
+  );
   const markdownPreview = useMemo(
     () => (!isEditing && data?.language === "markdown"
-      ? normalizeMathMarkdown(normalizeDisplayMath(data.content))
+      ? normalizeMathMarkdown(normalizeDisplayMath(frontmatter?.body ?? data.content))
       : ""),
-    [data, isEditing],
+    [data, frontmatter, isEditing],
   );
   // buildMarkdownToc is a full document scan; memoize so toggling the TOC or
   // re-rendering does not re-scan the whole file on every render.
   const markdownTocAvailable = useMemo(
-    () => !isEditing && markdownHasToc(data?.content ?? ""),
-    [data, isEditing],
-  );
-
-
-  const frontmatter = useMemo(
-    () => (!isEditing && data?.language === "markdown" ? parseFrontmatter(data.content) : null),
-    [data, isEditing],
+    () => !isEditing && markdownHasToc(frontmatter?.body ?? data?.content ?? ""),
+    [data, frontmatter, isEditing],
   );
 
   const viewerContent = data?.content ?? "";
   const isBinary = data?.binary === true;
   const sourceLines = useMemo(() => (isEditing || isBinary ? [] : viewerContent.split("\n")), [isEditing, isBinary, viewerContent]);
   const language = data?.language ?? "text";
+  const prismReady = usePrismLanguage(language, Boolean(data) && language !== "text");
   const isHtml = language === "html";
   const isMarkdown = language === "markdown";
   const hasPreview = !isBinary && (isHtml || isMarkdown);
+  const canTrustLocalMarkdown = isMarkdown && !remotePeer;
   const effectiveDisplayMode = isDeletedDiff ? "diff" : isEditing ? "source" : displayMode;
+
+  useEffect(() => {
+    setHtmlPickerOn(false);
+    setHtmlPickerReady(false);
+  }, [data?.version, filePath, remotePeer, sourceSessionId]);
+
+  useEffect(() => {
+    if (!isHtml || effectiveDisplayMode !== "preview" || !onMentionLines) return;
+    const handleMessage = (event: MessageEvent) => {
+      const frame = htmlPreviewFrameRef.current;
+      if (!frame || event.source !== frame.contentWindow || !event.data || typeof event.data.type !== "string") return;
+      if (event.data.type === PICK_READY) {
+        setHtmlPickerReady(true);
+        return;
+      }
+      if (event.data.type === PICK_CANCEL) {
+        setHtmlPickerOn(false);
+        return;
+      }
+      if (event.data.type !== PICK_DONE) return;
+      const lines = parsePickedLines(event.data.lines);
+      const page = pickedPagePath(filePath, htmlPreviewResourceBase(filePath, sourceSessionId, remotePeer), event.data.page);
+      if (lines && page) onMentionLines(page, lines.startLine, lines.endLine);
+      if (event.data.keep !== true) setHtmlPickerOn(false);
+    };
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, [effectiveDisplayMode, filePath, isHtml, onMentionLines, remotePeer, sourceSessionId]);
+
+  useEffect(() => {
+    const frame = htmlPreviewFrameRef.current;
+    if (!frame || !htmlPickerReady) return;
+    frame.contentWindow?.postMessage({ type: PICK_SET, on: htmlPickerOn }, "*");
+  }, [htmlPickerOn, htmlPickerReady]);
+
+  const toggleLocalMarkdownTrust = useCallback(() => {
+    if (!canTrustLocalMarkdown) return;
+    if (trustedLocalMarkdown) {
+      setTrustedLocalMarkdown(false);
+      return;
+    }
+    if (window.confirm(t("files.trustDocumentConfirm"))) setTrustedLocalMarkdown(true);
+  }, [canTrustLocalMarkdown, t, trustedLocalMarkdown]);
   const lineCount = isEditing ? countLines(viewerContent) : sourceLines.length;
   const useLightweightSource = lineCount > SOURCE_HIGHLIGHT_MAX_LINES
     && !(effectiveDisplayMode === "diff" && hasGitDiff)
@@ -2085,7 +2181,7 @@ function TextFileViewer({
     () => (
       <SyntaxHighlighter
         className={wrapLines ? "file-source-view is-wrapped" : "file-source-view"}
-        language={language === "text" ? "plaintext" : language}
+        language={prismReady && language !== "text" ? language : "plaintext"}
         style={isDark ? vscDarkPlus : vs}
         showLineNumbers
         lineNumberStyle={{
@@ -2116,7 +2212,7 @@ function TextFileViewer({
         {viewerContent}
       </SyntaxHighlighter>
     ),
-    [isDark, language, viewerContent, wrapLines],
+    [isDark, language, prismReady, viewerContent, wrapLines],
   );
 
 
@@ -2335,6 +2431,34 @@ function TextFileViewer({
                 );
               })}
             </div>
+          )}
+
+          {!isEditing && canTrustLocalMarkdown && effectiveDisplayMode === "preview" && (
+            <>
+              <button
+                type="button"
+                onClick={toggleLocalMarkdownTrust}
+                title={trustedLocalMarkdown ? t("files.untrustDocument") : t("files.trustDocument")}
+                aria-label={trustedLocalMarkdown ? t("files.untrustDocument") : t("files.trustDocument")}
+                aria-pressed={trustedLocalMarkdown}
+                className="file-viewer-icon-button"
+                style={{
+                  background: trustedLocalMarkdown ? "var(--bg-selected)" : "transparent",
+                  color: trustedLocalMarkdown ? "var(--accent)" : "var(--text-muted)",
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  {trustedLocalMarkdown ? <>
+                    <rect x="5" y="11" width="14" height="10" rx="2" />
+                    <path d="M8 11V7a4 4 0 0 1 7.5-2" />
+                  </> : <>
+                    <rect x="5" y="11" width="14" height="10" rx="2" />
+                    <path d="M8 11V7a4 4 0 0 1 8-1" />
+                  </>}
+                </svg>
+              </button>
+              {trustedLocalMarkdown && <span role="status" style={{ color: "var(--accent)", fontSize: 10, whiteSpace: "nowrap" }}>{t("files.trustedDocument")}</span>}
+            </>
           )}
 
           {!isEditing && isMarkdown && effectiveDisplayMode === "preview" && markdownTocAvailable && (
@@ -2642,6 +2766,20 @@ function TextFileViewer({
                 )}
               </>
             )}
+            {!isEditing && isHtml && effectiveDisplayMode === "preview" && onMentionLines && (
+              <button
+                type="button"
+                onClick={() => setHtmlPickerOn((value) => !value)}
+                title="Pick an HTML element"
+                aria-label="Pick an HTML element"
+                aria-pressed={htmlPickerOn}
+                disabled={!htmlPickerReady}
+                className="file-viewer-icon-button"
+                style={{ background: htmlPickerOn ? "var(--bg-selected)" : "transparent" }}
+              >
+                <span aria-hidden="true">⌖</span>
+              </button>
+            )}
             {!isEditing && (onAtMention || onMentionLines) && (
               <button
                 type="button"
@@ -2733,6 +2871,7 @@ function TextFileViewer({
           onTextChange={isEditing ? (nextText) => {
             const nextDirty = nextText !== editBaselineRef.current;
             editDraftRef.current = nextDirty ? { content: nextText, version: editVersionRef.current } : undefined;
+            setFileDraftText(filePath, nextText);
             setDirty(nextDirty);
             setEditText(nextText);
           } : undefined}
@@ -2766,6 +2905,7 @@ function TextFileViewer({
                 editDraftRef.current = nextDirty
                   ? { content: value, version: editVersionRef.current }
                   : undefined;
+                setFileDraftText(filePath, value);
                 setDirty(nextDirty);
                 setEditText(value);
               }}
@@ -2795,6 +2935,7 @@ function TextFileViewer({
                   editDraftRef.current = nextDirty
                     ? { content: nextValue, version: editVersionRef.current }
                     : undefined;
+                  setFileDraftText(filePath, nextValue);
                   setDirty(nextDirty);
                   setEditText(nextValue);
                   requestAnimationFrame(() => {
@@ -2831,11 +2972,16 @@ function TextFileViewer({
           <DiffView patch={gitDiff.patch!} />
         ) : isHtml && effectiveDisplayMode === "preview" ? (
           <iframe
+            ref={htmlPreviewFrameRef}
             key={`${filePath}:${data?.version ?? ""}`}
-            srcDoc={addHtmlPreviewBase(content, htmlPreviewResourceBase(filePath, sourceSessionId, remotePeer))}
+            srcDoc={addHtmlPreviewBase(
+              addHtmlPreviewPicker(tagHtmlSourceLines(content)),
+              htmlPreviewResourceBase(filePath, sourceSessionId, remotePeer),
+            )}
             sandbox="allow-scripts allow-popups"
+            onLoad={() => htmlPreviewFrameRef.current?.contentWindow?.postMessage({ type: PICK_HELLO }, "*")}
             style={{ width: "100%", height: "100%", border: "none", background: "var(--bg)" }}
-             title={t("i18n.htmlPreview")}
+            title={t("i18n.htmlPreview")}
           />
         ) : isMarkdown && effectiveDisplayMode === "preview" ? (
           <MarkdownPreviewWithToc
@@ -2851,6 +2997,7 @@ function TextFileViewer({
               viewerStateRef.current.scrollLeft = event.currentTarget.scrollLeft;
             }}
             tocOpen={tocOpen}
+            trustedLocalMarkdown={trustedLocalMarkdown}
           />
         ) : isBinary ? (
           <div
@@ -2913,6 +3060,7 @@ function MarkdownPreviewWithToc({
   scrollRef,
   onScroll,
   tocOpen,
+  trustedLocalMarkdown,
 }: {
   content: string;
   frontmatterData: Record<string, unknown> | null;
@@ -2923,6 +3071,7 @@ function MarkdownPreviewWithToc({
   scrollRef: RefObject<HTMLDivElement | null>;
   onScroll: UIEventHandler<HTMLDivElement>;
   tocOpen: boolean;
+  trustedLocalMarkdown: boolean;
 }) {
   // Caller (FileViewer) passes fully normalized markdown
   // (normalizeMathMarkdown over normalizeDisplayMath); no second scan here.
@@ -2936,6 +3085,9 @@ function MarkdownPreviewWithToc({
       if (isBlock) {
         if (lang === "mermaid") {
           return <MermaidBlock code={raw.replace(/\n$/, "")} defaultPreview />;
+        }
+        if (lang === "svg") {
+          return <SvgBlock code={raw.replace(/\n$/, "")} />;
         }
         return <CodeBlock code={raw.replace(/\n$/, "")} lang={lang} wrapLines={false} />;
       }
@@ -2997,7 +3149,7 @@ function MarkdownPreviewWithToc({
           <ReactMarkdown
             key={normalized}
             remarkPlugins={markdownPreviewRemarkPlugins}
-            rehypePlugins={markdownPreviewRehypePlugins}
+            rehypePlugins={trustedLocalMarkdown ? markdownTrustedPreviewRehypePlugins : markdownPreviewRehypePlugins}
             urlTransform={onOpenFile ? markdownUrlTransform : markdownSafeUrlTransform}
             components={markdownComponents}
           >

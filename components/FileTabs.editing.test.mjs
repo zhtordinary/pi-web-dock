@@ -14,7 +14,7 @@ test("switching preserves dirty drafts while keyboard replacement guards unsaved
   assert.match(appShell, /files\.unsavedChangesConfirm/);
   assert.match(appShell, /files\.closeAllUnsavedConfirm/);
   assert.match(appShell, /onDirtyChange=\{\(dirty\) => handleFileViewerDirtyChange/);
-  assert.match(appShell, /initialState=\{activeFileTab\.viewerState\}/);
+  assert.match(appShell, /initialState=\{tab\.viewerState\}/);
 
   const openStart = appShell.indexOf("const handleOpenFile");
   const openEnd = appShell.indexOf("const enterReaderMode", openStart);

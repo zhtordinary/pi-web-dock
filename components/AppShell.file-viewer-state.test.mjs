@@ -5,29 +5,29 @@ import test from "node:test";
 const source = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
 
 function fileContentBlock() {
-  const start = source.indexOf("{/* Only the active viewer");
+  const start = source.indexOf("{/* Keep up to three recent file viewers mounted");
   const end = source.indexOf("</div>\n      </div>\n    </div>", start);
   assert.notEqual(start, -1, "file content comment not found");
   assert.notEqual(end, -1, "end of file content block not found");
   return source.slice(start, end);
 }
 
-test("only the active file tab mounts a FileViewer", () => {
+test("the file panel mounts at most the recent LRU viewers and hides inactive tabs", () => {
   const block = fileContentBlock();
-  assert.match(block, /activeFileTab\?\.filePath \? \(/);
-  assert.doesNotMatch(block, /fileTabs\.map\(/);
+  assert.match(block, /mountedFileTabs\.map\(/);
+  assert.match(block, /hidden=\{!isActive\}/);
   assert.equal(block.match(/<FileViewer/g)?.length, 1);
 });
 
-test("the active viewer restores tab state and saves it with a revision", () => {
+test("kept viewers restore tab state and save it with a revision", () => {
   const block = fileContentBlock();
-  assert.match(block, /key=\{`\$\{activeFileTab\.id\}:\$\{activeFileTab\.viewerRevision \?\? 0\}`\}/);
-  assert.match(block, /initialState=\{activeFileTab\.viewerState\}/);
-  assert.match(block, /handleFileViewerStateChange\(\s*activeFileTab\.id,\s*activeFileTab\.viewerRevision \?\? 0,/);
+  assert.match(block, /key=\{`\$\{tab\.id\}:\$\{tabRevision\}`\}/);
+  assert.match(block, /initialState=\{tab\.viewerState\}/);
+  assert.match(block, /handleFileViewerStateChange\(tab\.id,\s*tabRevision,/);
 });
 
-test("closing the file panel pauses the active viewer watcher", () => {
-  assert.match(fileContentBlock(), /watchEnabled=\{rightPanelOpen\}/);
+test("closing the file panel pauses every inactive viewer watcher", () => {
+  assert.match(fileContentBlock(), /watchEnabled=\{activeAndOpen\}/);
 });
 
 test("last-file and close-all cleanup clears Explorer, exits Reader and closes only document panel", () => {

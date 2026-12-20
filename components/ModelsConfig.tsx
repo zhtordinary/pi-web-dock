@@ -1,8 +1,9 @@
 "use client";
 
-import { ContextWindowError, normalizeContextWindowOverrides, withContextWindowOverride } from "@/lib/model-context";
+import { ContextWindowError, normalizeContextWindowOverrides, withContextWindowOverride, withModelDefaultOverrides } from "@/lib/model-context";
 import { ProviderEntryError, checkProviderEntries, type ProviderEntryProblem } from "@/lib/model-provider-check";
 import { ModelImageLimitError, checkModelImageLimits, modelImageResizeLimit, withModelImageResizeLimit } from "@/lib/model-image-limits";
+import { checkSamplingParams, parseSamplingParamsText, samplingParamsApply, samplingParamsText, syncSamplingParamsText, validSamplingParams, SamplingParamsError, type SamplingParamsField } from "@/lib/model-sampling-params";
 import type { ModelContextSettings } from "./ModelContextWindow";
 
 const PROVIDER_ENTRY_MESSAGES: Record<ProviderEntryProblem, string> = {
@@ -65,7 +66,6 @@ import {
   modelDropIndex,
   renameProviderEntry,
   sortModelEntries,
-  hasOwnCompat,
   readApiJson,
   resolveSystemPromptRole,
   serializeHeaderRows,
@@ -115,6 +115,10 @@ type OAuthLoginState =
   | { phase: "success" }
   | { phase: "error"; message: string };
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
 interface ModelEntry {
   id: string;
   name?: string;
@@ -128,7 +132,8 @@ interface ModelEntry {
   contextWindow?: number;
   maxTokens?: number;
   cost?: ModelCost;
-  samplingParams?: Record<string, unknown>;
+  samplingParams?: unknown;
+  samplingParamsByThinkingLevel?: unknown;
   headers?: Record<string, string>;
   compat?: Record<string, unknown>;
 }
@@ -900,6 +905,38 @@ function fillEmptyModelFields(
   return { model: next, appliedCount };
 }
 
+function SamplingParamsEditor({ field, value, onChange }: {
+  field: SamplingParamsField;
+  value: unknown;
+  onChange: (value: unknown) => void;
+}) {
+  const [text, setText] = useState(() => samplingParamsText(value));
+  const [shown, setShown] = useState(value);
+  if (shown !== value) {
+    setShown(value);
+    setText(syncSamplingParamsText(text, value));
+  }
+  const invalid = !validSamplingParams(field, value);
+  const label = field === "samplingParams" ? "Sampling parameters" : "Sampling parameters by thinking level";
+  return (
+    <Field label={label}>
+      <textarea
+        aria-label={label}
+        value={text}
+        onChange={(event) => {
+          setText(event.currentTarget.value);
+          onChange(parseSamplingParamsText(event.currentTarget.value));
+        }}
+        placeholder={field === "samplingParams" ? '{ "temperature": 0.7, "top_p": 0.8 }' : '{ "high": { "top_k": 20 } }'}
+        spellCheck={false}
+        rows={Math.min(10, Math.max(3, text.split("\\n").length))}
+        aria-invalid={invalid || undefined}
+        style={{ ...inputStyle, fontFamily: "var(--font-mono)", fontSize: 11, resize: "vertical", ...(invalid ? { borderColor: "var(--danger)" } : {}) }}
+      />
+    </Field>
+  );
+}
+
 function ModelDetail({
   providerName,
   provider,
@@ -920,7 +957,6 @@ function ModelDetail({
   const [testState, setTestState] = useState<ModelTestState>({ phase: "idle" });
   const { t } = useI18n();
   const [catalogState, setCatalogState] = useState<ModelCatalogState>({ phase: "idle" });
-  const [advancedOpen, setAdvancedOpen] = useState(false);
   const testRequestIdRef = useRef(0);
   const catalogRequestIdRef = useRef(0);
   const catalogUndoRef = useRef<ModelEntry | null>(null);
@@ -940,6 +976,8 @@ function ModelDetail({
   ])];
   const showThinkingLevel = model.reasoning === true;
   const imageResizeLimit = modelImageResizeLimit(model);
+  const defaultSpeedLabel = t("models.defaultResponseSpeed");
+  const defaultSpeedHelp = t("models.defaultResponseSpeedHelp");
   const defaultThinkingLabel = t("models.defaultThinkingLevel");
   const defaultThinkingHelp = t("models.defaultThinkingLevelHelp");
   const testSummary = (() => {
@@ -1077,35 +1115,14 @@ function ModelDetail({
     : provider.api
       ? t("models.sourceProvider")
       : t("models.sourceAdapter");
-  const remainingCompatKeys = new Set(Object.keys(model.compat ?? {}));
-  let compatibilityOverrideCount = 0;
-  if (hasDeepseekCompat(model)) {
-    compatibilityOverrideCount += 1;
-    remainingCompatKeys.delete("thinkingFormat");
-    remainingCompatKeys.delete("requiresReasoningContentOnAssistantMessages");
-  }
-  if (hasOwnCompat(model, "supportsDeveloperRole")) {
-    if (promptRole.editable) compatibilityOverrideCount += 1;
-    remainingCompatKeys.delete("supportsDeveloperRole");
-  }
-  compatibilityOverrideCount += remainingCompatKeys.size;
-  const advancedSummaryParts = [
-    model.api ? `API: ${model.api}` : null,
-    model.baseUrl ? t("models.modelBaseUrl") : null,
-    Object.keys(model.headers ?? {}).length
-      ? t("models.headersSummary", { count: Object.keys(model.headers ?? {}).length })
-      : null,
-    compatibilityOverrideCount
-      ? t("models.compatSummary", { count: compatibilityOverrideCount })
-      : null,
-    Object.keys(model.thinkingLevelMap ?? {}).length
-      ? t("models.thinkingSummary", { count: Object.keys(model.thinkingLevelMap ?? {}).length })
-      : null,
-  ].filter((part): part is string => Boolean(part));
-  const advancedSummary = advancedSummaryParts.length
-    ? advancedSummaryParts.join(" · ")
-    : t("models.providerDefaults");
-  const speedModel = { ...model, api: model.api ?? provider.api, provider: providerName };
+  const showSampling = samplingParamsApply(model.api ?? provider.api) || model.samplingParams !== undefined;
+  const showSamplingByLevel = model.samplingParamsByThinkingLevel !== undefined;
+  const speedModel = {
+    ...model,
+    api: model.api ?? provider.api,
+    provider: providerName,
+    samplingParams: isRecord(model.samplingParams) ? model.samplingParams : undefined,
+  };
   const speedCapabilities = modelResponseSpeedCapabilities(speedModel);
 
   return (
@@ -1229,71 +1246,41 @@ function ModelDetail({
 
       </section>
 
-      {speedCapabilities.fastModeSupported && (
-        <Field label={t("chat.responseSpeed")}>
-          <ResponseSpeedSelect value={getModelResponseSpeedSelection(speedModel)} capabilities={speedCapabilities}
-            defaultLabel={t("models.providerDefaults")} onChange={(mode) => onChange(setModelResponseSpeed(model, mode))} />
-        </Field>
-      )}
-
-      {showThinkingLevel && (
-        <section style={{ paddingTop: 4 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <label style={{ flex: "0 0 auto", fontSize: 11, color: "var(--text-muted)", fontWeight: 500 }}>
-              {defaultThinkingLabel}
-            </label>
-            <div style={{ flex: "1 1 260px", minWidth: 0 }}>
-              <Select
-                label={defaultThinkingLabel}
-                value={model.defaultThinkingLevel ?? ""}
-                onChange={(level) => set("defaultThinkingLevel", level || undefined)}
-                options={thinkingLevelOptions}
-                disabled={thinkingLevelOptions.length === 0}
-              />
-            </div>
-          </div>
-          <div style={{ marginTop: 5, color: "var(--text-dim)", fontSize: 10, lineHeight: 1.4 }}>
-            {defaultThinkingHelp}
+      {(speedCapabilities.fastModeSupported || showThinkingLevel) && (
+        <section style={{ paddingTop: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}>
+            {speedCapabilities.fastModeSupported && (
+              <Field label={defaultSpeedLabel}>
+                <ResponseSpeedSelect value={getModelResponseSpeedSelection(speedModel)} capabilities={speedCapabilities}
+                  label={defaultSpeedLabel}
+                  defaultLabel={t("models.providerDefaults")}
+                  onChange={(mode) => onChange(setModelResponseSpeed({
+                    ...model,
+                    samplingParams: isRecord(model.samplingParams) ? model.samplingParams : undefined,
+                  }, mode))} />
+                <span style={{ color: "var(--text-dim)", fontSize: 10, lineHeight: 1.4 }}>{defaultSpeedHelp}</span>
+              </Field>
+            )}
+            {showThinkingLevel && (
+              <Field label={defaultThinkingLabel}>
+                <Select
+                  label={defaultThinkingLabel}
+                  value={model.defaultThinkingLevel ?? ""}
+                  onChange={(level) => set("defaultThinkingLevel", level || undefined)}
+                  options={thinkingLevelOptions}
+                  disabled={thinkingLevelOptions.length === 0}
+                />
+                <span style={{ color: "var(--text-dim)", fontSize: 10, lineHeight: 1.4 }}>{defaultThinkingHelp}</span>
+              </Field>
+            )}
           </div>
         </section>
       )}
 
       <section style={{ borderTop: "1px solid var(--border)", paddingTop: 4 }}>
-        <button
-          type="button"
-          onClick={() => setAdvancedOpen((open) => !open)}
-          aria-expanded={advancedOpen}
-          aria-controls="model-advanced-settings"
-          style={{
-            width: "100%", minHeight: 48, padding: "8px 0", border: "none", background: "transparent",
-            display: "grid", gridTemplateColumns: "minmax(0, 1fr) 18px", alignItems: "center", gap: 10,
-            color: "var(--text)", cursor: "pointer", textAlign: "left",
-          }}
-        >
-          <span style={{ minWidth: 0 }}>
-            <span style={{ display: "block", fontSize: 11, fontWeight: 600 }}>{t("models.advancedSettings")}</span>
-            <span style={{ display: "block", marginTop: 3, color: "var(--text-dim)", fontSize: 10, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {advancedSummary}
-            </span>
-          </span>
-          <svg
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-            style={{ color: "var(--text-dim)", transform: advancedOpen ? "rotate(180deg)" : "none", transition: "transform 0.15s ease" }}
-          >
-            <polyline points="6 9 12 15 18 9" />
-          </svg>
-        </button>
+        <SectionTitle>{t("models.advancedSettings")}</SectionTitle>
 
-        {advancedOpen && (
-          <div id="model-advanced-settings" style={{ display: "flex", flexDirection: "column", gap: 14, padding: "4px 0 16px" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14, padding: "10px 0 16px" }}>
             <Field label={t("models.apiOverride")}>
               <Select label={t("models.apiOverride")} value={model.api ?? ""} onChange={(v) => set("api", v || undefined)} options={API_OPTIONS} />
               <span style={{ fontSize: 10, color: "var(--text-dim)", marginTop: 2 }}>
@@ -1315,6 +1302,9 @@ function ModelDetail({
                 {t("models.headersHelp")}
               </span>
             </Field>
+
+            {showSampling && <SamplingParamsEditor field="samplingParams" value={model.samplingParams} onChange={(value) => set("samplingParams", value)} />}
+            {showSamplingByLevel && <SamplingParamsEditor field="samplingParamsByThinkingLevel" value={model.samplingParamsByThinkingLevel} onChange={(value) => set("samplingParamsByThinkingLevel", value)} />}
 
             {(model.input?.includes("image") || imageResizeLimit.present || !imageResizeLimit.editable) && (
               <Field label={t("models.imageResizeLimit")}>
@@ -1405,8 +1395,7 @@ function ModelDetail({
                 </div>
               </div>
             )}
-          </div>
-        )}
+        </div>
       </section>
     </div>
   );
@@ -2021,7 +2010,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
   const [savedToast, setSavedToast] = useState(false);
 
   // Auto-saved changes are confirmed with a brief toast when the panel closes.
-  const handleClose = useCallback(() => {
+  const handleAutoClose = useCallback(() => {
     if (changedRef.current) {
       setSavedToast(true);
       window.setTimeout(onClose, 700);
@@ -2244,6 +2233,15 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     onChange: (modelId, value) => {
       try {
         setConfig(withContextWindowOverride(config, providerId, modelId, value));
+        setSavedOk(false);
+        setSaveError(null);
+      } catch (error) {
+        setSaveError(String(error));
+      }
+    },
+    onDefaultsChange: (modelId, changes) => {
+      try {
+        setConfig(withModelDefaultOverrides(config, providerId, modelId, changes));
         setSavedOk(false);
         setSaveError(null);
       } catch (error) {
@@ -2561,6 +2559,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       draft = normalizeContextWindowOverrides(draft);
       checkProviderEntries(draft);
       checkModelImageLimits(draft);
+      checkSamplingParams(draft);
       const res = await fetch(apiFor(remotePeer, "models-config?view=editor"), {
         method: "PUT",
         headers: {
@@ -2613,7 +2612,9 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
         ? t("models.contextInvalid", { model: e.model })
         : e instanceof ModelImageLimitError
           ? t("models.imageResizeLimitInvalid", { model: e.model })
-          : e instanceof Error ? e.message : String(e));
+          : e instanceof SamplingParamsError
+            ? `${e.field} is invalid for ${e.model}`
+            : e instanceof Error ? e.message : String(e));
       return false;
     } finally {
       setSaving(false);
@@ -2670,6 +2671,12 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
     }
     if (pluginModelControllerRef.current?.isDirty()) pluginModelControllerRef.current.discard();
   }, [isMainDirty, discardMain]);
+
+  const handleClose = useCallback(() => {
+    if (isDirty() && !window.confirm(t("settings.discardChanges"))) return;
+    discardAll();
+    handleAutoClose();
+  }, [discardAll, handleAutoClose, isDirty, t]);
 
   useEffect(() => {
     if (!controllerRef) return;
@@ -2823,7 +2830,7 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
   ) : null;
 
   const modalContent = (
-      <div style={{ width: isMobile ? "calc(100vw - 16px)" : (embedded ? "100%" : 860), maxWidth: embedded ? "100%" : "calc(100vw - 16px)", height: isMobile ? "calc(100dvh - 16px)" : (embedded ? "100%" : "78vh"), maxHeight: embedded ? "100%" : "calc(100dvh - 16px)", background: "var(--bg)", border: embedded ? "none" : "1px solid var(--border)", borderRadius: embedded ? 0 : 10, display: "flex", flexDirection: "column", boxShadow: embedded ? "none" : "0 8px 32px rgba(0,0,0,0.18)", overflow: "hidden", flex: embedded ? 1 : undefined }}>
+      <div className={embedded ? undefined : "motion-open-dialog"} style={{ width: isMobile ? "calc(100vw - 16px)" : (embedded ? "100%" : 860), maxWidth: embedded ? "100%" : "calc(100vw - 16px)", height: isMobile ? "calc(100dvh - 16px)" : (embedded ? "100%" : "78vh"), maxHeight: embedded ? "100%" : "calc(100dvh - 16px)", background: "var(--bg)", border: embedded ? "none" : "1px solid var(--border)", borderRadius: embedded ? 0 : 10, display: "flex", flexDirection: "column", boxShadow: embedded ? "none" : "0 8px 32px rgba(0,0,0,0.18)", overflow: "hidden", flex: embedded ? 1 : undefined }}>
 
         {!embedded && (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 18px", borderBottom: "1px solid var(--border)", flexShrink: 0 }}>
@@ -3245,8 +3252,8 @@ export function ModelsConfig({ onClose, sessionFile, cwd, remotePeer, embedded =
       {embedded ? (
         modalContent
       ) : (
-        <div style={{ position: "fixed", inset: 0, zIndex: 1000, background: "rgba(0,0,0,0.35)", display: "flex", alignItems: "center", justifyContent: "center" }}
-          onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+        <div className="motion-open-backdrop" style={{ position: "fixed", inset: 0, zIndex: 1000, background: "rgba(0,0,0,0.35)", display: "flex", alignItems: "center", justifyContent: "center" }}
+          onClick={(e) => { if (e.target === e.currentTarget) handleClose(); }}>
           {modalContent}
         </div>
       )}

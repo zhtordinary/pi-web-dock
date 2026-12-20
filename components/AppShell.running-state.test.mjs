@@ -9,6 +9,7 @@ import ts from "typescript";
 import { installEnglishTestLocale, markupText, testTranslator } from "./test-locale.mjs";
 
 const shell = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
+const sidebar = await readFile(new URL("./SessionSidebar.tsx", import.meta.url), "utf8");
 const chat = await readFile(new URL("./ChatWindow.tsx", import.meta.url), "utf8");
 const jiti = createJiti(import.meta.url, { fsCache: false, jsx: { runtime: "automatic" }, tsconfigPaths: true });
 await installEnglishTestLocale(jiti);
@@ -95,6 +96,24 @@ function renderState(ids, { agentRunning = false, observedSessionRunning = false
     })));
   return { canStop, process, message, answer };
 }
+
+test("SessionSidebar initial loading keeps running hints out of force refreshes", () => {
+  const initialEffect = sidebar.slice(
+    sidebar.indexOf("  const initialLoadDone = useRef(false);"),
+    sidebar.indexOf("  // Browser storage is unavailable", sidebar.indexOf("  const initialLoadDone = useRef(false);")),
+  );
+  assert.match(initialEffect, /loadSessions\(isFirst \|\| viewChanged, !isFirst && !viewChanged(?:, isFirst && !showArchived)?\)/);
+  assert.doesNotMatch(initialEffect, /loadSessions\([^)]*true\s*,\s*true\)/);
+
+  const runningEffect = sidebar.slice(
+    sidebar.indexOf("    const snapshotReady = !loading && sessionListSnapshotView === showArchived;"),
+    sidebar.indexOf("  }, [effectiveRunningSessionIds", sidebar.indexOf("    const snapshotReady = !loading && sessionListSnapshotView === showArchived;")),
+  );
+  assert.match(runningEffect, /if \(!snapshotReady\)/);
+  assert.match(runningEffect, /pendingRunning\.ids\.add/);
+  assert.match(runningEffect, /snapshotReady && \(completedForRefresh\.length > 0 \|\| hasUnlistedRunningSession\)/);
+  assert.match(runningEffect, /onBackgroundTaskDone\?\./);
+});
 
 test("an unmounted session sidebar cannot strand stop, process details and inline fork after a missed terminal event", async () => {
   const h = runningHarness();

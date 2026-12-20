@@ -18,6 +18,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { cleanupQaTempRoots } from "./qa-temp-cleanup.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const mode = process.env.E2E_SERVER_MODE || "dev";
@@ -208,5 +209,11 @@ try {
   console.log("\nAll PDF page-fragment checks passed.");
 } finally {
   await browser?.close().catch(() => {});
-  server?.kill("SIGTERM");
+  if (server && server.exitCode === null && server.signalCode === null) {
+    server.kill("SIGTERM");
+    const timer = setTimeout(() => server.kill("SIGKILL"), 10_000);
+    timer.unref();
+    try { await once(server, "exit"); } finally { clearTimeout(timer); }
+  }
+  cleanupQaTempRoots({ roots: [agentDir] });
 }

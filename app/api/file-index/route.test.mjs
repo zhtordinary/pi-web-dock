@@ -8,13 +8,17 @@ import { NextRequest } from "next/server.js";
 import { createJiti } from "jiti";
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-file-index-")));
+const homeFixture = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), ".pi-web-file-index-home-")));
 fs.writeFileSync(path.join(root, "gitconfig"), "");
 process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
 process.env.GIT_CONFIG_NOSYSTEM = "1";
 process.env.GIT_CONFIG_GLOBAL = path.join(root, "gitconfig");
 process.env.XDG_CONFIG_HOME = path.join(root, "xdg");
 process.env.GIT_CEILING_DIRECTORIES = root;
-test.after(() => fs.rmSync(root, { recursive: true, force: true }));
+test.after(() => {
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(homeFixture, { recursive: true, force: true });
+});
 
 const jiti = createJiti(import.meta.url, {
   alias: { "@": process.cwd() },
@@ -165,6 +169,32 @@ test("file-index reports invalid, missing and non-directory cwd explicitly", asy
   assert.equal((await request(`${root}/../outside`)).status, 400);
   assert.equal((await request(path.join(root, "missing"))).status, 404);
   assert.equal((await request(file)).status, 400);
+});
+
+test("explicit path queries list one direct parent and preserve the typed prefix", async () => {
+  const cwd = path.join(root, "explicit");
+  write(path.join(cwd, "src", "main.ts"));
+  write(path.join(cwd, "src", "space name.md"));
+  write(path.join(cwd, "other.txt"));
+
+  const direct = await request(cwd, { q: "./src/" });
+  assert.equal(direct.status, 200);
+  assert.deepEqual((await direct.json()).matches.map((entry) => entry.path), ["./src/main.ts", "./src/space name.md"]);
+
+  const filtered = await request(cwd, { q: "./src/ma" });
+  assert.deepEqual((await filtered.json()).matches.map((entry) => entry.path), ["./src/main.ts"]);
+  assert.equal((await request(cwd, { q: "../" })).status, 200);
+  const incomplete = await request(cwd, { q: "//incomplete" });
+  assert.equal(incomplete.status, 200);
+  assert.deepEqual((await incomplete.json()).matches, []);
+});
+
+test("resolves a Windows-separator home prefix from the real home directory", async () => {
+  write(path.join(homeFixture, "child.txt"));
+  const query = `~\\${path.basename(homeFixture)}\\`;
+  const response = await request(homeFixture, { q: query });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).matches.map((entry) => entry.path), [`${query}child.txt`]);
 });
 
 test("limits broad non-Git walks and yields while indexing", async () => {

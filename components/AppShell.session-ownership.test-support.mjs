@@ -35,6 +35,8 @@ export function SessionActivitySidebar(props) {
     React.createElement("button", { "data-test-discuss": "", onClick: props.onOpenToDiscuss }, "discuss"),
     React.createElement("button", { "data-test-revise": "", onClick: props.onOpenToRevise }, "revise"),
     React.createElement("button", { "data-test-completed": "", onClick: props.onOpenCompleted }, "completed"),
+    React.createElement("button", { "data-test-activity-local": "", onClick: () => props.onOpenSession({ device: device("local"), session: session("local-a"), status: "idle" }, undefined, "all") }, "local session"),
+    React.createElement("button", { "data-test-new-local": "", onClick: () => props.onNewSession(cwd, device("local")) }, "local draft"),
     React.createElement("button", { "data-test-new-remote": "", onClick: () => props.onNewSession(cwd, device("peer-a")) }, "remote draft"),
     React.createElement("button", { "data-test-same-remote": "", onClick: () => props.onOpenSession({ device: device("peer-a"), session: session("promoted-a"), status: "running" }, undefined, "all") }, "same remote"),
     React.createElement("button", { "data-test-other-remote": "", onClick: () => props.onOpenSession({ device: device("peer-b"), session: session("promoted-a"), status: "running" }, undefined, "all") }, "other remote"),

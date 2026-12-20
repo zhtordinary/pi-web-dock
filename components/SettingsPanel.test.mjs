@@ -36,7 +36,7 @@ test("keeps visited settings sections mounted and contains nested Escape handlin
   const modelsSource = await readFile(new URL("./ModelsConfig.tsx", import.meta.url), "utf8");
   assert.match(panelSource, /mountedSections\.has\(id\)/);
   assert.match(panelSource, /hidden=\{section !== id\}/);
-  assert.match(panelSource, /listenForPanelEscape\(document, onClose\)/);
+  assert.match(panelSource, /listenForPanelEscape\(document, requestClose\)/);
   assert.match(modelsSource, /onClose/);
 });
 
@@ -125,13 +125,15 @@ test("uses the compact controls glyph for General", () => {
 });
 
 test("keeps password authentication to one login field and one settings action", () => {
-  assert.equal((loginSource.match(/type="password"/g) ?? []).length, 1);
-  assert.doesNotMatch(loginSource, /type="(?:text|email)"/);
+  assert.match(loginSource, /type=\{showPassword \? "text" : "password"\}/);
+  assert.match(loginSource, /className="web-login-reveal"/);
+  assert.match(loginSource, /auth\.showPassword/);
+  assert.match(loginSource, /auth\.hidePassword/);
   assert.match(loginSource, /autoComplete="current-password"/);
   assert.match(loginSource, /safeLoginDestination\(destination, window\.location\.origin\)/);
   assert.match(panelSource, /fetch\("\/api\/web-auth", \{ method: "DELETE" \}\)/);
   assert.match(panelSource, /t\("auth\.logOut"\)/);
-  assert.match(loginSource, /className="web-login-composer"[\s\S]*?type="password"[\s\S]*?<button type="submit"/);
+  assert.match(loginSource, /className="web-login-composer"[\s\S]*?type=\{showPassword \? "text" : "password"\}[\s\S]*?<button type="submit"/);
   assert.match(globalCssSource, /\.web-login-composer \{[\s\S]*?display: flex;[\s\S]*?border-radius: 14px/);
 });
 

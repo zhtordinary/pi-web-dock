@@ -24,8 +24,8 @@ const PUBLIC_FULL_PROFILE = Object.freeze([
   }),
   Object.freeze({
     name: "pi-image-generation",
-    version: "0.2.0",
-    source: "npm:pi-image-generation@0.2.0",
+    version: "0.2.2",
+    source: "npm:pi-image-generation@0.2.2",
     kind: "plugin",
   }),
   Object.freeze({

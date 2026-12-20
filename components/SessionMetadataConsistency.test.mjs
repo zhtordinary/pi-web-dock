@@ -26,6 +26,18 @@ test("Talk Map and hover preview reuse session metadata projections", async () =
   }
 });
 
+test("only activity panel rows show the effective model in their second-line metadata", async () => {
+  const source = await read("components/SessionActivityPanel.tsx");
+  const activityRow = source.slice(source.indexOf("function SessionActivityRow("), source.indexOf("function SessionActivitySidebarRow("));
+  const sidebarRow = source.slice(source.indexOf("function SessionActivitySidebarRow("), source.indexOf("function SessionRowExtraActions"));
+
+  assert.match(activityRow, /const modelValue = sessionModelValue\(item\.session, item\.modelName\);/);
+  assert.match(activityRow, /const modelLabel = sessionModelLabel\(modelValue\)/);
+  assert.match(activityRow, /\{modelLabel &&/);
+  assert.doesNotMatch(sidebarRow, /sessionModelValue\(item\.session, item\.modelName\)/);
+  assert.doesNotMatch(sidebarRow, /modelLabel/);
+});
+
 test("Talk Map keeps status sort after other sort choices", async () => {
   const map = await read("components/TalkMapOverlay.tsx");
   const options = map.split("\\n").find((line) => line.includes("talkMap.sortStatus")) ?? "";

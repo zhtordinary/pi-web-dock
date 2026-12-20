@@ -17,21 +17,48 @@ export function slashFavoriteCategoryLabel(category: { id: string; name: string 
  * Display-only restoration for the exact envelope emitted by pi's
  * `_expandSkillCommand`. The expanded text remains the stored session input.
  */
-const SKILL_EXPANSION_RE = /^<skill name="([^"\n]+)" location="([^"\n]+)">\nReferences are relative to [^\n]+\.\n\n([\s\S]*)\n<\/skill>(?:\n\n([\s\S]+))?$/;
+const SKILL_RESOURCE_INDEX_RE = "(?:Bundled resources \\(load only when needed\\):\\n<skill_resources>\\n(?:  <file>[^\\n]*<\\/file>\\n)*<\\/skill_resources>\\n\\n)?";
+const SKILL_EXPANSION_RE = new RegExp(`^<skill name="([^"\\n]+)" location="([^"\\n]+)">\\nReferences are relative to [^\\n]+\\.\\n\\n${SKILL_RESOURCE_INDEX_RE}([\\s\\S]*)\\n<\\/skill>(?:\\n\\n([\\s\\S]+))?$`);
+const MULTI_SKILL_EXPANSION_RE = /^<skills names="([^"\n]+)">\n([\s\S]*)\n<\/skills>(?:\n\n([\s\S]+))?$/;
+
+export interface SkillExpansionDisplay {
+  names: string[];
+  args: string;
+  commandText: string;
+}
 
 /**
- * Restore a complete SDK skill expansion to its compact command form.
+ * Parse the display form of a native or Reader-composed Skill expansion.
  *
- * The expression intentionally requires the opening envelope, matching
- * base-directory reference, final closing tag, and an optional two-newline args
- * suffix. This avoids collapsing ordinary text that merely starts with a
- * skill-looking tag. The greedy body capture makes the final closing tag win
- * when a skill body contains an example `</skill>` tag.
+ * A single native expansion keeps the SDK envelope. Reader's multi-Skill
+ * envelope carries the selected names explicitly so a `/skill:` string inside
+ * the user's arguments is never mistaken for another active Skill.
  */
-export function skillExpansionToCommand(text: string): string | null {
-  const match = text.match(SKILL_EXPANSION_RE);
-  if (!match) return null;
+export function parseSkillExpansionDisplay(text: string): SkillExpansionDisplay | null {
+  const multi = text.match(MULTI_SKILL_EXPANSION_RE);
+  if (multi) {
+    const names = multi[1].split(",").filter(Boolean);
+    if (names.length === 0) return null;
+    const args = multi[3] ?? "";
+    return {
+      names,
+      args,
+      commandText: names.map((name) => `/skill:${name}`).join(" ") + (args ? ` ${args}` : ""),
+    };
+  }
 
-  const [, name, , , args] = match;
-  return args ? `/skill:${name} ${args}` : `/skill:${name}`;
+  const single = text.match(SKILL_EXPANSION_RE);
+  if (!single) return null;
+  const name = single[1];
+  const args = single[4] ?? "";
+  return {
+    names: [name],
+    args,
+    commandText: args ? `/skill:${name} ${args}` : `/skill:${name}`,
+  };
+}
+
+/** Restore a complete Skill expansion to its compact command form. */
+export function skillExpansionToCommand(text: string): string | null {
+  return parseSkillExpansionDisplay(text)?.commandText ?? null;
 }

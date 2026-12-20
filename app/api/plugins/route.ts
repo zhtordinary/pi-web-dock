@@ -3,7 +3,7 @@ import { invalidateModelRuntimeWithExtensions } from "@/lib/model-runtime";
 import { invalidateModelsCache } from "@/lib/models-cache";
 import { NextResponse } from "next/server";
 import { existsSync, readFileSync, statSync } from "fs";
-import { basename, dirname, extname, join, relative, resolve as resolvePath } from "path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath } from "path";
 import {
   DefaultPackageManager,
   getAgentDir,
@@ -16,7 +16,7 @@ import { isExistingDirectory } from "@/lib/file-access";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { getProjectTrustStatus } from "@/lib/project-trust";
 import { loadSkillsWithInstallInfo } from "@/lib/skills-service";
-import { clearGlobalSkillInvocationModes } from "@/lib/skill-policy";
+import { clearGlobalSkillInvocationModes, GLOBAL_SKILL_INVOCATION_MODES_SETTING } from "@/lib/skill-policy";
 import { refreshUpdatedSkillTriggerMetadata } from "@/lib/skill-trigger-analysis";
 import {
   clearProjectTopLevelOverride,
@@ -135,6 +135,35 @@ function setPackageDisabled(
   if (!changed) return found;
   if (scope === "project") settingsManager.setProjectPackages(next);
   else settingsManager.setPackages(next);
+  return true;
+}
+
+/** pi resolves local package sources relative to the settings file, not the request cwd. */
+function isLocalPackageSource(source: string): boolean {
+  return !/^(npm|git|github|http|https|ssh|builtin):/i.test(source.trim());
+}
+
+/** Remove the exact settings entry shown by the package listing before any SDK uninstall. */
+async function removeConfiguredPackage(
+  packageManager: DefaultPackageManager,
+  settingsManager: SettingsManager,
+  source: string,
+  scope: PluginScope,
+): Promise<boolean> {
+  const current = scope === "project"
+    ? settingsManager.getProjectSettings().packages ?? []
+    : settingsManager.getGlobalSettings().packages ?? [];
+  const next = current.filter((entry) => getPackageSource(entry).trim() !== source);
+  if (next.length === current.length) return false;
+
+  // Local paths have no package-manager uninstall operation. In particular, do
+  // not reinterpret a path stored relative to agentDir from the request cwd.
+  if (!isLocalPackageSource(source)) await packageManager.remove(source, { local: scope === "project" });
+  if (scope === "project") settingsManager.setProjectPackages(next);
+  else settingsManager.setPackages(next);
+  await settingsManager.flush();
+  const [failed] = settingsManager.drainErrors();
+  if (failed) throw new Error(failed.path ? `${failed.path}: ${failed.error.message}` : failed.error.message);
   return true;
 }
 
@@ -706,20 +735,49 @@ export async function POST(req: Request) {
       await packageManager.installAndPersist(source, { local });
     } else if (body.action === "remove") {
       if (!source) return NextResponse.json({ error: "source required" }, { status: 400 });
-      await packageManager.removeAndPersist(source, { local });
+      if (!await removeConfiguredPackage(packageManager, settingsManager, source, scope)) {
+        return NextResponse.json({ error: `No matching package found for ${source}` }, { status: 404 });
+      }
     } else if (body.action === "update") {
-      await packageManager.update(source);
+      // The SDK cannot update a local path, and interpreting a relative one
+      // from body.cwd would miss the settings entry or target the wrong path.
+      if (!source) return NextResponse.json({ error: "source required" }, { status: 400 });
+      if (!isLocalPackageSource(source)) await packageManager.update(source);
     } else {
       return NextResponse.json({ error: `Unsupported action: ${body.action}` }, { status: 400 });
     }
 
     let triggerModes;
+    let removedPolicyKeys = new Set<string>();
     if (body.action === "install" || body.action === "update") {
       const refreshedSkills = await loadSkillsWithInstallInfo(body.cwd, "global");
       if (body.action === "update" && source) {
         const currentPackagePolicyKeys = packageSkillPolicyKeys(refreshedSkills.skills, source, body.cwd);
-        const removedPolicyKeys = [...previousPackagePolicyKeys].filter((key) => !currentPackagePolicyKeys.has(key));
-        await clearGlobalSkillInvocationModes(agentDir, removedPolicyKeys);
+        removedPolicyKeys = new Set([...previousPackagePolicyKeys].filter((key) => !currentPackagePolicyKeys.has(key)));
+        // A removed package skill is reported as stale after the update even
+        // when the SDK's pre-update catalog was already incomplete.
+        for (const key of packageStalePolicyKeys(refreshedSkills.stalePolicies, source, body.cwd)) removedPolicyKeys.add(key);
+        try {
+          const settings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")) as Record<string, unknown>;
+          const modes = settings[GLOBAL_SKILL_INVOCATION_MODES_SETTING];
+          if (modes && typeof modes === "object" && !Array.isArray(modes)) {
+            const prefix = packagePolicyPrefix(source, body.cwd);
+            for (const key of Object.keys(modes)) {
+              if (key.startsWith(prefix) && !currentPackagePolicyKeys.has(key)) removedPolicyKeys.add(key);
+            }
+            if (isLocalPackageSource(source)) {
+              const sourcePath = resolvePath(isAbsolute(source) ? source : join(agentDir, source));
+              for (const key of previousPackagePolicyKeys) {
+                const resourcePath = key.startsWith(prefix) ? key.slice(prefix.length) : "";
+                if (resourcePath.startsWith("skills/") && !existsSync(join(sourcePath, resourcePath))) {
+                  removedPolicyKeys.add(key);
+                }
+              }
+            }
+          }
+        } catch {
+          // Skill policy cleanup is best-effort; package update remains valid.
+        }
       }
       try {
         const pluginSkills = refreshedSkills.skills.filter((skill) =>
@@ -731,6 +789,7 @@ export async function POST(req: Request) {
       } catch (error) {
         console.warn(`[plugins/${body.action}] trigger-mode analysis skipped: ${error instanceof Error ? error.message : String(error)}`);
       }
+      if (body.action === "update" && source) await clearGlobalSkillInvocationModes(agentDir, removedPolicyKeys);
     }
     const response = await readPlugins(body.cwd, viewScope);
     return NextResponse.json({ ...response, ...(triggerModes ? { triggerModes } : {}) });

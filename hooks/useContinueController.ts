@@ -186,14 +186,10 @@ export function useContinueController({
   }, [clearTimer, messages]);
 
   /**
-   * "停止无人值守": cancel the pending auto-retry countdown and switch
-   * unattended off. Turning the mode off also clears the server scheduler
-   * (useAgentSession syncs set_unattended(false)), so the retry stops even
-   * when this page was closed during the wait. The error tail stays visible
-   * as a manual continue button.
+   * Stop only the current retry flow. The server keeps the user's unattended
+   * preference in a durable stop-suspended state until the next input.
    */
   const stopAutoRetry = useCallback(() => {
-    setUnattended(false);
     resetFlow();
     setUi({ kind: "idle" });
   }, [resetFlow]);

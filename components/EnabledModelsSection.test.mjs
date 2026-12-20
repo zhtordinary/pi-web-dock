@@ -244,7 +244,20 @@ test("subscription switches and order are models.json drafts, not Pi scope write
   assert.doesNotMatch(subscriptionSource, /draggable=|subscription-model-order/);
   assert.match(subscriptionSource, /moveSubscriptionModel/);
   assert.match(subscriptionSource, /settings\.onChange/);
+  assert.match(subscriptionSource, /enabled-models-subscription-head/);
+  assert.match(subscriptionSource, /models\.defaultResponseSpeed/);
+  assert.match(subscriptionSource, /models\.defaultThinkingLevel/);
+  assert.doesNotMatch(subscriptionSource, /<span className="field-label">/);
   assert.doesNotMatch(subscriptionSource, /controller\.setModels|models\/enabled|setEnabledModels/);
+});
+
+test("subscription table headers share the scroll container and row columns", () => {
+  assert.match(subscriptionSource, /<div className="enabled-models-subscription-table">[\s\S]*?<div ref=\{listRef\}[\s\S]*?enabled-models-subscription-head[\s\S]*?<span aria-hidden="true" \/>[\s\S]*?<span>\{t\("models\.contextWindowColumn"\)\}<\/span>/);
+  assert.match(cssSource, /\.enabled-models-subscription-head \{[\s\S]*?position: sticky;[\s\S]*?border-bottom: 1px solid var\(--border\);/);
+  assert.match(cssSource, /\.enabled-models-subscription-head > span:nth-child\(n \+ 3\) \{ text-align: left; white-space: nowrap; \}/);
+  assert.match(cssSource, /\.enabled-models-subscription-head\.has-context\.has-defaults,\s*\.enabled-models-subscription-list\.has-context\.has-defaults \.enabled-models-subscription-row \{\s*grid-template-columns: 28px minmax\(120px, 1fr\) 84px 120px 120px 38px;/);
+  assert.match(cssSource, /\.enabled-models-subscription-head\.has-context\.no-defaults,\s*\.enabled-models-subscription-list\.has-context\.no-defaults \.enabled-models-subscription-row \{\s*grid-template-columns: 28px minmax\(120px, 1fr\) 84px 38px;/);
+  assert.match(cssSource, /\.model-context-input \{[^}]*width: min\(100%, calc\(8ch \+ 18px\)\);[^}]*text-align: left;/);
 });
 
 test("model name and identifier share one line with distinct hierarchy", () => {
@@ -263,6 +276,20 @@ test("scope and catalog requests follow the selected remote peer", () => {
   assert.match(source, /fetch\(apiFor\(peer, `models\/enabled\$\{query\}`\)/);
   assert.match(source, /fetch\(apiFor\(peer, "models\/enabled"\)/);
   assert.match(source, /fetch\(apiFor\(peer, "models\/refresh"\)/);
+});
+
+test("both model sections explain and disable unsupported refresh actions", () => {
+  for (const section of [source, subscriptionSource]) {
+    assert.match(section, /disabled=\{[^}]*provider\.modelImportSupported === false/);
+    assert.match(section, /disabled=\{[^}]*provider\.catalogRefreshSupported === false/);
+    assert.match(section, /aria-describedby=\{provider\.modelImportSupported === false/);
+    assert.match(section, /aria-describedby=\{provider\.catalogRefreshSupported === false/);
+    assert.match(section, /models\.managedRefreshHint/);
+    assert.match(section, /models\.refreshCatalogHint/);
+    assert.match(section, /models\.managedRefreshUnsupported/);
+    assert.match(section, /models\.catalogUnsupported/);
+  }
+  assert.match(source, /data\.reason === "unsupported"/);
 });
 
 test("the banner reports unmatched entries without offering unsafe automatic removal", () => {

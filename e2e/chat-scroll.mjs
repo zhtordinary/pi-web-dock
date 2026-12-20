@@ -29,8 +29,8 @@ const sessionFile = id => join(sessions, `${timestamp.replaceAll(":", "-")}_${id
 const sendState = id => ({ isStreaming: Boolean(liveRuns.get(id)?.running), isPromptRunning: Boolean(liveRuns.get(id)?.running),
   autoCompactionEnabled: true, branchPosition: { leafId: liveRuns.get(id)?.leafId ?? (id === "scroll-send" ? "d399" : null), pending: false } });
 const tallDiagram = "```mermaid\ngraph TD\n" + Array.from({ length: 24 }, (_, i) => `N${i}[Step ${i}] --> N${i + 1}[Step ${i + 1}]`).join("\n") + "\n```";
-for (const [id, prefix] of [["scroll-mixed", "m"], ["scroll-reading", "p"], ["scroll-live", "l"], ["scroll-map", "n"], ["scroll-navigation", "v"], ["scroll-nested", "z"], ["scroll-folded", "f"], ["scroll-switch", "s"], ["scroll-opening", "o"], ["scroll-fast", "q"], ["scroll-send", "d"], ["scroll-complete", "c"], ["scroll-tail", "t"]]) {
-  const entries = Array.from({ length: ["scroll-live", "scroll-switch"].includes(id) ? 3 : ["scroll-navigation", "scroll-opening"].includes(id) ? 12 : id === "scroll-tail" ? 320 : id === "scroll-folded" ? 300 : 400 }, (_, i) => {
+for (const [id, prefix] of [["scroll-mixed", "m"], ["scroll-reading", "p"], ["scroll-live", "l"], ["scroll-map", "n"], ["scroll-navigation", "v"], ["scroll-nested", "z"], ["scroll-folded", "f"], ["scroll-switch", "s"], ["scroll-opening", "o"], ["scroll-short", "h"], ["scroll-fast", "q"], ["scroll-send", "d"], ["scroll-complete", "c"], ["scroll-tail", "t"]]) {
+  const entries = Array.from({ length: ["scroll-live", "scroll-switch"].includes(id) ? 3 : ["scroll-navigation", "scroll-opening", "scroll-short"].includes(id) ? 12 : id === "scroll-tail" ? 320 : id === "scroll-folded" ? 300 : 400 }, (_, i) => {
     let message;
     if (id === "scroll-switch") message = i % 2 ? answer("Switch destination answer") : { role: "user", content: "Warm switch destination" };
     else if (id === "scroll-tail" && [0, 167].includes(i)) message = { role: "user", content: i === 167 ? "Latest long-tool-turn question" : "Earlier long-tool-turn question" };
@@ -39,11 +39,11 @@ for (const [id, prefix] of [["scroll-mixed", "m"], ["scroll-reading", "p"], ["sc
     else if (id === "scroll-complete") message = i % 2 ? answer(paragraphs(`Complete answer ${i}`, i === 399 ? 180 : 1) + (i === 399 ? "\n\ncomplete-body-final-marker" : "")) : { role: "user", content: `Complete question ${i}` };
     else if (id === "scroll-folded" && [0, 250].includes(i)) message = { role: "user", content: i === 0 ? "Folded history source" : paragraphs("Visible reading anchor", 24) };
     else if (id === "scroll-folded" && i === 299) message = answer(paragraphs(`Folded answer ${i}`, 4));
-    else if (["scroll-reading", "scroll-live", "scroll-navigation", "scroll-nested", "scroll-opening"].includes(id)) {
+    else if (["scroll-reading", "scroll-live", "scroll-navigation", "scroll-nested", "scroll-opening", "scroll-short"].includes(id)) {
       const controls = id === "scroll-live" ? "" : `# Reading ${i}\n\n[Reading link ${i}](#reading-fixture)\n\n`;
       const code = id === "scroll-reading" && i === 381 ? "```text\nKeyboard fixture\n```\n\n" : "";
       const diagram = id === "scroll-nested" && i === 381 ? tallDiagram + "\n\n" : "";
-      message = i % 2 ? answer(controls + code + diagram + paragraphs(`Reading ${i}`, id === "scroll-opening" && i === 11 ? 30 : 4)) : { role: "user", content: id === "scroll-reading" && i === 0 ? "History reading source" : `Question ${i}` };
+      message = i % 2 ? answer(controls + code + diagram + paragraphs(`Reading ${i}`, id === "scroll-opening" && i === 11 ? 30 : id === "scroll-short" && i === 11 ? 1 : 4)) : { role: "user", content: id === "scroll-reading" && i === 0 ? "History reading source" : `Question ${i}` };
     }
     else if (!["scroll-folded", "scroll-tail"].includes(id) && (id === "scroll-map" ? [0, 220] : [0, 220, 390]).includes(i)) message = { role: "user", content: `Mixed question ${i}` };
     else if (!["scroll-folded", "scroll-tail"].includes(id) && (i === 365 || i === 399)) message = answer(paragraphs(`Mixed answer ${i}`, 18));
@@ -615,6 +615,20 @@ try {
           assert.deepEqual(await metrics(page), stopped, "completed expansion must settle its viewport");
           console.log(JSON.stringify({ name, width: viewport.width, entries: entries.size, result: "passed" }));
         } finally { page.off("response", onResponse); await context.close(); await Promise.allSettled(reads); }
+      }],
+      ["a short last turn opens at its question and can return to the answer bottom", async (name) => {
+        const { context, page } = await open("scroll-short", viewport, "last-question");
+        try {
+          const target = page.locator('.chat-transcript [data-chat-message-row][data-entry-id="h10"]');
+          const offset = await offsetOf(target);
+          assert.ok(offset >= -2 && offset < 40, `a short last turn must start at its question: ${offset}`);
+          await page.getByRole("button", { name: /Scroll to latest|Return to latest/i }).click();
+          await frames(page, 5);
+          assert.equal(await page.locator('[data-chat-opening-spacer]').evaluate(el => el.style.height), "");
+          const bottom = await metrics(page);
+          assert.ok(Math.abs(bottom.height - bottom.client - bottom.top) < 2);
+          console.log(JSON.stringify({ name, width: viewport.width, result: "passed" }));
+        } finally { await context.close(); }
       }],
       ["returning follows the current file tail and applies the opening preference", async (name) => {
         const path = sessionFile("scroll-reading"), original = await readFile(path, "utf8");

@@ -1,3 +1,5 @@
+import type { WorktreeSessionAssociation } from "./worktree-associations";
+
 export type WorktreeSourceKind =
   | "main"
   | "integration"
@@ -53,6 +55,8 @@ export interface WorktreeGraphItem {
   behind: number;
   status: WorktreeNodeStatus;
   laneColorIndex: number;
+  /** Display-only session projection; it never participates in Git mutations. */
+  associatedSessions?: WorktreeSessionAssociation[];
   /** Batch status projection; file names are intentionally never included. */
   dirtySummary?: WorktreeDirtySummary;
 }
@@ -105,11 +109,14 @@ export interface WorktreeGraph {
 
 export type WorktreeInspectionCommitMode = "head-history" | "since-base";
 
+export const WORKTREE_INSPECTION_COMMIT_PAGE_SIZE = 8;
+
 export interface WorktreeInspection {
   path: string;
   dirtyCount: number;
   dirtyFiles: Array<{ status: string; path: string; mtimeMs?: number }>;
   commitMode: WorktreeInspectionCommitMode;
+  hasMoreCommits: boolean;
   commits: Array<{
     sha: string;
     shortSha: string;

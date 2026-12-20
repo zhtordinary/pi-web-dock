@@ -13,7 +13,9 @@ test("new-session startup sends only explicit browser overrides", () => {
   assert.match(requestSource, /const selectedModel = newSessionModelOverrideRef\.current;/);
   assert.doesNotMatch(requestSource, /newSessionModel \?\? newSessionDefaultModel/);
   assert.match(requestSource, /const selectedThinkingLevel = thinkingLevelOverrideRef\.current;/);
+  assert.match(requestSource, /const selectedFastMode = fastModeOverrideRef\.current;/);
   assert.doesNotMatch(requestSource, /thinkingLevel !== "auto"/);
+  assert.doesNotMatch(requestSource, /fastMode !== "default"/);
 });
 
 test("new-session startup adopts server state only while explicit overrides are unchanged", () => {

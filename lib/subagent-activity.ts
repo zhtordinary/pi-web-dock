@@ -14,6 +14,10 @@ export interface SubagentSessionActivity {
   terminalAt?: number;
 }
 
+export interface SubagentActivityChange {
+  sessionId: string;
+}
+
 interface RawSubagentStatus {
   sessionId?: unknown;
   sessionFile?: unknown;
@@ -31,6 +35,7 @@ interface RawSubagentStatus {
 
 const LIVE_STATES = new Set(["queued", "running"]);
 const TERMINAL_STATES = new Set(["complete", "completed", "failed", "stopped", "rejected", "partial", "blocked"]);
+const SUBAGENT_ACTIVITY_POLL_MS = 500;
 
 function tempScopeId(): string {
   if (typeof process.getuid === "function") return `uid-${process.getuid()}`;
@@ -151,23 +156,40 @@ function childSessionFiles(status: RawSubagentStatus): string[] {
   return values.filter((value): value is string => typeof value === "string" && value.trim().length > 0);
 }
 
-function* sessionSubagentActivities(sessions: readonly SubagentSessionIdentity[]) {
-  if (!sessions.length) return;
+interface StatusEntry {
+  runId: string;
+  status: RawSubagentStatus;
+}
+
+function readStatusEntries(): StatusEntry[] {
   const root = asyncRunRoot();
   let entries;
   try { entries = readdirSync(root, { withFileTypes: true }); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
+  const result: StatusEntry[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     const path = join(root, entry.name, "status.json");
-    try { if (!lstatSync(path).isFile() || lstatSync(path).isSymbolicLink()) continue; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+    try {
+      const stat = lstatSync(path);
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
     const status = readStatus(path);
-    if (!status || typeof status.sessionId !== "string") continue;
-    const owner = sessionForOwner(status.sessionId, sessions);
+    if (status && typeof status.sessionId === "string") result.push({ runId: entry.name, status });
+  }
+  return result;
+}
+
+function* sessionSubagentActivities(sessions: readonly SubagentSessionIdentity[]) {
+  if (!sessions.length) return;
+  for (const { runId, status } of readStatusEntries()) {
+    const owner = sessionForOwner(status.sessionId as string, sessions);
     const childTargets = childSessionFiles(status)
       .map((sessionFile) => sessionForOwner(sessionFile, sessions))
       .filter((session): session is SubagentSessionIdentity => Boolean(session));
@@ -180,8 +202,89 @@ function* sessionSubagentActivities(sessions: readonly SubagentSessionIdentity[]
     // transcript in steps[].sessionFile. Project the same live observation onto
     // both rows so the child list does not wait for a transcript tail update.
     for (const child of childTargets) targets.set(child.id, child);
-    for (const target of targets.values()) yield { owner: target, activity, runId: entry.name };
+    for (const target of targets.values()) yield { owner: target, activity, runId };
   }
+}
+
+function sessionIdForOwner(owner: string): string {
+  const value = owner.trim();
+  if (!value.includes("/") && !value.includes("\\")) return value;
+  const name = basename(value).replace(/\.jsonl$/, "");
+  const separator = name.lastIndexOf("_");
+  return separator >= 0 ? name.slice(separator + 1) : name;
+}
+
+function watchedFingerprint(status: RawSubagentStatus): string {
+  const activity = activityForStatus(status);
+  if (activity?.active) return "active";
+  return activity?.terminalState ? `terminal:${activity.terminalState}` : "inactive";
+}
+
+interface WatchedSubagentRun {
+  sessionId: string;
+  fingerprint: string;
+}
+
+interface SubagentActivityWatcher {
+  listeners: Set<(change: SubagentActivityChange) => void>;
+  runs: Map<string, WatchedSubagentRun>;
+  timer?: ReturnType<typeof setInterval>;
+}
+
+let subagentActivityWatcher: SubagentActivityWatcher | undefined;
+
+function watchedSubagentRuns(): Map<string, WatchedSubagentRun> | undefined {
+  try {
+    return new Map(readStatusEntries().map(({ runId, status }) => [runId, {
+      sessionId: sessionIdForOwner(status.sessionId as string),
+      fingerprint: watchedFingerprint(status),
+    }]));
+  } catch {
+    // A concurrently replaced status tree is retried on the next tick.
+    return undefined;
+  }
+}
+
+function pollSubagentActivity(watcher: SubagentActivityWatcher): void {
+  const next = watchedSubagentRuns();
+  if (!next) return;
+  const changed = new Set<string>();
+  for (const [runId, current] of next) {
+    const previous = watcher.runs.get(runId);
+    if (previous && previous.fingerprint === current.fingerprint && previous.sessionId === current.sessionId) continue;
+    if (current.fingerprint !== "inactive" || previous?.fingerprint !== "inactive") changed.add(current.sessionId);
+  }
+  for (const [runId, previous] of watcher.runs) if (!next.has(runId)) changed.add(previous.sessionId);
+  watcher.runs = next;
+  for (const sessionId of changed) {
+    const change = { sessionId };
+    for (const listener of [...watcher.listeners]) {
+      try { listener(change); } catch { /* isolate activity observers */ }
+    }
+  }
+}
+
+/** Watch external pi-subagents status files and report parent-session changes. */
+export function subscribeSubagentActivityChanges(
+  listener: (change: SubagentActivityChange) => void,
+): () => void {
+  let watcher = subagentActivityWatcher;
+  if (!watcher) {
+    watcher = { listeners: new Set(), runs: watchedSubagentRuns() ?? new Map() };
+    subagentActivityWatcher = watcher;
+  }
+  watcher.listeners.add(listener);
+  if (!watcher.timer) {
+    watcher.timer = setInterval(() => pollSubagentActivity(watcher), SUBAGENT_ACTIVITY_POLL_MS);
+    watcher.timer.unref?.();
+  }
+  return () => {
+    watcher.listeners.delete(listener);
+    if (watcher.listeners.size > 0) return;
+    if (watcher.timer) clearInterval(watcher.timer);
+    watcher.timer = undefined;
+    if (subagentActivityWatcher === watcher) subagentActivityWatcher = undefined;
+  };
 }
 
 /** The same owned run inventory drives activity, stop and archive admission. */

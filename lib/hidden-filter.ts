@@ -8,17 +8,17 @@ export function localDeviceId(): string {
 }
 
 /**
- * 过滤本机会话列表：被隐藏的会话/项目/设备（联动语义）不出现。
+ * 过滤活动会话列表：被隐藏的会话/项目/设备（联动语义）不出现；归档会话独立于收纳状态。
  * 供原始会话侧栏（/api/sessions）与内容搜索（/api/sessions/search）使用；
  * 活动聚合在 /api/session-runs 内按同规则过滤。
  */
 export function filterHiddenSessions(sessions: SessionInfo[]): SessionInfo[] {
   const deviceId = localDeviceId();
-  return sessions.filter((session) => !isHidden(deviceId, session.id, session.projectRoot ?? session.cwd));
+  return sessions.filter((session) => !isHidden(deviceId, session.id, session.projectRoot ?? session.cwd, session.archived));
 }
 
 /** 与 filterHiddenSessions 互逆：只保留被会话/项目/设备标记收纳的条目。 */
 export function selectHiddenSessions(sessions: SessionInfo[]): SessionInfo[] {
   const deviceId = localDeviceId();
-  return sessions.filter((session) => isHidden(deviceId, session.id, session.projectRoot ?? session.cwd));
+  return sessions.filter((session) => isHidden(deviceId, session.id, session.projectRoot ?? session.cwd, session.archived));
 }

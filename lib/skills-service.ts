@@ -32,7 +32,7 @@ import {
   projectLegacySettingsInMemory,
 } from "@/lib/project-resource-policy";
 import { getProjectTrustStatus } from "@/lib/project-trust";
-import { annotateSkillsWithTriggerMetadata } from "@/lib/skill-trigger-analysis";
+import { annotateSkillsWithTriggerMetadata, pruneSkillTriggerMetadata } from "@/lib/skill-trigger-analysis";
 import { GLOBAL_SKILL_INVOCATION_OVERRIDES_SETTING } from "@/lib/skill-invocation-overrides";
 import {
   getConfiguredSkillInvocationMode,
@@ -81,6 +81,11 @@ export function pluginResourceKey(resource: ResolvedResource): string | undefine
   if (resource.metadata.origin !== "package" || !resource.metadata.baseDir) return undefined;
   const key = relative(resource.metadata.baseDir, resource.path).split(sep).join("/");
   return key && key !== "." && !key.startsWith("..") ? key : undefined;
+}
+
+/** Collisions still leave a complete resource catalog; other diagnostics can make pruning unsafe. */
+export function canPruneSkillTriggerMetadata(diagnostics: LoadSkillsResult["diagnostics"]): boolean {
+  return diagnostics.every((diagnostic) => diagnostic.type === "collision");
 }
 
 function stalePoliciesFromSettings(
@@ -192,22 +197,27 @@ export async function loadSkillsWithInstallInfo(
     .map((pair) => viewScope === "global" ? pair.raw ?? pair.effective : pair.effective ?? pair.raw)
     .filter((resource): resource is ResolvedResource => Boolean(resource));
 
-  // DefaultPackageManager returns resources in the SDK's collision-precedence
-  // order. Load that complete ordered list once so the SDK's name map keeps
-  // the first resource and emits diagnostics for lower-priority collisions.
-  // Loading each path separately would reset that map and expose a duplicate
-  // lower-priority Skill with an unrelated source policy.
+  // Keep the SDK's full ordered load for collision diagnostics, but load each
+  // selected path independently for the settings catalog. The panel must show
+  // every exact resource identity so a lower-priority same-name Skill's state
+  // is not hidden by the runtime name map.
+  const selectedSkillPaths = selectedResources.map((resource) => resource.path);
   const loaded = loadSkills({
     cwd,
     agentDir,
-    skillPaths: selectedResources.map((resource) => resource.path),
+    skillPaths: selectedSkillPaths,
     includeDefaults: false,
+  });
+  const loadedWithDuplicates = loadSkillsPreservingDuplicates({
+    cwd,
+    agentDir,
+    skillPaths: selectedSkillPaths,
   });
   const effectiveResourceEnabledByPath = new Map(
     selectedResources.map((resource) => [pathKey(resource.path), Boolean(resource.enabled)]),
   );
   const loadedSkills = applySkillInvocationOverrides(
-    loaded.skills,
+    loadedWithDuplicates.skills,
     globalEntries,
     {},
     viewScope,
@@ -270,6 +280,23 @@ export async function loadSkillsWithInstallInfo(
     agentDir,
     cwd,
   );
+  if (!_options.readOnly && canPruneSkillTriggerMetadata(loaded.diagnostics)) {
+    // Use every resolved resource, not only collision winners, so a valid loser
+    // is not mistaken for an orphan when its package is still installed.
+    const triggerCatalog = selectedResources.map((resource) => ({
+      filePath: resource.path,
+      sourceInfo: {
+        path: resource.path,
+        source: resource.metadata.source,
+        scope: resource.metadata.scope,
+        origin: resource.metadata.origin,
+        baseDir: resource.metadata.baseDir,
+      },
+      pluginResourceKey: pluginResourceKey(resource),
+    }));
+    const pruneResult = pruneSkillTriggerMetadata(triggerCatalog, agentDir, "global", cwd);
+    if (pruneResult.deferred) console.warn("[skills/trigger-mode] cache cleanup deferred because the metadata store is busy");
+  }
   const globalSettings = baseSettingsManager.getGlobalSettings();
   const projectSettings = baseSettingsManager.getProjectSettings();
   const globalModes = getSkillInvocationModes(globalSettings, "global");

@@ -22,8 +22,14 @@ test("Talk Map rejects stale activity snapshots after a board or peer request ch
   assert.match(source, /boardRequestAtActivity === boardRequestRef\.current/);
 });
 
+test("Talk Map loads sessions from every active storage scope", () => {
+  assert.match(source, /session-runs\?scope=all&view=completion/);
+  assert.match(source, /void fetchActivities\(options\.forceActivity === true\)\.then/);
+  assert.match(source, /activityBody\.sessions \?\? \[\]\)\n\s*\.map\(\(item\) => item\.session\)/);
+});
+
 test("Talk Map derives project subprojects from activity data", () => {
-  assert.match(source, /activityBody\?\.subprojects/);
+  assert.match(source, /activityBody\.subprojects/);
   assert.match(source, /projectKeysMatch\(subproject\.projectKey, mapProjectKey\)/);
   assert.doesNotMatch(source, /data-talk-map-subproject-filter/);
   assert.match(source, /className="talk-map-subproject-name"[\s\S]*?data-talk-map-subproject-open/);
@@ -104,6 +110,10 @@ test("Talk Map card copy uses hover preview line spacing and formats questions",
   const cardSource = source.slice(cardStart, cardEnd);
   assert.match(cardSource, /<TalkMapCardQuestions[\s\S]*?expanded=\{recapExpanded\}/);
   assert.match(source, /loadUserQuestions: true/);
+  assert.match(source, /userQuestionsState === "error"/);
+  assert.match(source, /details\.retryUserQuestions\(\)/);
+  assert.match(source, /sessionActivity\.questionLoadFailed/);
+  assert.match(source, /sessionActivity\.retryQuestionLoad/);
   assert.match(source, /\.slice\(\)\n    \.reverse\(\)/);
   assert.match(source, /formatUserQuestion\(question, 5\)/);
   assert.match(source, /const displayFirstMessage = stripHiddenUserQuestion\(skillExpansionToCommand\(session\.firstMessage\) \?\? session\.firstMessage\)/);
@@ -430,9 +440,12 @@ test("Talk Map cards expose archive and delete actions", () => {
   assert.match(source, /onDeleteSession\?: \(session: SessionInfo\) => Promise<void>/);
   assert.match(source, /data-talk-map-archive/);
   assert.match(source, /data-talk-map-delete/);
-  assert.match(source, /window\.confirm\(t\("talkMap\.deleteConfirm"/);
-  assert.match(source, /archiveCardSession/);
-  assert.match(source, /deleteCardSession/);
+  const archive = between(source, "const archiveCardSession", "const deleteCardSession");
+  const remove = between(source, "const deleteCardSession", "const moveSessionToSubproject");
+  assert.doesNotMatch(archive, /confirmSessionLifecycleScope|window\.confirm/);
+  assert.match(archive, /await onArchiveSession\(session\)/);
+  assert.doesNotMatch(remove, /confirmSessionLifecycleScope|window\.confirm/);
+  assert.match(remove, /await onDeleteSession\(session\)/);
 });
 
 test("Talk Map card actions are icon-only with native tooltips", () => {
@@ -551,5 +564,5 @@ test("Talk Map invalidates the previous project board before loading a new one",
   assert.match(projectReset, /setBoard\(null\)/);
   assert.match(projectReset, /sessionsRef\.current = \[\]/);
   assert.match(source, /const requestId = boardRequestRef\.current/);
-  assert.match(source, /if \(requestId !== boardRequestRef\.current\) return/);
+  assert.match(source, /if \(requestId !== boardRequestRef\.current \|\| activityRequestId !== activityRequestRef\.current/);
 });

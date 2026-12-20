@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { QueuedDraftMessage, QueuedDraftState } from "./queued-draft";
+import { SESSION_PEER_CUSTOM_TYPE } from "./session-peer-message";
+import type { QueuedDraftKind, QueuedDraftMessage, QueuedDraftState, QueuedMessageSource } from "./queued-draft";
 
 type QueueKind = "steering" | "followUp";
 type CoreQueue = {
@@ -10,10 +11,12 @@ type CoreQueue = {
 };
 type QueueEntry = { itemId: string; message: unknown };
 export type DeferredQueueInput = {
-  kind?: "prompt";
+  kind: "prompt";
   message: string;
   images?: Array<{ data: string; mimeType: string }>;
   streamingBehavior: "steer" | "followUp";
+  clientMessageId?: string;
+  readerControlReceiptId?: string;
 } | { kind: "peer"; message: {customType: string; content: string; display: boolean; details: unknown}; delivery?: "steer" | "follow_up"; };
 
 function contractError(): Error {
@@ -21,7 +24,14 @@ function contractError(): Error {
 }
 
 function queueItem(entry: QueueEntry, includeImages: boolean): QueuedDraftMessage {
-  const message = entry.message as { role?: unknown; customType?: unknown; content?: unknown; message?: unknown; images?: unknown } | null;
+  const message = entry.message as {
+    role?: unknown;
+    customType?: unknown;
+    content?: unknown;
+    message?: unknown;
+    images?: unknown;
+    details?: unknown;
+  } | null;
   const role = typeof message?.role === "string" ? message.role : typeof message?.message === "string" ? "user" : "unknown";
   const customType = typeof message?.customType === "string" ? message.customType : undefined;
   const content = message?.content ?? message?.message;
@@ -32,7 +42,32 @@ function queueItem(entry: QueueEntry, includeImages: boolean): QueuedDraftMessag
   const rawImages = Array.isArray(message?.images) ? message.images : blocks.filter(block => block?.type === "image");
   const images = rawImages.filter(image => image && typeof image.data === "string" && typeof image.mimeType === "string")
     .map(image => ({ data: image.data as string, mimeType: image.mimeType as string }));
-  return { itemId: entry.itemId, role, ...(customType !== undefined ? { customType } : {}), text, hasImages: images.length > 0, imageCount: images.length, ...(includeImages && images.length ? { images } : {}) };
+  const details = message?.details && typeof message.details === "object" && !Array.isArray(message.details)
+    ? message.details as Record<string, unknown> : null;
+  const sender = details?.sender && typeof details.sender === "object" && !Array.isArray(details.sender)
+    ? details.sender as Record<string, unknown> : null;
+  const source = customType === SESSION_PEER_CUSTOM_TYPE
+    && typeof sender?.deviceId === "string" && sender.deviceId
+    && typeof sender.deviceName === "string" && sender.deviceName
+    && typeof sender.sessionId === "string" && sender.sessionId
+    ? {
+      deviceId: sender.deviceId,
+      deviceName: sender.deviceName,
+      sessionId: sender.sessionId,
+      ...(typeof sender.title === "string" && sender.title ? { title: sender.title } : {}),
+      ...(typeof sender.deviceUrl === "string" && sender.deviceUrl ? { url: sender.deviceUrl } : {}),
+    } satisfies QueuedMessageSource
+    : undefined;
+  return {
+    itemId: entry.itemId,
+    role,
+    ...(customType !== undefined ? { customType } : {}),
+    text,
+    hasImages: images.length > 0,
+    imageCount: images.length,
+    ...(source ? { source } : {}),
+    ...(includeImages && images.length ? { images } : {}),
+  };
 }
 
 /**
@@ -114,15 +149,41 @@ export class ReaderQueueIdentity {
     return true;
   }
 
+  getByItemId(kind: QueuedDraftKind, itemId: string): { message: unknown } | null {
+    this.assertMatches(kind);
+    const entry = this.entries[kind].find(candidate => candidate.itemId === itemId);
+    return entry ? { message: entry.message } : null;
+  }
+
+  removeExactByItemId(kind: QueuedDraftKind, itemId: string): { message: unknown } | null {
+    const entry = this.getByItemId(kind, itemId);
+    if (!entry || !this.removeExact(kind, entry.message)) return null;
+    return entry;
+  }
+
+  private deferredKind(prompt: DeferredQueueInput): QueueKind {
+    return prompt.kind === "peer" ? prompt.delivery === "steer" ? "steering" : "followUp" : prompt.streamingBehavior === "steer" ? "steering" : "followUp";
+  }
+
+  private deferredItemId(prompt: DeferredQueueInput, kind: QueuedDraftKind): string | null {
+    if (this.deferredKind(prompt) !== kind) return null;
+    let itemId = this.deferredIds.get(prompt);
+    if (!itemId) { itemId = this.newId(); this.deferredIds.set(prompt, itemId); }
+    return itemId;
+  }
+
+  findDeferredByItemId<T extends DeferredQueueInput>(kind: QueuedDraftKind, itemId: string, deferred: readonly T[]): T | null {
+    return deferred.find(prompt => this.deferredItemId(prompt, kind) === itemId) ?? null;
+  }
+
   snapshot(deferred: readonly DeferredQueueInput[] = [], includeImages = false): QueuedDraftState {
     this.assertMatches("steering");
     this.assertMatches("followUp");
     const entries = { steering: [...this.entries.steering], followUp: [...this.entries.followUp] };
     for (const prompt of deferred) {
-      let itemId = this.deferredIds.get(prompt);
-      if (!itemId) { itemId = this.newId(); this.deferredIds.set(prompt, itemId); }
-      const steering = prompt.kind === "peer" ? prompt.delivery === "steer" : prompt.streamingBehavior === "steer";
-      entries[steering ? "steering" : "followUp"].push({ itemId, message: prompt.kind === "peer" ? { ...prompt.message, role: "custom" } : prompt });
+      const kind = this.deferredKind(prompt);
+      const itemId = this.deferredItemId(prompt, kind)!;
+      entries[kind].push({ itemId, message: prompt.kind === "peer" ? { ...prompt.message, role: "custom" } : prompt });
     }
     const identity = JSON.stringify([entries.steering.map(item => item.itemId), entries.followUp.map(item => item.itemId)]);
     if (identity !== this.previousIdentity) { this.previousIdentity = identity; this.revision += 1; }

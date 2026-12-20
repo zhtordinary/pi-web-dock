@@ -62,6 +62,7 @@ export function ArchivePendingGroup({ intents, localDeviceId, onChanged }: {
   const [busy, setBusy] = useState<{ operationId: string; action: ArchiveIntentAction } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   if (!intents.length) return null;
+  const hasDeleteOperation = intents.some((intent) => intent.operation === "delete");
 
   const change = async (intent: SessionArchiveIntentView, action: ArchiveIntentAction) => {
     setBusy({ operationId: intent.operationId, action });
@@ -88,18 +89,22 @@ export function ArchivePendingGroup({ intents, localDeviceId, onChanged }: {
       </span>
       <div style={{ minWidth: 0, flex: 1 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, fontSize: 13, fontWeight: 650, lineHeight: 1.2 }}>
-          <span>{t("archivePending.title")}</span>
+          <span>{t(hasDeleteOperation ? "archivePending.operationsTitle" : "archivePending.title")}</span>
           <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", minWidth: 20, height: 20, padding: "0 6px", borderRadius: 10, background: "var(--bg-hover)", color: "var(--text-muted)", fontSize: 11, fontVariantNumeric: "tabular-nums" }}>{intents.length}</span>
         </div>
-        <div style={{ marginTop: 3, color: "var(--text-muted)", fontSize: 11, lineHeight: 1.45 }}>{t("archivePending.subtitle")}</div>
+        <div style={{ marginTop: 3, color: "var(--text-muted)", fontSize: 11, lineHeight: 1.45 }}>{t(hasDeleteOperation ? "archivePending.operationsSubtitle" : "archivePending.subtitle")}</div>
       </div>
     </header>
 
     <div style={{ marginTop: 8 }}>
       {intents.map((intent, index) => {
+        const isDelete = intent.operation === "delete";
         const actions = archiveIntentAllowedActions({ phase: intent.phase, allowedActions: intent.allowedActions });
-        const status = intent.stale ? t("archivePending.offline") : intent.phase === "blocked" ? t("archivePending.blocked") : t("archivePending.waiting");
-        const detail = intent.reason === "archive_sibling_upgrade_required" ? t("archivePending.siblingUpgrade") : null;
+        const status = intent.stale ? t("archivePending.offline") : intent.phase === "blocked"
+          ? t(isDelete ? "archivePending.deleteBlocked" : "archivePending.blocked")
+          : t(isDelete ? "archivePending.deleteWaiting" : "archivePending.waiting");
+        const detail = intent.reason === (isDelete ? "delete_sibling_upgrade_required" : "archive_sibling_upgrade_required")
+          ? t(isDelete ? "archivePending.deleteSiblingUpgrade" : "archivePending.siblingUpgrade") : null;
         const title = meaningfulArchiveTitle(intent) ?? (intent.session ? sessionDisplayTitle(intent.session) : intent.sessionId);
         const displayTitle = title === "(no messages)" ? t("archivePending.untitled") : title;
         const statusColor = intent.stale ? "var(--text-dim)" : intent.phase === "blocked" ? "var(--warning, #d97706)" : "var(--accent)";
@@ -114,7 +119,7 @@ export function ArchivePendingGroup({ intents, localDeviceId, onChanged }: {
             <div style={{ display: "flex", alignItems: "flex-start", gap: 8, minWidth: 0 }}>
               <span aria-hidden="true" style={{ width: 8, height: 8, marginTop: 4, flexShrink: 0, borderRadius: "50%", background: statusColor, boxShadow: `0 0 0 3px ${intent.phase === "blocked" ? "rgba(217,119,6,0.12)" : "rgba(59,130,246,0.12)"}` }} />
               <div style={{ minWidth: 0, flex: 1 }}>
-                <div title={status} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 12.5, fontWeight: 600, lineHeight: 1.3 }}>{displayTitle}</div>
+                <div title={status} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 12.5, fontWeight: 600, lineHeight: 1.3 }}><span style={{ color: "var(--text-dim)", marginRight: 5 }}>{t(isDelete ? "archivePending.deleteLabel" : "archivePending.archiveLabel")}</span>{displayTitle}</div>
                 <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginTop: 5, color: statusColor, fontSize: 11, lineHeight: 1.35 }}>
                   <span>{status}</span>
                   {intent.device.name && <span style={{ color: "var(--text-dim)" }}>· {intent.device.name}</span>}
@@ -127,8 +132,8 @@ export function ArchivePendingGroup({ intents, localDeviceId, onChanged }: {
             </div>}
           </div>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", gap: 6, flex: "0 0 auto", marginLeft: "auto" }}>
-            {actions.includes("retry") && <button type="button" disabled={disabled} onClick={() => void change(intent, "retry")} style={buttonStyle(true)}>{busy?.operationId === intent.operationId && busy.action === "retry" ? t("archivePending.retrying") : t("archivePending.retry")}</button>}
-            {actions.includes("cancel") && <button type="button" disabled={disabled} onClick={() => void change(intent, "cancel")} style={buttonStyle(false)}>{busy?.operationId === intent.operationId && busy.action === "cancel" ? t("archivePending.cancelling") : t("archivePending.cancel")}</button>}
+            {actions.includes("retry") && <button type="button" disabled={disabled} onClick={() => void change(intent, "retry")} style={buttonStyle(true)}>{busy?.operationId === intent.operationId && busy.action === "retry" ? t(isDelete ? "archivePending.deleteRetrying" : "archivePending.retrying") : t(isDelete ? "archivePending.deleteRetry" : "archivePending.retry")}</button>}
+            {actions.includes("cancel") && <button type="button" disabled={disabled} onClick={() => void change(intent, "cancel")} style={buttonStyle(false)}>{busy?.operationId === intent.operationId && busy.action === "cancel" ? t(isDelete ? "archivePending.deleteCancelling" : "archivePending.cancelling") : t(isDelete ? "archivePending.deleteCancel" : "archivePending.cancel")}</button>}
           </div>
         </article>;
       })}

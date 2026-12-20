@@ -36,3 +36,21 @@ test("filter settings panel supports toggling, closing on Escape, and saves cust
   assert.match(source, /if \(settingsOpenRef\.current\) \{\s*closeFilterSettings\(\);\s*\} else \{\s*openFilterSettings\(\);\s*\}/);
   assert.match(source, /event\.key === "Escape"[\s\S]*?closeFilterSettings\(\)/);
 });
+
+test("filter settings panel uses a text save-and-close header, inline git-ignored hint, and unified left-aligned footer buttons", () => {
+  const panelStart = source.indexOf("{settingsOpen && (");
+  const panelEnd = source.indexOf("{!changesCollapsed && (", panelStart);
+  assert.ok(panelStart >= 0 && panelEnd > panelStart);
+  const panel = source.slice(panelStart, panelEnd);
+  assert.match(panel, /<button[\s\S]*?display: "inline-flex", alignItems: "center", justifyContent: "center", height: 28, padding: "0 8px", borderRadius: 6, border: "1px solid var\(--border\)", background: "var\(--bg\)", color: "var\(--text-muted\)", cursor: "pointer", fontSize: 12[\s\S]*?t\("settings\.saveAndClose"\)/);
+  assert.doesNotMatch(panel, /<DismissButton onClick=\{closeFilterSettings\}/);
+  const hintIndex = panel.indexOf('t("explorerFilter.gitIgnoredHint")');
+  const customNamesIndex = panel.indexOf('t("explorerFilter.customNames")');
+  const restoreIndex = panel.indexOf('t("explorerFilter.restoreDefaults")');
+  assert.ok(hintIndex > 0 && customNamesIndex > hintIndex && restoreIndex > customNamesIndex);
+  assert.match(panel, /justifyContent: "flex-start", gap: 8/);
+  assert.equal((panel.match(/height: 28, padding: "0 14px"/g) ?? []).length, 2);
+  assert.equal((panel.match(/fontSize: 12, fontWeight: 600/g) ?? []).length, 2);
+  assert.match(panel, /border: "1px solid color-mix\(in srgb, var\(--text-muted\) 35%, transparent\)"/);
+  assert.match(panel, /t\("explorerFilter\.done"\)/);
+});

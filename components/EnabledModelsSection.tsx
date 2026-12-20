@@ -34,7 +34,7 @@ function apiFor(peer: string | undefined, path: string): string {
 interface CatalogRefreshResponse {
   completed?: boolean;
   changed?: boolean;
-  reason?: "offline" | "runtime";
+  reason?: "offline" | "runtime" | "unsupported";
   error?: string;
 }
 
@@ -341,7 +341,10 @@ function useCatalogRefresh(providerId: string, onChanged: () => void, peer?: str
         const data = await res.json() as CatalogRefreshResponse;
         if (!res.ok || data.error) throw new Error(data.error ?? `HTTP ${res.status}`);
         if (data.reason === "offline") setNote("models.catalogOffline");
-        else if (!data.completed) setNote("models.catalogUnreachable");
+        else if (data.reason === "unsupported") {
+          setNote("models.catalogUnsupported");
+          onChanged();
+        } else if (!data.completed) setNote("models.catalogUnreachable");
         else setNote(data.changed ? "models.catalogUpdated" : "models.catalogUnchanged");
         // Reload even when nothing moved for this provider: the pass may have
         // updated another one, and a stale panel is worse than a second read.
@@ -411,6 +414,8 @@ export function EnabledModelsSection({
   const scopeNoteId = `${noteId}-scope`;
   const lastModelNoteId = `${noteId}-last`;
   const contextNoteId = `${noteId}-context`;
+  const importNoteId = `${noteId}-import`;
+  const catalogNoteId = `${noteId}-catalog`;
   const disableBlockedByUnsafeScope = editable && view?.allEnabled === true && view.patterns !== null && bulk.disableRefs.length > 0;
   const disableBlockedByLastModel = editable && !bulk.canDisable && bulk.disableRefs.length > 0;
   const showLastModelNote = disableBlockedByLastModel || (editable && shown.some((model) => isLastEnabledModel(view, model)));
@@ -453,7 +458,9 @@ export function EnabledModelsSection({
         {onImportModels && (
           <ConfigButton
             size="small"
-            disabled={busy || importingModels || catalog.refreshing}
+            disabled={busy || importingModels || catalog.refreshing || provider.modelImportSupported === false}
+            aria-describedby={provider.modelImportSupported === false ? importNoteId : undefined}
+            title={t("models.managedRefreshHint")}
             onClick={onImportModels}
           >
             {importingModels ? t("models.managedRefreshing") : t("models.managedRefresh")}
@@ -461,7 +468,8 @@ export function EnabledModelsSection({
         )}
         <ConfigButton
           size="small"
-          disabled={busy || catalog.refreshing || importingModels}
+          disabled={busy || catalog.refreshing || importingModels || provider.catalogRefreshSupported === false}
+          aria-describedby={provider.catalogRefreshSupported === false ? catalogNoteId : undefined}
           title={t("models.refreshCatalogHint")}
           onClick={catalog.refresh}
         >
@@ -469,7 +477,11 @@ export function EnabledModelsSection({
         </ConfigButton>
       </div>
 
-      {catalog.note && <div className="enabled-models-note">{t(catalog.note)}</div>}
+      {onImportModels && <div className="enabled-models-note">{t("models.managedRefreshHint")}</div>}
+      <div className="enabled-models-note">{t("models.refreshCatalogHint")}</div>
+      {onImportModels && provider.modelImportSupported === false && <div id={importNoteId} className="enabled-models-note">{t("models.managedRefreshUnsupported")}</div>}
+      {provider.catalogRefreshSupported === false && <div id={catalogNoteId} className="enabled-models-note">{t("models.catalogUnsupported")}</div>}
+      {catalog.note && (catalog.note !== "models.catalogUnsupported" || provider.catalogRefreshSupported !== false) && <div className="enabled-models-note">{t(catalog.note)}</div>}
       {importError && <div className="enabled-models-error">{importError}</div>}
       {importedModelsCount !== undefined && importedModelsCount !== null ? (
         <div className="enabled-models-note">{t("models.managedImported", { count: importedModelsCount })}</div>

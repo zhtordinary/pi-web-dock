@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createPiWebBuiltinExtensions } from "./builtin-extensions";
 import { createReaderAgentSessionServices } from "./model-runtime";
-import { appendSessionFastMode, assertFastModeAvailable, createFastModeExtension, installFastModePayloadHook, type FastModeSelection } from "./fast-mode";
+import { appendSessionFastMode, assertFastModeAvailable, createFastModeExtension, getModelResponseSpeedSelection, installFastModePayloadHook, type FastModeSelection } from "./fast-mode";
 import { createCompactionModelExtension } from "./compaction-model-extension";
 import { createProjectCommandPowerShellExtension, preferUserPowerShellExtension } from "./project-command-env";
 import { acquireSessionRuntimeOwnership, type SessionRuntimeOwnership } from "./session-runtime-ownership";
@@ -45,12 +45,13 @@ import {
   type SubagentRunInfo,
 } from "./subagents";
 import type { SessionEntry } from "./types";
-import { buildSubagentPromptPlan } from "./subagent-prompt";
+import { buildSubagentPromptPlan, subagentPromptLoaderOptions } from "./subagent-prompt";
 import { createSubagentSkillsBinding } from "./subagent-skills";
 import { appendSubagentInputFiles, loadSubagentInputFiles, subagentInputLimits } from "./subagent-input";
 import { getProjectTrustStatus } from "./project-trust";
 import { prepareLegacySettingsProjection } from "./project-resource-policy";
-import { createSubagentMcpPolicyExtension } from "./mcp-read-only-policy";
+import { createSubagentMcpPolicyExtension, isReadOnlySelection, isWriteCapableTool } from "./mcp-read-only-policy";
+import { readSessionToolSelection } from "./session-tool-selection";
 import { resolveShellTools } from "./powershell-settings";
 import {
   filterRuntimeSkills,
@@ -60,12 +61,15 @@ import {
   type RuntimeSkillPolicyContext,
 } from "./skill-runtime-policy";
 import { getSkillInvocationModes } from "./skill-policy";
-import { getSubagentSettingsPath, isBuiltInSubagentsEnabled, readSubagentSettings } from "./subagent-settings";
+import { applySubagentRetrySettings, getSubagentSettingsPath, isBuiltInSubagentsEnabled, readSubagentSettings } from "./subagent-settings";
 import { SubagentQueue } from "./subagent-queue";
 import { removeWorktree } from "./worktree";
 import { createManagedWorktree } from "./worktree-managed";
 import { randomUUID } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { existsSync, mkdirSync } from "node:fs";
+import { writeUnflushedSession } from "./session-file-write";
+import { SESSION_TITLE_SOURCE_CUSTOM_TYPE } from "./session-title";
 import {
   assertRemoteClaudeHost,
   createRemoteClaudeHostGuardExtension,
@@ -110,7 +114,11 @@ export interface SubagentRuntimeDependencies {
       archiveEventBus?: EventBus;
     },
   ): HostSession | void;
-  reopenSession(sessionId: string, sessionFile: string, parentSessionId?: string): Promise<HostSession>;
+  reopenSession(
+    sessionId: string,
+    sessionFile: string,
+    options?: { parentModelRuntime?: ModelRuntime; parentSessionId?: string } | string,
+  ): Promise<HostSession>;
   resolveSessionPath(sessionId: string): Promise<string | null>;
   invalidateSessionList(): void;
   isBuiltInSubagentsEnabled?(agentDir?: string): boolean;
@@ -140,6 +148,8 @@ declare global {
   var __piSubagentRuns: Map<string, StoredSubagentExecution> | undefined;
   var __piSubagentQueue: SubagentQueue<SubagentRunInfo> | undefined;
   var __piSubagentConsumedResults: Map<string, string> | undefined;
+  /** Session IDs whose resume admission is already in flight, before a run is registered. */
+  var __piSubagentResumeReservations: Set<string> | undefined;
 }
 const SUBAGENT_CONTEXT_LIMIT = 50_000;
 const PARENT_IDLE_POLL_MS = 200;
@@ -328,6 +338,11 @@ function getSubagentRuns(): Map<string, StoredSubagentExecution> {
   return globalThis.__piSubagentRuns;
 }
 
+function getSubagentResumeReservations(): Set<string> {
+  if (!(globalThis.__piSubagentResumeReservations instanceof Set)) globalThis.__piSubagentResumeReservations = new Set();
+  return globalThis.__piSubagentResumeReservations;
+}
+
 function getSubagentQueue(): SubagentQueue<SubagentRunInfo> {
   if (!globalThis.__piSubagentQueue) globalThis.__piSubagentQueue = new SubagentQueue();
   return globalThis.__piSubagentQueue;
@@ -421,6 +436,27 @@ function expectedSubagentModel(
   } catch {
     return undefined;
   }
+}
+
+function childModelRuntime(parent: HostSession): ModelRuntime {
+  // SAFETY: Reader's AgentSessionLike intentionally omits modelRuntime, but the
+  // session wrapper supplies the SDK runtime used to construct the live session.
+  return (parent.inner as unknown as { modelRuntime: ModelRuntime }).modelRuntime;
+}
+
+function refuseWriteCapableChild(parentContext: StartSubagentRequest["parentContext"], name: string, tools: () => readonly string[]): void {
+  // SAFETY: SessionManager entries use the same persisted SessionEntry wire shape
+  // consumed by the Reader tool-selection parser.
+  const getEntries = (parentContext.sessionManager as unknown as { getEntries?: () => unknown }).getEntries;
+  // Older/fake parent contexts used by recovery paths may not expose entries;
+  // the live SDK SessionManager does, and only that authoritative snapshot can
+  // opt a parent into the read-only child guard.
+  if (typeof getEntries !== "function") return;
+  const selection = readSessionToolSelection(getEntries.call(parentContext.sessionManager) as SessionEntry[]);
+  if (!isReadOnlySelection(selection)) return;
+  const writing = tools().filter(isWriteCapableTool);
+  if (writing.length === 0) return;
+  throw new Error(`This session uses a read-only tool selection, so it cannot run the "${name}" subagent, whose tools can change files or run commands (${writing.join(", ")}). Use a read-only profile such as "explore" or "plan", or switch the session to a preset that allows changes.`);
 }
 
 function parentContextText(parent: HostSession): string {
@@ -518,10 +554,8 @@ async function cleanupWorktree(
  */
 function persistChildSession(sessionManager: SessionManager): void {
   const sessionFile = sessionManager.getSessionFile();
-  const header = sessionManager.getHeader();
-  if (!sessionFile || !header || existsSync(sessionFile)) return;
-  const lines = [header, ...sessionManager.getEntries()].map((entry) => JSON.stringify(entry));
-  writeFileSync(sessionFile, `${lines.join("\n")}\n`, { flag: "wx", mode: 0o600 });
+  if (!sessionFile || existsSync(sessionFile)) return;
+  if (!writeUnflushedSession(sessionManager, sessionFile)) return;
   sessionManager.setSessionFile(sessionFile);
 }
 
@@ -571,11 +605,12 @@ export function createSubagentController(
       }
       const profile = resolveSubagentProfile(parent.cwd, request.profile, parent.agentDir ?? parentAgentDir);
       if (!profile) throw new Error(`Unknown or disabled subagent profile: ${request.profile}`);
+      refuseWriteCapableChild(request.parentContext, profile.name, () => profile.tools);
 
       const runInBackground = request.runInBackground ?? profile.runInBackground;
       const isolation = profile.isolation === "off" ? undefined : request.isolation ?? profile.isolation;
       const inheritContext = request.inheritContext ?? profile.inheritContext;
-      const parentModelRuntime = (parent.inner as unknown as { modelRuntime: ModelRuntime }).modelRuntime;
+      const parentModelRuntime = childModelRuntime(parent);
       const callModel = request.model?.trim() ? parseSubagentModel(parentModelRuntime, request.model) : undefined;
       const profileModel = !callModel ? parseSubagentModel(parentModelRuntime, profile.model) : undefined;
       const selectedModel = callModel?.model ?? profileModel?.model;
@@ -635,6 +670,7 @@ export function createSubagentController(
         ? parent.inner.settingsManager.isProjectTrusted()
         : getProjectTrustStatus(parent.cwd, agentDir).trusted;
       const settingsManager = SettingsManager.create(childCwd, agentDir, { projectTrusted });
+      applySubagentRetrySettings(settingsManager, readSubagentSettings(getSubagentSettingsPath(agentDir)).retry);
       await prepareLegacySettingsProjection(settingsManager, childCwd);
       const childSkillRuntimeContext = await createSubagentSkillRuntimeContext({
         cwd: childCwd,
@@ -731,16 +767,10 @@ export function createSubagentController(
             return scoped;
           },
           ...childSkillLoaderOptions,
-          noPromptTemplates: true,
-          noThemes: true,
-          noContextFiles: true,
-          ...(chatOnly || promptPlan.exactSystemPrompt !== undefined
-            ? {
-                systemPrompt: " ",
-                systemPromptOverride: () => undefined,
-              }
-            : {}),
-          appendSystemPrompt,
+          ...subagentPromptLoaderOptions({
+            appendSystemPrompt,
+            exactSystemPrompt: promptPlan.exactSystemPrompt,
+          }),
           extensionFactories: childExtensionFactories,
         },
         ...((profile.loadExtensions || profile.loadSkills || codemodeEnabled || mcpEnabled)
@@ -774,7 +804,9 @@ export function createSubagentController(
       const sessionManager = isolatedWorktree
         ? SessionManager.create(childCwd, undefined, { parentSession: parent.sessionFile })
         : SessionManager.create(parent.cwd, undefined, { parentSession: parent.sessionFile });
-      runtimeOwnership = acquireSessionRuntimeOwnership(sessionManager.getSessionFile()!);
+      const childSessionFile = sessionManager.getSessionFile()!;
+      mkdirSync(dirname(childSessionFile), { recursive: true });
+      runtimeOwnership = acquireSessionRuntimeOwnership(childSessionFile);
       const createdAt = new Date().toISOString();
       const metadata: SubagentMetadata = {
         version: 1,
@@ -824,13 +856,14 @@ export function createSubagentController(
       });
       unregisteredInner = inner;
       const fastModeState = { mode: profile.fastMode ?? "default" as const };
-      assertFastModeAvailable(fastModeState.mode, inner.model);
+      const speed = fastModeState.mode === "default" ? getModelResponseSpeedSelection(inner.model) : fastModeState.mode;
+      assertFastModeAvailable(speed, inner.model);
       if (fastModeState.mode !== "default") appendSessionFastMode(sessionManager, fastModeState.mode);
       installFastModePayloadHook(inner.agent, fastModeState);
       childInnerRef.current = inner;
       if (parentRemoteHost) {
         childRemoteHost = (await installRemoteClaudeHost({
-          hostIdentity: inner as unknown as object,
+          hostIdentity: inner as object,
           sessionManager: inner.sessionManager,
           sessionId: inner.sessionId,
           cwd: childCwd,
@@ -1022,7 +1055,7 @@ export function createSubagentController(
     }
   }
 
-  async function resume(request: ResumeSubagentRequest): Promise<SubagentExecution> {
+  async function resumeUnreserved(request: ResumeSubagentRequest): Promise<SubagentExecution> {
     const parentSessionId = request.parentContext.sessionManager.getSessionId();
     const parentAgentDir = dependencies.getSessionAgentDir?.(parentSessionId);
     const enabled = dependencies.isBuiltInSubagentsEnabled ?? ((agentDir?: string) =>
@@ -1051,12 +1084,21 @@ export function createSubagentController(
     const sessionPath = existing.sessionPath || await dependencies.resolveSessionPath(request.sessionId);
     if (!sessionPath) throw new Error(`Subagent session file not found: ${request.sessionId}`);
     let wrapper = dependencies.getSession(request.sessionId);
-    if (!wrapper?.isAlive()) wrapper = await dependencies.reopenSession(request.sessionId, sessionPath, parentSessionId);
+    if (!wrapper?.isAlive()) {
+      wrapper = await dependencies.reopenSession(request.sessionId, sessionPath, {
+        parentModelRuntime: childModelRuntime(parent),
+        parentSessionId,
+      });
+    }
     if (!wrapper.isAlive()) throw new Error("Subagent session is no longer available");
     if (wrapper.isRunning()) throw new Error("Subagent is already running");
+    // Recheck after the awaits above: two resumes can otherwise both pass the
+    // settled check and dispatch against the same child.
+    if (getSubagentRuns().has(request.sessionId)) throw new Error("Subagent is already running");
+    refuseWriteCapableChild(request.parentContext, existing.profile, () => wrapper.inner.getActiveToolNames());
     // A present snapshot is authoritative. A malformed one must never fall back to
     // reopening the ordinary session with the host's current tools.
-    const resumeEntries = wrapper.inner.sessionManager.getEntries() as unknown as SessionEntry[];
+    const resumeEntries = wrapper.inner.sessionManager.getEntries() as SessionEntry[];
     const hasResumeSnapshot = hasSubagentResourceSnapshot(resumeEntries);
     const resumeResources = readSubagentSessionResources(resumeEntries);
     if (hasResumeSnapshot && !resumeResources) throw new Error("Invalid subagent resource snapshot");
@@ -1066,13 +1108,13 @@ export function createSubagentController(
     try {
       resumedRemoteHost = parentRemoteHost
         ? (await installRemoteClaudeHost({
-            hostIdentity: wrapper.inner as unknown as object,
+            hostIdentity: wrapper.inner as object,
             sessionManager: wrapper.inner.sessionManager,
             sessionId: request.sessionId,
             cwd: wrapper.cwd,
             agentDir,
             activeTools: wrapper.inner.getActiveToolNames(),
-            modelRuntime: (parent.inner as unknown as { modelRuntime: ModelRuntime }).modelRuntime,
+            modelRuntime: (parent.inner as AgentSessionLike & { modelRuntime: ModelRuntime }).modelRuntime,
             builtInEnabled: true,
             parent: parentRemoteHost,
             maxConcurrent: parentRemoteHost.policy.orchestration.maxConcurrent,
@@ -1102,6 +1144,11 @@ export function createSubagentController(
     const currentName = typeof manager.getSessionName === "function" ? manager.getSessionName() : undefined;
     if (resumedDescription && resumedDescription !== currentName && typeof wrapper.inner.setSessionName === "function") {
       wrapper.inner.setSessionName(resumedDescription);
+      wrapper.inner.sessionManager.appendCustomEntry(SESSION_TITLE_SOURCE_CUSTOM_TYPE, {
+        version: 1,
+        source: "subagent-auto",
+        title: resumedDescription,
+      });
     }
     const initialRun: SubagentRunInfo = {
       ...existing,
@@ -1218,6 +1265,23 @@ export function createSubagentController(
     return { run: stored.run, completion };
   }
 
+  /**
+   * Reserve before the first await. A settled-status check alone is not atomic:
+   * two callers can both reopen/install a child runtime before either dispatches.
+   */
+  async function resume(request: ResumeSubagentRequest): Promise<SubagentExecution> {
+    const reservations = getSubagentResumeReservations();
+    if (reservations.has(request.sessionId) || getSubagentRuns().has(request.sessionId)) {
+      throw new Error("Subagent is already running");
+    }
+    reservations.add(request.sessionId);
+    try {
+      return await resumeUnreserved(request);
+    } finally {
+      reservations.delete(request.sessionId);
+    }
+  }
+
   function authorizeParent(
     run: SubagentRunInfo,
     parentContext: StartSubagentRequest["parentContext"] | undefined,
@@ -1253,7 +1317,7 @@ export function createSubagentController(
     const wrapper = dependencies.getSession(sessionId);
     if (wrapper?.isAlive()) {
       const run = readSubagentRun(
-        wrapper.inner.sessionManager.getEntries() as unknown as SessionEntry[],
+        wrapper.inner.sessionManager.getEntries() as SessionEntry[],
         sessionId,
         wrapper.sessionFile,
       );
@@ -1270,8 +1334,8 @@ export function createSubagentController(
     }
     const sessionPath = await dependencies.resolveSessionPath(sessionId);
     if (!sessionPath) return null;
-    const manager = SessionManager.open(sessionPath);
-    const run = readSubagentRun(manager.getEntries() as unknown as SessionEntry[], sessionId, sessionPath);
+    const manager = SessionManager.open(sessionPath, dirname(sessionPath));
+    const run = readSubagentRun(manager.getEntries() as SessionEntry[], sessionId, sessionPath);
     const settled = run && settleOrphanedRun(run);
     if (settled) authorizeParent(settled, parentContext, "get-result");
     return settled;

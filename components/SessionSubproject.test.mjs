@@ -55,7 +55,7 @@ test("session rows expose keyboard move menu and pointer drag without transient 
   assert.match(menu, /document\.addEventListener\("pointerdown", closeOnPointerDown, true\)/)
   assert.match(activity, /data-subproject-manager-submenu/)
   assert.match(activity, /position: "fixed"/)
-  assert.match(sidebar, /hovered && !session\.transient[\s\S]*SessionSubprojectMenu/)
+  assert.match(sidebar, /hover\.hovered && !session\.transient[\s\S]*SessionSubprojectMenu/)
   assert.match(activity, /actionsVisible &&[\s\S]*ActivityActionButton/)
   assert.match(activity, /SessionRowExtraActions[\s\S]*onMoveToSubproject=\{onMoveToSubproject\}/)
   assert.doesNotMatch(activity, /window\.(confirm|alert|prompt)/)
@@ -126,9 +126,9 @@ test("project and subproject titles expose separate context menus", () => {
 test("project headers keep project and device identity left-packed before actions", () => {
   // Identity consumes only its content width; spare space stays before the
   // action group, so adding an eye does not create a fake title ellipsis.
-  assert.equal((activity.match(/className="activity-project-identity"/g) ?? []).length, 2)
-  assert.equal((activity.match(/className="activity-project-name"/g) ?? []).length, 2)
-  assert.equal((activity.match(/className="activity-project-device"/g) ?? []).length, 2)
+  assert.equal((activity.match(/className="activity-project-identity"/g) ?? []).length, 5)
+  assert.equal((activity.match(/className="activity-project-name"/g) ?? []).length, 5)
+  assert.equal((activity.match(/className="activity-project-device"/g) ?? []).length, 5)
   assert.match(css, /\.activity-project-identity \{[\s\S]*?flex: 0 1 auto;[\s\S]*?width: max-content;[\s\S]*?overflow: hidden;/)
   assert.match(css, /\.activity-project-name \{[\s\S]*?flex: 1 1 auto;[\s\S]*?text-overflow: ellipsis;[\s\S]*?white-space: nowrap;/)
   assert.match(css, /\.activity-project-device \{[\s\S]*?flex: 0 0 auto;[\s\S]*?text-overflow: ellipsis;/)
@@ -162,7 +162,8 @@ test("subproject title menu owns rename/delete and row keeps linked visibility",
 test("subproject buckets support collapse, title menus, and linked visibility", () => {
   assert.match(activity, /collapsedKeys/)
   const activityBuckets = between(activity, "function SubprojectBucketList", "function ActivitySubprojectManager")
-  assert.equal((activityBuckets.match(/color: collapsed \? "#dc2626" : undefined/g) ?? []).length, 2)
+  assert.equal((activityBuckets.match(/color: collapsed \? "#dc2626" : undefined/g) ?? []).length, 1)
+  assert.match(activityBuckets, /activity-subproject-toggle-empty/)
   assert.match(activityBuckets, /onToggleSubprojectVisibility/)
   assert.match(activityBuckets, /className="activity-subproject-visibility"/)
   assert.match(activityBuckets, /<SubprojectContextMenu/)
@@ -213,7 +214,7 @@ test("new sessions from subproject buckets carry assignment through local, remot
   assert.match(chatWindow, /insertIfEmpty\(newSessionPrefill\)/)
   assert.match(agentSession, /sessions\/\$\{encodeURIComponent\(sid\)\}\/subproject/)
   assert.match(agentSession, /body: JSON\.stringify\(\{ subprojectId: newSessionSubprojectId \}\)/)
-  assert.match(sidebar, /onNewSession\?\.\([^,]+, selectedCwd, selectedSessionInfo\?\.subprojectId\)/)
+  assert.match(sidebar, /onNewSession\?\.\([^,]+, newSessionCwd, selectedSessionInfo\?\.subprojectId\)/)
   assert.match(appShell, /inheritedNewSessionSubprojectId/)
   assert.match(appShell, /const inheritedNewSessionSubprojectId = selectedSession\?\.subprojectId/)
 })

@@ -1,8 +1,9 @@
 import type { SessionEntry } from "@/lib/types";
 import { computeSessionStats } from "@/lib/session-stats";
 import { NextResponse } from "next/server";
-import { existsSync, readdirSync, readFileSync, statSync } from "fs";
-import { basename, dirname, join, resolve, sep } from "path";
+import { randomUUID } from "node:crypto";
+import { existsSync, statSync } from "fs";
+import { resolve, sep } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { SessionHeader as ReaderSessionHeader } from "@/lib/types";
 import {
@@ -12,6 +13,7 @@ import {
   resolveSessionIdByPath,
   resolveParentSessionIdReadOnly,
   resolveEffectiveParentSessionPath,
+  forkRelation,
   invalidateSessionPathCache,
   invalidateSessionListCache,
   buildSessionContext,
@@ -47,16 +49,18 @@ import { clearSessionCaches } from "@/lib/session-caches";
 import { clearSessionHidden } from "@/lib/hidden-state";
 import { setFavorite } from "@/lib/favorite-state";
 import { setSessionCategory } from "@/lib/session-category-state";
-import { getPiSessionRoots, isSessionFileRecentlyChanged, listSideSessionFiles, movePiSessionToDeleted, readSessionId, sessionArchiveFiles, SessionArchiveConflictError, setTokenMonitorArchivedFlag, setTokenMonitorDeletedFlag } from "@/lib/session-archive";
+import { getPiSessionRoots, readNativeSubagentOwner } from "@/lib/session-archive";
 import { acquireSessionLifecycleLease } from "@/bin/session-lifecycle-lease.cjs";
-import { acquireStateWriteLock } from "@/lib/state-file-transaction";
 import { closeIdleSession } from "@/lib/session-close";
-import { controlSiblingSession } from "@/lib/session-channel-control";
+import { POST as admitSessionMove } from "@/app/api/session-archive-intents/route";
+import { advanceArchiveIntent } from "@/lib/session-archive-coordinator";
+import { projectSessionMoveIntent, readArchiveIntent } from "@/lib/session-archive-intent";
 import { resolvePiSubagentBundleRoot } from "@/lib/session-child-tree";
 import { assignmentForSession, applySubprojectAssignments, assignSession, unassignSession } from "@/lib/subproject-state";
 import { readSessionFastMode } from "@/lib/fast-mode";
 import { safeHistoryResponse } from "@/lib/safe-history-http";
 import { firstSessionControlDisplayText } from "@/lib/session-control-display";
+import { renameSiblingSession } from "@/lib/session-channel-control";
 import { assertArchiveRuntimeAllowed } from "@/lib/session-archive-admission";
 
 type DetailProjection = {
@@ -212,6 +216,7 @@ export async function GET(
     const piSubagentRelation = (!subagentRun && !sideRelation)
       ? detectPiSubagentRelation(filePath, firstMessage, effectiveParentPath, parentSessionId, entries as never)
       : undefined;
+    const fork = forkRelation(header?.parentSession, parentSessionId);
     const subagentRelation = subagentRun
       ? {
           kind: "subagent" as const,
@@ -238,7 +243,7 @@ export async function GET(
         relation: { kind: "side" as const, parentSessionId: sideRelation.parentSessionId },
         sideFirstEntryId: sideFirstMessageEntryId(entries as never),
         sideMessageCount: sideUserMessageCount(entries as never),
-      } : {}),
+      } : fork ? { relation: fork } : {}),
       // SAFETY: header may include Reader-specific extension fields
       contextSourceSessionId: (header as unknown as ReaderSessionHeader | null)?.contextSourceSessionId,
       transient: !filePath || !existsSync(filePath),
@@ -298,24 +303,36 @@ export async function PATCH(
     if (!trimmedName) {
       return NextResponse.json({ error: "Session name cannot be empty" }, { status: 400 });
     }
-    releaseRename = acquireSessionLifecycleLease(getPiSessionRoots().agentDir, id, "exclusive");
+    const localOnly = new URL(req.url).searchParams.get("local") === "1";
     const live = getRpcSession(id);
-    const knownPath = live?.sessionFile || live?.inner?.sessionManager?.getSessionFile?.() || await resolveSessionPath(id) || "";
-    await assertArchiveRuntimeAllowed(id, knownPath);
+    const livePath = live?.sessionFile || live?.inner?.sessionManager?.getSessionFile?.() || "";
     if (live?.isAlive()) {
-      // Resolve the RPC-owned runtime first: transient sessions intentionally
-      // have no disk path until their first durable lifecycle event. A runtime
-      // that is already shutting down must finish first, otherwise this write
-      // races the teardown of the SessionManager that owns the transcript.
-      if (live.isShuttingDown?.()) await live.waitUntilDisposed?.();
-      else {
+      // Live runtimes already hold a shared lifecycle lease for their extension
+      // guards; a shared lease lets the RPC-owned write proceed without racing
+      // archive moves. An exclusive lease here rejects every running session.
+      releaseRename = acquireSessionLifecycleLease(getPiSessionRoots().agentDir, id, "shared");
+      await assertArchiveRuntimeAllowed(id, livePath);
+      // A runtime that is already shutting down must finish first, otherwise
+      // this write races the teardown of the SessionManager that owns the transcript.
+      if (live.isShuttingDown?.()) {
+        await live.waitUntilDisposed?.();
+        releaseRename();
+        releaseRename = undefined;
+      } else {
         await live.send({ type: "set_session_name", name: trimmedName });
         invalidateSessionListCache({ contentOnly: true });
         emitActivityEvent({ kind: "session", sessionId: id });
-        return NextResponse.json({ ok: true });
+        return NextResponse.json({ protocol: 1, sessionId: id, ok: true });
       }
     }
-    const filePath = knownPath || await resolveSessionPath(id);
+    if (!localOnly) {
+      const sibling = await renameSiblingSession(id, trimmedName);
+      if (sibling) return NextResponse.json(sibling);
+    }
+    releaseRename = acquireSessionLifecycleLease(getPiSessionRoots().agentDir, id, "exclusive");
+    const knownPath = livePath || await resolveSessionPath(id) || "";
+    await assertArchiveRuntimeAllowed(id, knownPath);
+    const filePath = knownPath;
     if (!filePath) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
@@ -337,12 +354,18 @@ export async function PATCH(
     try {
       const sm = SessionManager.open(filePath);
       sm.appendSessionInfo(trimmedName);
+      const SESSION_TITLE_SOURCE_CUSTOM_TYPE = "pi-web:session-title-source";
+      sm.appendCustomEntry(SESSION_TITLE_SOURCE_CUSTOM_TYPE, {
+        version: 1,
+        source: "manual",
+        title: trimmedName,
+      });
     } finally {
       ownership.release();
     }
     invalidateSessionListCache({ contentOnly: true, archived: sessionPathKey(filePath).startsWith(sessionPathKey(getPiSessionRoots().archivedSessionsDir) + sep) });
     emitActivityEvent({ kind: "session", sessionId: id });
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({ protocol: 1, sessionId: id, ok: true });
   } catch (error) {
     const code = (error as { code?: string }).code;
     return NextResponse.json({ error: String(error), ...(code ? { code } : {}) }, { status: code === "ELOCKED" || code === "session_archive_pending" ? 409 : 500 });
@@ -355,9 +378,7 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  let releaseDeletion: (() => void) | undefined;
   try {
-    releaseDeletion = acquireSessionLifecycleLease(getPiSessionRoots().agentDir, id, "exclusive");
     const rpc = getRpcSession(id);
     const live = rpc?.isAlive() ? rpc : undefined;
     const resolvedPath = live ? null : await resolveSessionPath(id);
@@ -365,38 +386,22 @@ export async function DELETE(
       || live?.inner?.sessionManager?.getSessionFile?.()
       || resolvedPath
       || "";
-    await assertArchiveRuntimeAllowed(id, filePath);
-    const hasPersistedFile = Boolean(filePath && existsSync(filePath));
-    const confirmSiblingShutdown = async (): Promise<Response | null> => {
-      try {
-        await controlSiblingSession(id, "shutdown");
-        return null;
-      } catch (error) {
-        return NextResponse.json({
-          error: `The paired Reader could not confirm shutdown before deletion: ${String(error)}`,
-          code: "session_cross_process_control_unconfirmed",
-        }, { status: 409 });
-      }
-    };
-    // A runtime-only draft has no shared transcript for the paired Reader to
-    // protect. Close it locally even when the other channel is unavailable.
-    if (hasPersistedFile) {
-      const siblingError = await confirmSiblingShutdown();
-      if (siblingError) return siblingError;
-    }
     if (filePath) {
       const bundleRoot = resolvePiSubagentBundleRoot(filePath, getPiSessionRoots());
-      if (resolve(bundleRoot) !== resolve(filePath)) {
+      if (resolve(bundleRoot) !== resolve(filePath) || (existsSync(filePath) && readNativeSubagentOwner(filePath))) {
         return NextResponse.json({
-          error: "Subagent sessions belong to the parent session bundle; delete the parent session instead",
+          error: "Subagent sessions belong to the parent session bundle; move the parent session instead",
           code: "session_child_lifecycle_requires_parent",
           parentPath: bundleRoot,
         }, { status: 409 });
       }
     }
+    const hasPersistedFile = Boolean(filePath && existsSync(filePath));
+
+    // A runtime-only draft has no transcript to move. Preserve its local
+    // cleanup path; persisted sessions use the same durable move coordinator
+    // as archive, with deleted_sessions as the destination.
     if (!live && !hasPersistedFile) {
-      // A failed/partial delete can leave only the sidecar assignment. Clean
-      // that orphan idempotently so a later retry does not retain stale UI state.
       const orphanAssignment = assignmentForSession(id);
       if (orphanAssignment) {
         const assignmentError = await mutateSessionAssignment(req, id, orphanAssignment.projectKey, null);
@@ -404,15 +409,38 @@ export async function DELETE(
       }
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
+    const operationId = new URL(req.url).searchParams.get("operationId")?.trim() || randomUUID();
+    const headers = new Headers(req.headers);
+    // Keep the external authority for proxied same-origin admission checks.
+    if (!headers.has("host")) headers.set("host", new URL(req.url).host);
+    headers.set("content-type", "application/json");
+    headers.delete("content-length");
+    const continueDelete = async (allowReaderOwnedRecentWrite: boolean) => {
+      const admission = await admitSessionMove(new Request(new URL("/api/session-archive-intents", req.url), {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ operationId, sessionId: id, destination: "delete", allowReaderOwnedRecentWrite }),
+      }));
+      const body = await admission.json().catch(() => null) as { intent?: { operationId?: unknown; deviceId?: unknown; phase?: unknown } } | null;
+      if (!admission.ok) return NextResponse.json(body ?? { error: `HTTP ${admission.status}` }, { status: admission.status });
+      if (body?.intent?.phase === "completed" && typeof body.intent.deviceId === "string") {
+        const completed = readArchiveIntent(operationId, body.intent.deviceId);
+        return NextResponse.json({ ok: true, deleted: true, operationId, path: completed?.manifest?.targetPath }, { status: 200 });
+      }
+      if (admission.status === 202 && body?.intent?.operationId === operationId && typeof body.intent.deviceId === "string" && body.intent.phase === "waiting") {
+        try { await advanceArchiveIntent(body.intent.deviceId, operationId); } catch { /* the durable intent remains available for recovery */ }
+      }
+      const latest = typeof body?.intent?.deviceId === "string" ? readArchiveIntent(operationId, body.intent.deviceId) : null;
+      if (latest?.phase === "completed") {
+        return NextResponse.json({ ok: true, deleted: true, operationId, path: latest.manifest?.targetPath }, { status: 200 });
+      }
+      return NextResponse.json({ ok: true, accepted: true, operationId, intent: latest ? projectSessionMoveIntent(latest) : body?.intent ?? null }, { status: admission.status === 200 ? 200 : 202 });
+    };
 
     if (!hasPersistedFile) {
+      await assertArchiveRuntimeAllowed(id, filePath);
       await closeIdleSession(id, filePath);
       if (!existsSync(filePath)) {
-        const previousAssignment = assignmentForSession(id);
-        if (previousAssignment) {
-          const assignmentError = await mutateSessionAssignment(req, id, previousAssignment.projectKey, null);
-          if (assignmentError) return assignmentError;
-        }
         clearSessionHidden(id);
         setFavorite(id, false);
         setSessionCategory(id, null);
@@ -423,169 +451,15 @@ export async function DELETE(
         emitActivityEvent({ kind: "session", sessionId: id });
         return NextResponse.json({ ok: true, deleted: true });
       }
-      // Shutdown may persist the session. Confirm the paired channel before moving it.
-      const siblingError = await confirmSiblingShutdown();
-      if (siblingError) return siblingError;
+      // A draft can create its first transcript during shutdown; hand it to the
+      // same durable move coordinator while allowing that Reader-owned write.
+      return continueDelete(true);
     }
 
-    // Read only the bounded header before moving. Runtime sessions can have
-    // a cached path before their first disk write.
-    let parentSessionPath: string | undefined;
-    try {
-      parentSessionPath = readSessionHeader(filePath)?.parentSession;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-
-    // Re-attach all direct children to this session's parent (cascade re-parent).
-    // Keep exact originals so delete failure cannot strand a half-reparented tree.
-    const targetPathKey = sessionPathKey(filePath);
-    const sideSessionPaths = listSideSessionFiles(filePath);
-    const sideSessionPathKeys = new Set(sideSessionPaths.map((path) => sessionPathKey(path)));
-    const dir = dirname(filePath);
-    const reparentedChildren: Array<{ path: string; originalContent: string; nextContent: string }> = [];
-    try {
-      const files = readdirSync(dir).filter(
-        (file) => file.endsWith(".jsonl") && sessionPathKey(join(dir, file)) !== targetPathKey,
-      );
-      for (const file of files) {
-        const childPath = join(dir, file);
-        if (sideSessionPathKeys.has(sessionPathKey(childPath))) continue;
-        let content: string;
-        try {
-          content = readFileSync(childPath, "utf8");
-        } catch {
-          continue;
-        }
-        const lines = content.split("\n");
-        let header: { type?: string; parentSession?: string };
-        try {
-          header = JSON.parse(lines[0]) as typeof header;
-        } catch {
-          continue; // Malformed siblings are not cascade targets.
-        }
-        {
-          if (
-            header.type === "session" &&
-            header.parentSession &&
-            sessionPathKey(header.parentSession) === targetPathKey
-          ) {
-            header.parentSession = parentSessionPath;
-            lines[0] = JSON.stringify(header);
-            reparentedChildren.push({ path: childPath, originalContent: content, nextContent: lines.join("\n") });
-          }
-        }
-      }
-    } catch (error) {
-      throw error;
-    }
-
-    // Persisted sessions stay recoverable: move the complete bundle into
-    // TokenMonitor's deleted_sessions root. Runtime-only sessions still need
-    // their sidecar assignment removed because there is no file to restore.
-    const previousAssignment = assignmentForSession(id);
-    let assignmentCleared = false;
-    let deletion: { deleted: true; path?: string };
-    const deletedFamilyIds = new Set([id]);
-    try {
-      for (const sidePath of sideSessionPaths) {
-        const sideId = await resolveSessionIdByPath(sidePath);
-        if (sideId && sideId !== id) {
-          await closeIdleSession(sideId, sidePath);
-          try {
-            await controlSiblingSession(sideId, "shutdown");
-          } catch (error) {
-            throw new SessionArchiveConflictError(`The paired Reader could not confirm Side shutdown: ${String(error)}`);
-          }
-        }
-      }
-      await closeIdleSession(id, filePath);
-      const persistedPath = existsSync(filePath) ? filePath : null;
-      if (persistedPath) {
-        // A live runtime may create its first transcript during the shutdown
-        // above; that write is ours, not an external writer to reject.
-        if (hasPersistedFile) {
-          const archiveFiles = [
-            ...sessionArchiveFiles(persistedPath).filter((path) => path !== persistedPath),
-            ...reparentedChildren.map((child) => child.path),
-          ];
-          const recentFile = [...new Set(archiveFiles)].find((path) => isSessionFileRecentlyChanged(path));
-          if (recentFile) throw new SessionArchiveConflictError(`Session file changed recently; retry after the writer is idle: ${recentFile}`);
-        }
-        const releases: Array<() => void> = [];
-        try {
-          const roots = getPiSessionRoots();
-          if (JSON.stringify(listSideSessionFiles(persistedPath).sort()) !== JSON.stringify([...sideSessionPaths].sort())) {
-            throw new SessionArchiveConflictError("Side session family changed; retry the operation");
-          }
-          const lockFiles = [...new Set([...sessionArchiveFiles(persistedPath), ...reparentedChildren.map((child) => child.path)])];
-          const identities = new Map(lockFiles.map((file) => {
-            const sessionId = readSessionId(file);
-            if (!sessionId) throw new SessionArchiveConflictError(`Session identity is unavailable: ${file}`);
-            return [file, sessionId] as const;
-          }));
-          const sessionIds = [...new Set(identities.values())].filter((sessionId) => sessionId !== id).sort();
-          for (const sessionId of sessionIds) {
-            releases.push(acquireSessionLifecycleLease(roots.agentDir, sessionId, "exclusive"));
-            deletedFamilyIds.add(sessionId);
-          }
-          for (const file of lockFiles.sort()) releases.push(acquireStateWriteLock(file));
-          await assertArchiveRuntimeAllowed(id, persistedPath);
-          for (const [file, sessionId] of identities) {
-            if (readSessionId(file) !== sessionId) throw new SessionArchiveConflictError(`Session identity changed: ${file}`);
-            await assertArchiveRuntimeAllowed(sessionId, file);
-          }
-          if (reparentedChildren.some((child) => readFileSync(child.path, "utf8") !== child.originalContent)) {
-            throw new SessionArchiveConflictError("A child session changed; retry the operation");
-          }
-          const deletedPath = movePiSessionToDeleted(persistedPath, reparentedChildren);
-          setTokenMonitorArchivedFlag(deletedPath, true);
-          setTokenMonitorDeletedFlag(deletedPath, true);
-          for (const sidePath of sideSessionPaths) {
-            const deletedSidePath = join(dirname(deletedPath), basename(sidePath));
-            setTokenMonitorArchivedFlag(deletedSidePath, true);
-            setTokenMonitorDeletedFlag(deletedSidePath, true);
-          }
-          deletion = { deleted: true, path: deletedPath };
-        } finally { for (const release of releases.reverse()) release(); }
-      } else {
-        if (previousAssignment) {
-          const assignmentError = await mutateSessionAssignment(req, id, previousAssignment.projectKey, null);
-          if (assignmentError) return assignmentError;
-          assignmentCleared = true;
-        }
-        deletion = { deleted: true };
-      }
-    } catch (error) {
-      // Move did not complete: restore an assignment only when this request
-      // had already cleared one for a runtime-only session.
-      if (assignmentCleared && previousAssignment) {
-        try {
-          const restoreError = await mutateSessionAssignment(req, id, previousAssignment.projectKey, previousAssignment.subprojectId);
-          if (restoreError) console.error("Failed to restore subproject assignment after delete failure:", restoreError.status);
-        } catch (restoreError) {
-          console.error("Failed to restore subproject assignment after delete failure:", restoreError);
-        }
-      }
-      throw error;
-    }
-    // 删除 = 移入可恢复目录：清理 Reader 视图残留（幂等），保留子项目归属供恢复使用。
-    clearSessionHidden(id);
-    setFavorite(id, false);
-    setSessionCategory(id, null);
-    invalidateSessionReadCache(filePath);
-    for (const child of reparentedChildren) invalidateSessionReadCache(child.path);
-    invalidateSessionPathCache(id);
-    invalidateSessionListCache();
-    // Deleted session: drop cached metadata/cost so the id does not linger in
-    // the unbounded maps after it leaves the visible session roots.
-    for (const sessionId of deletedFamilyIds) clearSessionCaches(sessionId);
-    emitActivityEvent({ kind: "session", sessionId: id });
-    return NextResponse.json({ ok: true, ...deletion });
+    return continueDelete(false);
   } catch (error) {
     const code = (error as { code?: string }).code;
-    if (error instanceof SessionArchiveConflictError) return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
     if (code === "ELOCKED" || code === "session_busy" || code === "session_archive_pending") return NextResponse.json({ error: String(error), code }, { status: 409 });
     return NextResponse.json({ error: String(error) }, { status: 500 });
-  } finally { releaseDeletion?.(); }
+  }
 }

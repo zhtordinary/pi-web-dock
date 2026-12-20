@@ -692,6 +692,11 @@ function subagentMetadataData(entries: readonly SessionEntry[]): ValidSubagentMe
   return data as ValidSubagentMetadataData;
 }
 
+/** The parent session recorded when the subagent was spawned. */
+export function readSubagentParentSessionId(entries: readonly SessionEntry[]): string | null {
+  return subagentMetadataData(entries)?.parentSessionId ?? null;
+}
+
 /** True when the transcript claims to carry a v1 resource snapshot. */
 export function hasSubagentResourceSnapshot(entries: readonly SessionEntry[]): boolean {
   return entries.some((entry) =>

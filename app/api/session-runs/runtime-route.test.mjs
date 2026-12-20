@@ -90,7 +90,7 @@ test("favorites GET preserves lineage without resolving unrelated session or kno
   assert.equal(calls.includes(unrelatedProject), false);
 });
 
-test("archived favorites use the same bounded project resolution", async () => {
+test("archived sessions are not returned as favorites", async () => {
   const archivedDir = join(agent, "archived_sessions", "fixture");
   await mkdir(archivedDir, { recursive: true });
   const parent = join(archivedDir, "2026-01-01_archived-parent.jsonl");
@@ -102,9 +102,26 @@ test("archived favorites use the same bounded project resolution", async () => {
   const response = await GET(new Request("http://localhost/api/session-runs?scope=favorites&local=1&archived=1"));
   assert.equal(response.status, 200);
   const body = await response.json();
-  assert.deepEqual(body.sessions.map((item) => item.session.id), ["archived-selected"]);
-  assert.equal(body.sessions[0].session.parentSessionId, "archived-parent");
+  assert.deepEqual(body.sessions.map((item) => item.session.id), []);
   assert.equal((await readFile(gitCalls, "utf8")).trim().split("\n").includes(unrelatedProject), false);
+});
+
+test("archived activity rows bound the first-message payload", async (t) => {
+  const archivedDir = join(agent, "archived_sessions", "bounded-list");
+  const id = "archived-bounded-list";
+  const path = join(archivedDir, `2026-01-03_${id}.jsonl`);
+  const firstMessage = "x".repeat(300_000);
+  await mkdir(archivedDir, { recursive: true });
+  t.after(() => rm(archivedDir, { recursive: true, force: true }));
+  await writeFile(path, `${JSON.stringify(header(id, selectedProject))}\n${JSON.stringify({ ...message(id), message: { role: "user", content: firstMessage } })}\n`);
+  invalidateSessionListCache();
+  resetSessionScanIndexForTests();
+
+  const response = await GET(new Request("http://localhost/api/session-runs?scope=local&local=1&archived=1"));
+  assert.equal(response.status, 200);
+  const item = (await response.json()).sessions.find((entry) => entry.session.id === id);
+  assert.ok(item);
+  assert.equal(item.session.firstMessage, firstMessage.slice(0, 100));
 });
 
 test("active local activity GET does not fail before runtime observation", async () => {
@@ -166,7 +183,7 @@ test("cold archived activity GET serves persisted scanner metadata without tail-
   invalidateSessionListCache();
   const warmRes = await GET(new Request("http://localhost/api/session-runs?scope=local&local=1&archived=1"));
   assert.equal(warmRes.status, 200);
-  const sidecarPath = join(agent, "pi-web-session-activity-index.json");
+  const sidecarPath = join(agent, "pi-web-session-branch-activity-index.json");
   await rm(sidecarPath, { force: true });
   invalidateSessionListCache();
   resetSessionScanIndexForTests();
@@ -210,6 +227,52 @@ test("cold archived activity GET serves persisted scanner metadata without tail-
   assert.equal(item.lastRecap?.recap, "Archived recap summary");
   assert.deepEqual(openedTailFiles, [], "cold archived metadata must hit persisted activity sidecar without tail reads");
   assert.deepEqual(openedScanStreams, [], "cold archived listing must hit persisted v2 scanner index without rescanning");
+});
+
+test("archived activity backfill never adopts an abandoned branch recap", async (t) => {
+  const archivedDir = join(agent, "archived_sessions", "recap-branches");
+  await mkdir(archivedDir, { recursive: true });
+  t.after(() => rm(archivedDir, { recursive: true, force: true }));
+  const at = (minute) => `2026-01-01T00:${String(minute).padStart(2, "0")}:00.000Z`;
+  const msg = (id, parentId, minute) => ({ type: "message", id, parentId, timestamp: at(minute), message: { role: "user", content: id } });
+  const recap = (id, parentId, minute, text) => ({ type: "custom", id, parentId, timestamp: at(minute), customType: "session-recap-title:result", data: { recap: text } });
+  for (const hasCurrent of [false, true]) {
+    const id = `archived-recap-${hasCurrent}`;
+    await writeFile(join(archivedDir, `${id}.jsonl`), [
+      header(id, selectedProject), msg("root", null, 1), msg("old", "root", 2),
+      recap("old-recap", "old", 3, "旧分支回顾"), msg("current", "root", 4),
+      ...(hasCurrent ? [recap("current-recap", "current", 5, "当前分支回顾")] : []),
+      recap("late", "old-recap", 6, "旧分支迟到回顾"),
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  }
+  const url = "http://localhost/api/session-runs?scope=local&local=1&archived=1";
+  invalidateSessionListCache();
+  await GET(new Request(url));
+  const legacyPath = join(agent, "pi-web-session-activity-index.json");
+  t.after(() => rm(legacyPath, { force: true }));
+  const legacyEntries = {};
+  for (const hasCurrent of [false, true]) {
+    const path = join(archivedDir, `archived-recap-${hasCurrent}.jsonl`);
+    const fp = await stat(path);
+    legacyEntries[path] = { fp: { size: fp.size, mtimeMs: fp.mtimeMs, ctimeMs: fp.ctimeMs, dev: fp.dev, ino: fp.ino }, activity: { lastRecap: { recap: "旧分支迟到回顾" } } };
+  }
+  await writeFile(legacyPath, JSON.stringify({ version: 1, entries: legacyEntries }));
+  await rm(join(agent, "pi-web-session-branch-activity-index.json"), { force: true });
+  resetSessionScanIndexForTests();
+  invalidateSessionListCache();
+  for (let pass = 0; pass < 2; pass++) {
+    const response = await GET(new Request(url));
+    assert.equal(response.status, 200);
+    const items = (await response.json()).sessions;
+    for (const hasCurrent of [false, true]) {
+      const item = items.find((entry) => entry.session.id === `archived-recap-${hasCurrent}`);
+      assert.ok(item);
+      assert.equal(item.lastRecap?.recap, hasCurrent ? "当前分支回顾" : undefined);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    resetSessionScanIndexForTests();
+    invalidateSessionListCache();
+  }
 });
 
 async function within(promise, message, timeoutMs = 15_000) {
@@ -297,7 +360,8 @@ async function checkMoveDuringFavoriteEnrichment(t, archivedBefore) {
   for (const archived of [true, false]) {
     const fresh = await GET(new Request(url + (archived ? "&archived=1" : "")));
     assert.equal(fresh.status, 200, await fresh.clone().text());
-    assert.equal((await fresh.json()).sessions.find(item => item.session.id === id)?.session.path, archived === !archivedBefore ? destination : undefined);
+    assert.equal((await fresh.json()).sessions.find(item => item.session.id === id)?.session.path,
+      archivedBefore && !archived ? destination : undefined);
   }
 }
 
@@ -336,8 +400,35 @@ test("an older online peer is shown as archive status unavailable, not an author
   const response = await GET(new Request("http://localhost/api/session-runs?scope=all&force=1"));
   assert.equal(response.status, 200, await response.clone().text());
   const body = await response.json();
-  assert.ok(body.archiveStatusUnavailable.includes("old-peer"));
+  assert.deepEqual(body.archiveStatusUnavailable, [{ deviceId: "old-peer", reason: "protocol_unavailable" }]);
+  assert.equal(body.devices.find((device) => device.id === "old-peer")?.online, true);
   assert.equal(body.sessions.some(item => item.session.id === "unsafe"), false);
+});
+
+test("an online peer with malformed archive intents is not mislabeled offline", async (t) => {
+  const previousConfig = process.env.PI_WEB_SESSION_ACTIVITY_CONFIG;
+  const previousFetch = globalThis.fetch;
+  process.env.PI_WEB_SESSION_ACTIVITY_CONFIG = JSON.stringify({ device: { id: "fixture-local" }, peers: [{ id: "bad-peer", name: "Bad", url: "http://bad.invalid" }] });
+  globalThis.fetch = async () => Response.json({ schemaVersion: 1, device: { id: "bad-peer" }, sessions: [], archiveIntents: [{ deviceId: "bad-peer", operationId: "broken", sessionId: "missing", phase: "unknown" }] });
+  t.after(() => { process.env.PI_WEB_SESSION_ACTIVITY_CONFIG = previousConfig; globalThis.fetch = previousFetch; });
+  const response = await GET(new Request("http://localhost/api/session-runs?scope=all&force=1"));
+  assert.equal(response.status, 200, await response.clone().text());
+  const body = await response.json();
+  assert.deepEqual(body.archiveStatusUnavailable, [{ deviceId: "bad-peer", reason: "invalid_response" }]);
+  assert.equal(body.devices.find((device) => device.id === "bad-peer")?.online, true);
+});
+
+test("an unreachable peer keeps an offline transport reason", async (t) => {
+  const previousConfig = process.env.PI_WEB_SESSION_ACTIVITY_CONFIG;
+  const previousFetch = globalThis.fetch;
+  process.env.PI_WEB_SESSION_ACTIVITY_CONFIG = JSON.stringify({ device: { id: "fixture-local" }, peers: [{ id: "offline-peer", name: "Offline", url: "http://offline.invalid" }] });
+  globalThis.fetch = async () => { throw new Error("connect failed"); };
+  t.after(() => { process.env.PI_WEB_SESSION_ACTIVITY_CONFIG = previousConfig; globalThis.fetch = previousFetch; });
+  const response = await GET(new Request("http://localhost/api/session-runs?scope=all&force=1"));
+  assert.equal(response.status, 200, await response.clone().text());
+  const body = await response.json();
+  assert.deepEqual(body.archiveStatusUnavailable, [{ deviceId: "offline-peer", reason: "offline" }]);
+  assert.equal(body.devices.find((device) => device.id === "offline-peer")?.online, false);
 });
 
 test.after(async () => {

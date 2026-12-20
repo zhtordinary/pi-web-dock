@@ -1,12 +1,13 @@
 "use client";
 
 import { useI18n } from "@/hooks/useI18n";
-import { parseContextWindow } from "@/lib/model-context";
+import { parseContextWindow, type ModelDefaultOverrideChange } from "@/lib/model-context";
 
 export interface ModelContextSettings {
   overrides?: Record<string, unknown>;
   disabled: boolean;
   onChange: (modelId: string, value: string | undefined) => void;
+  onDefaultsChange?: (modelId: string, changes: ModelDefaultOverrideChange) => void;
 }
 
 /**

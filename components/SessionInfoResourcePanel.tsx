@@ -4,6 +4,7 @@ import { Fragment, type ReactNode } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { mergeSessionCostSummaries, sessionCostColor, sessionCostPresentation } from "@/lib/session-cost";
 import { formatMetricNumber as formatMetricNumberValue } from "@/lib/format-metric-number";
+import { formatCostAmount, formatCostLowerBound } from "@/lib/session-stats-format";
 import { formatResponseDuration } from "@/lib/response-duration";
 import type { ContextUsage, SessionStatsInfo } from "@/lib/pi-types";
 
@@ -115,8 +116,8 @@ export function SessionInfoResourcePanel({ sessionStats, contextUsage, expandedC
     const status = summary?.status ?? sessionStats.costStatus;
     if ((status === "calculated" || status === "partial") && typeof amount === "number") {
       return status === "partial" && !onlySuggesterPending
-        ? `≥$${(Math.floor(amount * 10_000) / 10_000).toFixed(4)}`
-        : `$${amount.toFixed(4)}`;
+        ? formatCostLowerBound(amount)
+        : formatCostAmount(amount);
     }
     return onlySuggesterPending ? "—" : translate("session.unpriced");
   };

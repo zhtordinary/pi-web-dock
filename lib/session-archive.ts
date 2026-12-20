@@ -1,4 +1,4 @@
-import { cpSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "fs";
+import { cpSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, renameSync, rmSync, rmdirSync, statSync, utimesSync, writeFileSync } from "fs";
 import { createHash } from "crypto";
 import { spawnSync } from "child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from "path";
@@ -6,7 +6,7 @@ import { homedir } from "os";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { withStateFileTransaction } from "./state-file-transaction";
 import { directoryOpenMode, writePrivateFileAtomicSync } from "./atomic-file";
-import type { ArchiveIntentManifest } from "./session-archive-intent";
+import type { ArchiveIntentManifest, SessionMoveDestination, SessionMoveReparentChange } from "./session-archive-intent";
 
 const SESSION_HEADER_MAX_BYTES = 64 * 1024;
 
@@ -143,42 +143,168 @@ export function listSideSessionFiles(parentPath: string, parentSessionId = readS
     .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
     .map((entry) => join(dirname(parentPath), entry.name))
     .filter((path) => resolvePath(path) !== resolvePath(parentPath) && readSideParentSessionId(path) === parentSessionId)
+    .filter((path) => {
+      let header: { type?: unknown; parentSession?: unknown };
+      try { header = JSON.parse(readFirstLine(path) ?? "") as typeof header; }
+      catch { throw new SessionArchiveConflictError(`Side session parent is unavailable: ${path}`); }
+      if (header.type !== "session" || typeof header.parentSession !== "string" || !isAbsolute(header.parentSession)) {
+        throw new SessionArchiveConflictError(`Side session parent is unavailable: ${path}`);
+      }
+      return resolvePath(header.parentSession) === resolvePath(parentPath);
+    })
     .sort();
 }
 
-function sideSessionMovePlan(sourceParentPath: string, targetParentPath: string, parentSessionId: string): SideSessionMove[] {
-  return listSideSessionFiles(sourceParentPath, parentSessionId).map((sourcePath) => ({
-    sourcePath,
-    targetPath: join(dirname(targetParentPath), basename(sourcePath)),
-  }));
-}
-
-function moveSideSessionFiles(
+function moveOwnedSessionFiles(
   sourceParentPath: string,
   targetParentPath: string,
   destination: boolean | "deleted",
 ): void {
   const parentSessionId = readSessionId(targetParentPath) ?? readSessionId(sourceParentPath);
   if (!parentSessionId) return;
-  for (const { sourcePath, targetPath } of sideSessionMovePlan(sourceParentPath, targetParentPath, parentSessionId)) {
-    if (!existsSync(sourcePath)) {
-      if (existsSync(targetPath)) continue;
-      throw new Error(`Side session file not found: ${sourcePath}`);
+  for (const move of ownedSessionPlan(sourceParentPath, targetParentPath, parentSessionId).moves) {
+    if (!existsSync(move.sourcePath)) {
+      if (existsSync(move.targetPath)) continue;
+      throw new Error(`Owned session file not found: ${move.sourcePath}`);
     }
-    movePiSessionFile(sourcePath, destination, [], false, {
-      sourceParentPath,
-      targetParentPath,
+    movePiSessionFile(move.sourcePath, destination, [], false, {
+      sourceParentPath: move.sourceParentPath,
+      targetParentPath: move.targetParentPath,
     });
   }
 }
 
+interface OwnedSessionMove extends SideSessionMove {
+  sourceParentPath: string;
+  targetParentPath: string;
+  kind: "side" | "subagent";
+}
+
+interface NativeSubagentOwner {
+  path: string;
+  parentId: string;
+  parentPath: string;
+  headerParentPath: string;
+}
+
+function sessionLifecycleRoot(filePath: string): string | undefined {
+  const roots = getPiSessionRoots();
+  return [roots.sessionsDir, roots.archivedSessionsDir, roots.deletedSessionsDir].find((root) => isPathInside(resolvePath(filePath), resolvePath(root)));
+}
+
+function sameLifecycleSessionPath(first: string, second: string): boolean {
+  const firstRoot = sessionLifecycleRoot(first);
+  const secondRoot = sessionLifecycleRoot(second);
+  if (!firstRoot || !secondRoot) return resolvePath(first) === resolvePath(second);
+  return relative(resolvePath(firstRoot), resolvePath(first)) === relative(resolvePath(secondRoot), resolvePath(second));
+}
+
+/** Read only the header and the first metadata entry, never the transcript. */
+export function readNativeSubagentOwner(path: string): NativeSubagentOwner | undefined {
+  const fd = openSync(path, "r");
+  try {
+    const chunks: Buffer[] = [];
+    let length = 0;
+    let text = "";
+    while (length < 16 * 1024 * 1024) {
+      const buffer = Buffer.allocUnsafe(Math.min(SESSION_HEADER_MAX_BYTES, 16 * 1024 * 1024 - length));
+      const bytes = readSync(fd, buffer, 0, buffer.length, length);
+      if (!bytes) break;
+      length += bytes;
+      chunks.push(buffer.subarray(0, bytes));
+      text = Buffer.concat(chunks).toString("utf8");
+      const firstEnd = text.indexOf("\n");
+      if (firstEnd < 0) return undefined;
+      const secondEnd = text.indexOf("\n", firstEnd + 1);
+      const second = text.slice(firstEnd + 1, secondEnd < 0 ? undefined : secondEnd);
+      if (secondEnd < 0 && second.length < 256 && bytes === buffer.length) continue;
+      if (!second.includes('"pi-web:subagent"')) return undefined;
+      if (secondEnd < 0 && bytes === buffer.length) continue;
+      let header: { type?: unknown; id?: unknown; parentSession?: unknown };
+      let metadata: { type?: unknown; customType?: unknown; data?: { version?: unknown; parentSessionId?: unknown; parentSessionPath?: unknown } };
+      try { header = JSON.parse(text.slice(0, firstEnd)) as typeof header; metadata = JSON.parse(second) as typeof metadata; }
+      catch { throw new SessionArchiveConflictError(`Cannot read subagent ownership: ${path}`); }
+      if (metadata.type !== "custom" || metadata.customType !== "pi-web:subagent") return undefined;
+      const data = metadata.data;
+      if (header.type !== "session" || typeof header.id !== "string" || !header.id
+        || !data || data.version !== 1 || typeof data.parentSessionId !== "string" || !data.parentSessionId) {
+        throw new SessionArchiveConflictError(`Invalid subagent ownership: ${path}`);
+      }
+      return { path, parentId: data.parentSessionId, parentPath: typeof data.parentSessionPath === "string" ? data.parentSessionPath : "", headerParentPath: typeof header.parentSession === "string" ? header.parentSession : "" };
+    }
+    throw new SessionArchiveConflictError(`Subagent ownership metadata exceeds the limit: ${path}`);
+  } finally { closeSync(fd); }
+}
+
+/** Discover Reader-owned subagents from their first persisted metadata entry. */
+function nativeSubagentsByParent(root: string): Map<string, NativeSubagentOwner[]> {
+  const byParent = new Map<string, NativeSubagentOwner[]>();
+  let projects;
+  try { projects = readdirSync(root, { withFileTypes: true }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return byParent; throw error; }
+  for (const project of projects) {
+    if (!project.isDirectory() || project.isSymbolicLink()) continue;
+    const directory = join(root, project.name);
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.isSymbolicLink() || !entry.name.endsWith(".jsonl")) continue;
+      const owner = readNativeSubagentOwner(join(directory, entry.name));
+      if (!owner) continue;
+      const owned = byParent.get(owner.parentId) ?? [];
+      owned.push(owner);
+      byParent.set(owner.parentId, owned);
+    }
+  }
+  return byParent;
+}
+
+/** Resolve only physically owned trees, Side sessions, and explicitly marked Reader subagents. */
+function ownedSessionPlan(sourcePath: string, targetPath: string, parentSessionId?: string): { files: string[]; moves: OwnedSessionMove[] } {
+  const sourceRoot = sessionLifecycleRoot(sourcePath);
+  const targetRoot = sessionLifecycleRoot(targetPath);
+  if (!sourceRoot || !targetRoot) throw new SessionArchiveConflictError("Session family is outside its lifecycle root");
+  const nativeByParent = nativeSubagentsByParent(sourceRoot);
+  const files: string[] = [];
+  const moves: OwnedSessionMove[] = [];
+  const seen = new Set<string>();
+  const visit = (rootPath: string, rootTarget: string, knownId?: string) => {
+    const tree = rootPath.replace(/\.jsonl$/, "");
+    const targetTree = rootTarget.replace(/\.jsonl$/, "");
+    const members = [rootPath, ...listSessionFiles(tree)].sort();
+    for (const member of members) {
+      const key = resolvePath(member);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      files.push(member);
+      const id = member === rootPath ? knownId ?? readSessionId(member) : readSessionId(member);
+      if (!id) continue;
+      const memberTarget = member === rootPath ? rootTarget : join(targetTree, relative(tree, member));
+      const native = (nativeByParent.get(id) ?? []).filter((child) => {
+        const matches = isAbsolute(child.parentPath) && isAbsolute(child.headerParentPath)
+          && sameLifecycleSessionPath(child.parentPath, member) && sameLifecycleSessionPath(child.headerParentPath, member);
+        if (!matches && existsSync(member)) throw new SessionArchiveConflictError(`Subagent parent identity conflicts with its path: ${child.path}`);
+        return matches;
+      });
+      const children: Array<{ path: string; kind: "side" | "subagent" }> = [
+        ...listSideSessionFiles(member, id).map((path) => ({ path, kind: "side" as const })),
+        ...native.map(({ path }) => ({ path, kind: "subagent" as const })),
+      ];
+      for (const child of children.sort((a, b) => a.path.localeCompare(b.path))) {
+        if (seen.has(resolvePath(child.path)) || isPathInside(child.path, tree)) continue;
+        const childTarget = sourceRoot === targetRoot
+          ? join(dirname(memberTarget), basename(child.path))
+          : join(targetRoot, relative(sourceRoot, child.path));
+        moves.push({ sourcePath: child.path, targetPath: childTarget, sourceParentPath: member, targetParentPath: memberTarget, kind: child.kind });
+        visit(child.path, childTarget);
+      }
+      if (files.length > 10_000) throw new SessionArchiveConflictError("Session family exceeds the manifest limit");
+    }
+  };
+  visit(sourcePath, targetPath, parentSessionId);
+  return { files, moves };
+}
+
 export function sessionArchiveFiles(filePath: string, parentSessionId?: string): string[] {
-  const sideFiles = listSideSessionFiles(filePath, parentSessionId);
-  return [
-    filePath,
-    ...listSessionFiles(filePath.replace(/\.jsonl$/, "")),
-    ...sideFiles.flatMap((sidePath) => [sidePath, ...listSessionFiles(sidePath.replace(/\.jsonl$/, ""))]),
-  ];
+  return ownedSessionPlan(filePath, filePath, parentSessionId).files;
 }
 
 const RECENT_SESSION_WRITE_GUARD_MS = 60_000;
@@ -233,6 +359,34 @@ export class SessionArchiveConflictError extends Error {
     super(message);
     this.name = "SessionArchiveConflictError";
   }
+}
+
+/** Rewrite persisted cwd fields without changing file permissions or timestamps. */
+export function rewriteSessionCwd(filePath: string, targetCwd: string): boolean {
+  const stat = lstatSync(filePath);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+    throw new SessionArchiveConflictError(`Session file is not an independent regular file: ${filePath}`);
+  }
+  const original = readFileSync(filePath, "utf8");
+  let changed = false;
+  const next = original.split(/\r?\n/).map((line) => {
+    if (!line.trim()) return line;
+    try {
+      const value = JSON.parse(line) as { cwd?: unknown };
+      if (value && typeof value === "object" && typeof value.cwd === "string" && value.cwd !== targetCwd) {
+        value.cwd = targetCwd;
+        changed = true;
+        return JSON.stringify(value);
+      }
+    } catch {
+      // Preserve malformed or non-JSON lines exactly.
+    }
+    return line;
+  }).join("\n");
+  if (!changed) return false;
+  writePrivateFileAtomicSync(filePath, next, stat.mode & 0o777);
+  utimesSync(filePath, stat.atime, stat.mtime);
+  return true;
 }
 
 export function sessionFileWriteGuardRemainingMs(filePath: string): number {
@@ -308,8 +462,21 @@ function collectSessionHeaderPatch(
   } catch {
     return undefined;
   }
-  if (header.type !== "session" || header.parentSession !== sourceParentPath) return undefined;
-  const rest = newline === -1 ? "\n" : content.slice(newline);
+  if (header.type !== "session" || typeof header.parentSession !== "string" || !sameLifecycleSessionPath(header.parentSession, sourceParentPath)) return undefined;
+  let rest = newline === -1 ? "\n" : content.slice(newline);
+  const secondEnd = rest.indexOf("\n", 1);
+  const second = secondEnd < 0 ? rest.slice(1) : rest.slice(1, secondEnd);
+  if (second.includes('"pi-web:subagent"')) {
+    let entry: { type?: unknown; customType?: unknown; data?: { parentSessionPath?: unknown } };
+    try { entry = JSON.parse(second) as typeof entry; }
+    catch { throw new SessionArchiveConflictError(`Cannot read subagent metadata: ${sourcePath}`); }
+    if (entry.type === "custom" && entry.customType === "pi-web:subagent") {
+      if (!entry.data || typeof entry.data.parentSessionPath !== "string" || !sameLifecycleSessionPath(entry.data.parentSessionPath, sourceParentPath)) {
+        throw new SessionArchiveConflictError(`Subagent parent metadata changed: ${sourcePath}`);
+      }
+      rest = `\n${JSON.stringify({ ...entry, data: { ...entry.data, parentSessionPath: targetParentPath } })}${secondEnd < 0 ? "\n" : rest.slice(secondEnd)}`;
+    }
+  }
   return {
     targetPath,
     content: `${JSON.stringify({ ...header, parentSession: targetParentPath })}${rest}`,
@@ -547,45 +714,54 @@ function archiveTreeDigest(root: string, ignored: Set<string>, expectedFiles = n
   return sha256(JSON.stringify(entries));
 }
 
-/** Capture the complete session family before a recoverable archive move. */
-export function prepareArchiveManifest(sourcePath: string, targetPath: string): ArchiveIntentManifest {
+/** Capture the complete session family before a recoverable session move. */
+export function prepareSessionMoveManifest(
+  sourcePath: string,
+  targetPath: string,
+  destination: SessionMoveDestination,
+  reparentedChildren: readonly SessionReparentChange[] = [],
+): ArchiveIntentManifest {
   const roots = getPiSessionRoots();
-  const rel = getRelativePathIfInside(sourcePath, roots.sessionsDir);
-  if (!rel || resolvePath(targetPath) !== resolvePath(join(roots.archivedSessionsDir, rel))) {
-    throw new SessionArchiveConflictError("Archive source and target do not describe the same session");
+  const sourceRoot = destination === "archive"
+    ? roots.sessionsDir
+    : isPathInside(sourcePath, roots.archivedSessionsDir) ? roots.archivedSessionsDir : roots.sessionsDir;
+  const targetRoot = destination === "archive" ? roots.archivedSessionsDir : roots.deletedSessionsDir;
+  const rel = getRelativePathIfInside(sourcePath, sourceRoot);
+  if (!rel || resolvePath(targetPath) !== resolvePath(join(targetRoot, rel))) {
+    throw new SessionArchiveConflictError("Session move source and target do not describe the same session");
   }
   const parentId = readSessionId(sourcePath);
-  if (!parentId) throw new SessionArchiveConflictError("Archive parent identity is unavailable");
+  if (!parentId) throw new SessionArchiveConflictError("Session move parent identity is unavailable");
   const members = readSessionArchiveMembers(sourcePath, parentId);
-  const sides = sideSessionMovePlan(sourcePath, targetPath, parentId);
+  const owned = ownedSessionPlan(sourcePath, targetPath, parentId).moves;
   const patches = new Map<string, SessionHeaderPatch>();
   const treePaths: Array<{ sourcePath: string; targetPath: string }> = [];
-  for (const root of [{ sourcePath, targetPath }, ...sides]) {
-    if (archiveEntryExists(root.targetPath)) throw new SessionArchiveConflictError("Archive target already exists");
-    if (root.sourcePath !== sourcePath) {
-      const patch = collectSessionHeaderPatch(root.sourcePath, root.targetPath, sourcePath, targetPath);
+  for (const root of [{ sourcePath, targetPath }, ...owned]) {
+    if (archiveEntryExists(root.targetPath)) throw new SessionArchiveConflictError("Session move target already exists");
+    if ("sourceParentPath" in root) {
+      const patch = collectSessionHeaderPatch(root.sourcePath, root.targetPath, root.sourceParentPath, root.targetParentPath);
       if (patch) patches.set(root.targetPath, patch);
     }
     const sourceTree = root.sourcePath.replace(/\.jsonl$/, "");
     const targetTree = root.targetPath.replace(/\.jsonl$/, "");
     if (!archiveEntryExists(sourceTree)) continue;
-    if (!isRealDirectory(sourceTree)) throw new SessionArchiveConflictError("Archive child tree is not a directory");
+    if (!isRealDirectory(sourceTree)) throw new SessionArchiveConflictError("Session move child tree is not a directory");
     if (!hasPersistentSessionFiles(sourceTree)) {
-      if (!isIgnorableWriterResidue(sourceTree)) throw new SessionArchiveConflictError("Archive child tree contains unclassified data");
+      if (!isIgnorableWriterResidue(sourceTree)) throw new SessionArchiveConflictError("Session move child tree contains unclassified data");
       continue;
     }
-    if (archiveEntryExists(targetTree)) throw new SessionArchiveConflictError("Archive child tree target is not empty");
+    if (archiveEntryExists(targetTree)) throw new SessionArchiveConflictError("Session move child tree target is not empty");
     treePaths.push({ sourcePath: sourceTree, targetPath: targetTree });
     for (const patch of collectSessionHeaderPatches(sourceTree, targetTree, root.sourcePath, root.targetPath)) patches.set(patch.targetPath, patch);
   }
   const entries = [...members].map(([path, id]) => {
-    const memberRel = getRelativePathIfInside(path, roots.sessionsDir);
-    if (!memberRel) throw new SessionArchiveConflictError("Archive member is outside the active session root");
-    const target = join(roots.archivedSessionsDir, memberRel);
-    if (archiveEntryExists(target)) throw new SessionArchiveConflictError("Archive member target already exists");
+    const memberRel = getRelativePathIfInside(path, sourceRoot);
+    if (!memberRel) throw new SessionArchiveConflictError("Session move member is outside its source root");
+    const target = join(targetRoot, memberRel);
+    if (archiveEntryExists(target)) throw new SessionArchiveConflictError("Session move member target already exists");
     const original = readFileSync(path);
     const patch = patches.get(target);
-    if (patch && !Buffer.from(patch.previousContent, "utf8").equals(original)) throw new SessionArchiveConflictError("Archive member changed while preparing its manifest");
+    if (patch && !Buffer.from(patch.previousContent, "utf8").equals(original)) throw new SessionArchiveConflictError("Session move member changed while preparing its manifest");
     return { id, sourcePath: path, targetPath: target, sourceSha256: sha256(original), targetSha256: sha256(patch?.content ?? original) };
   });
   const ignored = archiveWriterSidecars({ members: entries }, "source");
@@ -596,29 +772,53 @@ export function prepareArchiveManifest(sourcePath: string, targetPath: string): 
     sourceSha256: archiveTreeDigest(tree.sourcePath, ignored, sourceFiles),
     targetSha256: archiveTreeDigest(tree.sourcePath, ignored, targetFiles),
   }));
-  return { sourcePath, targetPath, members: entries, trees };
+  return {
+    sourcePath,
+    targetPath,
+    members: entries,
+    trees,
+    destination,
+    ...(reparentedChildren.length ? { reparentedChildren: [...reparentedChildren] } : {}),
+  };
+}
+
+export function prepareArchiveManifest(sourcePath: string, targetPath: string): ArchiveIntentManifest {
+  return prepareSessionMoveManifest(sourcePath, targetPath, "archive");
 }
 
 /** Recheck the original family or its target without guessing about partial moves. */
-export function verifyArchiveManifest(manifest: ArchiveIntentManifest, location: "source" | "target"): boolean {
+export function verifySessionMoveManifest(manifest: ArchiveIntentManifest, location: "source" | "target"): boolean {
   const roots = getPiSessionRoots();
-  const rel = getRelativePathIfInside(manifest.sourcePath, roots.sessionsDir);
-  if (!rel || resolvePath(manifest.targetPath) !== resolvePath(join(roots.archivedSessionsDir, rel))) return false;
+  const destination = manifest.destination ?? "archive";
+  const targetRoot = destination === "delete" ? roots.deletedSessionsDir : roots.archivedSessionsDir;
+  const sourceRoot = destination === "archive"
+    ? roots.sessionsDir
+    : isPathInside(manifest.sourcePath, roots.archivedSessionsDir) ? roots.archivedSessionsDir : roots.sessionsDir;
+  const rel = getRelativePathIfInside(manifest.sourcePath, sourceRoot);
+  if (!rel || resolvePath(manifest.targetPath) !== resolvePath(join(targetRoot, rel))) return false;
+  const manifestTreeTargets = new Set(manifest.trees.map((tree) => resolvePath(tree.targetPath)));
+  const coveredByManifestTree = (treePath: string) => {
+    const resolved = resolvePath(treePath);
+    return manifestTreeTargets.has(resolved) || [...manifestTreeTargets].some((root) => isPathInside(resolved, root));
+  };
   for (const member of manifest.members) {
-    const memberRel = getRelativePathIfInside(member.sourcePath, roots.sessionsDir);
-    if (!memberRel || resolvePath(member.targetPath) !== resolvePath(join(roots.archivedSessionsDir, memberRel))) return false;
+    const memberRel = getRelativePathIfInside(member.sourcePath, sourceRoot);
+    if (!memberRel || resolvePath(member.targetPath) !== resolvePath(join(targetRoot, memberRel))) return false;
     const path = location === "source" ? member.sourcePath : member.targetPath;
     const opposite = location === "source" ? member.targetPath : member.sourcePath;
     try {
       const oppositeTree = opposite.replace(/\.jsonl$/, "");
+      const pathTree = path.replace(/\.jsonl$/, "");
       if (archiveEntryExists(opposite) || (archiveEntryExists(oppositeTree) && !isIgnorableWriterResidue(oppositeTree))
+        || (location === "target" && !coveredByManifestTree(pathTree)
+          && archiveEntryExists(pathTree) && !isIgnorableWriterResidue(pathTree))
         || !lstatSync(path).isFile() || readSessionId(path) !== member.id
         || sha256(readFileSync(path)) !== (location === "source" ? member.sourceSha256 : member.targetSha256)) return false;
     } catch { return false; }
   }
   for (const tree of manifest.trees) {
-    const treeRel = getRelativePathIfInside(tree.sourcePath, roots.sessionsDir);
-    if (!treeRel || resolvePath(tree.targetPath) !== resolvePath(join(roots.archivedSessionsDir, treeRel))) return false;
+    const treeRel = getRelativePathIfInside(tree.sourcePath, sourceRoot);
+    if (!treeRel || resolvePath(tree.targetPath) !== resolvePath(join(targetRoot, treeRel))) return false;
     const path = location === "source" ? tree.sourcePath : tree.targetPath;
     const opposite = location === "source" ? tree.targetPath : tree.sourcePath;
     if (!isRealDirectory(path) || (archiveEntryExists(opposite) && !isIgnorableWriterResidue(opposite))) return false;
@@ -626,14 +826,54 @@ export function verifyArchiveManifest(manifest: ArchiveIntentManifest, location:
       if (archiveTreeDigest(path, archiveWriterSidecars(manifest, location)) !== (location === "source" ? tree.sourceSha256 : tree.targetSha256)) return false;
     } catch { return false; }
   }
+  for (const change of manifest.reparentedChildren ?? []) {
+    try {
+      if (!lstatSync(change.path).isFile() || readFileSync(change.path, "utf8") !== (location === "source" ? change.originalContent : change.nextContent)) return false;
+    } catch { return false; }
+  }
   const parent = manifest.members.find((member) => member.sourcePath === manifest.sourcePath && member.targetPath === manifest.targetPath);
   if (!parent) return false;
   try {
-    const current = readSessionArchiveMembers(location === "source" ? manifest.sourcePath : manifest.targetPath, parent.id);
-    const opposite = readSessionArchiveMembers(location === "source" ? manifest.targetPath : manifest.sourcePath, parent.id);
-    return opposite.size === 0 && current.size === manifest.members.length
-      && manifest.members.every((member) => current.get(location === "source" ? member.sourcePath : member.targetPath) === member.id);
+    const sourceMembers = readSessionArchiveMembers(manifest.sourcePath, parent.id);
+    const targetMembers = readSessionArchiveMembers(manifest.targetPath, parent.id);
+    const manifestTargets = new Map(manifest.members.map((member) => [resolvePath(member.targetPath), member.id]));
+    const manifestIds = new Set(manifest.members.map((member) => member.id));
+    const targetById = new Map(manifest.members.map((member) => [member.id, resolvePath(member.targetPath)]));
+    if (targetById.size !== manifest.members.length || listSessionFiles(targetRoot).some((path) => {
+      const id = readSessionId(path);
+      return id && targetById.has(id) && targetById.get(id) !== resolvePath(path);
+    })) return false;
+    let unmanifestedOwnedPaths: Set<string> | undefined;
+    let unmanifestedOwnedTrees: string[] | undefined;
+    const isIndependentOwned = (filePath: string, id: string) => {
+      if (manifestIds.has(id)) return false;
+      if (!unmanifestedOwnedPaths) {
+        const owned = ownedSessionPlan(manifest.targetPath, manifest.targetPath, parent.id).moves
+          .map((move) => move.sourcePath)
+          .filter((path) => !manifestTargets.has(resolvePath(path)));
+        unmanifestedOwnedPaths = new Set(owned.map((path) => resolvePath(path)));
+        unmanifestedOwnedTrees = owned.map((path) => resolvePath(path.replace(/\.jsonl$/, "")));
+      }
+      const resolved = resolvePath(filePath);
+      return unmanifestedOwnedPaths.has(resolved) || unmanifestedOwnedTrees!.some((tree) => isPathInside(resolved, tree));
+    };
+    const targetValid = [...targetMembers.entries()].every(([filePath, id]) => {
+      const expectedId = manifestTargets.get(resolvePath(filePath));
+      if (expectedId !== undefined) return location === "target" && id === expectedId;
+      return isIndependentOwned(filePath, id);
+    });
+    if (!targetValid) return false;
+    if (location === "source") {
+      return sourceMembers.size === manifest.members.length
+        && manifest.members.every((member) => sourceMembers.get(member.sourcePath) === member.id);
+    }
+    return sourceMembers.size === 0
+      && manifest.members.every((member) => targetMembers.get(member.targetPath) === member.id);
   } catch { return false; }
+}
+
+export function verifyArchiveManifest(manifest: ArchiveIntentManifest, location: "source" | "target"): boolean {
+  return verifySessionMoveManifest({ ...manifest, destination: "archive" }, location);
 }
 
 function syncArchivePath(path: string, directory = false): void {
@@ -644,8 +884,13 @@ function syncArchivePath(path: string, directory = false): void {
 }
 
 /** Flush the verified family and both directory chains before recording success. */
-export function syncArchiveManifest(manifest: ArchiveIntentManifest): void {
+export function syncSessionMoveManifest(manifest: ArchiveIntentManifest): void {
   const roots = getPiSessionRoots();
+  const destination = manifest.destination ?? "archive";
+  const sourceRoot = destination === "archive"
+    ? roots.sessionsDir
+    : isPathInside(manifest.sourcePath, roots.archivedSessionsDir) ? roots.archivedSessionsDir : roots.sessionsDir;
+  const targetRoot = destination === "delete" ? roots.deletedSessionsDir : roots.archivedSessionsDir;
   const files = new Set(manifest.members.map((member) => member.targetPath));
   const treeDirectories: string[] = [];
   for (const tree of manifest.trees) {
@@ -681,15 +926,24 @@ export function syncArchiveManifest(manifest: ArchiveIntentManifest): void {
   }
   for (const directory of treeDirectories.reverse()) syncArchivePath(directory, true);
   const directories = new Set<string>();
-  for (const [path, root] of [[manifest.sourcePath, roots.sessionsDir], [manifest.targetPath, roots.archivedSessionsDir]] as const) {
-    let directory = dirname(path);
-    while (isPathInside(directory, root)) { directories.add(directory); directory = dirname(directory); }
-    directories.add(root);
+  for (const member of manifest.members) {
+    for (const [path, root] of [[member.sourcePath, sourceRoot], [member.targetPath, targetRoot]] as const) {
+      let directory = dirname(path);
+      while (isPathInside(directory, root)) {
+        if (existsSync(directory)) directories.add(directory);
+        directory = dirname(directory);
+      }
+      directories.add(root);
+    }
   }
   for (const directory of directories) syncArchivePath(directory, true);
 }
 
-/** Verify archive move completed without leaving an active-path residue. */
+export function syncArchiveManifest(manifest: ArchiveIntentManifest): void {
+  syncSessionMoveManifest({ ...manifest, destination: "archive" });
+}
+
+/** Verify a completed session move without leaving an active-path residue. */
 export function verifySessionMove(sourcePath: string, targetPath: string): void {
   if (existsSync(sourcePath)) {
     throw new SessionArchiveConflictError(`Session source reappeared during archive: ${sourcePath}`);
@@ -700,11 +954,7 @@ export function verifySessionMove(sourcePath: string, targetPath: string): void 
 }
 
 /** Direct sibling rewrite captured by the parent delete transaction. */
-export type SessionReparentChange = {
-  path: string;
-  originalContent: string;
-  nextContent: string;
-};
+export type SessionReparentChange = SessionMoveReparentChange;
 
 /** Permanently remove parent session and its filesystem-owned child tree as one guarded operation. */
 export function deletePiSessionTree(
@@ -990,6 +1240,7 @@ export function movePiSessionFile(
   siblingChanges: readonly SessionReparentChange[] = [],
   includeSideSessions = true,
   parentLink?: SessionParentLinkRewrite,
+  targetPathOverride?: string,
 ): string {
   const { sessionsDir, archivedSessionsDir, deletedSessionsDir } = getPiSessionRoots();
   let targetRoot = sessionsDir;
@@ -1004,18 +1255,18 @@ export function movePiSessionFile(
   for (const root of roots) {
     const rel = getRelativePathIfInside(filePath, root.dirPath);
     if (rel == null) continue;
-    if (root.isTarget) {
+    if (root.isTarget && !targetPathOverride) {
       if (includeSideSessions) {
         const sourceRoots = root.dirPath === deletedSessionsDir
           ? [sessionsDir, archivedSessionsDir]
           : [root.dirPath === sessionsDir ? archivedSessionsDir : sessionsDir];
         for (const sourceRoot of sourceRoots) {
-          moveSideSessionFiles(join(sourceRoot, rel), filePath, destination);
+          moveOwnedSessionFiles(join(sourceRoot, rel), filePath, destination);
         }
       }
       return filePath;
     }
-    const targetPath = join(targetRoot, rel);
+    const targetPath = targetPathOverride ? resolvePath(targetPathOverride) : join(targetRoot, rel);
     const sourceChildRoot = join(dirname(filePath), basename(filePath, ".jsonl"));
     const sourceChildRootExists = existsSync(sourceChildRoot);
     if (sourceChildRootExists && !isRealDirectory(sourceChildRoot)) {
@@ -1026,25 +1277,40 @@ export function movePiSessionFile(
     if (targetChildRootExists && !isRealDirectory(targetChildRoot)) {
       throw new Error(`Session child ${targetLabel} target is not a directory: ${targetChildRoot}`);
     }
+    if (targetPathOverride && targetChildRootExists) {
+      throw new SessionArchiveConflictError(`Session child ${targetLabel} target already exists: ${targetChildRoot}`);
+    }
+    const sourceSidecar = `${filePath}.acp.json`;
+    const targetSidecar = `${targetPath}.acp.json`;
+    const sourceSidecarExists = Boolean(targetPathOverride && existsSync(sourceSidecar));
+    if (sourceSidecarExists) {
+      const sidecarStat = lstatSync(sourceSidecar);
+      if (!sidecarStat.isFile() || sidecarStat.isSymbolicLink() || sidecarStat.nlink !== 1) {
+        throw new SessionArchiveConflictError(`Session sidecar is not an independent regular file: ${sourceSidecar}`);
+      }
+    }
+    if (targetPathOverride && existsSync(targetSidecar)) {
+      throw new SessionArchiveConflictError(`Session sidecar target already exists: ${targetSidecar}`);
+    }
     const sourceChildHasPersistentFiles = hasPersistentSessionFiles(sourceChildRoot);
     const targetChildHasPersistentFiles = hasPersistentSessionFiles(targetChildRoot);
     if (!existsSync(filePath)) {
       if (existsSync(targetPath)) {
-        if (includeSideSessions) moveSideSessionFiles(filePath, targetPath, destination);
+        if (includeSideSessions) moveOwnedSessionFiles(filePath, targetPath, destination);
         return targetPath;
       }
       throw new Error(`Session file not found: ${filePath}`);
     }
     const sessionId = readSessionId(filePath);
     const sideMoves = includeSideSessions && sessionId
-      ? sideSessionMovePlan(filePath, targetPath, sessionId)
+      ? ownedSessionPlan(filePath, targetPath, sessionId).moves
       : [];
     const sourceLocation: boolean | "deleted" = root.dirPath === deletedSessionsDir
       ? "deleted"
       : root.dirPath === archivedSessionsDir;
     if (sessionId) {
       const otherTargetPaths = findSessionFilesById(targetRoot, sessionId)
-        .filter((candidate) => candidate !== targetPath);
+        .filter((candidate) => candidate !== targetPath && candidate !== filePath);
       if (otherTargetPaths.length > 0) {
         throw new SessionArchiveConflictError(
           `Session ${targetLabel} target has duplicate ID ${sessionId}: ${otherTargetPaths.join(", ")}`,
@@ -1072,7 +1338,7 @@ export function movePiSessionFile(
           // target proves the bundle move completed; writer sidecars alone do
           // not make the move ambiguous.
           quarantineArchiveCollision(filePath, "stale-fragment");
-          if (includeSideSessions) moveSideSessionFiles(filePath, targetPath, destination);
+          if (includeSideSessions) moveOwnedSessionFiles(filePath, targetPath, destination);
           return targetPath;
         } else {
           throw new SessionArchiveConflictError(`Session child ${targetLabel} target already exists: ${targetChildRoot}`);
@@ -1084,7 +1350,7 @@ export function movePiSessionFile(
         throw new SessionArchiveConflictError(`Session child ${targetLabel} target already exists: ${targetChildRoot}`);
       } else {
         const reconciled = reconcileDuplicateSessionFile(filePath, targetPath);
-        if (includeSideSessions) moveSideSessionFiles(filePath, targetPath, destination);
+        if (includeSideSessions) moveOwnedSessionFiles(filePath, targetPath, destination);
         return reconciled;
       }
     }
@@ -1114,9 +1380,10 @@ export function movePiSessionFile(
     ];
     const appliedPatches: SessionHeaderPatch[] = [];
     const movedChildEntries: MovedChildEntry[] = [];
-    const movedSideSessions: SideSessionMove[] = [];
+    const movedSideSessions: OwnedSessionMove[] = [];
     let parentMoved = false;
     let childMoved = false;
+    let sidecarMoved = false;
     try {
       for (const change of siblingChanges) {
         let currentContent: string;
@@ -1136,6 +1403,10 @@ export function movePiSessionFile(
       }
       renameSync(filePath, targetPath);
       parentMoved = true;
+      if (sourceSidecarExists) {
+        renameSync(sourceSidecar, targetSidecar);
+        sidecarMoved = true;
+      }
       for (const patch of patches) {
         let currentContent: string;
         try { currentContent = readFileSync(patch.targetPath, "utf8"); }
@@ -1154,9 +1425,9 @@ export function movePiSessionFile(
           throw new Error(`Side session file not found: ${sideMove.sourcePath}`);
         }
         const moved = movePiSessionFile(sideMove.sourcePath, destination, [], false, {
-          sourceParentPath: filePath,
-          targetParentPath: targetPath,
-        });
+          sourceParentPath: sideMove.sourceParentPath,
+          targetParentPath: sideMove.targetParentPath,
+        }, targetPathOverride ? sideMove.targetPath : undefined);
         if (moved === sideMove.targetPath && !existsSync(sideMove.sourcePath)) movedSideSessions.push(sideMove);
       }
     } catch (error) {
@@ -1164,9 +1435,9 @@ export function movePiSessionFile(
       for (const sideMove of [...movedSideSessions].reverse()) {
         try {
           movePiSessionFile(sideMove.targetPath, sourceLocation, [], false, {
-            sourceParentPath: targetPath,
-            targetParentPath: filePath,
-          });
+            sourceParentPath: sideMove.targetParentPath,
+            targetParentPath: sideMove.sourceParentPath,
+          }, targetPathOverride ? sideMove.sourcePath : undefined);
         } catch (restoreError) {
           sideRestoreErrors.push(String(restoreError));
         }
@@ -1183,6 +1454,9 @@ export function movePiSessionFile(
       if (childMoved) {
         try { moveChildRootWithWindowsFallback(targetChildRoot, sourceChildRoot); } catch { /* preserve original error */ }
       }
+      if (sidecarMoved) {
+        try { renameSync(targetSidecar, sourceSidecar); } catch { /* preserve original error */ }
+      }
       if (parentMoved) {
         try { renameSync(targetPath, filePath); } catch { /* preserve original error */ }
       }
@@ -1196,6 +1470,30 @@ export function movePiSessionFile(
     return targetPath;
   }
   throw new Error(`Session file is not under sessions, archived_sessions, or deleted_sessions: ${filePath}`);
+}
+
+/** Move a session bundle to an explicit project path while preserving its lifecycle root. */
+export function movePiSessionFileToPath(
+  filePath: string,
+  targetPath: string,
+  includeSideSessions = true,
+  parentLink?: SessionParentLinkRewrite,
+): string {
+  const roots = getPiSessionRoots();
+  const source = resolvePath(filePath);
+  const target = resolvePath(targetPath);
+  if (source === target) return filePath;
+  const sourceRoot = [roots.sessionsDir, roots.archivedSessionsDir, roots.deletedSessionsDir]
+    .find((root) => getRelativePathIfInside(source, root) !== null);
+  const targetRoot = [roots.sessionsDir, roots.archivedSessionsDir, roots.deletedSessionsDir]
+    .find((root) => getRelativePathIfInside(target, root) !== null);
+  if (!sourceRoot || !targetRoot) {
+    throw new SessionArchiveConflictError("Session project move must stay inside a Pi lifecycle root");
+  }
+  const destination: boolean | "deleted" = targetRoot === roots.deletedSessionsDir
+    ? "deleted"
+    : targetRoot === roots.archivedSessionsDir;
+  return movePiSessionFile(filePath, destination, [], includeSideSessions, parentLink, targetPath);
 }
 
 /** Move a session bundle into TokenMonitor's recoverable deleted_sessions root. */

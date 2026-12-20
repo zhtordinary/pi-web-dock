@@ -10,23 +10,22 @@ import {
   type Model as PiModel,
   type ModelsSimpleStreamOptions,
 } from "@earendil-works/pi-ai";
-import { createAgentSessionFromServices, createEventBus, getAgentDir, initTheme, SessionManager, SettingsManager, Theme, type AgentSession, type EventBus, type SessionEntry as PiSessionEntry, type SessionMessageEntry as NativeSessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import { createAgentSessionFromServices, createEventBus, getAgentDir, initTheme, SessionManager, SettingsManager, Theme, type AgentSession, type EventBus, type ModelRuntime, type SessionEntry as PiSessionEntry, type SessionMessageEntry as NativeSessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { createReaderAgentSessionServices, invalidateModelRuntimeWithExtensions } from "./model-runtime";
+import { notifySessionAwaiting } from "./web-push";
 import { installCodexCacheAffinityTransport } from "./codex-cache-affinity";
-import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { createHash, randomUUID } from "crypto";
 import { AsyncLocalStorage } from "async_hooks";
 import { historyEntryOrderKey, historyClientMessageIds, CLIENT_MESSAGE_CUSTOM_TYPE } from "./transcript-order";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { homedir } from "os";
-import { resolve, relative, isAbsolute } from "path";
+import { resolve, relative, isAbsolute, dirname } from "path";
 import lockfile from "proper-lockfile";
 import { acquireSessionRuntimeOwnership, type SessionRuntimeOwnership } from "./session-runtime-ownership";
 import { recordSessionMessageOutcome } from "./session-messages";
 import type { ContextUsage } from "./pi-types";
 import { validateAgentImages } from "./image-attachments";
 import { ReaderQueueIdentity } from "./reader-queue-identity";
-import { assertUserQueueRecall } from "./queued-draft";
 import { readQueueRecallResult, prepareQueueRecall, commitQueueRecall, settleQueueRecallReceipts, type QueueRecallSettlement, type QueueRecallIdentity, type QueueRecallResult } from "./queue-recall-store";
 import {
   MAX_AUTO_ATTEMPTS,
@@ -40,6 +39,7 @@ import {
   turnSchedulerKey,
   type SchedulerState,
 } from "./continue-logic";
+import { writeUnflushedSession } from "./session-file-write";
 import { invalidateModelsCache } from "./models-cache";
 import {
   buildQuestionAnalysisContext,
@@ -61,7 +61,9 @@ import {
   type QuestionRewriteResult,
 } from "./question-analysis";
 import { priceQuestionAnalysis } from "./question-analysis-cost";
+import { readQuestionAnalysisModelSetting } from "./question-analysis-model-settings";
 import { priceTokenUsage } from "./billing";
+import { computeSessionStats } from "./session-stats";
 import {
   acquireQuestionAnalysisJobLock,
   completedQuestionAnalysisData,
@@ -94,16 +96,17 @@ import {
   preferUserPowerShellExtension,
 } from "./project-command-env";
 import {
+  getConfiguredToolNames,
   readSessionThinkingLevel,
   resolveActiveToolNames,
   SESSION_TOOL_NAMES,
   THINKING_LEVEL_NAMES,
 } from "./rpc-session-tool-policy";
-export { readSessionThinkingLevel, resolveActiveToolNames } from "./rpc-session-tool-policy";
+export { getConfiguredToolNames, readSessionThinkingLevel, resolveActiveToolNames } from "./rpc-session-tool-policy";
 import { createSessionControlExtension } from "./session-control";
 import { hasSideMetadata, readSideRelation } from "./side-session";
-import { readSessionBranchCopyMetadata, syncSessionBranchCopyMetadata } from "./session-fork";
-import { createPromptCacheLineageExtension, readPromptCacheLineage } from "./prompt-cache-lineage";
+import { readSessionBranchCopyMetadata, rewriteCopiedUsageProvenance, syncSessionBranchCopyMetadata } from "./session-fork";
+import { cachedMcpSummaryNamespaces, createPromptCacheLineageExtension, readPromptCacheLineage } from "./prompt-cache-lineage";
 import { drainLocalOwnerOutboxes, persistSessionWaitEvent, persistSessionUiRequestEvent, invalidateSessionUiRequestWaits } from "./session-waits";
 import { drainPendingSessionWakes } from "./session-control-wake-queue";
 import {
@@ -113,10 +116,12 @@ import {
   type SubagentExtensionRuntime,
 } from "./subagent-extension";
 import { createSubagentSkillsBinding } from "./subagent-skills";
+import { subagentPromptLoaderOptions } from "./subagent-prompt";
 import {
   getSubagentExactSystemPrompt,
   hasSubagentResourceSnapshot,
   listSubagentProfiles,
+  readSubagentParentSessionId,
   readSubagentRun,
   readSubagentSessionResources,
   subagentExtensionLoaderOptions,
@@ -140,14 +145,14 @@ import {
   revokeRemoteClaudeHost,
   type RemoteClaudeHostBinding,
 } from "./remote-claude-host";
-import { getSubagentSettingsPath, isBuiltInSubagentsEnabled } from "./subagent-settings";
+import { applySubagentRetrySettings, getSubagentSettingsPath, isBuiltInSubagentsEnabled, readSubagentSettings } from "./subagent-settings";
 import { getSessionBackgroundRunIds } from "./subagent-activity";
 import { assertSessionFileExecutable } from "./session-archive";
 import { assertArchiveRuntimeAllowed } from "./session-archive-admission";
 import { ARCHIVE_BARRIER_UPDATE_EVENT, requestArchiveBarrier, type ArchiveRuntimeBarrier } from "./session-archive-barrier";
 import { createSubagentStopBridge } from "./subagent-stop-bridge";
 import { sessionExecutionState, stopSessionExecution } from "./session-execution";
-import { cacheSessionPath, invalidateSessionListCache, readLatestSessionEntryId, resolveSessionPath } from "./session-reader";
+import { cacheSessionPath, invalidateSessionListCache, invalidateSessionManagerCache, readLatestSessionEntryId, resolveSessionPath } from "./session-reader";
 import { hasActiveSessionLivenessProvider, registerSessionLivenessProvider } from "./session-liveness";
 import { getSessionReadCustomEntries, invalidateSessionReadCache } from "./session-read-cache";
 import { SESSION_DISPLAY_INPUT_CUSTOM_TYPE, sessionDisplayInputs } from "./session-hover-preview";
@@ -163,14 +168,16 @@ import { isSessionPeerAgentMessage, isSessionPeerMessage, type SessionPeerMessag
 import { assignSession, subprojectForSession } from "./subproject-state";
 import { listWorktrees, resolveProject } from "./worktree";
 import { appendWorktreeBinding } from "./worktree-bindings";
+import { verifyRegisteredWorktreeIdentity } from "./worktree-managed";
 import { createWorktreeCreateExtension } from "./worktree-create-extension";
 import { confirmedWorktreeCreationCommand, inspectWorktreeCreationCommand } from "./worktree-creation-history";
 import { assertReaderExecutionCwd, readerRuntimeProjectRoot } from "./reader-execution-cwd";
-import { createCompactionModelExtension } from "./compaction-model-extension";
+import { AUTO_COMPACTION_FAILED, createCompactionModelExtension, installCompactionRequestGuard } from "./compaction-model-extension";
 import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./chat-only";
 import { createExactSystemPromptExtension } from "./exact-system-prompt";
 import { createImageGenerationOutputExtension } from "./image-generation-output-extension";
-import { allowsResponseSpeed, appendSessionFastMode, assertFastModeAvailable, createFastModeExtension, fastModeStatus, installFastModePayloadHook, modelResponseSpeedCapabilities, parseFastModeSelection, readSessionFastMode } from "./fast-mode";
+import { createQuestionnaireReviewExtension } from "./extension-questionnaire-review";
+import { allowsResponseSpeed, appendSessionFastMode, applyFastModeToPayload, assertFastModeAvailable, createFastModeExtension, fastModeStatus, getModelResponseSpeedSelection, installFastModePayloadHook, isUltrafastSupported, modelResponseSpeedCapabilities, normalizeFastModeSelection, parseFastModeSelection, readSessionFastMode } from "./fast-mode";
 import { applyRuntimeCompactionOverride, buildTransientSessionRecreationOptions } from "./session-runtime";
 import { appendSessionAutoCompaction, readSessionAutoCompaction } from "./session-auto-compaction";
 import {
@@ -182,7 +189,7 @@ import {
 import type { FastModeSelection, FastModeStatus } from "./fast-mode";
 import { appendClearedSessionToolSelection, appendSessionToolSelection, readSessionToolSelection, readSessionToolSelectionPolicy, validateSessionToolSelection } from "./session-tool-selection";
 import { LIVE_EVENT_BOOT_ID, LIVE_EVENT_MAX_BYTES, LIVE_EVENT_ROUTE_ENVELOPE_BYTES, LIVE_EVENT_SNAPSHOT_MIN_BYTES, publicLiveAgentEvent, redactLiveValue, sliceLiveEvents, type LiveAgentEventRecord } from "./live-agent-events";
-import { readDurableLiveEventRecords } from "./live-event-ledger";
+import { liveEventLedgerRoot, readDurableLiveEventRecords } from "./live-event-ledger";
 import { drainLiveEventReplay, enqueueLiveEvent, readLiveEventReplay } from "./live-event-replay";
 import { updateControlReceipt } from "./reader-control-receipts";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
@@ -206,7 +213,8 @@ import {
   type PersistedUnattendedState,
 } from "./session-activity";
 import type { SlashCommandInfo } from "@earendil-works/pi-coding-agent";
-import type { AgentSessionLike, ExtensionUiContextLike, ToolInfo } from "./pi-types";
+import type { TranscriptMessages } from "@earendil-works/pi-ai/utils/transcript";
+import type { AgentSessionLike, ExtensionUiContextLike, ExtensionUiFactory, ToolInfo } from "./pi-types";
 import type {
   ExtensionUiRequest,
   ExtensionUiResponse,
@@ -217,13 +225,13 @@ import type {
   SessionMessageEntry,
   SessionEntry,
 } from "./types";
-import { createHeadlessCustomUiTui, DEFAULT_CUSTOM_UI_COLUMNS, type HeadlessCustomUiTui } from "./custom-ui-terminal";
-import { ExtensionWidgetAdapter } from "./extension-widget-adapter";
+import { createHeadlessExtensionWidgetTui, DEFAULT_EXTENSION_WIDGET_COLUMNS, type HeadlessExtensionWidgetTui } from "./extension-widget-terminal";
 import { buildRuntimeInspection, type RuntimePromptCost } from "./runtime-inspection";
 import {
   filterRuntimeSkills,
   loadSkillPolicyCatalog,
-  routeSkillCommand,
+  addSkillResourceIndex,
+  routeSkillCommandSequence,
   runtimeSkillCommandEntries,
   SkillRuntimeRouteError,
   SkillRuntimeTracker,
@@ -322,6 +330,14 @@ function readValidSubagentResources(entries: readonly SessionEntry[]) {
   return resources;
 }
 
+/** Reuse an open parent's provider registry when reopening one of its children. */
+function openParentModelRuntime(entries: readonly SessionEntry[]): ModelRuntime | undefined {
+  const parentId = readSubagentParentSessionId(entries);
+  const parent = parentId ? getRegistry().get(parentId) : undefined;
+  // SAFETY: the Reader runtime stores the SDK ModelRuntime on every live wrapper.
+  return parent?.isAlive() ? parent.inner.modelRuntime as ModelRuntime : undefined;
+}
+
 type PendingUiResponse = {
   resolve: (response: ExtensionUiResponse) => void;
   cancel: () => void;
@@ -393,19 +409,21 @@ type DeferredCompactionPrompt = {
 type DeferredPeerPrompt = Extract<DeferredCompactionPrompt, { kind: "peer" }>;
 type DeferredUserPrompt = Extract<DeferredCompactionPrompt, { kind: "prompt" }>;
 
-type CustomUiComponent = {
-  render: (width: number) => string[];
-  handleInput?: (data: string) => void;
-  dispose?: () => void;
-  invalidate?: () => void;
-};
-
 type ExtensionWidgetComponent = {
   render: (width: number) => unknown;
   dispose?: () => void;
 };
 
-type ExtensionWidgetFactory = (tui: HeadlessCustomUiTui, theme: Theme) => unknown;
+type ExtensionWidgetFactory = (tui: HeadlessExtensionWidgetTui, theme: Theme) => unknown;
+
+type ExtensionPanelSlot = "header" | "footer";
+type ActiveExtensionPanel = {
+  slot: ExtensionPanelSlot;
+  component: ExtensionWidgetComponent;
+  generation: number;
+  clearEmitted: boolean;
+  rendered: boolean;
+};
 
 type ActiveExtensionWidget = {
   key: string;
@@ -416,12 +434,8 @@ type ActiveExtensionWidget = {
   rendered: boolean;
 };
 
-type ActiveCustomUi = {
-  component: CustomUiComponent;
-  width: number;
-  resolve: (value: unknown) => void;
-  settled: boolean;
-};
+type CommandPromptScope = { wrapper: AgentSessionWrapper; command: McpCommandCandidate };
+const commandPromptScope = new AsyncLocalStorage<CommandPromptScope>();
 
 type ExtensionUiRequestBody = Record<string, unknown> & {
   method: ExtensionUiRequest["method"];
@@ -451,24 +465,54 @@ type RetryAgentMessageLike = {
   role: string;
   stopReason?: string;
   content?: unknown;
+  customType?: string;
+  display?: boolean;
+  timestamp?: number;
 };
+
+type RetryStartTrigger =
+  | { messageType: "user"; prompt: string; images?: unknown[] }
+  | { messageType: "custom"; message: RetryAgentMessageLike };
 
 type RetryAgentLike = {
   state: {
     messages: RetryAgentMessageLike[];
   };
+  prompt: (messages: RetryAgentMessageLike[]) => Promise<void>;
   continue: () => Promise<void>;
 };
 
 type RetrySessionInternals = AgentSessionLike & {
   agent: RetryAgentLike;
   _isAgentRunActive: boolean;
+  _agentRunAbortRequested: boolean;
   _lastAssistantMessage?: unknown;
-  _systemPromptOverride?: string;
+  _runSystemPromptOptions?: unknown;
+  _prepareRun: (trigger: RetryStartTrigger) => Promise<RetryAgentMessageLike[]>;
   _handlePostAgentRun: () => Promise<boolean>;
   _flushPendingBashMessages: () => void;
+  _flushPendingCustomMessages: () => void;
   _emitAgentSettled: () => Promise<void>;
 };
+
+function retryStartTrigger(messages: RetryAgentMessageLike[], retryIndex: number): RetryStartTrigger | undefined {
+  const prefix = messages.slice(0, retryIndex + 1);
+  const previousRun = prefix.findLastIndex(message => message.role === "assistant" && ["stop", "length"].includes(message.stopReason ?? ""));
+  const run = prefix.slice(previousRun + 1);
+  const user = run.findLast(message => message.role === "user");
+  if (user) {
+    const parts = Array.isArray(user.content) ? user.content : [];
+    const prompt = typeof user.content === "string" ? user.content : parts.filter(part => part?.type === "text").map(part => part.text).join("\n");
+    const images = parts.filter(part => part?.type === "image");
+    return { messageType: "user", prompt, ...(images.length ? { images } : {}) };
+  }
+  const custom = run.find(message => message.role === "custom" && typeof message.customType === "string");
+  if (custom) return { messageType: "custom", message: custom };
+  if (prefix.at(-1)?.role === "toolResult") {
+    return { messageType: "custom", message: { role: "custom", customType: "pi-web:retry-continuation", content: [], display: false, timestamp: Date.now() } };
+  }
+  return undefined;
+}
 
 const RUNNING_STATE_EVENT_TYPES = new Set([
   "agent_start",
@@ -541,6 +585,8 @@ export interface RpcSessionStartOptions {
   contextSourceSessionId?: string;
   /** Parent remote binding for a reopened/resumed Reader child session. */
   parentRemoteHost?: RemoteClaudeHostBinding;
+  /** Parent model runtime used when reopening a subagent child. */
+  parentModelRuntime?: ModelRuntime;
 }
 
 // ponytail: bounded fallback; a stuck tool cannot be awaited indefinitely.
@@ -587,7 +633,10 @@ class PlainTextTheme extends Theme {
 }
 
 const PLAIN_TEXT_THEME = new PlainTextTheme();
-const CUSTOM_UI_KEYBINDINGS = new TuiKeybindingsManager(TUI_KEYBINDINGS);
+// Reader exposes standard dialog primitives and browser-rendered widgets, not
+// Pi's terminal-only `ui.custom()` surface. Advertise the RPC mode so
+// extensions use the standard dialog path while widget updates stay session-local.
+const EXTENSION_MODE = "rpc" as const;
 
 export interface SessionForkResult {
   cancelled: boolean;
@@ -642,6 +691,12 @@ function createRpcSessionBranch({
     path = copyManager.createBranchedSession(leafId);
     if (!path) throw new Error("Failed to create forked session");
     syncSessionBranchCopyMetadata(copyManager, metadata);
+    const copiedEntries = copyManager.getEntries() as unknown as SessionEntry[];
+    const rewrittenEntries = rewriteCopiedUsageProvenance(copiedEntries, sourceSessionId);
+    if (rewrittenEntries.some((entry, index) => entry !== copiedEntries[index])) {
+      const header = copyManager.getHeader();
+      writeFileSync(path, [header, ...rewrittenEntries].map((entry) => JSON.stringify(entry)).join("\n") + "\n", { encoding: "utf8" });
+    }
     return { path };
   } catch (error) {
     if (path && existsSync(path)) unlinkSync(path);
@@ -773,14 +828,8 @@ export function persistSessionFile(manager: SessionManager): boolean {
   const sessionFile = manager.getSessionFile();
   if (!sessionFile || existsSync(sessionFile)) return false;
 
-  const header = manager.getHeader();
-  if (!header) return false;
-
-  const content = [header, ...manager.getEntries()]
-    .map((entry) => JSON.stringify(entry))
-    .join("\n") + "\n";
+  if (!writeUnflushedSession(manager, sessionFile)) return false;
   const leafId = manager.getLeafId();
-  writeFileSync(sessionFile, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
 
   manager.setSessionFile(sessionFile);
   if (leafId === null) manager.resetLeaf();
@@ -802,6 +851,7 @@ export class AgentSessionWrapper {
   private readonly recentNoticeBuffer = new RecentNoticeBuffer<AgentEvent>(2 * 60 * 1000);
   private pendingUiResponses = new Map<string, PendingUiResponse>();
   private pendingUiRequests = new Map<string, AgentEvent>();
+  private awaitingPushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private uiRequestRevision = 0;
   private uiRequestListeners = new Set<() => void>();
   private settledUiRequests = new Map<string, { request: Record<string, unknown>; fingerprint?: string; resolution: string }>();
@@ -841,14 +891,14 @@ export class AgentSessionWrapper {
     if (this.settledUiRequests.size > 1024) this.settledUiRequests.delete(this.settledUiRequests.keys().next().value!);
   }
 
-  private activeCustomUis = new Map<string, ActiveCustomUi>();
   private extensionUiAbortController = new AbortController();
   private pendingForkHooks = 0;
   private extensionStatuses = new Map<string, string>();
   private extensionUsages = new Map<string, ExtensionUsageItem>();
   private extensionWidgets = new Map<string, ExtensionWidgetItem>();
+  private extensionHeader: string[] | null = null;
+  private extensionFooter: string[] | null = null;
   private editorSuggestion: string | null = null;
-  private readonly extensionWidgetAdapter: ExtensionWidgetAdapter;
   private readonly projectSkillRuntime?: ProjectSkillRuntime;
   private readonly skillRuntimeContext?: RuntimeSkillPolicyContext;
   private readonly skillRuntimeTracker = new SkillRuntimeTracker();
@@ -858,7 +908,7 @@ export class AgentSessionWrapper {
   private readonly fastModeState: { mode: FastModeSelection };
   private remoteClaudeHost?: RemoteClaudeHostBinding;
   private remoteHostRefreshPromise: Promise<void> | null = null;
-  private readonly mcpHost?: Pick<McpHost, "prepareForPrompt" | "dispose">;
+  private readonly mcpHost?: Pick<McpHost, "prepareForPrompt" | "dispose" | "serverStates">;
   private mcpHostDisposed = false;
   /** The MCP wait of the prompt being admitted; Stop ends it. */
   private mcpPromptWait: { controller: AbortController; done: Promise<void> } | null = null;
@@ -867,6 +917,7 @@ export class AgentSessionWrapper {
   private unattendedConfigured = false;
   private schedulerState: SchedulerState | null = null;
   private unattendedResumeRequired = false;
+  private unattendedSuspendedByStop = false;
   private abortRequested = false;
   private preserveSchedulerOnDestroy = false;
   private routingTriedProviders = new Set<string>();
@@ -880,6 +931,8 @@ export class AgentSessionWrapper {
   private historyEditPending = false;
   private activeExtensionWidgets = new Map<string, ActiveExtensionWidget>();
   private extensionWidgetGenerations = new Map<string, number>();
+  private activeExtensionPanels = new Map<ExtensionPanelSlot, ActiveExtensionPanel>();
+  private extensionPanelGenerations = new Map<ExtensionPanelSlot, number>();
   private extensionWidgetsResetting = false;
   private pendingPromptCount = 0;
   private readonly pendingArgumentCompletions = new Set<Promise<unknown>>();
@@ -962,6 +1015,7 @@ export class AgentSessionWrapper {
   private controlQueueCaptureRestore: (() => void) | null = null;
   /** Bounded in-process projection for read-only live inspection. */
   private readonly liveEventBootId = `${LIVE_EVENT_BOOT_ID}:${randomUUID()}`;
+  private readonly liveEventLedgerRootPath: string;
   private liveEventCursor = 0;
   private confirmedLiveEventCursor = 0;
   private failedLiveEventCursor = 0;
@@ -986,9 +1040,10 @@ export class AgentSessionWrapper {
   private readonly stopBackgroundRun?: (runId: string) => Promise<void>;
   private projectTrusted?: boolean;
   private restoreStoppedCustomMessageAdmission: (() => void) | null = null;
+  private readonly compactionRequestGuard: ReturnType<typeof installCompactionRequestGuard>;
 
   constructor(public readonly inner: AgentSessionLike, projectSkillRuntime?: ProjectSkillRuntime, fastModeState: { mode: FastModeSelection } = { mode: "default" }, mcpOptions: {
-    mcpHost?: Pick<McpHost, "prepareForPrompt" | "dispose">;
+    mcpHost?: Pick<McpHost, "prepareForPrompt" | "dispose" | "serverStates">;
     remoteClaudeHost?: RemoteClaudeHostBinding;
     strictToolAllowlist?: boolean;
     exactSystemPrompt?: () => string;
@@ -1000,6 +1055,7 @@ export class AgentSessionWrapper {
     archiveEventBus?: EventBus;
   } = {}) {
     this.agentDir = mcpOptions.agentDir;
+    this.liveEventLedgerRootPath = liveEventLedgerRoot(this.agentDir);
     this.archiveEventBus = mcpOptions.archiveEventBus;
     this.exactSystemPrompt = mcpOptions.exactSystemPrompt;
     this.runtimeOwnership = mcpOptions.runtimeOwnership;
@@ -1020,6 +1076,9 @@ export class AgentSessionWrapper {
     this.stopBackgroundRun = mcpOptions.stopBackgroundRun;
     this.skillRuntimeContext = mcpOptions.skillRuntimeContext;
     this.skillRuntimeAdmissionRestore = this.installSkillRuntimeAdmission();
+    this.compactionRequestGuard = installCompactionRequestGuard(inner, reason => {
+      this.emit({ type: "compaction_end", reason, aborted: false, willRetry: false, errorMessage: AUTO_COMPACTION_FAILED, readerSynthetic: true });
+    });
     const compact = inner.compact?.bind(inner);
     this.compactWithoutContinuation = compact;
     if (compact) inner.compact = (...args) => this.trackManualCompactionWork(compact(...args));
@@ -1044,27 +1103,6 @@ export class AgentSessionWrapper {
     this.remoteClaudeHost = mcpOptions.remoteClaudeHost;
     this.mcpHost = mcpOptions.mcpHost;
     this.strictToolAllowlist = mcpOptions.strictToolAllowlist === true;
-    this.extensionWidgetAdapter = new ExtensionWidgetAdapter(
-      PLAIN_TEXT_THEME,
-      (key, widget) => {
-        if (widget) this.extensionWidgets.set(key, widget);
-        else this.extensionWidgets.delete(key);
-        this.emit({
-          type: "extension_ui_request",
-          id: randomUUID(),
-          method: "setWidget",
-          widgetKey: key,
-          widgetLines: widget?.lines,
-          widgetPlacement: widget?.placement,
-        } as AgentEvent);
-      },
-      (key, error) => this.emit({
-        type: "extension_error",
-        extensionPath: `widget:${key}`,
-        event: "setWidget",
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
   }
 
   private trackManualCompactionWork<T>(operation: Promise<T>): Promise<T> {
@@ -1148,10 +1186,19 @@ export class AgentSessionWrapper {
     return fastModeStatus(this.fastModeState.mode, this.inner.model);
   }
 
+  private assertCurrentResponseSpeedAvailable(): void {
+    const model = this.inner.model;
+    if (!model) return;
+    const selected = this.fastModeState.mode;
+    const effective = selected === "default" ? getModelResponseSpeedSelection(model) : selected;
+    assertFastModeAvailable(effective, model);
+  }
+
   private setResponseSpeed(mode: FastModeSelection): FastModeStatus {
-    if (mode !== this.fastModeState.mode) {
-      appendSessionFastMode(this.inner.sessionManager, mode);
-      this.fastModeState.mode = mode;
+    const normalizedMode = normalizeFastModeSelection(mode);
+    if (normalizedMode !== this.fastModeState.mode) {
+      appendSessionFastMode(this.inner.sessionManager, normalizedMode);
+      this.fastModeState.mode = normalizedMode;
     }
     const status = this.getFastModeStatus();
     this.emit({ type: "fast_mode_changed", fastMode: status });
@@ -1216,7 +1263,7 @@ export class AgentSessionWrapper {
       Math.floor(snapshotBudget / 3),
     );
     const deviceId = this.liveEventDeviceId ??= localDeviceId();
-    const durable = await readLiveEventReplay(this.sessionId, { deviceId, cursor: options.cursor });
+    const durable = await readLiveEventReplay(this.sessionId, { deviceId, cursor: options.cursor }, this.liveEventLedgerRootPath);
     const writeFailureObserved = durable.writeFailureObserved || this.failedLiveEventCursor > 0;
     const effectiveCursor = durable.lastPersistedCursor ?? 0;
     const slice = sliceLiveEvents(
@@ -1480,7 +1527,10 @@ export class AgentSessionWrapper {
           const client = this.clientMessageAdmission.getStore();
           const candidates = Array.isArray(args[0]) ? args[0] : [args[0]];
           const user = candidates.find(value => value && typeof value === "object" && value.role === "user");
-          if (user) this.initializeUnattendedDefault();
+          if (user) {
+            this.initializeUnattendedDefault();
+            this.resumeUnattendedAfterExplicitInput();
+          }
           if (client && !client.claimed && user) { this.clientMessageObjects.set(user, client.id); client.claimed = true; }
           const result = original.apply(agent, args);
           const message = args[0] as { role?: unknown; content?: unknown } | undefined;
@@ -1882,6 +1932,72 @@ export class AgentSessionWrapper {
     await submission!.acceptedPromise;
   }
 
+  /** Remove one queued user input without touching any other queue item. */
+  private async recallQueueItem(command: Record<string, unknown>): Promise<QueueRecallResult> {
+    const itemId = typeof command.queueItemId === "string" ? command.queueItemId : "";
+    const kind = command.queueItemKind === "steering" || command.queueItemKind === "followUp" ? command.queueItemKind : null;
+    const operationId = typeof command.queueRecallOperationId === "string" ? command.queueRecallOperationId : "";
+    const identity = command.expectedQueueIdentity as QueueRecallIdentity;
+    if (!itemId || !kind || !operationId) throw Object.assign(new Error("A queued item, kind, and recall operation are required"), { code: "invalid_queue_recall_operation" });
+    if (!this.queueIdentityTracker) throw Object.assign(new Error("This SDK cannot safely identify queued messages"), { code: "queue_identity_unavailable" });
+    if (this.deferredCompactionPrompts.some(prompt => this.submittingDeferredPrompts.has(prompt))
+      || [...this.controlReceiptBindings.values()].some(binding => binding.phase === "admitting"
+        || binding.phase === "starting"
+        || (binding.phase === "queued" && (!binding.queueKind || binding.queueMessage === undefined)))) {
+      throw Object.assign(new Error("A queued message is entering the runtime; inspect again after admission settles"), { code: "queue_admission_pending" });
+    }
+    const previousQueue = this.getQueueIdentity();
+    if (command.expectedQueueRevision !== undefined && command.expectedQueueRevision !== previousQueue.revision) {
+      throw Object.assign(new Error("Reader queue revision changed"), { code: "queue_revision_conflict", queueRevision: previousQueue.revision });
+    }
+    const capturedSnapshot = this.queueIdentityTracker.snapshot(this.deferredCompactionPrompts, true);
+    if (!identity || identity.bootId !== capturedSnapshot.bootId || identity.queueRevision !== capturedSnapshot.queueRevision) {
+      throw Object.assign(new Error("Reader queue changed before item recall; inspect it and try again"), { code: "queue_revision_conflict", queueRevision: previousQueue.revision });
+    }
+    const selected = capturedSnapshot[kind].find(item => item.itemId === itemId);
+    if (!selected) throw Object.assign(new Error("The queued item is no longer available"), { code: "queue_item_not_found" });
+    if (selected.role !== "user" || selected.customType !== undefined) {
+      throw Object.assign(new Error("Only user messages can be recalled to the input"), { code: "queue_item_not_user" });
+    }
+    const clearedQueue = {
+      ...capturedSnapshot,
+      steering: kind === "steering" ? [selected] : [],
+      followUp: kind === "followUp" ? [selected] : [],
+    };
+    const deferred = this.queueIdentityTracker.findDeferredByItemId(kind, itemId, this.deferredCompactionPrompts);
+    const deferredReceiptIds = new Set<string>();
+    if (deferred?.kind === "prompt" && deferred.readerControlReceiptId) deferredReceiptIds.add(deferred.readerControlReceiptId);
+    const sdkEntry = deferred ? null : this.queueIdentityTracker.getByItemId(kind, itemId);
+    const sdkMessages = new Set<unknown>(sdkEntry ? [sdkEntry.message] : []);
+    const prepared = prepareQueueRecall(this.sessionId, operationId, identity, clearedQueue, this.captureQueueRecallSettlements(sdkMessages, deferredReceiptIds));
+    if (prepared) {
+      await this.settleQueueRecall(operationId, identity);
+      return prepared;
+    }
+    if (deferred) {
+      const index = this.deferredCompactionPrompts.indexOf(deferred);
+      if (index < 0) throw Object.assign(new Error("The queued item is no longer available"), { code: "queue_item_not_found" });
+      this.deferredCompactionPrompts.splice(index, 1);
+    } else {
+      const removed = this.queueIdentityTracker.removeExactByItemId(kind, itemId);
+      if (!removed) throw Object.assign(new Error("The queued item is no longer available"), { code: "queue_item_not_found" });
+    }
+    this.emitQueueUpdate();
+    const queueSnapshot = this.queueIdentityTracker.snapshot(this.deferredCompactionPrompts);
+    const response: QueueRecallResult = {
+      steering: clearedQueue.steering.map(item => item.text),
+      followUp: clearedQueue.followUp.map(item => item.text),
+      clearedQueue,
+      queueSnapshot,
+      previousQueueRevision: previousQueue.revision,
+      queueRevision: this.getQueueIdentity().revision,
+      clearedCounts: { steering: clearedQueue.steering.length, followUp: clearedQueue.followUp.length, total: 1 },
+    };
+    commitQueueRecall(this.sessionId, operationId, identity, response);
+    await this.settleQueueRecall(operationId, identity);
+    return response;
+  }
+
   /**
    * Remove one accepted follow-up before the SDK consumes it.
    *
@@ -1990,8 +2106,8 @@ export class AgentSessionWrapper {
     }
   }
 
-  private captureQueueRecallSettlements(sdkMessages: Set<unknown>): QueueRecallSettlement[] {
-    const deferredIds = new Set(this.deferredCompactionPrompts.map(prompt => prompt.kind === "prompt" ? prompt.readerControlReceiptId : undefined).filter(Boolean));
+  private captureQueueRecallSettlements(sdkMessages: Set<unknown>, deferredReceiptIds?: Set<string>): QueueRecallSettlement[] {
+    const deferredIds = deferredReceiptIds ?? new Set(this.deferredCompactionPrompts.map(prompt => prompt.kind === "prompt" ? prompt.readerControlReceiptId : undefined).filter(Boolean) as string[]);
     return [...this.controlReceiptBindings].filter(([receiptId, binding]) => binding.phase === "queued"
       && (binding.sdkMessage ? sdkMessages.has(binding.sdkMessage) : deferredIds.has(receiptId)))
       .map(([receiptId]) => ({ receiptId, update: {
@@ -2231,7 +2347,7 @@ export class AgentSessionWrapper {
     this.stopAllPromise = stopSessionExecution({
       snapshot: () => this.getExecutionState(),
       stopParent: async () => {
-        this.setUnattendedEnabled(false);
+        this.suspendUnattendedAfterStop();
         for (const controller of this.questionTaskControllers) controller.abort();
         this.inner.abortBash?.();
         this.inner.abortCompaction?.();
@@ -2271,6 +2387,7 @@ export class AgentSessionWrapper {
     if (this.unattendedConfigured) return;
     this.unattendedEnabled = enabled;
     this.unattendedConfigured = true;
+    this.unattendedSuspendedByStop = false;
     this.persistUnattendedState();
     this.emit({ type: "unattended_state", state: this.getSchedulerState(), enabled });
   }
@@ -2278,6 +2395,7 @@ export class AgentSessionWrapper {
   setUnattendedEnabled(enabled: boolean): void {
     this.unattendedEnabled = enabled;
     this.unattendedConfigured = true;
+    this.unattendedSuspendedByStop = false;
     if (enabled) { this.abortRequested = false; this.stopAllRequested = false; }
     this.persistUnattendedState();
     if (!enabled) {
@@ -2319,8 +2437,9 @@ export class AgentSessionWrapper {
     if (!snapshot) return;
     this.unattendedConfigured = true;
     this.unattendedEnabled = snapshot.enabled;
+    this.unattendedSuspendedByStop = snapshot.suspendedByStop === true;
     const savedSchedulerState = snapshot.schedulerState;
-    this.schedulerState = snapshot.enabled && savedSchedulerState
+    this.schedulerState = snapshot.enabled && !this.unattendedSuspendedByStop && savedSchedulerState
       && (savedSchedulerState.active || savedSchedulerState.reason === "limit")
       ? { ...savedSchedulerState }
       : null;
@@ -2329,7 +2448,7 @@ export class AgentSessionWrapper {
     // persisted limit remains terminal until the user clears it or manually
     // retries. A session without either keeps the old behavior: inspect its
     // current tail and arm a new retry when unattended mode is enabled.
-    if (!this.unattendedEnabled) return;
+    if (!this.unattendedEnabled || this.unattendedSuspendedByStop) return;
     if (this.unattendedResumeRequired) return;
     this.evaluateUnattended();
     if (this.schedulerState?.active && !this.schedulerTimer) this.armSchedulerTimer(this.schedulerState);
@@ -2345,7 +2464,26 @@ export class AgentSessionWrapper {
 
   private persistUnattendedState(): void {
     if (!this.unattendedConfigured) return;
-    setPersistedUnattendedState(this.inner.sessionId, this.unattendedEnabled, this.getPersistedSchedulerState());
+    setPersistedUnattendedState(
+      this.inner.sessionId,
+      this.unattendedEnabled,
+      this.getPersistedSchedulerState(),
+      this.unattendedSuspendedByStop,
+    );
+  }
+
+  /** Stop pauses the current unattended flow without changing the user preference. */
+  private suspendUnattendedAfterStop(): void {
+    if (!this.unattendedConfigured || !this.unattendedEnabled || this.unattendedSuspendedByStop) return;
+    this.unattendedSuspendedByStop = true;
+    this.persistUnattendedState();
+  }
+
+  /** The first explicitly admitted input after Stop resumes the saved preference. */
+  private resumeUnattendedAfterExplicitInput(): void {
+    if (!this.unattendedSuspendedByStop) return;
+    this.unattendedSuspendedByStop = false;
+    this.persistUnattendedState();
   }
 
   private clearScheduler(reason: SchedulerState["reason"] = "canceled"): void {
@@ -2363,7 +2501,7 @@ export class AgentSessionWrapper {
   }
 
   private async retryWithLifecycle(): Promise<void> {
-    if (!this._alive || this.shuttingDown || this.abortRequested) return;
+    if (!this._alive || this.shuttingDown || this.abortRequested || this.stopAllRequested || this.unattendedSuspendedByStop) return;
     this.promptRunning = true;
     notifyRunningChange();
     try {
@@ -2396,8 +2534,9 @@ export class AgentSessionWrapper {
    * the next retry server-side so retries survive navigating away.
    */
   private evaluateUnattended(): void {
-    if (!this._alive) return;
-    if (!this.unattendedEnabled || this.unattendedResumeRequired || this.promptRunning || this.inner.isStreaming || this.inner.isCompacting || this.inner.isBashRunning) {
+    if (!this._alive || this.compactionRequestGuard.isBlocked()) return;
+    if (!this.unattendedEnabled || this.unattendedResumeRequired || this.unattendedSuspendedByStop
+      || this.abortRequested || this.stopAllRequested || this.promptRunning || this.inner.isStreaming || this.inner.isCompacting || this.inner.isBashRunning) {
       return;
     }
     const agentState = this.inner.agent?.state as { messages?: unknown } | undefined;
@@ -2582,7 +2721,8 @@ export class AgentSessionWrapper {
       };
       this.persistUnattendedState();
     }
-    if (this.shuttingDown || !this.unattendedEnabled) {
+    if (this.shuttingDown || !this.unattendedEnabled || this.unattendedSuspendedByStop
+      || this.abortRequested || this.stopAllRequested || this.compactionRequestGuard.isBlocked()) {
       this.clearScheduler();
       return;
     }
@@ -2607,9 +2747,8 @@ export class AgentSessionWrapper {
       this.clearScheduler();
       return;
     }
-    // 剥链后的续排尾部是没有错误消息的 user/assistant（Agent.continue 失败
-    // 不追加消息），shouldAutoRetry 会误判；只在当前轮已有真实输出或明确中止时停止，
-    // 未收到助手回复的新增/剥链尾（如 prompt_error 或 toolResult 后）继续重试。
+    // 续排尾部可能没有错误消息；只在当前轮已有真实输出或明确中止时停止，
+    // 未收到助手回复的新增或剥链尾继续重试。
     const last = tailAssistantClassification(messagesNow as Parameters<typeof tailAssistantClassification>[0]);
     if (last && (last.msg.stopReason === "aborted" || (last.kind === "none" && hasRealOutput(last.msg as Parameters<typeof hasRealOutput>[0])))) {
       this.clearScheduler(last.msg.stopReason === "aborted" ? "manual" : "idle");
@@ -2626,7 +2765,8 @@ export class AgentSessionWrapper {
    * Schedule the next backoff explicitly from the in-flight state instead.
    */
   private scheduleNextBackoff(errorMessage: string): void {
-    if (!this.unattendedEnabled || this.abortRequested) return;
+    if (!this.unattendedEnabled || this.unattendedSuspendedByStop || this.abortRequested
+      || this.stopAllRequested || this.compactionRequestGuard.isBlocked()) return;
     const agentState = this.inner.agent?.state as { messages?: unknown } | undefined;
     const messages = (agentState?.messages ?? []) as Parameters<typeof tailAssistantClassification>[0];
     const liveLast = tailAssistantClassification(messages);
@@ -2642,7 +2782,8 @@ export class AgentSessionWrapper {
     if (/No continue turn is available to retry/.test(errorMessage)) {
       this.promptWithDisplayTracking("继续", { source: "rpc" } as never).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
-        if (!/No continue turn is available to retry/.test(msg) && this.unattendedEnabled && !this.abortRequested) {
+        if (!/No continue turn is available to retry/.test(msg) && this.unattendedEnabled
+          && !this.unattendedSuspendedByStop && !this.abortRequested && !this.stopAllRequested) {
           this.scheduleNextBackoff(msg);
         }
       });
@@ -2700,20 +2841,23 @@ export class AgentSessionWrapper {
     if (!possible.command && !possible.uncertain) return;
     try {
       const project = await resolveProject(this.cwd);
+      const worktrees = await listWorktrees(this.cwd);
       const candidate = confirmedWorktreeCreationCommand(
         command,
         output,
         result,
-        (await listWorktrees(this.cwd)).map((worktree) => worktree.path),
+        worktrees.map((worktree) => worktree.path),
         homedir(),
         this.cwd,
         project.projectRoot,
       );
       if (!candidate || this.inner.sessionManager.getSessionId() !== this.sessionId) return;
+      const verified = verifyRegisteredWorktreeIdentity(candidate.path, worktrees.map((worktree) => worktree.path));
       appendWorktreeBinding(this.inner.sessionManager, {
         projectRoot: project.projectRoot,
-        worktreePath: candidate.path,
+        worktreePath: verified.path,
         relation: "creator",
+        worktreeIdentity: verified.identity,
       });
       this.persistSessionFileNow(true);
     } catch {
@@ -2779,9 +2923,12 @@ export class AgentSessionWrapper {
       return false;
     }
 
+    const nextSpeed = resolution.fastMode ?? "default";
+    const effectiveSpeed = nextSpeed === "default" ? getModelResponseSpeedSelection(nextModel) : nextSpeed;
+    assertFastModeAvailable(effectiveSpeed, nextModel);
     this.assertWriteOpen();
     await this.inner.setModel(nextModel);
-    this.setResponseSpeed(resolution.fastMode ?? "default");
+    this.setResponseSpeed(nextSpeed);
     await this.refreshRemoteClaudeHostBinding();
     this.inner.setThinkingLevel(resolution.thinkingLevel);
     this.routingTriedProviders.add(resolution.provider);
@@ -2806,11 +2953,36 @@ export class AgentSessionWrapper {
   }
 
   hasPendingUserInteraction(): boolean {
-    return [...this.pendingUiRequests.values()].some((request) => ["select", "confirm", "input", "editor", "custom"].includes(String(request.method)));
+    return [...this.pendingUiRequests.values()].some((request) => ["select", "confirm", "input", "editor"].includes(String(request.method)));
   }
 
   pendingUserRequestIds(): string[] {
     return [...this.pendingUiRequests.keys()];
+  }
+
+  private scheduleAwaitingUserPush(request: { method?: unknown; timeout?: unknown; duringRun?: unknown; blocked?: unknown; id?: unknown }): void {
+    const record = request;
+    const method = typeof record.method === "string" ? record.method : "";
+    const blocking = ["select", "confirm", "input", "editor"].includes(method)
+      || (method === "custom" && record.blocked === true);
+    if (!blocking || record.timeout !== undefined || record.duringRun === true || this.suppressCompletionNotifications) return;
+    // SAFETY: SDK session entries use Reader's validated SessionEntry wire shape.
+    const entries = this.inner.sessionManager.getEntries?.() as SessionEntry[] | undefined;
+    if (entries && hasSideMetadata(entries)) return;
+    const requestId = typeof record.id === "string" ? record.id : "";
+    if (!requestId || this.awaitingPushTimers.has(requestId)) return;
+    const timer = setTimeout(() => {
+      this.awaitingPushTimers.delete(requestId);
+      if (!this.pendingUiRequests.has(requestId) || !this.isAlive()) return;
+      void notifySessionAwaiting({ deviceId: localDeviceId(), sessionId: this.sessionId, requestId }).catch(() => {});
+    }, 20_000);
+    this.awaitingPushTimers.set(requestId, timer);
+  }
+
+  private cancelAwaitingUserPush(requestId: string): void {
+    const timer = this.awaitingPushTimers.get(requestId);
+    if (timer !== undefined) clearTimeout(timer);
+    this.awaitingPushTimers.delete(requestId);
   }
 
   private setAutoCompactionEnabledRuntimeOnly(enabled: boolean): void {
@@ -2862,7 +3034,7 @@ export class AgentSessionWrapper {
 
   start(): void {
     const deviceId = this.liveEventDeviceId ??= localDeviceId();
-    const durable = readDurableLiveEventRecords(this.sessionId, { deviceId });
+    const durable = readDurableLiveEventRecords(this.sessionId, { deviceId }, this.liveEventLedgerRootPath);
     this.confirmedLiveEventCursor = durable.lastPersistedCursor ?? 0;
     this.liveEventCursor = durable.records.at(-1)?.cursor ?? this.confirmedLiveEventCursor;
     this.unsubscribeArchiveBarrierUpdate = this.archiveEventBus?.on(ARCHIVE_BARRIER_UPDATE_EVENT, (payload) => {
@@ -2881,6 +3053,8 @@ export class AgentSessionWrapper {
     }) ?? null;
     this.unsubscribe = this.inner.subscribe((event: AgentEvent) => {
       let clearRunIdAfterEmit = false;
+      this.compactionRequestGuard.observe(event);
+      if (event.type === "compaction_end" && this.compactionRequestGuard.isBlocked() && (this.schedulerState || this.schedulerTimer)) this.clearScheduler("manual");
       this.updateActiveToolEvents(event);
       if (event.type === "queue_update") this.queueMutationVersion += 1;
       if (event.type === "message_start" && event.message && typeof event.message === "object") {
@@ -2964,7 +3138,9 @@ export class AgentSessionWrapper {
           // a transient tail — only the run error remains as reliable signal.
           if (
             this.unattendedEnabled &&
+            !this.unattendedSuspendedByStop &&
             !this.abortRequested &&
+            !this.stopAllRequested &&
             !this.schedulerState?.active
           ) {
             this.scheduleNextBackoff(errorMessage);
@@ -2978,6 +3154,10 @@ export class AgentSessionWrapper {
         if (this.shuttingDown) {
           recordSessionRunUnknown(this.inner.sessionId, this.currentRunId);
           this.settleBoundControlReceipts("unknown", "Reader runtime stopped before a terminal control receipt was recorded");
+        } else if (this.compactionRequestGuard.isBlocked()) {
+          recordSessionRunError(this.inner.sessionId, AUTO_COMPACTION_FAILED, this.unattendedEnabled, this.currentRunId);
+          this.settleNativePeerRun(this.currentRunId);
+          this.settleBoundControlReceipts("failed", AUTO_COMPACTION_FAILED);
         } else {
           recordSessionRunSettled(this.inner.sessionId, this.currentRunId);
           this.settleNativePeerRun(this.currentRunId);
@@ -2997,7 +3177,10 @@ export class AgentSessionWrapper {
           this.settleBoundControlReceipts("failed", errorMessage);
           // Some provider/transport failures surface only as prompt_error and
           // never emit agent_end, so do not strand unattended sessions here.
-          if (this.unattendedEnabled && !this.schedulerState?.active) this.scheduleNextBackoff(errorMessage);
+          if (this.unattendedEnabled && !this.unattendedSuspendedByStop
+            && !this.abortRequested && !this.stopAllRequested && !this.schedulerState?.active) {
+            this.scheduleNextBackoff(errorMessage);
+          }
         }
       }
       if (event.type === "agent_end") {
@@ -3055,7 +3238,7 @@ export class AgentSessionWrapper {
         this.emit(event);
       }
       if (clearRunIdAfterEmit) this.currentRunId = null;
-      if (event.type === "compaction_end") this.scheduleDeferredCompactionPromptFlush();
+      if (event.type === "compaction_end" && !this.compactionRequestGuard.isBlocked()) this.scheduleDeferredCompactionPromptFlush();
       if (RUNNING_STATE_EVENT_TYPES.has(event.type)) {
         notifyRunningChange();
         if (IDLE_RESET_EVENT_TYPES.has(event.type)) this.notifyAgentStateChanged();
@@ -3147,6 +3330,18 @@ export class AgentSessionWrapper {
     await this.waitForExtensionsBound();
   }
 
+  private cachedMcpSummaryWait(): { summaryNamespaces?: ReadonlySet<string> } {
+    if (this.forceEmptySystemPrompt || this.exactSystemPrompt) return {};
+    // SDK 1.9 can expose the live transcript through state.context while a
+    // copied Side session is still rebuilding its direct state projection.
+    const state = this.inner.agent.state as { messages?: TranscriptMessages; context?: { messages?: TranscriptMessages } } | undefined;
+    const messages = state?.messages?.length ? state.messages : state?.context?.messages ?? [];
+    const summaryNamespaces = cachedMcpSummaryNamespaces(messages);
+    if (summaryNamespaces.size) return { summaryNamespaces };
+    const entries = this.inner.sessionManager.getEntries() as unknown as SessionEntry[];
+    return readSideRelation(entries) ? { summaryNamespaces: new Set(["*"]) } : {};
+  }
+
   /** Prepare MCP for a subagent prompt that bypasses this wrapper's send() method. */
   async prepareMcpForRun(signal: AbortSignal): Promise<boolean> {
     const mcpHost = this.mcpHost;
@@ -3157,7 +3352,7 @@ export class AgentSessionWrapper {
     signal.addEventListener("abort", stop, { once: true });
     const waited = (async () => {
       await this.waitForExtensionsBound();
-      if (!controller.signal.aborted) await mcpHost.prepareForPrompt(controller.signal);
+      if (!controller.signal.aborted) await mcpHost.prepareForPrompt(controller.signal, this.cachedMcpSummaryWait());
     })().catch((error: unknown) => {
       console.error("[pi-web] MCP servers could not be prepared:", error instanceof Error ? error.message : error);
     });
@@ -3184,14 +3379,14 @@ export class AgentSessionWrapper {
       if (typeof this.inner.bindExtensions === "function") {
         const bindExtensions = this.inner.bindExtensions as (bindings: {
           uiContext?: ExtensionUiContextLike;
-          mode?: "rpc";
+          mode?: typeof EXTENSION_MODE;
           commandContextActions?: ExtensionCommandContextActionsLike;
           shutdownHandler?: () => void;
           onError?: (error: { extensionPath: string; event: string; error: string }) => void;
         }) => Promise<void>;
         await bindExtensions.call(this.inner, {
           uiContext,
-          mode: "rpc",
+          mode: EXTENSION_MODE,
           commandContextActions: this.createExtensionCommandContextActions(),
           shutdownHandler: () => this.emit({
             type: "extension_ui_request",
@@ -3208,7 +3403,7 @@ export class AgentSessionWrapper {
           }),
         });
       } else {
-        this.inner.extensionRunner.setUIContext?.(uiContext, "rpc");
+        this.inner.extensionRunner.setUIContext?.(uiContext, EXTENSION_MODE);
       }
       // A session_start handler may change the startup model after a dialog;
       // get_state remains readable while that dialog is visible.
@@ -3343,7 +3538,7 @@ export class AgentSessionWrapper {
         runId: this.currentRunId ?? trailingRunId,
         event: projected,
         recordedAt: new Date().toISOString(),
-      }).then((confirmed) => {
+      }, this.liveEventLedgerRootPath).then((confirmed) => {
         if (confirmed === undefined) this.failedLiveEventCursor = Math.max(this.failedLiveEventCursor, cursor);
         else {
           this.liveEventCursor = Math.max(this.liveEventCursor, confirmed);
@@ -3432,6 +3627,10 @@ export class AgentSessionWrapper {
     invalidateSessionListCache();
   }
 
+  wasSessionFilePersisted(): boolean {
+    return Boolean(this.sessionFile && this.catalogPersistedPath === this.sessionFile);
+  }
+
   /**
    * Persist a session once it has durable conversation entries.
    * Draft-only runtimes remain in memory until a message is sent; bash-only
@@ -3447,14 +3646,8 @@ export class AgentSessionWrapper {
     const hasMessage = entries.some((entry) => entry.type === "message");
     if (!allowEmpty && !hasMessage) return;
 
-    const header = manager.getHeader();
-    if (!header) return;
-
-    const content = [header, ...entries]
-      .map((entry) => JSON.stringify(entry))
-      .join("\n") + "\n";
+    if (!writeUnflushedSession(manager, sessionFile)) return;
     const leafId = manager.getLeafId();
-    writeFileSync(sessionFile, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
 
     manager.setSessionFile(sessionFile);
     if (leafId === null) manager.resetLeaf();
@@ -3498,9 +3691,12 @@ export class AgentSessionWrapper {
     if (session._isAgentRunActive) {
       throw new Error("Agent is already running");
     }
-    if (typeof session._handlePostAgentRun !== "function" || typeof session._emitAgentSettled !== "function") {
+    if (typeof session._prepareRun !== "function" || typeof session.agent.prompt !== "function"
+      || typeof session._handlePostAgentRun !== "function" || typeof session._emitAgentSettled !== "function") {
       throw new Error("Installed Pi Agent does not expose retry lifecycle hooks");
     }
+    const trigger = retryStartTrigger(messages, retryIndex);
+    if (!trigger) throw new Error("No continue turn is available to retry");
 
     // Re-evaluate the live tail before every Agent.continue(). A retry can
     // append another empty assistant error; passing that assistant straight
@@ -3529,9 +3725,16 @@ export class AgentSessionWrapper {
 
     prepareRetry(true);
     session._isAgentRunActive = true;
+    session._agentRunAbortRequested = false;
     let retryFailed = false;
     try {
-      await session.agent.continue();
+      // Rebuild per-run extension state without appending the original trigger again.
+      const prepared = await session._prepareRun(trigger);
+      const triggerIndex = prepared[0]?.role === "system" ? 1 : 0;
+      if (prepared[triggerIndex]?.role !== trigger.messageType) throw new Error("Installed Pi Agent returned an invalid retry trigger");
+      prepared.splice(triggerIndex, 1);
+      if (session._agentRunAbortRequested || this.abortRequested) return;
+      await session.agent.prompt(prepared);
       while (await session._handlePostAgentRun()) {
         if (!prepareRetry(false)) break;
         await session.agent.continue();
@@ -3540,8 +3743,9 @@ export class AgentSessionWrapper {
       retryFailed = true;
       throw err;
     } finally {
-      session._systemPromptOverride = undefined;
+      session._runSystemPromptOptions = undefined;
       session._flushPendingBashMessages();
+      session._flushPendingCustomMessages?.();
       // A continue() that does not throw can still be a failed retry: pi's
       // prepareRetry strips the failed assistant chain from the live
       // transcript, so the run would settle as "completed" and the aggregate
@@ -3681,12 +3885,20 @@ export class AgentSessionWrapper {
       ) => Promise<PiAssistantMessage>;
     };
     const runtime = this.inner.modelRuntime as unknown as AnalysisModelRuntime;
-    let model = runtime.getModel(modelRef.provider, modelRef.modelId);
+    const configured = await readQuestionAnalysisModelSetting(this.agentDir ?? getAgentDir());
+    const requestedModel = configured.model ?? modelRef;
+    let model = runtime.getModel(requestedModel.provider, requestedModel.modelId);
     if (!model) {
       await runtime.refresh({ allowNetwork: false });
-      model = runtime.getModel(modelRef.provider, modelRef.modelId);
+      model = runtime.getModel(requestedModel.provider, requestedModel.modelId);
     }
-    if (!model) throw new Error(`Model not found: ${modelRef.provider}/${modelRef.modelId}`);
+    if (!model) throw new Error(`Model not found: ${requestedModel.provider}/${requestedModel.modelId}`);
+    const effectiveSpeed = !configured.fastMode || configured.fastMode === "default" ? getModelResponseSpeedSelection(model) : configured.fastMode;
+    assertFastModeAvailable(effectiveSpeed, model);
+    const reasoning = configured.thinking === "off" ? undefined : configured.thinking;
+    if (reasoning && !getSupportedThinkingLevels(model).some((level) => level === reasoning)) {
+      throw new Error(`Question analysis thinking level is not supported by ${model.provider}/${model.id}`);
+    }
 
     const context: PiContext = {
       systemPrompt,
@@ -3699,8 +3911,10 @@ export class AgentSessionWrapper {
     const response = await runtime.completeSimple(model, context, {
       maxTokens,
       signal: controller.signal,
-      maxRetries: 1,
+      maxRetries: configured.maxRetries,
       timeoutMs: 90_000,
+      ...(reasoning ? { reasoning } : {}),
+      onPayload: (payload, requestModel) => applyFastModeToPayload(payload, configured.fastMode, requestModel),
     });
     if (response.stopReason === "error" || response.stopReason === "aborted") {
       throw new Error(response.errorMessage || "Question task failed");
@@ -3715,8 +3929,8 @@ export class AgentSessionWrapper {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     };
     const priced = await priceQuestionAnalysis({
-      model: modelRef.modelId,
-      provider: modelRef.provider,
+      model: model.id,
+      provider: model.provider,
       input: responseUsage.input,
       output: responseUsage.output,
       cacheRead: responseUsage.cacheRead,
@@ -3853,7 +4067,7 @@ export class AgentSessionWrapper {
   }
 
   private scheduleDeferredCompactionPromptFlush(delayMs = 0): void {
-    if (this.stopAllRequested || this.compactionPromptFlushTimer || this.deferredCompactionPrompts.length === 0) return;
+    if (this.stopAllRequested || this.compactionRequestGuard.isBlocked() || this.compactionPromptFlushTimer || this.deferredCompactionPrompts.length === 0) return;
     this.compactionPromptFlushTimer = setTimeout(() => {
       this.compactionPromptFlushTimer = null;
       void this.flushDeferredCompactionPrompts();
@@ -3861,9 +4075,9 @@ export class AgentSessionWrapper {
   }
 
   private async flushDeferredCompactionPrompts(): Promise<void> {
-    if (this.stopAllRequested || !this._alive || this.shuttingDown || this.inner.isCompacting || this.deferredCompactionPrompts.length === 0) return;
+    if (this.stopAllRequested || !this._alive || this.shuttingDown || this.compactionRequestGuard.isBlocked() || this.inner.isCompacting || this.deferredCompactionPrompts.length === 0) return;
 
-    while (!this.stopAllRequested && this._alive && !this.shuttingDown && !this.inner.isCompacting && this.deferredCompactionPrompts.length > 0) {
+    while (!this.stopAllRequested && this._alive && !this.shuttingDown && !this.compactionRequestGuard.isBlocked() && !this.inner.isCompacting && this.deferredCompactionPrompts.length > 0) {
       // Take the head without removing it: the awaits below (prompt admission,
       // remote binding refresh) are where a Recall arrives, and an item that has
       // already left the queue cannot be recalled even though it was never sent.
@@ -3890,12 +4104,13 @@ export class AgentSessionWrapper {
             // A Recall during admission already removed this item; dispatching
             // now would deliver a peer message the user withdrew.
             if (!this.deferredCompactionPrompts.includes(prompt)) { removeTaken(); continue; }
+            if (this.compactionRequestGuard.isBlocked()) { this.admittingDeferredPrompts.delete(prompt); return; }
             this.assertNativePeerRuntimeAdmission(submission, submission.stopVersion);
             await this.dispatchNativePeerSubmission(submission, prompt);
             removeTaken();
           } finally { releaseAdmission(); }
         } catch (error) {
-          if (this.inner.isCompacting) {
+          if (this.inner.isCompacting || this.compactionRequestGuard.isBlocked()) {
             this.admittingDeferredPrompts.delete(prompt);
             this.submittingDeferredPrompts.delete(prompt);
             this.emitQueueUpdate();
@@ -3936,7 +4151,7 @@ export class AgentSessionWrapper {
       } catch (error) {
         // A compaction race is retryable; a normal preflight/runtime rejection
         // is terminal for this deferred item and must not spin forever.
-        if (this.inner.isCompacting) {
+        if (this.inner.isCompacting || this.compactionRequestGuard.isBlocked()) {
           this.admittingDeferredPrompts.delete(prompt);
           this.submittingDeferredPrompts.delete(prompt);
           if (binding) binding.phase = "queued";
@@ -3995,6 +4210,11 @@ export class AgentSessionWrapper {
       // An unreadable command list must not block a normal prompt.
       return [];
     }
+  }
+
+  private extensionCommandForPrompt(text: string): McpCommandCandidate | undefined {
+    const name = text.match(/^\/([^\\s]+)/)?.[1];
+    return name ? this.extensionCommandCandidates().find((command) => command.name === name) : undefined;
   }
 
   private skillRuntimeAdmissionUnavailable(reason: string): Error {
@@ -4060,11 +4280,18 @@ export class AgentSessionWrapper {
           return originalExpand.call(this, text);
         }
 
-        const route = admitSkillRuntimeText(text, invocation);
-        if (!route) return originalExpand.call(this, text);
+        const admission = admitSkillRuntimeText(text, invocation);
+        if (!admission) return originalExpand.call(this, text);
         let expanded: string;
         try {
-          expanded = originalExpand.call(this, text);
+          if (admission.routes.length > 1) {
+            // Pi's native command grammar accepts one /skill:name. Reader
+            // combines a contiguous, explicitly typed skill sequence here so
+            // every selected skill reaches the same user turn.
+            expanded = admission.expandedText;
+          } else {
+            expanded = originalExpand.call(this, text);
+          }
         } catch (error) {
           settleSkillRuntimeInvocation(invocation, "prompt-error");
           throw error;
@@ -4073,8 +4300,9 @@ export class AgentSessionWrapper {
         // Reader already admitted and read the body, so an unchanged result
         // means the native expansion failed after the admission read; reject
         // instead of allowing a literal /skill command into the provider.
-        if (expanded === text) {
+        if (admission.routes.length === 1 && expanded === text) {
           settleSkillRuntimeInvocation(invocation, "read-failed");
+          const route = admission.routes[0];
           throw new SkillRuntimeRouteError(
             "read-failed",
             route.name,
@@ -4082,7 +4310,9 @@ export class AgentSessionWrapper {
             route.policy,
           );
         }
-        return expanded;
+        return admission.routes.length === 1
+          ? addSkillResourceIndex(expanded, admission.routes[0])
+          : expanded;
       };
 
       target.prompt = function(
@@ -4145,7 +4375,7 @@ export class AgentSessionWrapper {
     };
   }
 
-  private admitSkillRuntimeText(text: string, invocation: SkillRuntimeInvocation): ReturnType<typeof routeSkillCommand> {
+  private admitSkillRuntimeText(text: string, invocation: SkillRuntimeInvocation): ReturnType<typeof routeSkillCommandSequence> {
     if (!text.startsWith("/skill:")) return null;
     let skills: RuntimeSkillLike[];
     try {
@@ -4159,13 +4389,15 @@ export class AgentSessionWrapper {
       );
     }
     try {
-      const route = routeSkillCommand(text, {
+      const admission = routeSkillCommandSequence(text, {
         skills,
         context: this.skillRuntimeContext,
       });
-      if (!route) return null;
-      invocation.tokens.push(this.skillRuntimeTracker.begin(route, this.currentSystemPrompt()));
-      return route;
+      if (!admission) return null;
+      for (const route of admission.routes) {
+        invocation.tokens.push(this.skillRuntimeTracker.begin(route, this.currentSystemPrompt()));
+      }
+      return admission;
     } catch (error) {
       if (error instanceof SkillRuntimeRouteError) {
         this.skillRuntimeTracker.reject(error.skillName, error.policy, this.currentSystemPrompt(), error.code);
@@ -4261,14 +4493,14 @@ export class AgentSessionWrapper {
       );
     }
     const extensionOwnsCommand = this.isRegisteredExtensionCommand(text);
-    let route: ReturnType<typeof routeSkillCommand> = null;
+    let admission: ReturnType<typeof routeSkillCommandSequence> = null;
     // A real SDK session is admitted at _expandSkillCommand so native prompt,
     // steer, followUp, extension sendUserMessage, and post-input transforms
-    // share one lifecycle. Keep this route only for reduced test doubles or
+    // share one lifecycle. Keep this admission only for reduced test doubles or
     // older SDKs that do not expose that private boundary.
     if (!this.skillRuntimeAdmissionInstalled && !extensionOwnsCommand && text.startsWith("/skill:")) {
       try {
-        route = routeSkillCommand(text, {
+        admission = routeSkillCommandSequence(text, {
           skills: this.inner.resourceLoader.getSkills().skills as RuntimeSkillLike[],
           ...(this.skillRuntimeContext ? { context: this.skillRuntimeContext } : {}),
         });
@@ -4280,11 +4512,16 @@ export class AgentSessionWrapper {
         throw error;
       }
     }
-    const runtimeToken = route ? this.skillRuntimeTracker.begin(route, this.currentSystemPrompt()) : undefined;
+    const runtimeTokens = admission?.routes.map((route) => this.skillRuntimeTracker.begin(route, this.currentSystemPrompt())) ?? [];
+    const settleRuntimeTokens = (errorCode?: string) => {
+      for (const token of runtimeTokens) {
+        this.skillRuntimeTracker.settle(token, this.currentSystemPrompt(), "settled", errorCode);
+      }
+    };
     const pending = extensionOwnsCommand ? undefined : this.enqueuePromptDisplayInput(text);
     const wasStreaming = this.inner.isStreaming;
     let promptDisposition: "handled" | "queued" | "started" | undefined;
-    const promptOptions = route
+    const promptOptions = admission
       ? {
           ...(options ?? {}),
           preflightResult: (disposition: "handled" | "queued" | "started") => {
@@ -4294,26 +4531,31 @@ export class AgentSessionWrapper {
         } as Parameters<AgentSessionLike["prompt"]>[1]
       : options;
     try {
-      // Reader only admits the exact skill against its policy here. The SDK
-      // still owns the actual /skill:name expansion, input handlers, queue
-      // ordering, and before_agent_start timing; keep that native path intact.
-      const invoke = () => this.inner.prompt(text, promptOptions);
-      const prompt = clientMessageId ? this.clientMessageAdmission.run({ id: clientMessageId, claimed: false }, invoke) : invoke();
+      // Reader admits the exact Skill sequence against its policy here. The SDK
+      // still owns input handlers, queue ordering, and before_agent_start timing;
+      // only a multi-Skill sequence bypasses its single-command expansion.
+      const invoke = () => this.inner.prompt(
+        admission && admission.routes.length > 1 ? admission.expandedText : text,
+        promptOptions,
+      );
+      const command = this.extensionCommandForPrompt(text);
+      const scopedInvoke = commandPromptScope.getStore()?.wrapper === this || !command
+        ? invoke
+        : () => commandPromptScope.run({ wrapper: this, command }, invoke);
+      const prompt = clientMessageId ? this.clientMessageAdmission.run({ id: clientMessageId, claimed: false }, scopedInvoke) : scopedInvoke();
       const discardOnSuccess = (result: void) => {
-        if (runtimeToken && promptDisposition !== "queued") {
-          this.skillRuntimeTracker.settle(runtimeToken, this.currentSystemPrompt());
-        }
+        if (runtimeTokens.length > 0 && promptDisposition !== "queued") settleRuntimeTokens();
         if (pending && !wasStreaming) this.discardPendingPromptDisplayInput(pending);
         return result;
       };
       return prompt.then(discardOnSuccess, (error) => {
-        if (runtimeToken) this.skillRuntimeTracker.settle(runtimeToken, this.currentSystemPrompt(), "settled", "prompt-error");
+        if (runtimeTokens.length > 0) settleRuntimeTokens("prompt-error");
         if (pending) this.discardPendingPromptDisplayInput(pending);
         releaseUnacceptedClientMessageId();
         throw error;
       });
     } catch (error) {
-      if (runtimeToken) this.skillRuntimeTracker.settle(runtimeToken, this.currentSystemPrompt(), "settled", "prompt-error");
+      if (runtimeTokens.length > 0) settleRuntimeTokens("prompt-error");
       if (pending) this.discardPendingPromptDisplayInput(pending);
       releaseUnacceptedClientMessageId();
       throw error;
@@ -4511,13 +4753,19 @@ export class AgentSessionWrapper {
     if (signal.aborted || signal !== this.extensionUiAbortController.signal) throw new Error(MCP_WAIT_STOPPED_MESSAGE);
   }
 
-  private async prepareMcpForInput(message: string, signal: AbortSignal): Promise<void> {
+  private async prepareMcpForInput(message: string, signal: AbortSignal, streamingBehavior = false): Promise<void> {
     this.assertInputPreparationActive(signal);
-    const preparation = this.mcpHost && !this.inner.isStreaming
+    // A copied Side can expose the SDK's restored `isStreaming` flag until its
+    // first prompt. Ordinary prompts still need MCP admission; steer/follow-up
+    // inputs are already attached to a live run and must not reopen the wait.
+    const preparation = this.mcpHost && !streamingBehavior && !this.inner.isCompacting && !this.inner.isBashRunning
       ? mcpPromptPreparation(message, this.extensionCommandCandidates()) : "none";
     if (!this.mcpHost || preparation === "none") return;
     const controller = new AbortController();
-    const waited = this.mcpHost.prepareForPrompt(controller.signal, { wait: preparation === "wait" })
+    const waited = this.mcpHost.prepareForPrompt(controller.signal, {
+      wait: preparation === "wait",
+      ...(preparation === "wait" ? this.cachedMcpSummaryWait() : {}),
+    })
       .catch((error: unknown) => {
         console.error("[pi-web] MCP servers could not be prepared:", error instanceof Error ? error.message : error);
       }).then(() => { if (controller.signal.aborted) throw new Error(MCP_WAIT_STOPPED_MESSAGE); });
@@ -4529,7 +4777,7 @@ export class AgentSessionWrapper {
   async send(command: Record<string, unknown>): Promise<unknown> {
     // A committed recall is storage recovery, independent of a replacement
     // runtime's SDK capabilities or mutation/admission gates.
-    if (command.type === "clear_queue" && typeof command.queueRecallOperationId === "string") {
+    if (["clear_queue", "recall_queue_item"].includes(String(command.type)) && typeof command.queueRecallOperationId === "string") {
       const identity = command.expectedQueueIdentity as QueueRecallIdentity;
       const replay = readQueueRecallResult(this.sessionId, command.queueRecallOperationId, identity);
       if (replay) { await this.settleQueueRecall(command.queueRecallOperationId, identity); return replay; }
@@ -4775,6 +5023,7 @@ export class AgentSessionWrapper {
           // must not recheck the revision advanced by its own queue_update.
           this.consumeManagedControlIdentity(typeof command.readerControlReceiptId === "string" ? command.readerControlReceiptId : undefined);
           this.initializeUnattendedDefault();
+          this.resumeUnattendedAfterExplicitInput();
           this.deferPromptDuringCompaction({
             kind: "prompt",
             message: command.message as string,
@@ -4815,6 +5064,7 @@ export class AgentSessionWrapper {
           if (this.inner.isBashRunning) {
             throw new Error("Cannot send a prompt while a shell command is running");
           }
+          this.assertCurrentResponseSpeedAvailable();
           let preflightAccepted = false;
           let preflightSettled = false;
           let promptSettled = false;
@@ -4824,7 +5074,10 @@ export class AgentSessionWrapper {
             acceptPreflight = () => {
               preflightAccepted = true;
               if (preflightSettled) return;
-              if (!command.readerControlReceiptId) this.initializeUnattendedDefault();
+              if (!command.readerControlReceiptId) {
+                this.initializeUnattendedDefault();
+                this.resumeUnattendedAfterExplicitInput();
+              }
               preflightSettled = true;
               resolve();
             };
@@ -4845,9 +5098,10 @@ export class AgentSessionWrapper {
           const inputSignal = await this.prepareInputRuntime(inputGeneration);
           this.pendingPromptCount += 1;
           notifyRunningChange();
-          try { await this.prepareMcpForInput(typeof command.message === "string" ? command.message : "", inputSignal); this.assertInputPreparationActive(inputSignal); }
+          try { await this.prepareMcpForInput(typeof command.message === "string" ? command.message : "", inputSignal, streamingBehavior !== undefined); this.assertInputPreparationActive(inputSignal); }
           catch (error) { finishPrompt(); throw error; }
           let prompt: Promise<void>;
+          let promptDisposition: "handled" | "queued" | "started" | undefined;
           try {
             this.assertWriteOpen();
             if (command.readerControlReceiptId) this.assertManagedControlIdentity({ bootId: command.readerControlExpectedBootId, revision: command.readerControlExpectedRevision });
@@ -4865,9 +5119,10 @@ export class AgentSessionWrapper {
               source: "rpc",
               // Match pi's RPC contract: acknowledge only after synchronous prompt
               // validation and extension preflight have accepted the submission.
-              preflightResult: (success) => {
-                this.markControlReceiptAdmission(command, success);
-                if (success) acceptPreflight();
+              preflightResult: (disposition) => {
+                promptDisposition = disposition;
+                this.markControlReceiptAdmission(command, disposition);
+                if (disposition) acceptPreflight();
               },
             }, typeof command.clientMessageId === "string" ? command.clientMessageId : undefined);
           } catch (error) {
@@ -4911,7 +5166,11 @@ export class AgentSessionWrapper {
           });
 
           await preflight;
-          return null;
+          if (command.readerControlReceiptId) {
+            this.initializeUnattendedDefault();
+            this.resumeUnattendedAfterExplicitInput();
+          }
+          return { handled: promptDisposition === "handled" };
         } finally {
           releaseAdmission();
         }
@@ -4965,6 +5224,7 @@ export class AgentSessionWrapper {
           }
         }
         this.initializeUnattendedDefault();
+        this.resumeUnattendedAfterExplicitInput();
         if (this.schedulerState) this.clearScheduler("manual");
         this.stopAllRequested = false;
         this.abortRequested = false;
@@ -5009,7 +5269,8 @@ export class AgentSessionWrapper {
           });
           this.emitPromptDone();
           notifyRunningChange();
-          if (this.unattendedEnabled && !this.abortRequested) this.scheduleNextBackoff(message);
+          if (this.unattendedEnabled && !this.unattendedSuspendedByStop
+            && !this.abortRequested && !this.stopAllRequested) this.scheduleNextBackoff(message);
           this.notifyAgentStateChanged();
         });
         return null;
@@ -5018,6 +5279,7 @@ export class AgentSessionWrapper {
       case "abort":
         if (command.readerControlReceiptId && !this.currentRunId) throw Object.assign(new Error("There is no active Reader run to abort"), { code: "no_active_run" });
         this.inputStopGeneration = (this.inputStopGeneration ?? 0) + 1;
+        this.suspendUnattendedAfterStop();
         this.abortRequested = true;
         this.extensionUiAbortController.abort(new DOMException("Extension UI cancelled by Stop", "AbortError"));
         this.clearScheduler("manual");
@@ -5046,7 +5308,7 @@ export class AgentSessionWrapper {
         if (command.systemPrompt !== false) {
           const liveSystemPrompt = this.currentSystemPrompt();
           const skillRuntimeEvidence = this.skillRuntimeTracker.snapshot(liveSystemPrompt);
-          const runtimeInspection = buildRuntimeInspection(this.inner, undefined, liveSystemPrompt, skillRuntimeEvidence);
+          const runtimeInspection = buildRuntimeInspection(this.inner, undefined, liveSystemPrompt, skillRuntimeEvidence, this.mcpHost);
           const estimatedInputCost = await this.estimateSystemPromptCost(
             runtimeInspection.systemPrompt.sha256,
             runtimeInspection.systemPrompt.estimatedTokens ?? 0,
@@ -5096,6 +5358,8 @@ export class AgentSessionWrapper {
           extensionStatuses: this.getExtensionStatuses(),
           extensionUsages: this.getExtensionUsages(),
           extensionWidgets: this.getExtensionWidgets(),
+          extensionHeader: this.extensionHeader,
+          extensionFooter: this.extensionFooter,
           editorSuggestion: this.editorSuggestion,
         };
         return state;
@@ -5116,11 +5380,11 @@ export class AgentSessionWrapper {
           model = this.inner.modelRuntime.getModel(provider, modelId);
         }
         if (!model) throw new Error(`Model not found: ${provider}/${modelId}`);
-        assertFastModeAvailable(requestedSpeed, model);
+        const nextSpeed = requestedSpeed ?? "default";
+        assertFastModeAvailable(nextSpeed, model);
         this.assertWriteOpen();
         await this.inner.setModel(model);
-        const keepSpeed = allowsResponseSpeed(this.fastModeState.mode, modelResponseSpeedCapabilities(model));
-        this.setResponseSpeed(requestedSpeed ?? (keepSpeed ? this.fastModeState.mode : "default"));
+        this.setResponseSpeed(nextSpeed);
         await this.refreshRemoteClaudeHostBinding();
         const reference = `${model.provider}/${model.id}`;
         const thinkingDefaults = getModelThinkingDefaults(readModelsConfig());
@@ -5301,7 +5565,8 @@ export class AgentSessionWrapper {
       case "set_fast_mode": {
         const mode = parseFastModeSelection(command.mode);
         if (!mode) throw new Error(`Invalid Fast mode: ${String(command.mode)}`);
-        assertFastModeAvailable(mode, this.inner.model);
+        const selected = this.inner.model;
+        assertFastModeAvailable(mode, selected);
         return this.setResponseSpeed(mode);
       }
 
@@ -5350,7 +5615,8 @@ export class AgentSessionWrapper {
       case "set_session_name": {
         const name = (command.name as string | undefined)?.trim();
         if (!name) throw new Error("Session name cannot be empty");
-        this.inner.setSessionName(name);
+        this.inner.setSessionName(name); const SESSION_TITLE_SOURCE_CUSTOM_TYPE = "pi-web:session-title-source";
+        this.inner.sessionManager.appendCustomEntry(SESSION_TITLE_SOURCE_CUSTOM_TYPE, { version: 1, source: "manual", title: name });
         // An explicit non-empty name is an intentional durable action even
         // without a user message.
         this.persistSessionFileNow(true);
@@ -5362,6 +5628,8 @@ export class AgentSessionWrapper {
         // Timing for the viewed branch comes from the read-only session API, live or not.
         return {
           ...this.inner.getSessionStats(),
+          // SAFETY: SessionManager entries share the persisted Reader SessionEntry wire shape.
+          tokens: computeSessionStats(this.inner.sessionManager.getEntries() as unknown as SessionEntry[]).tokens,
           // Native SDK usage.cost is producer-side metadata. Reader pricing
           // must come only from /api/sessions/[id]/cost -> genai-prices.
           cost: 0,
@@ -5393,6 +5661,9 @@ export class AgentSessionWrapper {
         return null;
       }
 
+      case "recall_queue_item":
+        return this.recallQueueItem(command);
+
       case "clear_queue": {
         const recallOperationId = typeof command.queueRecallOperationId === "string" ? command.queueRecallOperationId : undefined;
         const recallIdentity = command.expectedQueueIdentity as QueueRecallIdentity;
@@ -5412,7 +5683,6 @@ export class AgentSessionWrapper {
           || expectedQueue.queueRevision !== clearedQueue.queueRevision)) {
           throw Object.assign(new Error("Reader queue changed before recall; inspect it and try again"), { code: "queue_revision_conflict" });
         }
-        if ((expectedQueue || recallOperationId) && clearedQueue) assertUserQueueRecall(clearedQueue);
         const previousQueue = this.getQueueIdentity();
         if (command.expectedQueueRevision !== undefined && command.expectedQueueRevision !== previousQueue.revision) {
           throw Object.assign(new Error("Reader queue revision changed"), {
@@ -5498,7 +5768,7 @@ export class AgentSessionWrapper {
         let completion: Promise<void>;
         try {
           const signal = await this.prepareInputRuntime(inputGeneration);
-          await this.prepareMcpForInput(String(command.message ?? ""), signal);
+          await this.prepareMcpForInput(String(command.message ?? ""), signal, true);
           this.assertInputPreparationActive(signal);
           this.assertWriteOpen();
           if (typeof command.beforeSubmit === "function" && !command.beforeSubmit()) throw new Error("notification_no_longer_pending");
@@ -5510,12 +5780,19 @@ export class AgentSessionWrapper {
             source: "rpc",
             preflightResult: (disposition: "handled" | "queued" | "started") => {
               this.markControlReceiptAdmission(command, disposition);
-              if (!command.readerControlReceiptId) this.initializeUnattendedDefault();
+              if (!command.readerControlReceiptId) {
+                this.initializeUnattendedDefault();
+                this.resumeUnattendedAfterExplicitInput();
+              }
               if (typeof command.preflightResult === "function") command.preflightResult(disposition);
             },
           } as Parameters<AgentSessionLike["prompt"]>[1], typeof command.clientMessageId === "string" ? command.clientMessageId : undefined);
         } finally { releaseAdmission(); }
         await completion!;
+        if (command.readerControlReceiptId) {
+          this.initializeUnattendedDefault();
+          this.resumeUnattendedAfterExplicitInput();
+        }
         return null;
       }
 
@@ -5617,16 +5894,6 @@ export class AgentSessionWrapper {
         return this.resolveExtensionUiResponse(command as ExtensionUiResponse);
       }
 
-      case "extension_ui_close": {
-        if (typeof command.id === "string") this.closeCustomUi(command.id, undefined);
-        return null;
-      }
-
-      case "extension_ui_input": {
-        this.handleExtensionUiInput(command.id as string, command.data as string);
-        return null;
-      }
-
       case "set_auto_retry": {
         this.inner.setAutoRetryEnabled(command.enabled as boolean);
         return null;
@@ -5716,10 +5983,9 @@ export class AgentSessionWrapper {
     this.emit({ type: "session_shutdown", reason: "quit" });
   }
 
-  /** Cancel every dialog/custom UI so session_start cannot hold shutdown forever. */
+  /** Cancel every dialog so session_start cannot hold shutdown forever. */
   private cancelExtensionUi(): void {
     for (const pending of this.pendingUiResponses.values()) pending.cancel();
-    for (const id of Array.from(this.activeCustomUis.keys())) this.closeCustomUi(id, undefined);
   }
 
   /** Dispose all wrapper-owned state exactly once, after extension shutdown has been attempted. */
@@ -5754,8 +6020,11 @@ export class AgentSessionWrapper {
     this.unsubscribeArchiveBarrierUpdate?.();
     this.unsubscribeArchiveBarrierUpdate = null;
     this.unsubscribe?.();
-    this.extensionWidgetAdapter.clear(false);
+    this.compactionRequestGuard.dispose();
+    this.clearExtensionPanels(false);
     this.extensionWidgets.clear();
+    this.extensionHeader = null;
+    this.extensionFooter = null;
     this.cancelExtensionUi();
     this.pendingUiResponses.clear();
     this.pendingUiRequests.clear();
@@ -5776,6 +6045,7 @@ export class AgentSessionWrapper {
     this.pendingPromptDisplayInputs = [];
     notifyWaitingUserChange();
     this.clearExtensionWidgets(false);
+    this.clearExtensionPanels(false);
     try {
       this.inner.dispose();
     } finally {
@@ -5826,6 +6096,7 @@ export class AgentSessionWrapper {
       if (!writersSettled) console.error("[pi-web] SDK abort or Reader cancellation failed; retaining runtime ownership until process exit");
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
     const deadline = new Promise<void>(resolve => {
       timer = setTimeout(() => { timedOut = true; resolve(); }, SESSION_SHUTDOWN_DEADLINE_MS);
@@ -5844,10 +6115,17 @@ export class AgentSessionWrapper {
       }
       try {
         this.disposeNow();
-        // No SDK listeners can queue more events after disposal. Use the same shutdown deadline.
-        await Promise.race([drainLiveEventReplay(this.liveEventBootId), deadline]);
+        // No SDK listeners can queue more events after disposal. A separate
+        // deadline is required when the extension hook already used its full
+        // shutdown window.
+        const drainDeadline = new Promise<void>(resolve => {
+          drainTimer = setTimeout(resolve, SESSION_SHUTDOWN_DEADLINE_MS);
+          drainTimer.unref?.();
+        });
+        await Promise.race([drainLiveEventReplay(this.liveEventBootId, this.liveEventLedgerRootPath), drainDeadline]);
       } finally {
         if (timer) clearTimeout(timer);
+        if (drainTimer) clearTimeout(drainTimer);
         // UI disposal is bounded; admitted writers keep ownership until their real completion.
         if (writersSettled) this.runtimeOwnership?.release();
         else void writerShutdown.then(() => { if (writersSettled) this.runtimeOwnership?.release(); })
@@ -5911,8 +6189,7 @@ export class AgentSessionWrapper {
     }
     const fingerprint = validateUiResponse(request, response);
     const pending = this.pendingUiResponses.get(response.id);
-    if (!pending) throw uiControlError("ui_response_invalid", "This custom UI requires its explicit custom interaction channel");
-    const resolution = "cancelled" in response ? "cancelled" : "answered";
+    if (!pending) throw uiControlError("ui_response_invalid", "This extension dialog is no longer pending");    const resolution = "cancelled" in response ? "cancelled" : "answered";
     // No await between validation and consuming the resolver: concurrent
     // controllers cannot both win this live request.
     this.rememberUiResolution(response.id, { request, fingerprint, resolution });
@@ -5930,6 +6207,21 @@ export class AgentSessionWrapper {
 
   private getExtensionWidgets(): ExtensionWidgetItem[] {
     return Array.from(this.extensionWidgets.values());
+  }
+
+  private getExtensionPanelLines(slot: ExtensionPanelSlot): string[] | null {
+    return slot === "header" ? this.extensionHeader : this.extensionFooter;
+  }
+
+  private setExtensionPanelLines(slot: ExtensionPanelSlot, lines: string[] | null): void {
+    if (slot === "header") this.extensionHeader = lines;
+    else this.extensionFooter = lines;
+  }
+
+  private nextExtensionPanelGeneration(slot: ExtensionPanelSlot): number {
+    const generation = (this.extensionPanelGenerations.get(slot) ?? 0) + 1;
+    this.extensionPanelGenerations.set(slot, generation);
+    return generation;
   }
 
   private nextExtensionWidgetGeneration(key: string): number {
@@ -5985,9 +6277,12 @@ export class AgentSessionWrapper {
     try {
       const factoryKeys = [...this.activeExtensionWidgets.keys()];
       for (const key of factoryKeys) this.clearExtensionWidget(key);
+      this.clearExtensionPanels(true);
       // Keep the existing array-widget reload behavior: snapshots are reset and
       // the next extension session_start repopulates them.
       this.extensionWidgets.clear();
+      this.extensionHeader = null;
+      this.extensionFooter = null;
     } finally {
       this.extensionWidgetsResetting = false;
     }
@@ -6040,7 +6335,7 @@ export class AgentSessionWrapper {
 
     let lines: unknown;
     try {
-      lines = active.component.render(DEFAULT_CUSTOM_UI_COLUMNS);
+      lines = active.component.render(DEFAULT_EXTENSION_WIDGET_COLUMNS);
     } catch (error) {
       this.failExtensionWidget(active.key, active.generation, error, active.clearEmitted);
       return;
@@ -6084,10 +6379,10 @@ export class AgentSessionWrapper {
     const hadPrevious = this.extensionWidgets.has(key) || this.activeExtensionWidgets.has(key);
     const generation = this.clearExtensionWidget(key, hadPrevious);
     if (this.extensionWidgetGenerations.get(key) !== generation) return;
-    const tui = createHeadlessCustomUiTui(() => {
+    const tui = createHeadlessExtensionWidgetTui(() => {
       const active = this.activeExtensionWidgets.get(key);
       if (active?.generation === generation) this.renderExtensionWidget(active);
-    }, DEFAULT_CUSTOM_UI_COLUMNS);
+    }, DEFAULT_EXTENSION_WIDGET_COLUMNS);
 
     let component: unknown;
     try {
@@ -6127,149 +6422,156 @@ export class AgentSessionWrapper {
     this.renderExtensionWidget(active);
   }
 
-  private getCustomUiWidth(options: unknown): number {
-    if (!options || typeof options !== "object") return DEFAULT_CUSTOM_UI_COLUMNS;
-    const overlayOptions = (options as { overlayOptions?: unknown }).overlayOptions;
-    const resolved = typeof overlayOptions === "function" ? overlayOptions() : overlayOptions;
-    if (!resolved || typeof resolved !== "object") return DEFAULT_CUSTOM_UI_COLUMNS;
-    const width = (resolved as { width?: unknown }).width;
-    return typeof width === "number" && Number.isFinite(width)
-      ? Math.max(40, Math.min(140, Math.round(width)))
-      : 92;
-  }
-
-  private emitCustomUiRender(id: string, custom: ActiveCustomUi): void {
-    let lines: string[];
-    try {
-      lines = custom.component.render(custom.width);
-    } catch (error) {
-      lines = [`Extension custom UI render failed: ${error instanceof Error ? error.message : String(error)}`];
-    }
-    const event = {
-      type: "extension_ui_request",
-      id,
-      method: "custom",
-      lines,
-    } as AgentEvent;
-    this.pendingUiRequests.set(id, event);
-    this.notifyUiRequests();
-    this.emit(event);
-    notifyWaitingUserChange();
-  }
-
-  private closeCustomUi(id: string, value: unknown): void {
-    const custom = this.activeCustomUis.get(id);
-    if (!custom || custom.settled) return;
-    custom.settled = true;
-    this.activeCustomUis.delete(id);
-    this.pendingUiRequests.delete(id);
-    this.notifyUiRequests();
-    notifyWaitingUserChange();
-    try {
-      custom.component.dispose?.();
-    } catch {
-      // Ignore dispose errors from extension UI components.
-    }
+  private emitExtensionPanelChange(slot: ExtensionPanelSlot, lines: string[] | undefined): void {
     this.emit({
       type: "extension_ui_request",
-      id,
-      method: "custom",
-      lines: [],
-      closed: true,
+      id: randomUUID(),
+      method: slot === "header" ? "setHeader" : "setFooter",
+      ...(slot === "header" ? { headerLines: lines } : { footerLines: lines }),
     } as AgentEvent);
-    custom.resolve(value);
   }
 
-  private handleExtensionUiInput(id: string, data: string): void {
-    const custom = this.activeCustomUis.get(id);
-    if (!custom || typeof data !== "string") return;
-    try {
-      custom.component.handleInput?.(data);
-      if (this.activeCustomUis.has(id)) this.emitCustomUiRender(id, custom);
-    } catch (error) {
-      this.closeCustomUi(id, undefined);
-      this.emit({
-        type: "extension_error",
-        extensionPath: `custom-ui:${id}`,
-        event: "custom_ui_input",
-        error: error instanceof Error ? error.message : String(error),
-      });
+  private emitExtensionPanelError(slot: ExtensionPanelSlot, error: unknown): void {
+    this.emit({
+      type: "extension_error",
+      extensionPath: `extension-${slot}`,
+      event: slot === "header" ? "setHeader" : "setFooter",
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  private disposeExtensionPanelComponent(component: unknown): void {
+    this.disposeExtensionWidgetComponent(component);
+  }
+
+  private clearExtensionPanel(slot: ExtensionPanelSlot, emitClear = true): number {
+    const generation = this.nextExtensionPanelGeneration(slot);
+    const active = this.activeExtensionPanels.get(slot);
+    this.activeExtensionPanels.delete(slot);
+    this.setExtensionPanelLines(slot, null);
+    if (active) this.disposeExtensionPanelComponent(active.component);
+    if (this.extensionPanelGenerations.get(slot) !== generation) return generation;
+    if (emitClear) this.emitExtensionPanelChange(slot, undefined);
+    return generation;
+  }
+
+  private clearExtensionPanels(emitClear: boolean): void {
+    for (const slot of ["header", "footer"] as const) {
+      if (this.getExtensionPanelLines(slot) !== null || this.activeExtensionPanels.has(slot)) {
+        this.clearExtensionPanel(slot, emitClear);
+      } else {
+        this.nextExtensionPanelGeneration(slot);
+      }
     }
   }
 
-  private requestExtensionCustomUi<T>(
-    factory: unknown,
-    options?: unknown,
-  ): Promise<T> {
-    if (typeof factory !== "function") return Promise.resolve(undefined as T);
+  private failExtensionPanel(
+    slot: ExtensionPanelSlot,
+    generation: number,
+    error: unknown,
+    clearEmitted: boolean,
+    component?: unknown,
+  ): void {
+    if (this.extensionPanelGenerations.get(slot) !== generation) {
+      this.disposeExtensionPanelComponent(component);
+      return;
+    }
 
-    const stopSignal = this.extensionUiAbortController.signal;
-    if (stopSignal.aborted) return Promise.reject(stopSignal.reason);
+    const active = this.activeExtensionPanels.get(slot);
+    let shouldEmitClear = !clearEmitted;
+    if (active?.generation === generation) {
+      shouldEmitClear = active.rendered || !active.clearEmitted;
+      this.activeExtensionPanels.delete(slot);
+      this.disposeExtensionPanelComponent(active.component);
+    } else {
+      this.disposeExtensionPanelComponent(component);
+    }
+    if (this.extensionPanelGenerations.get(slot) !== generation) {
+      this.emitExtensionPanelError(slot, error);
+      return;
+    }
+    this.setExtensionPanelLines(slot, null);
+    if (shouldEmitClear) this.emitExtensionPanelChange(slot, undefined);
+    this.emitExtensionPanelError(slot, error);
+  }
 
-    const id = randomUUID();
-    const width = this.getCustomUiWidth(options);
+  private renderExtensionPanel(active: ActiveExtensionPanel): void {
+    if (
+      this.activeExtensionPanels.get(active.slot) !== active
+      || this.extensionPanelGenerations.get(active.slot) !== active.generation
+    ) return;
 
-    return new Promise<T>((resolve, reject) => {
-      let completed = false;
-      const tui = createHeadlessCustomUiTui(
-        () => {
-          const custom = this.activeCustomUis.get(id);
-          if (custom) this.emitCustomUiRender(id, custom);
-        },
-        width,
+    let lines: unknown;
+    try {
+      lines = active.component.render(DEFAULT_EXTENSION_WIDGET_COLUMNS);
+    } catch (error) {
+      this.failExtensionPanel(active.slot, active.generation, error, active.clearEmitted);
+      return;
+    }
+    if (!Array.isArray(lines) || !lines.every((line) => typeof line === "string")) {
+      this.failExtensionPanel(
+        active.slot,
+        active.generation,
+        new Error(`Extension ${active.slot} render must return string[]`),
+        active.clearEmitted,
       );
-      const finish = (value: T) => {
-        if (completed) return;
-        completed = true;
-        stopSignal.removeEventListener("abort", onStop);
-        if (stopSignal.aborted) reject(stopSignal.reason);
-        else resolve(value);
-      };
-      const done = (value: T) => {
-        if (this.activeCustomUis.has(id)) {
-          this.closeCustomUi(id, value);
-        } else {
-          finish(value);
-        }
-      };
-      const onStop = () => done(undefined as T);
-      stopSignal.addEventListener("abort", onStop, { once: true });
+      return;
+    }
+    if (
+      this.activeExtensionPanels.get(active.slot) !== active
+      || this.extensionPanelGenerations.get(active.slot) !== active.generation
+    ) return;
 
-      Promise.resolve()
-        .then(() => completed ? undefined : factory(tui, PLAIN_TEXT_THEME, CUSTOM_UI_KEYBINDINGS, done))
-        .then((component) => {
-          if (completed) {
-            try {
-              (component as CustomUiComponent | undefined)?.dispose?.();
-            } catch {
-              // Ignore dispose errors from a component completed before mounting.
-            }
-            return;
-          }
-          if (!component || typeof component !== "object" || typeof (component as CustomUiComponent).render !== "function") {
-            finish(undefined as T);
-            return;
-          }
-          const custom: ActiveCustomUi = {
-            component: component as CustomUiComponent,
-            width,
-            resolve: (value) => finish(value as T),
-            settled: false,
-          };
-          this.activeCustomUis.set(id, custom);
-          this.emitCustomUiRender(id, custom);
-        })
-        .catch((error) => {
-          if (completed) return;
-          this.emit({
-            type: "extension_error",
-            extensionPath: `custom-ui:${id}`,
-            event: "custom_ui",
-            error: error instanceof Error ? error.message : String(error),
-          });
-          finish(undefined as T);
-        });
-    });
+    const panelLines = lines as string[];
+    this.setExtensionPanelLines(active.slot, panelLines);
+    active.rendered = true;
+    this.emitExtensionPanelChange(active.slot, panelLines);
+  }
+
+  private setExtensionPanelFactory(slot: ExtensionPanelSlot, factory: ExtensionUiFactory): void {
+    const hadPrevious = this.getExtensionPanelLines(slot) !== null || this.activeExtensionPanels.has(slot);
+    const generation = this.clearExtensionPanel(slot, hadPrevious);
+    if (this.extensionPanelGenerations.get(slot) !== generation) return;
+    const tui = createHeadlessExtensionWidgetTui(() => {
+      const active = this.activeExtensionPanels.get(slot);
+      if (active?.generation === generation) this.renderExtensionPanel(active);
+    }, DEFAULT_EXTENSION_WIDGET_COLUMNS);
+
+    let component: unknown;
+    try {
+      component = factory(tui, PLAIN_TEXT_THEME);
+    } catch (error) {
+      this.failExtensionPanel(slot, generation, error, hadPrevious);
+      return;
+    }
+    if (this.extensionPanelGenerations.get(slot) !== generation) {
+      this.disposeExtensionPanelComponent(component);
+      return;
+    }
+    if (
+      !component
+      || (typeof component !== "object" && typeof component !== "function")
+      || typeof (component as { render?: unknown }).render !== "function"
+    ) {
+      this.failExtensionPanel(
+        slot,
+        generation,
+        new Error(`Extension ${slot} factory must return a component with render(width)`),
+        hadPrevious,
+        component,
+      );
+      return;
+    }
+
+    const active: ActiveExtensionPanel = {
+      slot,
+      component: component as ExtensionWidgetComponent,
+      generation,
+      clearEmitted: hadPrevious,
+      rendered: false,
+    };
+    this.activeExtensionPanels.set(slot, active);
+    this.renderExtensionPanel(active);
   }
 
   private requestExtensionUi<T>(
@@ -6285,10 +6587,16 @@ export class AgentSessionWrapper {
     const abortSignal = signal ? AbortSignal.any([signal, stopSignal]) : stopSignal;
 
     const id = randomUUID();
+    const activeToolEntries = [...this.activeToolEvents.entries()];
+    const activeTool = activeToolEntries.length === 1 ? activeToolEntries[0] : undefined;
+    const uiToolCallId = activeTool?.[0];
+    const activeToolName = activeTool && "toolName" in activeTool[1] ? activeTool[1].toolName : undefined;
+    const uiToolName = typeof activeToolName === "string" ? activeToolName : undefined;
     const fullRequest = {
       type: "extension_ui_request",
       id,
       ...request,
+      ...(uiToolCallId && uiToolName ? { toolCallId: uiToolCallId, toolName: uiToolName } : {}),
       runtimeGeneration: this.liveEventBootId,
       responseSchema: uiResponseSchema(request),
       createdAt: Date.now(),
@@ -6302,6 +6610,7 @@ export class AgentSessionWrapper {
         if (timeoutId) clearTimeout(timeoutId);
         abortSignal.removeEventListener("abort", onAbort);
         if (this.pendingUiRequests.delete(id)) notifyWaitingUserChange();
+        this.cancelAwaitingUserPush(id);
         this.pendingUiResponses.delete(id);
         if (!this.settledUiRequests.has(id)) this.rememberUiResolution(id, { request: fullRequest, resolution: this.shuttingDown ? "runtime_closed" : stopSignal.aborted ? "stopped" : abortSignal.aborted ? "cancelled" : "expired" });
         this.notifyUiRequests();
@@ -6320,6 +6629,7 @@ export class AgentSessionWrapper {
       abortSignal.addEventListener("abort", onAbort, { once: true });
 
       this.pendingUiRequests.set(id, structuredClone(fullRequest) as AgentEvent);
+      this.scheduleAwaitingUserPush(fullRequest);
       this.pendingUiResponses.set(id, {
         resolve: (response) => settle(parseResponse(response)),
         cancel: () => settle(defaultValue),
@@ -6439,8 +6749,32 @@ export class AgentSessionWrapper {
           widgetPlacement: options?.placement,
         } as AgentEvent);
       },
-      setFooter: () => {},
-      setHeader: () => {},
+      setFooter: (factory) => {
+        if (!this._alive || this.extensionWidgetsResetting) return;
+        if (factory === undefined) {
+          this.clearExtensionPanel("footer");
+          return;
+        }
+        if (typeof factory !== "function") {
+          this.clearExtensionPanel("footer");
+          this.emitExtensionPanelError("footer", new Error("Extension footer factory must be a function"));
+          return;
+        }
+        this.setExtensionPanelFactory("footer", factory);
+      },
+      setHeader: (factory) => {
+        if (!this._alive || this.extensionWidgetsResetting) return;
+        if (factory === undefined) {
+          this.clearExtensionPanel("header");
+          return;
+        }
+        if (typeof factory !== "function") {
+          this.clearExtensionPanel("header");
+          this.emitExtensionPanelError("header", new Error("Extension header factory must be a function"));
+          return;
+        }
+        this.setExtensionPanelFactory("header", factory);
+      },
       setTitle: (title) => {
         this.emit({
           type: "extension_ui_request",
@@ -6449,7 +6783,6 @@ export class AgentSessionWrapper {
           title,
         } as AgentEvent);
       },
-      custom: <T = unknown>(factory: unknown, options?: unknown) => this.requestExtensionCustomUi<T>(factory, options),
       pasteToEditor: (text) => {
         this.emit({
           type: "extension_ui_request",
@@ -6501,7 +6834,6 @@ export class AgentSessionWrapper {
     await this.waitForExtensionsBound();
     this.extensionStatuses.clear();
     this.extensionUsages.clear();
-    this.extensionWidgetAdapter.clear();
     this.extensionWidgets.clear();
     await this.reconcileProjectPluginsBeforeReload();
     this.resetExtensionWidgetsForReload();
@@ -6510,7 +6842,7 @@ export class AgentSessionWrapper {
     this.syncProjectTrust();
     await this.inner.reload({
       beforeSessionStart: async () => {
-        this.inner.extensionRunner.setUIContext?.(this.createExtensionUiContext(), "rpc");
+        this.inner.extensionRunner.setUIContext?.(this.createExtensionUiContext(), EXTENSION_MODE);
       },
     });
     invalidateModelRuntimeWithExtensions();
@@ -6805,7 +7137,12 @@ function registerRpcSession(wrapper: AgentSessionWrapper): void {
     if (existing.inner !== wrapper.inner) wrapper.inner.dispose();
     throw new Error("Session runtime is already registered");
   }
-  if (wrapper.sessionFile) cacheSessionPath(wrapper.sessionId, wrapper.sessionFile);
+  if (wrapper.sessionFile) {
+    cacheSessionPath(wrapper.sessionId, wrapper.sessionFile);
+    // A read-only history request can refill the manager cache while startup
+    // is in flight. The writable wrapper must win at registration time.
+    invalidateSessionManagerCache(wrapper.sessionFile);
+  }
   wrapper.onDestroy(() => {
     // Release only the exact binding owned by this wrapper. A replacement
     // generation must remain live until its own wrapper is destroyed.
@@ -6827,6 +7164,17 @@ function registerRpcSession(wrapper: AgentSessionWrapper): void {
 
 export function getRpcSession(sessionId: string): AgentSessionWrapper | undefined {
   return globalThis.__piSessions?.get(sessionId);
+}
+
+/** Commands beginning with get_ only inspect the current wrapper and append nothing. */
+export function evictStaleRpcSession(sessionId: string, commandType: string): boolean {
+  if (commandType.startsWith("get_")) return false;
+  return getRpcSession(sessionId)?.evictIfDiskAhead() === true;
+}
+
+/** Read-only runtime routes must not project a cold snapshot while this session is being rebuilt. */
+export function getLiveRpcSession(sessionId: string): AgentSessionWrapper | undefined {
+  return getRpcSession(sessionId);
 }
 
 export async function applyQueueModesToLiveSessions(changed: readonly ("steeringMode" | "followUpMode")[]): Promise<{ failed: number }> {
@@ -6887,10 +7235,13 @@ const SUBAGENT_CONTROLLER = createSubagentController({
       throw error;
     }
   },
-  reopenSession: async (sessionId, sessionFile, parentSessionId) => {
+  reopenSession: async (sessionId, sessionFile, reopenOptions) => {
+    const options = typeof reopenOptions === "string" ? { parentSessionId: reopenOptions } : reopenOptions;
+    const parentSessionId = options?.parentSessionId;
     const parent = parentSessionId ? getRpcSession(parentSessionId) : undefined;
     return (await startRpcSession(sessionId, sessionFile, undefined, {
       ...(parent?.agentDir ? { agentDir: parent.agentDir } : {}),
+      ...(options?.parentModelRuntime ? { parentModelRuntime: options.parentModelRuntime } : {}),
       ...(parent?.inner.model?.provider === REMOTE_CLAUDE_PROVIDER_ID
         ? { parentRemoteHost: resolveRemoteClaudeHost(parentSessionId!) }
         : {}),
@@ -7112,9 +7463,10 @@ function runtimeMessageActivityMs(entry: SessionMessageEntry): number | undefine
  * the first JSONL flush until an assistant message exists, so an accepted new
  * prompt must temporarily be described from its in-memory SessionManager.
  */
-export function getRpcSessionInfos(options: { includeEmptyDrafts?: boolean } = {}): SessionInfo[] {
+export function getRpcSessionInfos(options: { includeEmptyDrafts?: boolean; excludeRemovedFiles?: boolean; sessionId?: string } = {}): SessionInfo[] {
   const sessions: SessionInfo[] = [];
-  for (const session of globalThis.__piSessions?.values() ?? []) {
+  const selected = options.sessionId ? [globalThis.__piSessions?.get(options.sessionId)].filter((session): session is AgentSessionWrapper => Boolean(session)) : globalThis.__piSessions?.values() ?? [];
+  for (const session of selected) {
     if (!session.isAlive()) continue;
 
     const manager = session.inner.sessionManager;
@@ -7130,6 +7482,7 @@ export function getRpcSessionInfos(options: { includeEmptyDrafts?: boolean } = {
     const firstUserMessage = messages.find((entry) => entry.message.role === "user");
     const displayInputs = sessionDisplayInputs(entries);
     const persisted = Boolean(sessionFile && existsSync(sessionFile));
+    if (options.excludeRemovedFiles && !persisted && session.wasSessionFilePersisted()) continue;
     const sessionName = manager.getSessionName();
 
     // Empty anonymous runtimes are draft state, not session-list entries.
@@ -7280,7 +7633,12 @@ const DURABLE_SESSION_ADMISSION_LOCK_OPTIONS = {
  */
 function durableSessionAdmissionDir(cwd: string, isolatedSessionDir?: string): string {
   const manager = SessionManager.create(cwd, isolatedSessionDir);
-  return realpathSync(manager.getSessionDir());
+  const sessionDir = manager.getSessionDir();
+  // Pi 1.8 defers creating the session directory until its first durable
+  // message. The admission lock is itself the first writer, so establish the
+  // SDK-selected directory before resolving or locking it.
+  mkdirSync(sessionDir, { recursive: true });
+  return realpathSync(sessionDir);
 }
 
 /**
@@ -7296,6 +7654,7 @@ function createNativeCustomSessionManager(cwd: string, isolatedSessionDir?: stri
   if (!sessionFile) throw new Error("native SessionManager did not allocate a session file path");
   const ownership = acquireSessionRuntimeOwnership(sessionFile);
   try {
+    mkdirSync(allocation.getSessionDir(), { recursive: true });
     const fd = openSync(sessionFile, "wx");
     closeSync(fd);
     return { manager: SessionManager.open(sessionFile, allocation.getSessionDir(), cwd), ownership };
@@ -8005,12 +8364,17 @@ export async function startRpcSession(
       await assertArchiveRuntimeAllowed(sessionId, sessionFile);
       assertSessionFileExecutable(sessionFile);
       if (!existsSync(sessionFile)) throw new Error("Session file is no longer available");
+      // Open a fresh writable manager after dropping the same-file read-only
+      // preview. Existing readers retain their own snapshot.
+      invalidateSessionManagerCache(sessionFile);
       sessionManager = SessionManager.open(sessionFile, sessionDir);
       if (sessionManager.getSessionId() !== sessionId) throw new Error("Reader session identity changed while opening the runtime");
     } else {
       if (!cwd) throw new Error("cwd is required for a new session");
       sessionManager = SessionManager.create(cwd, sessionDir);
-      runtimeOwnership = acquireSessionRuntimeOwnership(sessionManager.getSessionFile()!);
+      const newSessionFile = sessionManager.getSessionFile()!;
+      mkdirSync(dirname(newSessionFile), { recursive: true });
+      runtimeOwnership = acquireSessionRuntimeOwnership(newSessionFile);
     }
     if (options.contextSourceSessionId && !sessionFile) {
       const header = sessionManager.getHeader();
@@ -8030,12 +8394,18 @@ export async function startRpcSession(
     const subagentResources = sessionFile
       ? readValidSubagentResources(startupEntries)
       : null;
+    const parentModelRuntime = subagentResources
+      ? options.parentModelRuntime ?? openParentModelRuntime(startupEntries)
+      : undefined;
     finishStartingSession = trackStartingSession(sessionCwd);
     // Some extensions access the SDK's global theme even outside the terminal UI.
     initTheme();
 
     // Determine which tools to pass based on an explicit request or the newest
-    // persisted Reader selection. Legacy sessions keep SDK defaults.
+    // persisted Reader selection. When neither exists, use the current
+    // configured defaults instead of the SDK's transcript-restored loadout:
+    // older sessions can contain a historical read-only system message from
+    // the removed worktree boundary.
     const persistedToolPolicy = subagentResources
       ? undefined
       : readSessionToolSelectionPolicy(sessionManager.getEntries() as unknown as SessionEntry[]);
@@ -8178,6 +8548,9 @@ export async function startRpcSession(
           agentDir,
         })
       : projectPluginSettingsManager;
+    if (subagentResources) {
+      applySubagentRetrySettings(settingsManager, readSubagentSettings(getSubagentSettingsPath(agentDir)).retry);
+    }
     const subagentSkillNames = subagentResources
       ? permittedSubagentSkillNames(subagentResources.skills, skillRuntimeContext)
       : undefined;
@@ -8219,6 +8592,7 @@ export async function startRpcSession(
     const services = await createReaderAgentSessionServices({
       cwd: sessionCwd,
       agentDir,
+      ...(parentModelRuntime ? { modelRuntime: parentModelRuntime } : {}),
       settingsManager,
       resourceLoaderOptions: subagentResources
         ? {
@@ -8227,11 +8601,11 @@ export async function startRpcSession(
             ...(subagentRuntimeSkillsOverride ? { skillsOverride: subagentRuntimeSkillsOverride } : {}),
             eventBus: archiveEventBus,
             extensionsOverride: (base) => preferUserPowerShellExtension(subagentLoaderOptions?.extensionsOverride?.(base) ?? base),
-            noPromptTemplates: true,
-            noThemes: true,
-            noContextFiles: true,
-            appendSystemPrompt: subagentResources.appendSystemPrompt,
-            extensionFactories: [
+             ...subagentPromptLoaderOptions({
+               appendSystemPrompt: subagentResources.appendSystemPrompt,
+               exactSystemPrompt: getSubagentExactSystemPrompt(subagentResources),
+             }),
+             extensionFactories: [
               createCompactionModelExtension(settingsManager),
               ...(subagentResources.tools.includes("powershell") ? [createProjectCommandPowerShellExtension({ cwd: sessionCwd })] : []),
               createImageGenerationOutputExtension(),
@@ -8290,6 +8664,7 @@ export async function startRpcSession(
             extensionFactories: [
               createCompactionModelExtension(settingsManager),
               createImageGenerationOutputExtension(),
+              createQuestionnaireReviewExtension(),
               ...(builtins?.extensions ?? []),
               promptCacheLineageExtension,
               createReadOnlyMcpPolicyExtension(),
@@ -8401,7 +8776,9 @@ export async function startRpcSession(
       if (level && inner.thinkingLevel !== level) inner.setThinkingLevel(level);
     }
     assertFastModeAvailable(fastMode, inner.model);
-    const clearIncompatibleSpeed = !allowsResponseSpeed(fastModeState.mode, modelResponseSpeedCapabilities(inner.model));
+    const capabilities = { ...modelResponseSpeedCapabilities(inner.model), ultrafastSupported: isUltrafastSupported(inner.model) };
+    const preserveCodexSpeed = inner.model?.provider === "openai-codex" && (fastModeState.mode === "fast" || fastModeState.mode === "ultrafast");
+    const clearIncompatibleSpeed = !preserveCodexSpeed && !allowsResponseSpeed(fastModeState.mode, capabilities);
     if (clearIncompatibleSpeed) fastModeState.mode = "default";
     installFastModePayloadHook(inner.agent, fastModeState);
 
@@ -8418,13 +8795,15 @@ export async function startRpcSession(
       if (persistedPreferences.modelDefaultChanged) invalidateModelsCache();
     }
 
-    // Replace only Reader's coding selection; the SDK's initial active set is
-    // the source of truth for extension/package tools and dynamic defaults.
+    // Replace Reader's coding selection while carrying only the currently
+    // registered extension/package tools. The SDK's initial active set may be
+    // a historical transcript loadout for legacy sessions.
     if (!subagentResources) {
       const initialToolNames = inner.getActiveToolNames();
+      const configuredToolNames = getConfiguredToolNames(inner);
       const selectedTools = resolveActiveToolNames(
         inner,
-        effectiveToolNames ?? initialToolNames,
+        effectiveToolNames ?? configuredToolNames,
         strictToolAllowlistEnabled ? [] : initialToolNames,
       );
       inner.setActiveToolsByName(selectedTools);

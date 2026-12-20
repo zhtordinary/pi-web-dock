@@ -48,16 +48,20 @@ export async function GET(
     const rpc = getRpcSession(id);
     const liveRpc = rpc?.isAlive() ? rpc : undefined;
     const requestedSessionPath = searchParams.has("sessionPath") ? searchParams.get("sessionPath") ?? "" : undefined;
-    const resolvedPath = liveRpc ? null : requestedSessionPath === undefined
-      ? await resolveSessionPath(id)
-      : resolveSessionPathAtPath(id, requestedSessionPath);
+    // A catalog-selected path is authoritative even while a runtime is alive:
+    // the live manager's physical leaf may be a metadata-only side branch.
+    let resolvedPath: string | null = null;
+    if (requestedSessionPath !== undefined) resolvedPath = resolveSessionPathAtPath(id, requestedSessionPath);
+    else if (!liveRpc) resolvedPath = await resolveSessionPath(id);
     if (!liveRpc && !resolvedPath) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
 
-    const readSnapshot = liveRpc ? null : getSessionReadSnapshot(resolvedPath!);
-    const sessionManager = liveRpc?.inner.sessionManager ?? readSnapshot!.manager;
-    const branch = readSnapshot ? getSessionReadBranch(readSnapshot) : sessionManager.getBranch();
+    const readSnapshot = resolvedPath ? getSessionReadSnapshot(resolvedPath) : undefined;
+    let branch;
+    if (readSnapshot) branch = getSessionReadBranch(readSnapshot);
+    else if (liveRpc) branch = liveRpc.inner.sessionManager.getBranch();
+    else return NextResponse.json({ error: "Session not found" }, { status: 404 });
     return NextResponse.json(
       questionOnly
         ? { sessionId: id, userQuestions: effectiveUserQuestions(branch) }

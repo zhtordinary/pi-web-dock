@@ -25,9 +25,7 @@ import {
 import { apiPathForPeer } from "@/lib/file-api";
 import { copyText } from "@/lib/clipboard";
 import { shortenPath } from "@/lib/display-path";
-import { fetchSessionActivity } from "@/lib/session-activity-fetch";
-import type { SessionActivityItem, SessionActivityResponse } from "@/lib/session-activity-types";
-import { listSessionFamilies } from "@/lib/session-family";
+import type { WorktreeSessionAssociation } from "@/lib/worktree-associations";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { notifyEmbeddedModalState } from "@/lib/embedded-modal";
@@ -39,6 +37,7 @@ import {
   type WorktreeGraph,
   type WorktreeGraphItem,
   type WorktreeInspection,
+  WORKTREE_INSPECTION_COMMIT_PAGE_SIZE,
 } from "@/lib/worktree-graph-types";
 
 interface Props {
@@ -51,7 +50,7 @@ interface Props {
   remotePeer?: string;
   onClose: () => void;
   onSwitchWorktree?: (path: string) => void;
-  onOpenSession: (sessionId: string, worktreePath: string) => void;
+  onOpenSession: (session: WorktreeSessionAssociation, worktreePath: string) => void;
   onSelectWorktree?: () => void;
   onNewSessionFromNode: (worktree: WorktreeGraphItem, initialPrompt: string) => void;
 }
@@ -59,34 +58,13 @@ interface Props {
 type FilterTab = "all" | "active" | "at_base";
 
 type WorktreeAssociationRelation = "cwd" | "creator" | "task-root" | "child-cwd" | "child-creator" | "child-task-root";
-type WorktreeAssociationSource = "cwd" | "history" | "structured" | "task-root";
+type WorktreeAssociationSource = "cwd" | "structured";
 
-interface WorktreeCreationHistory {
-  records: Array<{ worktreePath: string; sessionId: string; createdAt: string; sessionName?: string; source?: "history" }>;
-  provisionalRecords?: Array<{ worktreePath: string; sessionId: string; createdAt: string }>;
-  bindings?: Array<{ worktreePath: string; sessionId: string; relation: "creator" | "task-root"; createdAt: string; sessionName?: string; source?: "structured" }>;
-  priorityPending?: boolean;
-  partial: boolean;
-  incomplete?: boolean;
-  unknown?: boolean;
-  state?: "complete" | "incomplete" | "unknown";
-  failure?: "entry_too_large" | "unavailable";
-  progress?: { running: boolean; processedBytes: number; totalBytes: number };
-}
-
-interface WorktreeAssociatedSession {
-  id: string;
-  title: string;
-  status?: SessionActivityItem["status"];
-  relations: WorktreeAssociationRelation[];
-  sources: WorktreeAssociationSource[];
-}
+type WorktreeAssociatedSession = WorktreeSessionAssociation;
 
 interface GraphSnapshot {
   updatedAt: number;
-  graph: WorktreeGraph | null;
-  sessionId: string | null;
-  records: WorktreeCreationHistory["records"];
+  graph: WorktreeGraph;
 }
 
 const associatedSessionLabelStyle = { flexShrink: 0, whiteSpace: "nowrap" } as const;
@@ -106,10 +84,9 @@ function readGraphSnapshot(key: string): GraphSnapshot | null {
   return snapshot;
 }
 
-function saveGraphSnapshot(key: string, update: Partial<GraphSnapshot>) {
-  const previous = readGraphSnapshot(key);
+function saveGraphSnapshot(key: string, graph: WorktreeGraph) {
   graphSnapshots.delete(key);
-  graphSnapshots.set(key, { graph: null, sessionId: null, records: [], ...previous, ...update, updatedAt: Date.now() });
+  graphSnapshots.set(key, { graph, updatedAt: Date.now() });
   if (graphSnapshots.size > 4) graphSnapshots.delete(graphSnapshots.keys().next().value!);
 }
 
@@ -123,11 +100,6 @@ function snapshotGraph(graph: WorktreeGraph | null): WorktreeGraph | null {
       dirtySummary: { state: "unavailable", hasUncommitted: false, dirtyCount: 0, stagedCount: 0, unstagedCount: 0, untrackedCount: 0, ignoredCount: 0, latestUncommittedMtimeMs: null },
     })),
   };
-}
-
-function snapshotHistory(snapshot: GraphSnapshot | null, sessionId?: string | null): WorktreeCreationHistory | null {
-  if (!sessionId || snapshot?.sessionId !== sessionId || snapshot.records.length === 0) return null;
-  return { records: [], provisionalRecords: snapshot.records, partial: true, priorityPending: true };
 }
 
 function GitHubIcon({ size = 14 }: { size?: number }) {
@@ -225,96 +197,27 @@ export function preferredWorktreePath(
   worktrees: readonly WorktreeGraphItem[],
   currentWorktreePath: string | null | undefined,
   currentSessionId: string | null | undefined,
-  history: WorktreeCreationHistory | null,
   navigationPath?: string | null,
 ): string | null {
-  const historyMatches = [
-    ...(history?.records ?? []),
-    ...(history?.bindings ?? []).filter((record) => record.relation === "creator"),
-    ...(history?.provisionalRecords ?? []),
-  ]
-    .filter((record) => record.sessionId === currentSessionId)
-    .map((record) => worktrees.find((worktree) => sameWorktreePath(worktree.path, record.worktreePath)))
-    .filter((worktree): worktree is WorktreeGraphItem => Boolean(worktree));
+  const associatedMatches = worktrees.filter((worktree) => currentSessionId
+    && worktree.associatedSessions?.some((session) => session.id === currentSessionId));
   return worktrees.find((worktree) => navigationPath && sameWorktreePath(worktree.path, navigationPath))?.path
-    ?? historyMatches.find((worktree) => !worktree.isMain)?.path
-    ?? historyMatches[0]?.path
+    ?? associatedMatches.find((worktree) => !worktree.isMain)?.path
+    ?? associatedMatches[0]?.path
     ?? worktreeForCwd(worktrees, currentWorktreePath)?.path
     ?? null;
 }
 
-function associatedSessionTitle(session: SessionActivityItem["session"]): string {
-  return session.name?.trim() || session.firstMessage?.trim().split("\n")[0]?.slice(0, 100) || session.id;
-}
-
-function addAssociationRelation(item: WorktreeAssociatedSession, relation: WorktreeAssociationRelation): void {
-  if (!item.relations.includes(relation)) item.relations.push(relation);
-}
-
-function addAssociationSource(item: WorktreeAssociatedSession, source: WorktreeAssociationSource): void {
-  if (!item.sources.includes(source)) item.sources.push(source);
-}
-
 export function mergeAssociatedWorktreeSessions(
   selectedPath: string | null,
-  sessions: readonly SessionActivityItem[],
-  history: WorktreeCreationHistory | null,
-  worktrees: readonly { path: string }[] = selectedPath ? [{ path: selectedPath }] : [],
+  sessions: readonly WorktreeSessionAssociation[],
 ): WorktreeAssociatedSession[] {
   if (!selectedPath) return [];
-  const sessionsById = new Map(sessions.map((item) => [item.session.id, item]));
-  const ownerBySessionId = new Map<string, SessionActivityItem>();
-  for (const family of listSessionFamilies(sessions.map((item) => item.session))) {
-    const owner = sessionsById.get(family.root.id);
-    if (!owner) continue;
-    ownerBySessionId.set(owner.session.id, owner);
-    for (const subagent of family.subagents) ownerBySessionId.set(subagent.id, owner);
-  }
-  const associated = new Map<string, WorktreeAssociatedSession>();
-  const ensure = (sessionId: string, title: string, status: SessionActivityItem["status"] | undefined, relation: WorktreeAssociationRelation, source: WorktreeAssociationSource) => {
-    const existing = associated.get(sessionId);
-    if (existing) {
-      addAssociationRelation(existing, relation);
-      addAssociationSource(existing, source);
-      if (existing.status === undefined && status !== undefined) existing.status = status;
-      return;
-    }
-    associated.set(sessionId, { id: sessionId, title, ...(status ? { status } : {}), relations: [relation], sources: [source] });
-  };
-  const ensureActivityOwner = (activity: SessionActivityItem, relation: WorktreeAssociationRelation, source: WorktreeAssociationSource) => {
-    const owner = ownerBySessionId.get(activity.session.id);
-    if (!owner) return;
-    const actualRelation = owner.session.id === activity.session.id ? relation : `child-${relation}` as WorktreeAssociationRelation;
-    ensure(owner.session.id, associatedSessionTitle(owner.session), owner.status, actualRelation, source);
-  };
-  for (const item of sessions) {
-    if (worktreeForCwd(worktrees, item.session.cwd)?.path === selectedPath) ensureActivityOwner(item, "cwd", "cwd");
-  }
-  const structuredKeys = new Set((history?.bindings ?? [])
-    .filter((record) => record.relation === "creator")
-    .map((record) => `${record.sessionId}:${associationPathKey(record.worktreePath)}`));
-  for (const record of history?.records ?? []) {
-    if (!sameWorktreePath(record.worktreePath, selectedPath)
-      || structuredKeys.has(`${record.sessionId}:${associationPathKey(record.worktreePath)}`)) continue;
-    const activity = sessionsById.get(record.sessionId);
-    if (activity) {
-      ensureActivityOwner(activity, "creator", "history");
-    } else {
-      ensure(record.sessionId, record.sessionName || record.sessionId, undefined, "creator", "history");
-    }
-  }
-  for (const record of history?.bindings ?? []) {
-    if (!sameWorktreePath(record.worktreePath, selectedPath)) continue;
-    const activity = sessionsById.get(record.sessionId);
-    const relation = record.relation === "creator" ? "creator" : "task-root";
-    const source = record.relation === "creator" ? "structured" : "task-root";
-    if (activity) {
-      ensureActivityOwner(activity, relation, source);
-    } else {
-      ensure(record.sessionId, record.sessionName || record.sessionId, undefined, relation, source);
-    }
-  }
-  return [...associated.values()];
+  return sessions.map((session) => ({
+    ...session,
+    relations: [...session.relations],
+    sources: [...session.sources],
+  }));
 }
 
 type WorktreeAssociationDisplayRelation = "cwd" | "child" | "task-root" | "creator";
@@ -361,9 +264,7 @@ function associationSourceLabel(
 ): string {
   switch (source) {
     case "cwd": return translate("worktreeGraph.sourceCwd");
-    case "history": return translate("worktreeGraph.sourceCreatorHistory");
-    case "structured": return translate("worktreeGraph.sourceCreatorStructured");
-    case "task-root": return translate("worktreeGraph.sourceTaskRoot");
+    case "structured": return translate("worktreeGraph.sourceStructured");
   }
 }
 
@@ -434,25 +335,17 @@ export function WorktreeGraphOverlay({
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
   const [inspection, setInspection] = useState<WorktreeInspection | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
-  const [associatedSessions, setAssociatedSessions] = useState<SessionActivityItem[]>([]);
-  const [associatedSessionsLoading, setAssociatedSessionsLoading] = useState(false);
-  const [associatedSessionsError, setAssociatedSessionsError] = useState<string | null>(null);
-  const [associatedSessionsRefreshKey, setAssociatedSessionsRefreshKey] = useState(0);
-  const [creationHistory, setCreationHistory] = useState<WorktreeCreationHistory | null>(() => snapshotHistory(readGraphSnapshot(snapshotKey), currentSessionId));
-  const [creationHistoryFresh, setCreationHistoryFresh] = useState(() => Boolean(snapshotHistory(readGraphSnapshot(snapshotKey), currentSessionId)));
-  const [creationHistoryLoading, setCreationHistoryLoading] = useState(false);
-  const [creationHistoryError, setCreationHistoryError] = useState(false);
+  const [inspectionMoreLoading, setInspectionMoreLoading] = useState(false);
+  const [inspectionMoreError, setInspectionMoreError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [deletingPath, setDeletingPath] = useState<string | null>(null);
   const graphRequestRef = useRef(0);
   const graphLoadRef = useRef<Promise<void> | null>(null);
-  const sessionRequestRef = useRef(0);
-  const creationHistoryRequestRef = useRef(0);
+  const inspectionMoreRequestRef = useRef(0);
   const [selectionManuallySet, setSelectionManuallySet] = useState(false);
 
   useEffect(() => {
     const snapshot = readGraphSnapshot(snapshotKey);
-    const hint = snapshotHistory(snapshot, currentSessionId);
     setGraph(snapshotGraph(snapshot?.graph ?? null));
     setGraphFresh(false);
     setResolvedSessionWorktree(null);
@@ -460,13 +353,6 @@ export function WorktreeGraphOverlay({
     setSearch("");
     setSelectedPath(null);
     setInspection(null);
-    setAssociatedSessions([]);
-    setAssociatedSessionsError(null);
-    setAssociatedSessionsLoading(false);
-    setCreationHistory(hint);
-    setCreationHistoryFresh(Boolean(hint));
-    setCreationHistoryError(false);
-    setCreationHistoryLoading(false);
     setError(null);
     setSelectionManuallySet(false);
   }, [projectRoot, remotePeer]);
@@ -500,6 +386,7 @@ export function WorktreeGraphOverlay({
         const query = new URLSearchParams({
           cwd: projectRoot,
           graph: "1",
+          mainSessionId: currentSessionId ?? "",
           ...(currentWorktreePath ? { sessionCwd: currentWorktreePath } : {}),
           ...(forceRefresh ? { refresh: "1" } : {}),
         });
@@ -515,7 +402,7 @@ export function WorktreeGraphOverlay({
         setResolvedSessionWorktree(currentWorktreePath && (data.sessionWorktreePath === null || typeof data.sessionWorktreePath === "string")
           ? { cwd: currentWorktreePath, path: data.sessionWorktreePath } : null);
         if (data.graph) {
-          saveGraphSnapshot(snapshotKey, { graph: data.graph });
+          saveGraphSnapshot(snapshotKey, data.graph);
           setGraph(data.graph);
           setGraphFresh(true);
         } else {
@@ -531,7 +418,7 @@ export function WorktreeGraphOverlay({
         if (requestId === graphRequestRef.current) setLoading(false);
       }
     },
-    [currentWorktreePath, projectRoot, remotePeer, snapshotKey],
+    [currentSessionId, currentWorktreePath, projectRoot, remotePeer, snapshotKey],
   );
 
   useEffect(() => {
@@ -541,129 +428,27 @@ export function WorktreeGraphOverlay({
     return () => { graphRequestRef.current += 1; graphLoadRef.current = null; };
   }, [open, projectRoot, fetchGraph]);
 
-  const fetchAssociatedSessions = useCallback(async () => {
-    if (!open || !projectRoot) return;
-    const requestId = sessionRequestRef.current + 1;
-    sessionRequestRef.current = requestId;
-    setAssociatedSessionsLoading(true);
-    setAssociatedSessionsError(null);
-    try {
-      const data = await fetchSessionActivity<SessionActivityResponse>(
-        apiPathForPeer(remotePeer, "session-runs?scope=local"),
-        { force: true },
-      );
-      if (requestId !== sessionRequestRef.current) return;
-      setAssociatedSessions(data.sessions);
-    } catch (err) {
-      if (requestId !== sessionRequestRef.current) return;
-      setAssociatedSessions([]);
-      setAssociatedSessionsError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (requestId === sessionRequestRef.current) setAssociatedSessionsLoading(false);
-    }
-  }, [open, projectRoot, remotePeer]);
-
-  useEffect(() => {
-    if (!open || !projectRoot) {
-      setAssociatedSessions([]);
-      setAssociatedSessionsError(null);
-      setAssociatedSessionsLoading(false);
-      return;
-    }
-    void fetchAssociatedSessions();
-  }, [associatedSessionsRefreshKey, fetchAssociatedSessions, open, projectRoot]);
-
-  const fetchCreationHistory = useCallback(async () => {
-    if (!open || !projectRoot) return;
-    const requestId = ++creationHistoryRequestRef.current;
-    const hint = snapshotHistory(readGraphSnapshot(snapshotKey), currentSessionId);
-    setCreationHistory(hint);
-    setCreationHistoryFresh(Boolean(hint));
-    setCreationHistoryLoading(true);
-    setCreationHistoryError(false);
-    try {
-      let retry = true;
-      let previousProcessed = -1;
-      let waitedForGraph = false;
-      while (requestId === creationHistoryRequestRef.current) {
-        const query = new URLSearchParams({ cwd: projectRoot, creationHistory: "1", ...(currentSessionId ? { sessionId: currentSessionId } : {}), ...(retry ? { retry: "1" } : {}) });
-        const response = await fetch(apiPathForPeer(remotePeer, `worktrees?${query}`), { cache: "no-store" });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json() as WorktreeCreationHistory;
-        if (!Array.isArray(data.records) || typeof data.partial !== "boolean") throw new Error("Invalid creation history");
-        if (requestId !== creationHistoryRequestRef.current) return;
-        if (currentSessionId && !data.priorityPending) {
-          saveGraphSnapshot(snapshotKey, { sessionId: currentSessionId, records: data.records.filter((record) => record.sessionId === currentSessionId) });
-        }
-        setCreationHistory(data);
-        setCreationHistoryFresh(true);
-        if (!data.progress?.running) break;
-        retry = false;
-        if (!waitedForGraph && graphLoadRef.current) {
-          waitedForGraph = true;
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          await Promise.race([graphLoadRef.current, new Promise<void>((resolve) => { timer = setTimeout(resolve, 400); })]);
-          if (timer !== undefined) clearTimeout(timer);
-        }
-        if (data.progress.processedBytes <= previousProcessed) await new Promise((resolve) => setTimeout(resolve, 100));
-        previousProcessed = data.progress.processedBytes;
-      }
-    } catch {
-      if (requestId === creationHistoryRequestRef.current) {
-        setCreationHistory(null);
-        setCreationHistoryError(true);
-      }
-    } finally {
-      if (requestId === creationHistoryRequestRef.current) setCreationHistoryLoading(false);
-    }
-  }, [currentSessionId, open, projectRoot, remotePeer, snapshotKey]);
-
-  useEffect(() => {
-    if (!open || !projectRoot) {
-      creationHistoryRequestRef.current += 1;
-      setCreationHistory(null);
-      setCreationHistoryFresh(false);
-      setCreationHistoryError(false);
-      setCreationHistoryLoading(false);
-      return;
-    }
-    void fetchCreationHistory();
-    return () => { creationHistoryRequestRef.current += 1; };
-  }, [associatedSessionsRefreshKey, fetchCreationHistory, open, projectRoot]);
-
-  useEffect(() => {
-    if (!open) return;
-    const refresh = () => {
-      graphLoadRef.current = fetchGraph(true);
-      setAssociatedSessionsRefreshKey((value) => value + 1);
-    };
-    window.addEventListener("pi-web:worktree-management-changed", refresh);
-    return () => window.removeEventListener("pi-web:worktree-management-changed", refresh);
-  }, [fetchGraph, open]);
-
   const selectedWorktree = useMemo(() => {
     if (!graph || !selectedPath) return null;
     return graph.worktrees.find((w) => w.path === selectedPath) ?? null;
   }, [graph, selectedPath]);
   const selectedWorktreeCopyKey = selectedWorktree ? `path:${selectedWorktree.path}` : null;
+  const showAssociatedSessions = Boolean(selectedWorktree && !selectedWorktree.isMain);
 
   const selectedWorktreeSessions = useMemo(
-    () => mergeAssociatedWorktreeSessions(selectedPath, associatedSessions, creationHistoryFresh ? creationHistory : null, graph?.worktrees),
-    [associatedSessions, creationHistory, creationHistoryFresh, selectedPath, graph],
+    () => showAssociatedSessions
+      ? mergeAssociatedWorktreeSessions(selectedPath, selectedWorktree?.associatedSessions ?? [])
+      : [],
+    [selectedPath, selectedWorktree, showAssociatedSessions],
   );
-  const provisionalSelection = Boolean(!selectionManuallySet && creationHistoryFresh && selectedPath && currentSessionId
-    && creationHistory?.provisionalRecords?.some((record) => record.sessionId === currentSessionId && sameWorktreePath(record.worktreePath, selectedPath))
-    && !creationHistory.records.some((record) => record.sessionId === currentSessionId && sameWorktreePath(record.worktreePath, selectedPath)));
-  const currentCreatorBinding = creationHistory?.bindings?.some((record) => record.sessionId === currentSessionId && record.relation === "creator") ?? false;
-  const unknownSelection = Boolean(!selectionManuallySet && currentSessionId && (creationHistoryError
-    || ((creationHistory?.unknown || creationHistory?.failure) && !creationHistory.records.some((record) => record.sessionId === currentSessionId)
-      && !currentCreatorBinding)));
-  const workspaceActionsDisabled = !graphFresh || provisionalSelection || unknownSelection;
-  const associatedSessionsUnknown = Boolean(creationHistory?.unknown && !creationHistory.failure && !associatedSessionsError && !creationHistoryError);
-  const associatedSessionsIncomplete = Boolean(!associatedSessionsUnknown && (associatedSessionsError || creationHistoryError || creationHistory?.partial));
-  const associatedSessionsWarning = creationHistory?.failure === "entry_too_large"
-    ? "worktreeGraph.associatedSessionsEntryTooLarge"
-    : selectedWorktreeSessions.length === 0 ? "worktreeGraph.associatedSessionsUnavailable" : "worktreeGraph.associatedSessionsPartial";
+  const associatedSessionsUnknown = Boolean(
+    graphFresh && showAssociatedSessions && selectedWorktree && !Array.isArray(selectedWorktree.associatedSessions),
+  );
+  const associatedSessionsIncomplete = associatedSessionsUnknown;
+  const associatedSessionsWarning = selectedWorktreeSessions.length === 0
+    ? "worktreeGraph.associatedSessionsUnavailable"
+    : "worktreeGraph.associatedSessionsPartial";
+  const workspaceActionsDisabled = !graphFresh || associatedSessionsUnknown;
 
   const githubUrl = graph?.githubUrl ?? null;
   const githubRepo = graph?.githubRepository ?? null;
@@ -685,11 +470,16 @@ export function WorktreeGraphOverlay({
     // A graph refresh may update the same selected path. Drop the previous
     // inspection immediately so its file names cannot be shown for a newer
     // status snapshot while the detail request is in flight.
+    inspectionMoreRequestRef.current += 1;
+    setInspectionMoreLoading(false);
+    setInspectionMoreError(null);
     setInspection(null);
     setInspectLoading(true);
     const query = new URLSearchParams({
       cwd: projectRoot,
       inspect: selectedPath,
+      commitLimit: String(WORKTREE_INSPECTION_COMMIT_PAGE_SIZE),
+      commitSkip: "0",
     });
     const url = apiPathForPeer(remotePeer, `worktrees?${query.toString()}`);
     fetch(url, { cache: "no-store" })
@@ -708,8 +498,42 @@ export function WorktreeGraphOverlay({
 
     return () => {
       cancelled = true;
+      inspectionMoreRequestRef.current += 1;
     };
   }, [selectedPath, projectRoot, remotePeer, open, graph, graphFresh]);
+
+  const loadMoreInspectionCommits = useCallback(async () => {
+    if (!inspection || !inspection.hasMoreCommits || !selectedPath || !projectRoot || inspectLoading || inspectionMoreLoading) return;
+    const requestId = inspectionMoreRequestRef.current + 1;
+    inspectionMoreRequestRef.current = requestId;
+    setInspectionMoreLoading(true);
+    setInspectionMoreError(null);
+    const query = new URLSearchParams({
+      cwd: projectRoot,
+      inspect: selectedPath,
+      commitLimit: String(WORKTREE_INSPECTION_COMMIT_PAGE_SIZE),
+      commitSkip: String(inspection.commits.length),
+    });
+    try {
+      const res = await fetch(apiPathForPeer(remotePeer, `worktrees?${query.toString()}`), { cache: "no-store" });
+      const data = await res.json().catch(() => ({})) as { inspection?: WorktreeInspection; error?: string };
+      if (!res.ok || !data.inspection) throw new Error(data.error || `HTTP ${res.status}`);
+      if (requestId !== inspectionMoreRequestRef.current) return;
+      setInspection((current) => current && current.path === data.inspection!.path
+        ? {
+          ...current,
+          commits: [...current.commits, ...data.inspection!.commits],
+          hasMoreCommits: data.inspection!.hasMoreCommits,
+        }
+        : current);
+    } catch (error) {
+      if (requestId === inspectionMoreRequestRef.current) {
+        setInspectionMoreError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (requestId === inspectionMoreRequestRef.current) setInspectionMoreLoading(false);
+    }
+  }, [inspection, inspectLoading, inspectionMoreLoading, projectRoot, remotePeer, selectedPath]);
 
   const handleCopy = useCallback((key: string, text: string) => {
     const copyKey = `${key}:${text}`;
@@ -765,16 +589,12 @@ export function WorktreeGraphOverlay({
     ? graph?.worktrees.find((worktree) => resolvedSessionWorktree.path && sameWorktreePath(worktree.path, resolvedSessionWorktree.path))?.path ?? null
     : graph?.worktrees.find((worktree) => currentWorktreePath && sameWorktreePath(worktree.path, currentWorktreePath))?.path ?? null;
   const sessionPreferredPath = useMemo(
-    () => preferredWorktreePath(graph?.worktrees ?? [], currentGraphWorktreePath, currentSessionId, creationHistory, preferredPath),
-    [creationHistory, currentSessionId, currentGraphWorktreePath, graph, preferredPath],
+    () => preferredWorktreePath(graph?.worktrees ?? [], currentGraphWorktreePath, currentSessionId, preferredPath),
+    [currentSessionId, currentGraphWorktreePath, graph, preferredPath],
   );
-  const waitingForCurrentSession = Boolean(currentSessionId && !creationHistoryError
-    && (!creationHistoryFresh || (creationHistory?.priorityPending ?? creationHistory?.progress?.running ?? false)));
-  const hasCurrentEvidence = creationHistoryFresh && [
-    ...(creationHistory?.records ?? []),
-    ...(creationHistory?.bindings?.filter((record) => record.relation === "creator") ?? []),
-    ...(creationHistory?.provisionalRecords ?? []),
-  ].some((record) => record.sessionId === currentSessionId && graph?.worktrees.some((worktree) => sameWorktreePath(worktree.path, record.worktreePath)));
+  const waitingForCurrentSession = Boolean(currentSessionId && !graphFresh);
+  const hasCurrentEvidence = Boolean(currentSessionId && graph?.worktrees.some((worktree) =>
+    worktree.associatedSessions?.some((session) => session.id === currentSessionId)));
 
   const filteredWorktrees = useMemo(() => {
     if (!graph) return [];
@@ -1051,9 +871,8 @@ export function WorktreeGraphOverlay({
             type="button"
             onClick={() => {
               graphLoadRef.current = fetchGraph(true);
-              setAssociatedSessionsRefreshKey((value) => value + 1);
             }}
-            disabled={loading || associatedSessionsLoading}
+            disabled={loading}
             title={t("worktreeGraph.refresh")}
             style={{
               display: "flex",
@@ -1479,7 +1298,7 @@ export function WorktreeGraphOverlay({
                       </span>
                     </div>
 
-                    {/* Mainline Checkout Worktree */}
+                    {/* Main Worktree */}
                     {nodeMain.length > 0 && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 3, marginBottom: 8 }}>
                         {nodeMain.map((wt) => renderWorktreeRow(wt))}
@@ -1631,7 +1450,7 @@ export function WorktreeGraphOverlay({
               overflowWrap: "anywhere",
             }}
           >
-            {t("worktreeGraph.nodeInspector")}{selectedWorktree ? ` · ${selectedWorktree.label}` : ""}{provisionalSelection ? ` · ${t("worktreeGraph.provisionalSelection")}` : ""}
+            {t("worktreeGraph.nodeInspector")}{selectedWorktree ? ` · ${selectedWorktree.label}` : ""}
           </summary>
           {selectedWorktree ? (
             <div style={{ padding: isMobile ? 12 : "16px 18px", display: "flex", flexDirection: "column", gap: 14 }}>
@@ -1673,8 +1492,6 @@ export function WorktreeGraphOverlay({
                     {worktreeSourceLabel(selectedWorktree.sourceKind, t)}
                   </span>
                 </div>
-                {provisionalSelection && <div role="status" style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>{t("worktreeGraph.provisionalSelection")}</div>}
-
                 <div
                   style={{
                     display: "flex",
@@ -1724,13 +1541,14 @@ export function WorktreeGraphOverlay({
                 </div>
               </div>
 
-              {/* Sessions associated with this checkout. */}
+              {/* Sessions associated with this linked checkout. */}
+              {showAssociatedSessions && (
               <section data-testid="worktree-associated-sessions" aria-labelledby="worktree-associated-sessions-title">
                 <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 7 }}>
                   <span id="worktree-associated-sessions-title" style={{ fontSize: 12, fontWeight: 650, color: "var(--text)" }}>{t("worktreeGraph.associatedSessions")}</span>
-                  {!associatedSessionsLoading && !creationHistoryLoading && !associatedSessionsIncomplete && <span style={{ fontSize: 10, color: "var(--text-dim)", fontVariantNumeric: "tabular-nums" }}>({selectedWorktreeSessions.length})</span>}
+                  {!associatedSessionsIncomplete && <span style={{ fontSize: 10, color: "var(--text-dim)", fontVariantNumeric: "tabular-nums" }}>({selectedWorktreeSessions.length})</span>}
                 </div>
-                {!associatedSessionsLoading && selectedWorktreeSessions.length > 0 && (
+                {selectedWorktreeSessions.length > 0 && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                       {selectedWorktreeSessions.map((item) => {
                         const compactRelation = compactAssociationRelation(item.relations);
@@ -1746,7 +1564,7 @@ export function WorktreeGraphOverlay({
                             aria-label={rowLabel}
                             disabled={!graphFresh}
                             onClick={() => {
-                              onOpenSession(item.id, selectedWorktree.path);
+                              onOpenSession(item, selectedWorktree.path);
                             }}
                             style={{ minWidth: 0, width: "100%", padding: "7px 8px", border: "1px solid var(--border)", borderRadius: 5, background: "var(--bg)", color: "inherit", font: "inherit", textAlign: "left", cursor: "pointer", overflow: "hidden" }}
                           >
@@ -1765,10 +1583,22 @@ export function WorktreeGraphOverlay({
                               {item.status && (
                                 <>
                                   <span aria-hidden="true">·</span>
-                                  <span style={{ ...associatedSessionDetailStyle, color: sessionActivityStatusColor(item.status) }}>
-                                    {item.relations.some((relation) => relation.startsWith("child-"))
-                                      ? t("worktreeGraph.ownerStatus", { status: t(`sessionActivity.status.${item.status}`) })
-                                      : t(`sessionActivity.status.${item.status}`)}
+                                  <span
+                                    style={{
+                                      ...associatedSessionDetailStyle,
+                                      color: item.category
+                                        ? item.category === "to_discuss" ? "#3b82f6" : item.category === "to_revise" ? "#f59e0b" : item.category === "to_verify" ? "#8b5cf6" : "#10b981"
+                                        : sessionActivityStatusColor((item.status === "archived" ? "completed" : item.status) as Parameters<typeof sessionActivityStatusColor>[0]),
+                                      fontWeight: item.category ? 600 : undefined,
+                                    }}
+                                  >
+                                    {item.category
+                                      ? t(`sessionActivity.${item.category === "to_discuss" ? "toDiscuss" : item.category === "to_revise" ? "toRevise" : item.category === "to_verify" ? "toVerify" : "completed"}`)
+                                      : item.archived
+                                        ? t("worktreeGraph.archived")
+                                        : item.relations.some((relation) => relation.startsWith("child-"))
+                                          ? t("worktreeGraph.ownerStatus", { status: t(`sessionActivity.status.${item.status}`) })
+                                          : t(`sessionActivity.status.${item.status}`)}
                                   </span>
                                 </>
                               )}
@@ -1778,13 +1608,10 @@ export function WorktreeGraphOverlay({
                       })}
                     </div>
                 )}
-                {associatedSessionsLoading || creationHistoryLoading ? (
-                  <div role="status" style={{ fontSize: 11, color: "var(--text-muted)", marginTop: selectedWorktreeSessions.length > 0 ? 4 : 0 }}>
-                    {creationHistoryFresh && creationHistory?.progress?.running && creationHistory.progress.totalBytes > 0
-                      ? t("worktreeGraph.associatedSessionsProgress", { percent: Math.min(99, Math.floor(100 * creationHistory.progress.processedBytes / creationHistory.progress.totalBytes)) })
-                      : t("worktreeGraph.associatedSessionsLoading")}
-                  </div>
-                ) : selectedWorktreeSessions.length === 0 && associatedSessionsIncomplete ? (
+                 {loading ? (
+                   <div role="status" style={{ fontSize: 11, color: "var(--text-muted)", marginTop: selectedWorktreeSessions.length > 0 ? 4 : 0 }}>{t("worktreeGraph.associatedSessionsLoading")}</div>
+                 ) : selectedWorktreeSessions.length === 0 && associatedSessionsIncomplete ? (
+
                   <div role="status" style={{ fontSize: 11, color: "#b45309", lineHeight: 1.4 }}>{t(associatedSessionsWarning)}</div>
                 ) : selectedWorktreeSessions.length === 0 ? (
                   <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4 }}>{t("worktreeGraph.noAssociatedSessions")}</div>
@@ -1792,6 +1619,7 @@ export function WorktreeGraphOverlay({
                   <div role="status" style={{ fontSize: 10, color: "#b45309", lineHeight: 1.4, marginTop: 4 }}>{t(associatedSessionsWarning)}</div>
                 ) : null}
               </section>
+              )}
 
               {/* Primary Action Button: reuse the selected checkout for a new session */}
               <div
@@ -1896,25 +1724,18 @@ export function WorktreeGraphOverlay({
                 )}
 
                 {!selectedWorktree.isMain && selectedWorktree.path !== currentGraphWorktreePath && (() => {
-                  const isLiveSessionStatus = (status: SessionActivityItem["status"] | undefined) =>
-                    status === "running" || status === "retrying" || status === "waiting_user";
-                  const hasLiveAssociatedSession = associatedSessions.some((item) =>
-                    worktreeForCwd(graph?.worktrees ?? [], item.session.cwd)?.path === selectedWorktree.path
-                    && (
-                      isLiveSessionStatus(item.status)
-                      || item.currentActivity?.active === true
-                      || item.execution?.active === true
-                      || (item.execution?.queuedCount ?? 0) > 0
-                    ),
-                  ) || selectedWorktreeSessions.some((item) => isLiveSessionStatus(item.status));
-                  const cleanupDisabled = workspaceActionsDisabled
-                    || deletingPath === selectedWorktree.path
-                    || associatedSessionsLoading
-                    || Boolean(associatedSessionsError)
-                    || selectedWorktree.dirtySummary?.state !== "clean"
-                    || selectedWorktree.status === "active"
-                    || hasLiveAssociatedSession;
-                  const cleanupHint = !graphFresh || workspaceActionsDisabled || deletingPath === selectedWorktree.path || associatedSessionsLoading || Boolean(associatedSessionsError)
+                   const hasLiveAssociatedSession = selectedWorktreeSessions.some((item) =>
+                     item.status === "running" || item.status === "retrying" || item.status === "waiting_user"
+                     || (item.execution as { active?: unknown } | undefined)?.active === true,
+                   );
+
+                   const cleanupDisabled = workspaceActionsDisabled
+                     || deletingPath === selectedWorktree.path
+                     || loading
+                     || selectedWorktree.dirtySummary?.state !== "clean"
+                     || selectedWorktree.status === "active"
+                     || hasLiveAssociatedSession;
+                  const cleanupHint = !graphFresh || workspaceActionsDisabled || deletingPath === selectedWorktree.path || loading
                     ? t("worktreeGraph.cleanupSafetyHint")
                     : selectedWorktree.dirtySummary?.state !== "clean"
                       ? t("worktreeGraph.cleanupBlockedDirty")
@@ -2159,28 +1980,56 @@ export function WorktreeGraphOverlay({
                     {t(selectedInspection.commitMode === "head-history" ? "worktreeGraph.headHistory" : "worktreeGraph.newCommits")}
                   </div>
                   {selectedInspection.commits.length > 0 ? (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                      {selectedInspection.commits.map((commit) => {
-                        const commitTimeFormatted = commit.isoDate ? formatDate(commit.isoDate, t) : "";
-                        const commitTimeFull = commit.isoDate ? formatFullDate(commit.isoDate) : "";
-                        const tooltip = [
-                          commit.subject,
-                          commit.author ? `Author: ${commit.author}` : null,
-                          commitTimeFull ? t("worktreeGraph.headCommitTime", { time: commitTimeFull }) : null,
-                        ].filter(Boolean).join(" · ");
-                        return (
-                          <div key={commit.sha} style={{ display: "flex", gap: 6, minWidth: 0, alignItems: "baseline" }}>
-                            <span style={{ fontFamily: "var(--font-mono)", fontSize: 10, color: "var(--text-dim)", flexShrink: 0 }}>{commit.shortSha}</span>
-                            <span title={tooltip} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text-muted)", fontSize: 11, lineHeight: 1.4, flex: 1, minWidth: 0 }}>{commit.subject}</span>
-                            {commitTimeFormatted ? (
-                              <span style={{ color: "var(--text-dim)", fontSize: 10, flexShrink: 0, marginLeft: "auto" }}>
-                                {commitTimeFormatted}
-                              </span>
-                            ) : null}
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                        {selectedInspection.commits.map((commit) => {
+                          const commitTimeFormatted = commit.isoDate ? formatDate(commit.isoDate, t) : "";
+                          const commitTimeFull = commit.isoDate ? formatFullDate(commit.isoDate) : "";
+                          const tooltip = [
+                            commit.subject,
+                            commit.author ? `Author: ${commit.author}` : null,
+                            commitTimeFull ? t("worktreeGraph.headCommitTime", { time: commitTimeFull }) : null,
+                          ].filter(Boolean).join(" · ");
+                          return (
+                            <div key={commit.sha} style={{ display: "flex", gap: 6, minWidth: 0, alignItems: "baseline" }}>
+                              <span style={{ fontFamily: "var(--font-mono)", fontSize: 10, color: "var(--text-dim)", flexShrink: 0 }}>{commit.shortSha}</span>
+                              <span title={tooltip} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text-muted)", fontSize: 11, lineHeight: 1.4, flex: 1, minWidth: 0 }}>{commit.subject}</span>
+                              {commitTimeFormatted ? (
+                                <span style={{ color: "var(--text-dim)", fontSize: 10, flexShrink: 0, marginLeft: "auto" }}>
+                                  {commitTimeFormatted}
+                                </span>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {selectedInspection.hasMoreCommits && (
+                        <button
+                          type="button"
+                          data-testid="worktree-commits-load-more"
+                          onClick={() => void loadMoreInspectionCommits()}
+                          disabled={inspectionMoreLoading}
+                          aria-busy={inspectionMoreLoading}
+                          style={{
+                            width: "100%",
+                            height: 24,
+                            border: "1px solid var(--border)",
+                            borderRadius: 4,
+                            background: "var(--bg-panel)",
+                            color: "var(--text-muted)",
+                            cursor: inspectionMoreLoading ? "wait" : "pointer",
+                            fontSize: 10,
+                          }}
+                        >
+                          {inspectionMoreLoading ? t("worktreeGraph.loadingMoreCommits") : t("worktreeGraph.loadMoreCommits")}
+                        </button>
+                      )}
+                      {inspectionMoreError && (
+                        <div role="alert" style={{ color: "#dc2626", fontSize: 10, overflowWrap: "anywhere" }}>
+                          {t("worktreeGraph.loadMoreCommitsFailed", { error: inspectionMoreError })}
+                        </div>
+                      )}
+                    </>
                   ) : (
                     <div style={{ color: "var(--text-dim)", fontSize: 10 }}>
                       {t(selectedInspection.commitMode === "head-history" ? "worktreeGraph.noHeadHistory" : "worktreeGraph.noNewCommits")}

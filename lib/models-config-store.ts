@@ -158,11 +158,20 @@ export function readModelsConfig(
 export function getModelThinkingDefaults(data: Record<string, unknown>): Record<string, string> {
   const defaults: Record<string, string> = {};
   for (const [providerName, provider] of Object.entries(providerMap(data))) {
-    if (!isRecord(provider) || !Array.isArray(provider.models)) continue;
-    for (const model of provider.models) {
-      if (!isRecord(model) || typeof model.id !== "string" || typeof model.defaultThinkingLevel !== "string") continue;
-      if (!(THINKING_LEVEL_ORDER as readonly string[]).includes(model.defaultThinkingLevel)) continue;
-      defaults[`${providerName}/${model.id}`] = model.defaultThinkingLevel;
+    if (!isRecord(provider)) continue;
+    if (Array.isArray(provider.models)) {
+      for (const model of provider.models) {
+        if (!isRecord(model) || typeof model.id !== "string" || typeof model.defaultThinkingLevel !== "string") continue;
+        if (!(THINKING_LEVEL_ORDER as readonly string[]).includes(model.defaultThinkingLevel)) continue;
+        defaults[`${providerName}/${model.id}`] = model.defaultThinkingLevel;
+      }
+    }
+    if (isRecord(provider.modelOverrides)) {
+      for (const [modelId, override] of Object.entries(provider.modelOverrides)) {
+        if (Object.hasOwn(defaults, `${providerName}/${modelId}`) || !isRecord(override) || typeof override.defaultThinkingLevel !== "string") continue;
+        if (!(THINKING_LEVEL_ORDER as readonly string[]).includes(override.defaultThinkingLevel)) continue;
+        defaults[`${providerName}/${modelId}`] = override.defaultThinkingLevel;
+      }
     }
   }
   return defaults;

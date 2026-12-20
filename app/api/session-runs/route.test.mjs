@@ -9,6 +9,7 @@ import { filterSessionsByCategory, sessionCategoryFromState } from "../../../lib
 import { isSessionStorageCategory, sessionStorageScopeFor } from "../../../lib/session-storage-scope.ts";
 import { isHiddenRelation } from "../../../lib/session-family.ts";
 import { pendingArchiveSessionIds } from "../../../lib/session-archive-visibility.ts";
+import { compactSessionListInfo } from "../../../lib/session-list-payload.ts";
 
 const source = await readFile(new URL("./route.ts", import.meta.url), "utf8");
 const chatWindowSource = await readFile(new URL("../../../components/ChatWindow.tsx", import.meta.url), "utf8");
@@ -22,13 +23,14 @@ const code = ts.transpileModule(`${source.slice(activityStart, activityEnd)}\n${
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, initialReadError = false, finalReadError = false, hidden = [], hiddenProjects = [], visibleSessions = [], hiddenReadError = false, categories = { to_discuss: [], to_revise: [], completed: [] }, parents = {}, relations = {}, sessionProjects = {}, running = [], waiting = [], retrying = [], knownProjects = [], runtimeSessions = [], unstableList = false, intents = [] } = {}) {
+function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, initialReadError = false, finalReadError = false, hidden = [], hiddenProjects = [], visibleSessions = [], hiddenReadError = false, categories = { to_discuss: [], to_revise: [], to_verify: [], completed: [] }, parents = {}, contextSources = {}, relations = {}, sessionProjects = {}, running = [], waiting = [], retrying = [], knownProjects = [], runtimeSessions = [], unstableList = false, intents = [], nearestAncestor } = {}) {
   const sessions = ["a", "b", "c"].map((id) => ({
     id,
     path: `/fixture/${id}`,
     cwd: `/${sessionProjects[id] ?? "project"}`,
     modified: "2026-01-01T00:00:00Z",
     ...(parents[id] ? { parentSessionId: parents[id] } : {}),
+    ...(contextSources[id] ? { contextSourceSessionId: contextSources[id] } : {}),
     ...(relations[id] ? { relation: relations[id] } : {}),
   }));
   const reads = [], subagentInputs = [], restoredInputs = [], listCalls = [], supplementaryProjects = [], knownProjectReads = [];
@@ -37,12 +39,16 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
   const list = async (archived, options) => {
     const projectIds = options.projectSessionIds && Array.from(options.projectSessionIds);
     listCalls.push({ archived, force: options.force, readOnly: options.readOnly, projectIds });
-    return sessions.map((session) => ({ ...session, projectKey: !projectIds || projectIds.includes(session.id) ? (sessionProjects[session.id] ?? "project") : `unresolved:${session.id}` }));
+    return sessions.map((session) => ({
+      ...session,
+      ...(archived ? { archived: true } : {}),
+      projectKey: !projectIds || projectIds.includes(session.id) ? (sessionProjects[session.id] ?? "project") : `unresolved:${session.id}`,
+    }));
   };
   const ctx = {
     readConfig: () => ({}), localDevice: () => ({ id: "local" }),
-    listArchiveIntents: () => intents,
-    projectArchiveIntent: (intent) => ({
+    listSessionMoveIntents: () => intents,
+    projectSessionMoveIntent: (intent) => ({
       operationId: intent.operationId,
       sessionId: intent.sessionId,
       deviceId: intent.deviceId,
@@ -70,9 +76,9 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
       return items.map((item) => ({ ...item, projectKey: !projectIds || projectIds.has(item.id) ? "project" : `unresolved:${item.id}`, isGit: true }));
     },
     applySubprojectAssignments: (items) => items.map((item) => ({ ...item, subprojectId: item.projectKey === "project" ? "subproject" : undefined })),
-    lineageParentId: (session) => session.parentSessionId,
+    lineageParentId: (session) => session.parentSessionId ?? session.contextSourceSessionId,
     isHiddenRelation,
-    resolveNearestLineageAncestorAsync: async () => undefined,
+    resolveNearestLineageAncestorAsync: async () => nearestAncestor,
     readFavoriteState: () => {
       favoriteReads += 1;
       if ((favoriteReads === 1 && initialReadError) || (favoriteReads > 1 && finalReadError)) throw new Error("unreadable favorites");
@@ -104,7 +110,7 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
       currentActivity: { active, runId: active ? records.find((record) => record.sessionId === sessionId && record.status === "running")?.runId ?? null : null },
     }), shouldShowRetryingStatus: (signals) => signals.schedulerActive && !signals.userPromptActive,
     JUST_COMPLETED_MS: 300_000,
-    sessionStorageScopeFor, isHiddenInState, isSessionStorageCategory,
+    sessionStorageScopeFor, isHiddenInState, isSessionStorageCategory, compactSessionListInfo,
     listKnownProjects: () => knownProjects.map((path) => ({ path, addedAt: "2026-01-01T00:00:00Z" })),
     peekProject: (path) => { knownProjectReads.push(path); return { isGit: false }; }, projectIdentityKey: (value) => value,
     getProjectIdentity: (value) => ({ key: "project", label: value }), listSubprojects: () => [], listSubprojectSortSettings: () => [],
@@ -134,6 +140,24 @@ test("activity response reads the unattended snapshot once for all sessions", as
   const result = await f.build(false, "local");
   assert.deepEqual(Array.from(result.sessions, (item) => [item.session.id, item.unattended]), [["a", false], ["b", true], ["c", false]]);
   assert.equal(f.unattendedReads, 1, "one response must not reread the same persisted state for each row");
+});
+
+test("archived sessions ignore project hiding and every collection label", async () => {
+  const f = fixture({
+    initialFavorites: ["a"],
+    hidden: ["a"],
+    hiddenProjects: ["project"],
+    categories: { to_discuss: ["b"], to_revise: [], to_verify: ["c"], completed: ["c"] },
+  });
+  const archived = await f.build(true, "local");
+  assert.deepEqual(Array.from(archived.sessions, (item) => item.session.id).sort(), ["a", "b", "c"]);
+  for (const item of archived.sessions) {
+    assert.equal(item.favorite, false, item.session.id);
+    assert.equal(item.category, undefined, item.session.id);
+    assert.equal(item.projectHidden, false, item.session.id);
+  }
+  const active = await f.build(false, "local");
+  assert.deepEqual(active.sessions, [], "active sessions still inherit the hidden project");
 });
 
 function projectedItem(f, {
@@ -262,10 +286,13 @@ test("the ChatWindow Stop handler reaches the same session stop route and runtim
   }).outputText;
   const sessionId = "same-stop-session";
   const trace = [];
+  let live = true;
+  let unknownRecord;
   const routeContext = {
     NextResponse: { json: (body, options = {}) => ({ ok: (options.status ?? 200) < 400, status: options.status ?? 200, json: async () => body }) },
     getRpcSession: (id) => {
       assert.equal(id, sessionId);
+      if (!live) return undefined;
       return {
         isAlive: () => true,
         stopAllExecution: async () => {
@@ -276,9 +303,12 @@ test("the ChatWindow Stop handler reaches the same session stop route and runtim
     },
     resolveSessionPathReadOnly: async () => null,
     getSessionBackgroundRunIds: () => [],
+    getSessionRunRecords: () => [{ sessionId, runId: "stranded-run", status: "running" }],
+    recordSessionRunUnknown: (id, runId) => { unknownRecord = { id, runId }; },
+
     controlSiblingSession: async (id, operation) => {
       trace.push({ phase: "paired-stop", sessionId: id, operation });
-      return { stopped: true, queuedCount: 0, errors: [] };
+      return { stopped: true, hadRuntime: live, queuedCount: 0, errors: [] };
     },
     hasJsonContentType: () => true,
     isApiRequestAllowed: () => true,
@@ -343,6 +373,18 @@ test("the ChatWindow Stop handler reaches the same session stop route and runtim
   assert.ok(ui.some((entry) => entry[0] === "stop-settled" && entry[1] === "local:same-stop-session"));
   const notice = ui.find((entry) => entry[0] === "notice");
   assert.equal(notice?.[1]?.type, "warning", "a retained queue is reported as a warning, not a stop failure");
+
+  live = false;
+  const cold = await stopPost({ url: `http://reader.test/sessions/${sessionId}/stop?local=1` }, { params: Promise.resolve({ id: sessionId }) });
+  const coldBody = await cold.json();
+  assert.equal(coldBody.protocol, 1);
+  assert.equal(coldBody.sessionId, sessionId);
+  assert.equal(coldBody.stopped, true);
+  assert.equal(coldBody.queuedCount, 0);
+  assert.equal(coldBody.errors.length, 0);
+  assert.equal(coldBody.hadRuntime, false);
+  assert.equal(unknownRecord?.id, sessionId);
+  assert.equal(unknownRecord?.runId, "stranded-run");
 });
 
 test("favorites activity reads histories only for candidates that can be returned", async () => {
@@ -366,7 +408,7 @@ test("active favorites include a transient runtime session without duplicating p
   assert.equal(active.sessions[0].session.transient, true);
   assert.equal(active.sessions[1].session.path, "/fixture/a", "persisted metadata remains authoritative");
   const archived = await fixture({ initialFavorites: ["a", "live"], runtimeSessions }).build(true, "favorites");
-  assert.deepEqual(Array.from(archived.sessions, (item) => item.session.id), ["a"]);
+  assert.deepEqual(Array.from(archived.sessions, (item) => item.session.id), [], "archived sessions are not favorites");
 });
 
 test("favorites retain nonfavorite lineage, live state, and all-session background observation", async () => {
@@ -381,6 +423,30 @@ test("favorites retain nonfavorite lineage, live state, and all-session backgrou
   assert.equal(result.sessions[0].execution.queuedCount, 1);
   assert.deepEqual(f.subagentInputs, [["a", "b", "c"]]);
   assert.deepEqual(f.restoredInputs, [["a", "b", "c"]]);
+});
+
+test("context-injected sessions keep the chain marker while native forks keep the fork marker", async () => {
+  const f = fixture({ initialFavorites: [], parents: { b: "a" }, contextSources: { c: "a" } });
+  const result = await f.build(false, "local");
+  const sessions = new Map(result.sessions.map((item) => [item.session.id, item.session]));
+  const context = sessions.get("c");
+  const fork = sessions.get("b");
+  assert.ok(context);
+  assert.ok(fork);
+  assert.equal(context.contextSourceSessionId, "a");
+  assert.equal(context.parentSessionId, undefined, "context source must not be projected as a native parent");
+  assert.equal(context.parentSessionId ? "fork" : context.contextSourceSessionId ? "context" : "none", "context");
+  assert.equal(fork.parentSessionId, "a");
+  assert.equal(fork.parentSessionId ? "fork" : fork.contextSourceSessionId ? "context" : "none", "fork");
+});
+
+test("orphaned context sources do not become native fork parents", async () => {
+  const f = fixture({ initialFavorites: [], contextSources: { c: "missing" }, nearestAncestor: "a" });
+  const result = await f.build(false, "local");
+  const context = result.sessions.find((item) => item.session.id === "c")?.session;
+  assert.ok(context);
+  assert.equal(context.contextSourceSessionId, "missing");
+  assert.equal(context.parentSessionId, undefined);
 });
 
 test("an empty favorites view does not read unrelated histories", async () => {
@@ -474,6 +540,12 @@ test("activity response retries one transient membership change before returning
   assert.equal(result.sessions.length, 1);
   assert.equal(f.observations, 2);
   assert.equal(f.listCalls.length, 2);
+});
+
+test("completion view inventories active sessions from every storage scope", async () => {
+  const f = fixture({ initialFavorites: ["a"], hidden: ["b"], categories: { to_discuss: ["c"], to_revise: [], to_verify: [], completed: [] } });
+  const result = await f.build(false, "local", false, false, true);
+  assert.deepEqual(Array.from(result.sessions, (item) => item.session.id).sort(), ["a", "b", "c"]);
 });
 
 test("other scopes and completion view keep full metadata enrichment", async () => {

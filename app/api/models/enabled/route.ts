@@ -21,7 +21,10 @@ import {
   type EnabledModelsView,
 } from "@/lib/enabled-models-runtime";
 import { getModelRuntimeWithExtensions } from "@/lib/model-runtime";
+import { isAntigravityProvider } from "@/lib/antigravity-model-catalog";
+import { hasModelsListEndpoint } from "@/lib/model-discovery";
 import { invalidateModelsCache } from "@/lib/models-cache";
+import { getModelThinkingDefaults, readModelsConfig } from "@/lib/models-config-store";
 
 export const dynamic = "force-dynamic";
 
@@ -52,15 +55,24 @@ async function buildView(context: RequestContext): Promise<EnabledModelsView> {
     context.modelRuntime.getProviders().map((provider) => [provider.id, provider.name]),
   );
   const modelError = context.modelRuntime.getError();
-  return buildEnabledModelsView({
+  const view = buildEnabledModelsView({
     input,
     models: context.models,
     providerNames,
     customProviders: customProviderIds(context.modelRuntime),
     scope,
     settingsPath: path,
+    thinkingLevelDefaults: getModelThinkingDefaults(readModelsConfig()),
     ...(modelError ? { modelError } : {}),
   });
+  for (const entry of view.providers) {
+    const provider = context.modelRuntime.getProvider(entry.id);
+    entry.modelImportSupported = Boolean(provider?.auth.apiKey)
+      && hasModelsListEndpoint(context.modelRuntime.getModels(entry.id));
+    entry.catalogRefreshSupported = typeof provider?.refreshModels === "function"
+      || isAntigravityProvider(entry.id, context.modelRuntime.getModels(entry.id));
+  }
+  return view;
 }
 
 /**

@@ -7,9 +7,11 @@ import { createJiti } from "jiti";
 
 const source = await readFile(new URL("./[...path]/route.ts", import.meta.url), "utf8");
 
-test("HTML preview resources follow operating-system permissions", () => {
-  assert.doesNotMatch(source, /getAllowedFileRoots|isFilePathAllowed|isFilePathReferencedBySession/);
-  assert.match(source, /Invalid HTML preview resource path/);
+test("HTML preview resources reject control, quote, and traversal segments before filesystem access", () => {
+  assert.match(source, /unsafeSegment/);
+  assert.match(source, /segment === "\."/);
+  assert.match(source, /segment === "\.\."/);
+  assert.match(source, /status: 403/);
 });
 
 test("HTML preview resources are bounded and served inline without sniffing", () => {
@@ -44,8 +46,14 @@ test("prototype-named extensions are rejected by the live resource route", async
   }
 });
 
-test("invalid or unsupported preview resources fail closed", () => {
+test("invalid or unsupported preview resources fail closed", async (t) => {
   assert.match(source, /Invalid HTML preview resource path/);
   assert.match(source, /Preview resource type not supported/);
   assert.match(source, /status: 415/);
+  const { GET } = await createJiti(import.meta.url, { tsconfigPaths: true }).import("./[...path]/route.ts");
+  for (const segment of ["..", "a\".html", "a\n.html"]) {
+    const response = await GET(new Request("http://localhost"), { params: Promise.resolve({ path: ["session", segment] }) });
+    assert.equal(response.status, 403, segment);
+  }
+  t.diagnostic("route rejects hostile resource segments before fs.stat");
 });

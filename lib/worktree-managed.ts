@@ -1,6 +1,41 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, realpathSync, statSync } from "node:fs";
 import { normalize } from "node:path";
+
+export interface WorktreePhysicalIdentity {
+  path: string;
+  identity: { dev: number; ino: number };
+}
+
+function comparablePath(value: string): string {
+  const normalized = normalize(value.replace(/\\/g, "/").replace(/\/+$/, "") || "/");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+/** Require a real, currently registered Git worktree directory before binding it. */
+export function verifyRegisteredWorktreeIdentity(
+  worktreePath: string,
+  registeredPaths: readonly string[],
+): WorktreePhysicalIdentity {
+  const registered = registeredPaths.find((candidate) => comparablePath(candidate) === comparablePath(worktreePath));
+  if (!registered) throw new Error("worktreePath is not a registered worktree of this project");
+  const requested = lstatSync(worktreePath);
+  const listed = lstatSync(registered);
+  if (!requested.isDirectory() || requested.isSymbolicLink() || !listed.isDirectory() || listed.isSymbolicLink()) {
+    throw new Error("worktreePath must be a real worktree directory");
+  }
+  if (!Number.isSafeInteger(requested.dev) || requested.dev < 0 || !Number.isSafeInteger(requested.ino) || requested.ino <= 0
+    || !Number.isSafeInteger(listed.dev) || listed.dev < 0 || !Number.isSafeInteger(listed.ino) || listed.ino <= 0) {
+    throw new Error("worktreePath identity is unavailable");
+  }
+  if (comparablePath(realpathSync.native(worktreePath)) !== comparablePath(realpathSync.native(registered))) {
+    throw new Error("worktreePath is not the registered physical directory");
+  }
+  if (requested.dev !== listed.dev || requested.ino !== listed.ino) {
+    throw new Error("worktreePath identity changed while validating");
+  }
+  return { path: normalize(realpathSync.native(registered)), identity: { dev: requested.dev, ino: requested.ino } };
+}
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { addWorktree, isWorktreeRegistered, listWorktrees } from "./worktree";
 import { appendWorktreeBinding, WORKTREE_CREATION_CUSTOM_TYPE } from "./worktree-bindings";
@@ -53,20 +88,16 @@ export async function createManagedWorktree(
       begun = true;
     }, baseRef);
     if (!intent || signal?.aborted || !current()) throw new Error("Worktree creation outcome requires verification");
-    const registered = (await listWorktrees(cwd)).some((worktree) => normalize(worktree.path) === intent!.worktreePath);
-    if (!registered) throw new Error("Created worktree is not registered in Git");
-    const directory = lstatSync(intent.worktreePath);
-    if (!directory.isDirectory() || directory.isSymbolicLink() || !Number.isSafeInteger(directory.dev)
-      || !Number.isSafeInteger(directory.ino) || directory.dev < 0 || directory.ino <= 0) {
-      throw new Error("Created worktree identity is unavailable");
-    }
+    const worktrees = await listWorktrees(cwd);
+    const verified = verifyRegisteredWorktreeIdentity(intent.worktreePath, worktrees.map((worktree) => worktree.path));
+    const directory = lstatSync(verified.path);
     appendDurably(manager, () => appendWorktreeBinding(manager, {
       projectRoot: intent!.projectRoot,
-      worktreePath: intent!.worktreePath,
+      worktreePath: verified.path,
       relation: "creator",
-      worktreeIdentity: { dev: directory.dev, ino: directory.ino },
+      worktreeIdentity: verified.identity,
     }));
-    const after = lstatSync(intent.worktreePath);
+    const after = lstatSync(verified.path);
     if (!after.isDirectory() || after.isSymbolicLink() || after.dev !== directory.dev || after.ino !== directory.ino) {
       throw new Error("Created worktree identity changed while recording");
     }

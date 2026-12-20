@@ -96,11 +96,13 @@ export async function sendAgentCommand<T = unknown>(sessionId: string, command: 
 }
 
 /** A reservation alone is not an acknowledgement that the runtime admitted the prompt. */
-export async function sendManagedPrompt(sessionId: string, command: Record<string, unknown>, remotePeer?: string): Promise<{ accepted: true }> {
-  const body = await requestAgentCommand(sessionId, command, remotePeer);
+export async function sendManagedPrompt(sessionId: string, command: Record<string, unknown>, remotePeer?: string): Promise<{ accepted: true; handled?: true }> {
+  const body = await requestAgentCommand<{ handled?: unknown }>(sessionId, command, remotePeer);
   if (body.success === true && body.accepted === true
     && ((!body.replayed && body.outcome === "accepted") || (body.replayed && ["running", "completed"].includes(body.receipt?.outcome ?? "")))) {
-    return { accepted: true };
+    return body.data && typeof body.data === "object" && body.data.handled === true
+      ? { accepted: true, handled: true }
+      : { accepted: true };
   }
   throw new AgentCommandError("Prompt admission has not been confirmed", 202, body.code ?? "control_outcome_unknown");
 }

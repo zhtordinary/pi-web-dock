@@ -6,11 +6,12 @@ import { dirname } from "node:path";
 import { writePrivateFileAtomicSync } from "./atomic-file.ts";
 import { emitActivityEvent } from "./activity-events.ts";
 
-export type SessionStorageCategory = "to_discuss" | "to_revise" | "completed";
+export type SessionStorageCategory = "to_discuss" | "to_revise" | "to_verify" | "completed";
 
 export interface SessionCategoryState {
   to_discuss: string[];
   to_revise: string[];
+  to_verify: string[];
   completed: string[];
 }
 
@@ -20,6 +21,7 @@ export function sessionCategoryFromState(state: SessionCategoryState, sessionId:
   if (!id) return undefined;
   if (state.to_discuss.includes(id)) return "to_discuss";
   if (state.to_revise.includes(id)) return "to_revise";
+  if (state.to_verify?.includes(id)) return "to_verify";
   if (state.completed.includes(id)) return "completed";
   return undefined;
 }
@@ -39,6 +41,7 @@ export function filterSessionsByCategory<T extends { id: string }>(
 const EMPTY: SessionCategoryState = {
   to_discuss: [],
   to_revise: [],
+  to_verify: [],
   completed: [],
 };
 
@@ -53,10 +56,11 @@ function normalizeList(value: unknown): string[] {
 
 function normalize(value: unknown): SessionCategoryState {
   if (!value || typeof value !== "object") return { ...EMPTY };
-  const raw = value as { to_discuss?: unknown; to_revise?: unknown; completed?: unknown };
+  const raw = value as { to_discuss?: unknown; to_revise?: unknown; to_verify?: unknown; completed?: unknown };
   return {
     to_discuss: normalizeList(raw.to_discuss),
     to_revise: normalizeList(raw.to_revise),
+    to_verify: normalizeList(raw.to_verify),
     completed: normalizeList(raw.completed),
   };
 }
@@ -96,13 +100,15 @@ export function setSessionCategory(sessionId: string, category: SessionStorageCa
 
   const to_discuss = state.to_discuss.filter((item) => item !== id);
   const to_revise = state.to_revise.filter((item) => item !== id);
+  const to_verify = state.to_verify.filter((item) => item !== id);
   const completed = state.completed.filter((item) => item !== id);
 
   if (category === "to_discuss") to_discuss.push(id);
   else if (category === "to_revise") to_revise.push(id);
+  else if (category === "to_verify") to_verify.push(id);
   else if (category === "completed") completed.push(id);
 
-  const next: SessionCategoryState = { to_discuss, to_revise, completed };
+  const next: SessionCategoryState = { to_discuss, to_revise, to_verify, completed };
   replaceSessionCategoryState(next);
   emitActivityEvent({ kind: "session", sessionId: id });
   return load();

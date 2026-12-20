@@ -16,6 +16,7 @@ import { readerCreateFailureDiagnostic } from "@/lib/reader-create-diagnostics";
 import { cwdMissingBody, missingCwdFromError } from "@/lib/missing-cwd";
 import { appendWorktreeBinding, type WorktreeBindingDraft } from "@/lib/worktree-bindings";
 import { listWorktrees, resolveProject } from "@/lib/worktree";
+import { verifyRegisteredWorktreeIdentity } from "@/lib/worktree-managed";
 
 const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
@@ -49,10 +50,10 @@ async function parseWorktreeBinding(value: unknown, cwd: string): Promise<Worktr
   const projectRoot = normalize(project.projectRoot);
   const requestedRoot = normalize(candidate.projectRoot);
   const requestedPath = normalize(candidate.worktreePath);
-  if (projectRoot !== requestedRoot || !worktrees.some((worktree) => normalize(worktree.path) === requestedPath)) {
-    throw new Error("Worktree binding does not belong to the session project");
-  }
-  return { projectRoot, worktreePath: requestedPath, relation };
+  if (projectRoot !== requestedRoot) throw new Error("Worktree binding does not belong to the session project");
+  const verified = verifyRegisteredWorktreeIdentity(candidate.worktreePath, worktrees.map((worktree) => worktree.path));
+  if (normalize(verified.path) !== requestedPath) throw new Error("Worktree binding does not belong to the session project");
+  return { projectRoot, worktreePath: verified.path, relation, worktreeIdentity: verified.identity };
 }
 // POST /api/agent/new  body: { cwd: string; type: string; message?: string; ... }
 // Spawns a brand-new pi session. Most calls immediately send the first command;

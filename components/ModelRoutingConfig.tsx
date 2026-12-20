@@ -10,7 +10,7 @@ import {
   normalizeRouteMaxAttempts,
 } from "@/lib/model-routing-shared";
 import type { ModelRouteItem, ModelRoutingConfig } from "@/lib/model-routing";
-import type { SessionActivityResponse } from "@/lib/session-activity-types";
+import type { SessionActivityItem, SessionActivityResponse } from "@/lib/session-activity-types";
 import type { SettingsPanelController } from "./UnifiedSettingsModal";
 import { ReaderFloatingSelect } from "./ReaderFloatingSelect";
 import { ConfigButton, ConfigSwitch } from "./SettingsUi";
@@ -18,11 +18,30 @@ import { ResponseSpeedSelect } from "./ChatResponseSpeed";
 import { allowsResponseSpeed, modelResponseSpeedCapabilities, type ResponseSpeedCapabilities } from "@/lib/fast-mode";
 import { useHiddenModelProviders } from "@/hooks/useHiddenModelProviders";
 import { filterHiddenProviderNames } from "@/lib/model-visibility-preference";
+import { isHiddenRelation } from "@/lib/session-family";
 
 function apiFor(peer: string | undefined, path: string): string {
   if (!peer) return `/api/${path}`;
   const [route, query] = path.split("?", 2);
   return `/api/remote/${route}?${query ? query + "&" : ""}peer=${peer}`;
+}
+
+function isModelRoutingTarget(session: SessionActivityItem): boolean {
+  return Boolean(session.status && session.status !== "idle" && !isHiddenRelation(session.session.relation));
+}
+
+interface ModelSwitchFailure {
+  sessionId: string;
+  label: string;
+  device: string;
+  message: string;
+  code?: string;
+  status?: number;
+}
+
+function sessionLabel(item: SessionActivityItem): string {
+  const label = item.session.name?.trim();
+  return label ? label.slice(0, 80) : item.session.id;
 }
 
 export interface ModelRoutingConfigProps {
@@ -84,6 +103,8 @@ const ROUTE_FIELD_STYLE: CSSProperties = {
   color: "var(--text)",
 };
 const ROUTE_DRAG_TYPE = "application/x-reader-model-route";
+// Keep independent session mutations concurrent without flooding local or peer runtimes.
+const MODEL_SWITCH_CONCURRENCY = 4;
 
 export function reorderModelRoutes(
   routes: ModelRouteItem[],
@@ -129,15 +150,19 @@ export function ModelRoutingConfig({
   const [nonIdleCount, setNonIdleCount] = useState<number | null>(null);
   const [switchingRouteId, setSwitchingRouteId] = useState<string | null>(null);
   const [switchProgress, setSwitchProgress] = useState<string | null>(null);
-  const [switchResult, setSwitchResult] = useState<{ type: "success" | "warning" | "error"; message: string } | null>(null);
+  const [switchResult, setSwitchResult] = useState<{
+    type: "success" | "warning" | "error";
+    message: string;
+    failures?: ModelSwitchFailure[];
+  } | null>(null);
 
   const refreshNonIdleCount = useCallback(async () => {
     try {
-      const res = await fetch("/api/session-runs?scope=all", { cache: "no-store" });
+      const res = await fetch("/api/session-runs?scope=all&view=completion", { cache: "no-store" });
       if (!res.ok) return;
       const data = (await res.json()) as SessionActivityResponse;
       if (Array.isArray(data.sessions)) {
-        const count = data.sessions.filter((s) => s.status && s.status !== "idle").length;
+        const count = data.sessions.filter(isModelRoutingTarget).length;
         setNonIdleCount(count);
       }
     } catch {
@@ -164,13 +189,14 @@ export function ModelRoutingConfig({
       setSwitchResult(null);
 
       try {
-        const res = await fetch("/api/session-runs?scope=all", { cache: "no-store" });
+        // Completion view inventories every active storage scope; it is read-only here.
+        const res = await fetch("/api/session-runs?scope=all&view=completion", { cache: "no-store" });
         if (!res.ok) throw new Error(t("modelRouting.listFailed", { status: res.status }));
         const data = (await res.json()) as SessionActivityResponse;
         const allSessions = data.sessions ?? [];
         const localDeviceId = data.device?.id;
 
-        const targetSessions = allSessions.filter((s) => s.status && s.status !== "idle");
+        const targetSessions = allSessions.filter(isModelRoutingTarget);
         if (targetSessions.length === 0) {
           setNonIdleCount(0);
           setSwitchResult({
@@ -181,12 +207,9 @@ export function ModelRoutingConfig({
         }
 
         setNonIdleCount(targetSessions.length);
-        let succeeded = 0;
-        let failed = 0;
-
-        for (let i = 0; i < targetSessions.length; i++) {
-          const item = targetSessions[i];
-          setSwitchProgress(t("modelRouting.switchingProgress", { current: i + 1, total: targetSessions.length }));
+        const outcomes: Array<{ failure?: ModelSwitchFailure }> = [];
+        let completed = 0;
+        const switchSession = async (item: SessionActivityItem): Promise<{ failure?: ModelSwitchFailure }> => {
           const isLocal = !item.device?.id || item.device.id === localDeviceId;
           const peer = isLocal ? undefined : item.device?.id;
 
@@ -195,6 +218,7 @@ export function ModelRoutingConfig({
               item.session.id,
               {
                 type: "set_model",
+                sessionPath: item.session.path,
                 provider: route.provider,
                 modelId: route.model,
                 thinkingLevel: route.thinkingLevel || undefined,
@@ -202,12 +226,34 @@ export function ModelRoutingConfig({
               },
               peer,
             );
-            succeeded++;
+            return {};
           } catch (err) {
             console.error(`Failed to switch model for session ${item.session.id}:`, err);
-            failed++;
+            const shape = err && typeof err === "object" ? err as { code?: unknown; status?: unknown } : undefined;
+            return {
+              failure: {
+                sessionId: item.session.id,
+                label: sessionLabel(item),
+                device: item.device?.name || item.device?.id || "",
+                message: err instanceof Error ? err.message : String(err),
+                ...(typeof shape?.code === "string" ? { code: shape.code } : {}),
+                ...(typeof shape?.status === "number" ? { status: shape.status } : {}),
+              },
+            };
+          } finally {
+            completed += 1;
+            setSwitchProgress(t("modelRouting.switchingProgress", { current: completed, total: targetSessions.length }));
           }
+        };
+
+        for (let offset = 0; offset < targetSessions.length; offset += MODEL_SWITCH_CONCURRENCY) {
+          const batch = targetSessions.slice(offset, offset + MODEL_SWITCH_CONCURRENCY);
+          outcomes.push(...await Promise.all(batch.map(switchSession)));
         }
+
+        const failures = outcomes.flatMap(({ failure }) => failure ? [failure] : []);
+        const succeeded = outcomes.length - failures.length;
+        const failed = failures.length;
 
         void refreshNonIdleCount();
 
@@ -220,6 +266,7 @@ export function ModelRoutingConfig({
           setSwitchResult({
             type: "warning",
             message: t("modelRouting.switchPartial", { succeeded, failed, provider: route.provider, model: route.model }),
+            failures,
           });
         }
       } catch (err) {
@@ -518,7 +565,28 @@ export function ModelRoutingConfig({
                     : "#dc2626",
             }}
           >
-            <span style={{ flex: 1 }}>{switchResult.message}</span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div>{switchResult.message}</div>
+              {switchResult.failures && switchResult.failures.length > 0 && (
+                <details style={{ marginTop: 8 }}>
+                  <summary style={{ cursor: "pointer" }}>
+                    {t("modelRouting.switchFailureDetails", { count: switchResult.failures.length })}
+                  </summary>
+                  <ul style={{ margin: "6px 0 0", paddingLeft: 18, display: "grid", gap: 6 }}>
+                    {switchResult.failures.map((failure) => (
+                      <li key={failure.sessionId}>
+                        <div style={{ fontWeight: 600 }}>
+                          {failure.label}{failure.device ? ` · ${failure.device}` : ""}
+                        </div>
+                        <div style={{ overflowWrap: "anywhere", opacity: 0.9 }}>
+                          {failure.code ? `${failure.code}${failure.status ? ` (${failure.status})` : ""}: ` : ""}{failure.message}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setSwitchResult(null)}

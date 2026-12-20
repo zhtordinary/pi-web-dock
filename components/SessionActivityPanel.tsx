@@ -1,7 +1,7 @@
 "use client";
 
 import { FilterAuthorityCursor } from "@/lib/filter-authority";
-import { WorktreeSessionBuckets } from "./WorktreeSessionBuckets";
+import { WorktreeSessionBuckets, useWorktreeAssociationLabel } from "./WorktreeSessionBuckets";
 import { openReaderEventSource } from "@/lib/reader-events-client";
 
 // ---------------------------------------------------------------------------
@@ -14,9 +14,9 @@ import { openReaderEventSource } from "@/lib/reader-events-client";
 // 原始会话侧栏（左栏会话模式，SessionSidebar，#session-sidebar）见 ./SessionSidebar。
 // ---------------------------------------------------------------------------
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { clampFloatingMenuPosition } from "@/lib/floating-menu-position";
-import { Archive, Check, Copy, Eye, EyeOff, FileInput, FileText, FolderGit2, FolderPlus, GitFork, Map as MapIcon, MessageSquare, MessageSquarePlus, MonitorOff, Pencil, Star, Trash2, X } from "lucide-react";
+import { Archive, ArchiveRestore, BookmarkMinus, Check, ClipboardCheck, Copy, ChevronsUpDown, Eye, EyeOff, FileInput, FileText, FolderGit2, FolderPlus, GitFork, Map as MapIcon, MessageSquare, MessageSquarePlus, MonitorOff, Pencil, Star, Trash2, X } from "lucide-react";
 import { assertSessionMutationOk } from "@/lib/session-mutation";
 import { copyText } from "@/lib/clipboard";
 import { apiPathForPeer } from "@/lib/file-api";
@@ -32,11 +32,11 @@ import { DirectoryPicker } from "./DirectoryPicker";
 import { SessionSearchInput } from "./SessionSearchInput";
 import { ArchivePendingGroup } from "./ArchivePendingGroup";
 import { SessionSubprojectMenu } from "./SessionSubprojectMenu";
-import { SessionContextMenu } from "./SessionContextMenu";
+import { SessionContextMenu, type SessionProjectTarget } from "./SessionContextMenu";
 import type { SessionStorageCategory } from "@/lib/session-category-state";
 import { SessionHoverPreview, useSessionHover } from "./SessionHoverPreview";
 import { createPortal } from "react-dom";
-import { isSubprojectReorderDragBlocked, useSessionSubprojectPointerDrag } from "@/lib/session-subproject-pointer-dnd";
+import { canStartSessionSubprojectPointerDrag, isSubprojectReorderDragBlocked, useSessionSubprojectPointerDrag } from "@/lib/session-subproject-pointer-dnd";
 import { filterSubprojectItems, groupBySubproject, orderedSubprojectIds, projectKeysMatch, reorderSubprojectIds } from "@/lib/subproject-groups";
 import type {
   SessionActivityDevice,
@@ -53,7 +53,7 @@ import { applySessionActivityEvent, applySessionActivityPeerState, isTerminalSes
 import { ACTIVITY_TIME_RANGE_VALUES, isWithinActivityTimeRange, sessionActivityDisplayTime, type ActivityTimeRange as TimeRangeValue } from "@/lib/session-activity-filters";
 import { isSessionActivityArchiveBlocked, isSubagentCompletionConfirmed } from "@/lib/session-activity-status";
 import { lineageParentId } from "@/lib/session-lineage";
-import { isHiddenRelation } from "@/lib/session-family";
+import { forkOriginLabelKey, isHiddenRelation } from "@/lib/session-family";
 import { archiveIntentSnapshot, mergeArchiveIntentSnapshots } from "@/lib/session-archive-snapshots";
 import { sessionDisplayTitle, sessionModelLabel, sessionModelValue } from "@/lib/session-display";
 import { useSubagentVisibility, setSubagentVisibility } from "@/hooks/useSubagentVisibility";
@@ -64,7 +64,11 @@ export const ACTIVITY_DEVICE_SLOT_WIDTH = 168;
 type FilterValue = "all" | string;
 type SortValue = "asked" | "recent" | "status";
 type GroupValue = "none" | "project" | "device" | "worktree";
-type ActivityScope = "local" | "all" | "hidden" | "favorites" | "to_discuss" | "to_revise" | "completed";
+type ActivityScope = "local" | "all" | "hidden" | "favorites" | SessionStorageCategory;
+
+function dispatchWorktreeBulkToggle(scope: string) {
+  window.dispatchEvent(new CustomEvent("pi-web:worktree-bulk-toggle", { detail: { scope } }));
+}
 type ArchiveView = "active" | "archived";
 type SessionActivityCardAction = (item: SessionActivityItem) => void | Promise<void>;
 
@@ -75,6 +79,7 @@ export function resolveActivityScope(
     favoriteView?: boolean;
     toDiscussView?: boolean;
     toReviseView?: boolean;
+    toVerifyView?: boolean;
     completedView?: boolean;
   },
 ): ActivityScope {
@@ -83,8 +88,13 @@ export function resolveActivityScope(
   if (views.favoriteView) return "favorites";
   if (views.toDiscussView) return "to_discuss";
   if (views.toReviseView) return "to_revise";
+  if (views.toVerifyView) return "to_verify";
   if (views.completedView) return "completed";
   return requestedScope;
+}
+
+export function resolveActivityScopeForArchiveView(activityScope: ActivityScope, archiveView: ArchiveView): ActivityScope {
+  return archiveView === "archived" && activityScope !== "local" ? "all" : activityScope;
 }
 
 export function SessionSearchMatchFilterSelect({ value, onChange }: {
@@ -117,6 +127,7 @@ function matchesActivityDevice(deviceId: string, selectedDevice: string, activit
 export interface SessionActivityPanelState {
   device: FilterValue;
   archiveView: ArchiveView;
+  hideEmptyProjects: boolean;
   project: string[];
   status: FilterValue;
   sort: SortValue;
@@ -145,6 +156,8 @@ interface Props {
   /** Session-card source identity copy action. */
   onCopySessionInfo?: SessionActivityCardAction;
   onSessionDeleted?: (sessionId: string) => void;
+  /** Move an idle local parent session to another project and update the open workspace. */
+  onSessionMoved?: (session: SessionActivityItem["session"]) => void;
   /** 远程设备会话操作通道（外层壳提供，iframe 转发到目标设备执行）。 */
   onRemoteMutate?: RemoteMutateFn;
   /** Reader: new-project panel targets this device (aggregate full view). */
@@ -154,11 +167,13 @@ interface Props {
   onOpenFavorites?: () => void;
   onOpenToDiscuss?: () => void;
   onOpenToRevise?: () => void;
+  onOpenToVerify?: () => void;
   onOpenCompleted?: () => void;
   hiddenView?: boolean;
   favoriteView?: boolean;
   toDiscussView?: boolean;
   toReviseView?: boolean;
+  toVerifyView?: boolean;
   completedView?: boolean;
   refreshKey?: number;
   viewedAtBySession: Record<string, number>;
@@ -180,6 +195,7 @@ interface Props {
 const DEFAULT_STATE: SessionActivityPanelState = {
   device: "all",
   archiveView: "active",
+  hideEmptyProjects: false,
   project: [],
   status: "all",
   sort: "recent",
@@ -303,7 +319,7 @@ function AutoHideEmptySubprojectsButton({ projectKey, deviceId, sortSetting, mut
   );
 }
 
-export type SharedActivityFilters = Pick<SessionActivityPanelState, "device" | "archiveView" | "project" | "status" | "sort" | "days" | "group">;
+export type SharedActivityFilters = Pick<SessionActivityPanelState, "device" | "archiveView" | "hideEmptyProjects" | "project" | "status" | "sort" | "days" | "group">;
 
 function normalizeActivityFilterScope<T extends { device: FilterValue; group: GroupValue }>(filters: T): T {
   return filters.device !== "all" && filters.group === "device"
@@ -312,7 +328,7 @@ function normalizeActivityFilterScope<T extends { device: FilterValue; group: Gr
 }
 
 const SHARED_FILTERS_KEY = "pi-session-activity-filters";
-const SHARED_FILTER_KEYS: (keyof SharedActivityFilters)[] = ["device", "archiveView", "project", "status", "sort", "days", "group"];
+const SHARED_FILTER_KEYS: (keyof SharedActivityFilters)[] = ["device", "archiveView", "hideEmptyProjects", "project", "status", "sort", "days", "group"];
 
 let sharedFilters: SharedActivityFilters | null = null;
 const filterListeners = new Set<() => void>();
@@ -329,6 +345,7 @@ function readStoredSharedFilters(): Partial<SharedActivityFilters> {
     const stored: Partial<SharedActivityFilters> = {};
     if (typeof parsed.device === "string") stored.device = parsed.device;
     if (parsed.archiveView === "active" || parsed.archiveView === "archived") stored.archiveView = parsed.archiveView;
+    if (typeof parsed.hideEmptyProjects === "boolean") stored.hideEmptyProjects = parsed.hideEmptyProjects;
     if (Array.isArray(parsed.project)) stored.project = parsed.project.filter((value): value is string => typeof value === "string");
     if (typeof parsed.status === "string") stored.status = parsed.status;
     if (parsed.sort === "asked" || parsed.sort === "recent" || parsed.sort === "status") stored.sort = parsed.sort;
@@ -347,6 +364,7 @@ export function readSharedFilters(): SharedActivityFilters {
     sharedFilters = normalizeActivityFilterScope({
       device: stored.device ?? saved.device,
       archiveView: stored.archiveView ?? saved.archiveView,
+      hideEmptyProjects: stored.hideEmptyProjects ?? saved.hideEmptyProjects,
       project: stored.project ?? saved.project,
       status: stored.status ?? saved.status,
       sort: stored.sort ?? saved.sort,
@@ -412,8 +430,21 @@ function subscribeSharedFilters(listener: () => void): () => void {
   return () => { filterListeners.delete(listener); };
 }
 
+const DEFAULT_SHARED_FILTERS: SharedActivityFilters = {
+  device: DEFAULT_STATE.device,
+  archiveView: DEFAULT_STATE.archiveView,
+  hideEmptyProjects: DEFAULT_STATE.hideEmptyProjects,
+  project: DEFAULT_STATE.project,
+  status: DEFAULT_STATE.status,
+  sort: DEFAULT_STATE.sort,
+  days: DEFAULT_STATE.days,
+  group: DEFAULT_STATE.group,
+};
+
 export function useSharedActivityFilters(): [SharedActivityFilters, (patch: Partial<SharedActivityFilters>) => void] {
-  const filters = useSyncExternalStore(subscribeSharedFilters, readSharedFilters, readSharedFilters);
+  // Keep the server and hydration snapshots deterministic. Persisted filters
+  // are applied after hydration by the external-store subscription.
+  const filters = useSyncExternalStore(subscribeSharedFilters, readSharedFilters, () => DEFAULT_SHARED_FILTERS);
   return [filters, updateSharedFilters];
 }
 
@@ -428,6 +459,7 @@ function readState(): SessionActivityPanelState {
       ? rawProject.filter((value): value is string => typeof value === "string")
       : typeof rawProject === "string" && rawProject !== "all" ? [rawProject] : [];
     const archiveView = parsed?.archiveView === "archived" ? "archived" : "active";
+    const hideEmptyProjects = parsed?.hideEmptyProjects === true;
     const days = typeof parsed?.days === "string" && ACTIVITY_TIME_RANGE_VALUES.has(parsed.days as TimeRangeValue)
       ? parsed.days as TimeRangeValue
       : DEFAULT_STATE.days;
@@ -436,6 +468,7 @@ function readState(): SessionActivityPanelState {
       ...parsed,
       project,
       archiveView,
+      hideEmptyProjects,
       days,
       expanded: Array.isArray(parsed?.expanded) ? parsed.expanded.filter((value): value is string => typeof value === "string") : [],
       collapsedGroups: Array.isArray(parsed?.collapsedGroups) ? parsed.collapsedGroups.filter((value): value is string => typeof value === "string") : [],
@@ -1216,7 +1249,8 @@ function ProjectPathContextMenu({ path, deviceId, canDelete = false, hasSessions
 interface FilterOption {
   value: string;
   label: React.ReactNode;
-  kind?: "option" | "group";
+  kind?: ReaderSelectOption["kind"];
+  toggle?: ReaderSelectOption["toggle"];
 }
 
 export function SubprojectContextMenu({ subproject, onRenameRequest, onDeleteRequest, children }: {
@@ -1386,6 +1420,7 @@ const HIDDEN_PAGE_VALUE = "__hidden_page__";
 const FAVORITES_PAGE_VALUE = "__favorites_page__";
 const TO_DISCUSS_PAGE_VALUE = "__to_discuss_page__";
 const TO_REVISE_PAGE_VALUE = "__to_revise_page__";
+const TO_VERIFY_PAGE_VALUE = "__to_verify_page__";
 const COMPLETED_PAGE_VALUE = "__completed_page__";
 const HIDE_DEVICE_VALUE = "__hide_device__";
 
@@ -1400,7 +1435,7 @@ const ADD_DEVICE_ERROR_KEYS: Record<string, string> = {
   peer_exists: "sessionActivity.addDeviceExists",
 };
 
-function ActivityDeviceFilter({ value, devices, activityScope, onChange, showAddDevice = false, compact = false, hiddenView = false, favoriteView = false, toDiscussView = false, toReviseView = false, completedView = false, onOpenHidden, onOpenFavorites, onOpenToDiscuss, onOpenToRevise, onOpenCompleted, onHideDevice }: {
+function ActivityDeviceFilter({ value, devices, activityScope, onChange, showAddDevice = false, compact = false, hiddenView = false, favoriteView = false, toDiscussView = false, toReviseView = false, toVerifyView = false, completedView = false, onOpenHidden, onOpenFavorites, onOpenToDiscuss, onOpenToRevise, onOpenToVerify, onOpenCompleted, onHideDevice }: {
   value: string;
   devices: readonly SessionActivityDevice[];
   activityScope: ActivityScope;
@@ -1412,12 +1447,14 @@ function ActivityDeviceFilter({ value, devices, activityScope, onChange, showAdd
   favoriteView?: boolean;
   toDiscussView?: boolean;
   toReviseView?: boolean;
+  toVerifyView?: boolean;
   completedView?: boolean;
   /** 下拉选「隐藏页/收藏页/收纳分类」：外层切换数据域。 */
   onOpenHidden?: () => void;
   onOpenFavorites?: () => void;
   onOpenToDiscuss?: () => void;
   onOpenToRevise?: () => void;
+  onOpenToVerify?: () => void;
   onOpenCompleted?: () => void;
   /** 下拉「隐藏设备…」弹层：隐藏所选设备（写入该设备自身）。 */
   onHideDevice?: (device: SessionActivityDevice) => void;
@@ -1470,6 +1507,10 @@ function ActivityDeviceFilter({ value, devices, activityScope, onChange, showAdd
       if (!toReviseView) onOpenToRevise?.();
       return;
     }
+    if (next === TO_VERIFY_PAGE_VALUE) {
+      if (!toVerifyView) onOpenToVerify?.();
+      return;
+    }
     if (next === COMPLETED_PAGE_VALUE) {
       if (!completedView) onOpenCompleted?.();
       return;
@@ -1513,6 +1554,15 @@ function ActivityDeviceFilter({ value, devices, activityScope, onChange, showAdd
       </span>
     ),
   };
+  const toVerifyPageOption = {
+    value: TO_VERIFY_PAGE_VALUE,
+    label: (
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        <ClipboardCheck size={12} strokeWidth={1.8} aria-hidden="true" />
+        {t("sessionActivity.toVerifyPage")}
+      </span>
+    ),
+  };
   const completedPageOption = {
     value: COMPLETED_PAGE_VALUE,
     label: (
@@ -1544,6 +1594,7 @@ function ActivityDeviceFilter({ value, devices, activityScope, onChange, showAdd
     ...(onOpenFavorites ? [favoritesPageOption] : []),
     ...(onOpenToDiscuss ? [toDiscussPageOption] : []),
     ...(onOpenToRevise ? [toRevisePageOption] : []),
+    ...(onOpenToVerify ? [toVerifyPageOption] : []),
     ...(onOpenCompleted ? [completedPageOption] : []),
   ];
   const manageOptions = [...(showAddDevice ? [addDeviceOption] : []), ...(onHideDevice ? [hideDeviceOption] : [])];
@@ -1648,6 +1699,7 @@ function FilterSelect({
   onChange,
   ariaLabel,
   title,
+  toggleOption,
   compact = false,
 }: {
   value: string;
@@ -1655,17 +1707,28 @@ function FilterSelect({
   onChange: (value: string) => void;
   ariaLabel: string;
   title?: string;
+  toggleOption?: { label: React.ReactNode; checked: boolean; onChange: () => void };
   compact?: boolean;
 }) {
+  const menuOptions: readonly FilterOption[] = toggleOption
+    ? [
+        ...options,
+        {
+          value: "__filter_toggle_hide_empty_projects__",
+          label: toggleOption.label,
+          kind: "toggle",
+          toggle: { checked: toggleOption.checked, onChange: toggleOption.onChange },
+        },
+      ]
+    : options;
   return (
     <ReaderFloatingSelect
       value={value}
-      options={options}
+      options={menuOptions}
       onChange={onChange}
       ariaLabel={ariaLabel}
       title={title}
       placement="below"
-      align={compact ? "end" : "start"}
       containerStyle={compact
         ? { display: "block", flex: 1, minWidth: 0, width: "100%" }
         : { width: "max-content", maxWidth: 220 }}
@@ -1683,6 +1746,10 @@ type ActivityProjectInfo = { key: string; projectKey: string; label: string; pat
 type ActivityProjectEntry = readonly [string, ActivityProjectInfo];
 type ActivityGroup = readonly [key: string, items: SessionActivityItem[], project?: ActivityProjectInfo];
 type ActivityProjectBucket = { items: SessionActivityItem[]; subprojects: NonNullable<SessionActivityResponse["subprojects"]> };
+
+function sortActivityGroups(groups: readonly ActivityGroup[]): ActivityGroup[] {
+  return [...groups].sort((left, right) => Number(right[1].length > 0) - Number(left[1].length > 0));
+}
 
 function activityProjectFilterKey(projectKey: string, deviceId: string): string {
   return `${projectKey}\u0000${deviceId}`;
@@ -1830,7 +1897,6 @@ function ActivityProjectFilter({
         allValue="__all_projects__"
         ariaLabel={t("sessionActivity.projectFilter")}
         placement="below"
-        align={compact ? "end" : "start"}
         containerStyle={compact ? { display: "block", flex: 1, minWidth: 0, width: "100%" } : { width: "max-content", maxWidth: 320 }}
         triggerStyle={compact
           ? { ...sidebarSelectStyle, display: "flex", justifyContent: "space-between", gap: 4, width: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }
@@ -2001,7 +2067,7 @@ function useSessionActivityData({
         if (eventRevisionAtRequest !== activityRevisionRef.current) return;
         let previousIntents: unknown;
         const archiveKey = `pi-web.archive-pending.v1:${body.device.id}:${activityScope}`;
-        try { previousIntents = JSON.parse(window.localStorage.getItem(archiveKey) ?? "[]"); } catch { /* Device warnings still show an unavailable status. */ }
+        try { previousIntents = JSON.parse(window.localStorage.getItem(archiveKey) ?? "[]"); } catch { /* Local browser cache is optional. */ }
         const archiveIntents = mergeArchiveIntentSnapshots(body, previousIntents);
         try { window.localStorage.setItem(archiveKey, JSON.stringify(archiveIntentSnapshot(archiveIntents))); } catch { /* Current server state remains authoritative. */ }
         setData({ ...body, archiveIntents });
@@ -2292,6 +2358,7 @@ function useSessionActivityData({
   // 隐藏/取消隐藏（数据所属设备模型）：本机数据直写 /api/hidden；异设备数据经
   // /api/remote/hidden?peer= 代理写回数据所属设备（隐藏清单在源端过滤，三处生效）。
   const setHidden = useCallback(async (kind: HiddenKind, id: string, hidden: boolean, deviceId?: string) => {
+    const ownerDeviceId = deviceId ?? data?.device.id;
     const isLocal = !deviceId || deviceId === data?.device.id;
     const base = isLocal ? "/api/hidden" : `/api/remote/hidden?peer=${encodeURIComponent(deviceId)}`;
     let ok = false;
@@ -2310,9 +2377,28 @@ function useSessionActivityData({
     } catch {
       ok = false;
     }
-    if (ok) await refresh(deviceId, true); // 变更操作等旧聚合响应结束后再取一次，避免旧数据覆盖新状态。
+    if (ok) {
+      if (kind === "project" && ownerDeviceId) {
+        const removeFromCurrentScope = activityScope === "hidden" ? !hidden : hidden;
+        activityRevisionRef.current += 1;
+        setData((previous) => {
+          if (!previous) return previous;
+          const matchesProject = (projectKey: string, candidateDeviceId: string) => candidateDeviceId === ownerDeviceId && projectKeysMatch(projectKey, id);
+          const sessions = previous.sessions
+            .filter((item) => !matchesProject(item.projectKey, item.device.id) || !removeFromCurrentScope)
+            .map((item) => matchesProject(item.projectKey, item.device.id) ? { ...item, projectHidden: hidden } : item);
+          const knownProjects = (previous.knownProjects ?? [])
+            .filter((entry) => !matchesProject(entry.key, entry.deviceId) || !removeFromCurrentScope)
+            .map((entry) => matchesProject(entry.key, entry.deviceId) ? { ...entry, hidden } : entry);
+          return { ...previous, sessions, knownProjects };
+        });
+      }
+      // The write is authoritative; the complete aggregate snapshot is only
+      // reconciliation and must not keep the menu busy.
+      void refresh(deviceId, true);
+    }
     return ok;
-  }, [data, refresh]);
+  }, [activityScope, data, refresh]);
 
   const changeProjectVisibility = useCallback(async (project: ActivityProjectInfo, hidden: boolean) => {
     if (!await setHidden("project", project.projectKey, hidden, project.deviceId)) {
@@ -2465,16 +2551,20 @@ function useSessionActivityData({
         if (!grouped.has(key)) grouped.set(key, []);
       }
     }
-    return [...grouped.entries()].map(([key, items]) => {
+    const result = [...grouped.entries()].map(([key, items]) => {
       const project = isProjectGroup
         ? projects.find(([, info]) => `${info.projectKey}:${info.deviceId}` === key)?.[1]
           ?? (items.length > 0
             ? projects.find(([, info]) => info.deviceId === items[0]?.device.id && projectKeysMatch(info.projectKey, items[0]?.projectKey))?.[1]
             : undefined)
         : undefined;
-      return [`${filters.group}:${key}`, items, project];
+      return [`${filters.group}:${key}`, items, project] as ActivityGroup;
     });
-  }, [filtered, filters.group, filters.project, projects]);
+    const hideEmptyProjectGroups = filters.hideEmptyProjects && isProjectGroup;
+    if (!hideEmptyProjectGroups) return sortActivityGroups(result);
+    const sorted = sortActivityGroups(result);
+    return sorted.filter(([, items]) => items.length > 0);
+  }, [filtered, filters.group, filters.hideEmptyProjects, filters.project, projects]);
 
   const showProjectDeviceGroups = activityScope === "all" && filters.device === "all";
 
@@ -2701,17 +2791,20 @@ export function SessionActivityPanel({
   onInjectContext,
   onCopySessionInfo,
   onSessionDeleted,
+  onSessionMoved,
   onRemoteMutate,
   activityScope: requestedActivityScope = "all",
   onOpenHidden,
   onOpenFavorites,
   onOpenToDiscuss,
   onOpenToRevise,
+  onOpenToVerify,
   onOpenCompleted,
   hiddenView,
   favoriteView,
   toDiscussView,
   toReviseView,
+  toVerifyView,
   completedView,
   refreshKey,
   viewedAtBySession,
@@ -2725,11 +2818,30 @@ export function SessionActivityPanel({
 }: Props) {
   const { t } = useI18n();
   const visibleSubagentParentIds = useSubagentVisibility();
-  const activityScope = resolveActivityScope(requestedActivityScope, { hiddenView, favoriteView, toDiscussView, toReviseView, completedView });
+  const classificationScope = resolveActivityScope(requestedActivityScope, { hiddenView, favoriteView, toDiscussView, toReviseView, toVerifyView, completedView });
   const [state, setState] = useState<SessionActivityPanelState>(readState);
+  const activityScope = resolveActivityScopeForArchiveView(classificationScope, state.archiveView);
+  const archiveViewIgnoresCollectionScope = state.archiveView === "archived";
+  const hiddenCollectionView = !archiveViewIgnoresCollectionScope && (hiddenView || classificationScope === "hidden");
+  const favoriteCollectionView = !archiveViewIgnoresCollectionScope && (favoriteView || classificationScope === "favorites");
+  const toDiscussCollectionView = !archiveViewIgnoresCollectionScope && (toDiscussView || classificationScope === "to_discuss");
+  const toReviseCollectionView = !archiveViewIgnoresCollectionScope && (toReviseView || classificationScope === "to_revise");
+  const toVerifyCollectionView = !archiveViewIgnoresCollectionScope && (toVerifyView || classificationScope === "to_verify");
+  const completedCollectionView = !archiveViewIgnoresCollectionScope && (completedView || classificationScope === "completed");
+  const collectionView = !archiveViewIgnoresCollectionScope && classificationScope !== "all" && classificationScope !== "local";
   const [projectDeleteConfirmKey, setProjectDeleteConfirmKey] = useState<string | null>(null);
   const [projectDeleteBusyKey, setProjectDeleteBusyKey] = useState<string | null>(null);
   const [projectDeleteError, setProjectDeleteError] = useState<string | null>(null);
+  const [worktreeToggleAvailable, setWorktreeToggleAvailable] = useState<Record<string, boolean>>({});
+  const handleWorktreeToggleAvailabilityChange = useCallback((scope: string, available: boolean) => {
+    setWorktreeToggleAvailable((current) => {
+      if (available) return current[scope] === true ? current : { ...current, [scope]: true };
+      if (!(scope in current)) return current;
+      const next = { ...current };
+      delete next[scope];
+      return next;
+    });
+  }, []);
 
   const [sharedFilters, setSharedFilters] = useSharedActivityFilters();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -2818,7 +2930,9 @@ export function SessionActivityPanel({
             ? state.device === "all" ? "&scope=to_discuss" : `&scope=to_discuss&device=${encodeURIComponent(state.device)}`
             : activityScope === "to_revise"
               ? state.device === "all" ? "&scope=to_revise" : `&scope=to_revise&device=${encodeURIComponent(state.device)}`
-              : activityScope === "completed"
+              : activityScope === "to_verify"
+                ? state.device === "all" ? "&scope=to_verify" : `&scope=to_verify&device=${encodeURIComponent(state.device)}`
+                : activityScope === "completed"
                 ? state.device === "all" ? "&scope=completed" : `&scope=completed&device=${encodeURIComponent(state.device)}`
                 : activityScope !== "all"
                   ? "&scope=local"
@@ -2883,6 +2997,11 @@ export function SessionActivityPanel({
     soundAlerts,
     statusSoundOwner,
   });
+  const removeSessionFromCollection = useCallback((sessionId: string, deviceId?: string) => {
+    if (activityScope === "hidden") return activity.setHidden("session", sessionId, false, deviceId);
+    if (activityScope === "favorites") return activity.setFavorite(sessionId, false, deviceId);
+    return activity.setCategory(sessionId, null, deviceId);
+  }, [activity, activityScope]);
 
   const visibleSearchResults = filterSearchResults(
     searchResults ?? [],
@@ -2897,6 +3016,7 @@ export function SessionActivityPanel({
   if (activity.data?.sessions) registerSessionLineage(activity.data.sessions);
 
   const localDeviceId = activity.data?.device.id;
+  const visibleArchiveIntents = (activity.data?.archiveIntents ?? []).filter((intent) => matchesActivityDevice(intent.deviceId, state.device, activityScope));
   const mutateSubprojects = activity.mutateSubprojects;
   const toggleSubprojectVisibility = useCallback(async (deviceId: string, subproject: SubprojectDefinition): Promise<boolean> => {
     const result = await mutateSubprojects(deviceId, "PATCH", { id: subproject.id, hidden: !Boolean(subproject.hidden) });
@@ -2969,7 +3089,7 @@ export function SessionActivityPanel({
     const key = itemKey(item);
     const expanded = state.expanded.includes(key);
     const isBranchCollapsed = collapsedBranchKeys.has(key);
-    return <SessionActivityRow key={key} item={item} highlighted={item.session.id === highlightedSessionId} forked={Boolean(item.session.parentSessionId)} contextInjected={Boolean(item.session.contextSourceSessionId)} expanded={expanded} contextLabel={rowContextLabel(item, state.group, activityScope, state.device === "all")} t={t} formatTime={activity.formatTime} formatDuration={activity.formatDuration} statusLabel={activity.statusLabel} timeValue={itemTime(item, state.sort)} timeLabel={timeLabel} onToggle={() => toggleExpanded(key)} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleBranch(key) : undefined} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} recapPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onHide={activityScope !== "hidden" ? () => activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={activityScope === "hidden" ? () => activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.subagentParents, item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} />;
+    return <SessionActivityRow key={key} item={item} highlighted={item.session.id === highlightedSessionId} forked={Boolean(item.session.parentSessionId || item.session.relation?.kind === "fork")} contextInjected={Boolean(item.session.contextSourceSessionId)} expanded={expanded} contextLabel={rowContextLabel(item, state.group, activityScope, state.device === "all")} t={t} formatTime={activity.formatTime} formatDuration={activity.formatDuration} statusLabel={activity.statusLabel} timeValue={itemTime(item, state.sort)} timeLabel={timeLabel} onToggle={() => toggleExpanded(key)} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleBranch(key) : undefined} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} onSessionMoved={onSessionMoved} projectTargets={activity.projects.map(([, project]) => project)} recapPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onRemoveFromCollection={collectionView ? () => removeSessionFromCollection(item.session.id, item.device.id) : undefined} onHide={activityScope !== "hidden" ? () => activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={activityScope === "hidden" ? () => activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.subagentParents, item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} />;
   };
 
   return (
@@ -2989,8 +3109,8 @@ export function SessionActivityPanel({
           <Icon name="activity" size={16} />
           <strong style={{ fontSize: 13, fontWeight: 650, whiteSpace: "nowrap" }}>{t("sessionActivity.title")}</strong>
           <span style={{ color: "var(--text-dim)", fontSize: 11, whiteSpace: "nowrap" }}>{activity.filtered.length}/{activity.data?.sessions.length ?? 0}</span>
-          {activity.hasCurrentSnapshot && state.archiveView === "active" && (activity.data?.archiveIntents ?? []).some((intent) => matchesActivityDevice(intent.deviceId, state.device, activityScope)) && <button type="button" onClick={() => updateState({ archiveView: "archived" })}>
-            {t("archivePending.title")} {(activity.data?.archiveIntents ?? []).filter((intent) => matchesActivityDevice(intent.deviceId, state.device, activityScope)).length}
+          {activity.hasCurrentSnapshot && state.archiveView === "active" && visibleArchiveIntents.length > 0 && <button type="button" onClick={() => updateState({ archiveView: "archived" })}>
+            {t("archivePending.title")} {visibleArchiveIntents.length}
           </button>}
         </div>
         <span style={{ flex: 1, minWidth: 0 }} />
@@ -3004,25 +3124,29 @@ export function SessionActivityPanel({
                     ? FAVORITES_PAGE_VALUE
                     : activityScope === "to_discuss"
                       ? TO_DISCUSS_PAGE_VALUE
-                      : activityScope === "to_revise"
-                        ? TO_REVISE_PAGE_VALUE
-                        : activityScope === "completed"
-                          ? COMPLETED_PAGE_VALUE
-                          : state.device
+                        : activityScope === "to_revise"
+                          ? TO_REVISE_PAGE_VALUE
+                          : activityScope === "to_verify"
+                            ? TO_VERIFY_PAGE_VALUE
+                            : activityScope === "completed"
+                              ? COMPLETED_PAGE_VALUE
+                              : state.device
               }
               devices={activity.devices}
               activityScope={activityScope}
               compact
               showAddDevice
-              hiddenView={hiddenView || activityScope === "hidden"}
-              favoriteView={favoriteView || activityScope === "favorites"}
-              toDiscussView={toDiscussView || activityScope === "to_discuss"}
-              toReviseView={toReviseView || activityScope === "to_revise"}
-              completedView={completedView || activityScope === "completed"}
+              hiddenView={hiddenCollectionView}
+              favoriteView={favoriteCollectionView}
+              toDiscussView={toDiscussCollectionView}
+              toReviseView={toReviseCollectionView}
+              toVerifyView={toVerifyCollectionView}
+              completedView={completedCollectionView}
               onOpenHidden={onOpenHidden}
               onOpenFavorites={onOpenFavorites}
               onOpenToDiscuss={onOpenToDiscuss}
               onOpenToRevise={onOpenToRevise}
+              onOpenToVerify={onOpenToVerify}
               onOpenCompleted={onOpenCompleted}
               onHideDevice={(device) => void activity.setHidden("device", device.id, true, device.id)}
               onChange={(value) => {
@@ -3035,7 +3159,14 @@ export function SessionActivityPanel({
           </div>
         )}
         <div style={{ width: 112, flexShrink: 0 }}>
-          <FilterSelect value={state.archiveView} onChange={(value) => updateState({ archiveView: value as ArchiveView })} ariaLabel={t("sessionActivity.archiveView")} compact options={[{ value: "active", label: t("sessionActivity.activeSessions") }, { value: "archived", label: t("sessionActivity.archivedSessions") }]} />
+          <FilterSelect
+            value={state.archiveView}
+            onChange={(value) => updateState({ archiveView: value as ArchiveView })}
+            ariaLabel={t("sessionActivity.archiveView")}
+            toggleOption={{ label: t("sessionActivity.hideEmptyProjects"), checked: state.hideEmptyProjects, onChange: () => updateState({ hideEmptyProjects: !state.hideEmptyProjects }) }}
+            compact
+            options={[{ value: "active", label: t("sessionActivity.activeSessions") }, { value: "archived", label: t("sessionActivity.archivedSessions") }]}
+          />
         </div>
         <NewProjectButton onRefresh={activity.refresh} remotePeer={remotePeer} />
         <button type="button" onClick={() => void activity.refresh()} title={t("sessionActivity.refresh")} aria-label={t("sessionActivity.refresh")} style={iconButtonStyle}>
@@ -3046,7 +3177,7 @@ export function SessionActivityPanel({
       <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, padding: "8px 14px 0", flexShrink: 0 }}>
         <ActivityProjectFilter
           values={state.project}
-          allowEmptySubprojectActions={(activityScope === "all" || activityScope === "local") && state.archiveView === "active"}
+          allowEmptySubprojectActions
           projects={activity.projects}
           devices={activity.devices}
           label={activity.projectFilterLabel}
@@ -3109,17 +3240,11 @@ export function SessionActivityPanel({
         />
       </div>
 
-      <div ref={scrollRef} onScroll={(event) => updateState({ scrollTop: event.currentTarget.scrollTop })} style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
-        {activity.hasCurrentSnapshot && state.archiveView === "archived" && <ArchivePendingGroup
-          intents={(activity.data?.archiveIntents ?? []).filter((intent) => matchesActivityDevice(intent.deviceId, state.device, activityScope))}
-          localDeviceId={localDeviceId} onChanged={() => { clearSessionActivityCache(); void activity.refresh(undefined, true, true); }} />}
-        {activity.hasCurrentSnapshot && (activity.data?.archiveStatusUnavailable ?? []).filter((id) => matchesActivityDevice(id, state.device, activityScope)).length > 0
-          && <div role="status" style={emptyStyle}>{t("archivePending.statusUnavailable")}: {(activity.data?.archiveStatusUnavailable ?? []).filter((id) => matchesActivityDevice(id, state.device, activityScope)).join(", ")}</div>}
+      <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
+        <div ref={scrollRef} data-session-activity-list="panel" onScroll={(event) => updateState({ scrollTop: event.currentTarget.scrollTop })} style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
         {activity.loading && (!activity.hasCurrentSnapshot || !activity.data || activity.data.sessions.length === 0) && <div style={emptyStyle}>{t("sessionActivity.loading")}</div>}
         <ActivityMetadataNotices warnings={activity.metadataWarnings} devices={activity.devices} />
         {!activity.loading && activity.error && !activity.hasCurrentSnapshot && <div style={{ ...emptyStyle, color: "#dc2626" }}>{t("sessionActivity.loadFailed")}: {activity.error}</div>}
-        {activity.unavailableDevices.length > 0 && <div role="status" style={emptyStyle}>{t("sessionActivity.loadFailed")}: {activity.unavailableDevices.map((device) => `${deviceLabel(device.name)} (${t("sessionActivity.offline")})`).join(", ")}</div>}
-        {/* Offline state is surfaced in the device filter selector labels, not as a separate banner row. */}
         {searchQuery.trim().length > 0 && (
           <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 14px 4px", color: "var(--text-muted)", fontSize: 11 }}>
             <span>{searchLoading ? t("sessionActivity.searching") : `${t("sessionActivity.searchResults")} ${visibleSearchResults.length}`}</span>
@@ -3153,36 +3278,53 @@ export function SessionActivityPanel({
           </div>
         )}
         {searchQuery.trim().length > 0 && !searchLoading && !searchError && searchResults && visibleSearchResults.length > 0 && (
-          visibleSearchResults.map((hit) => (
-            <ActivitySearchHitRow
-              key={`${hit.device?.id ?? "local"}:${hit.id}`}
-              hit={hit}
-              activityItems={activity.data?.sessions}
-              visibleSubagentParentIds={visibleSubagentParentIds}
-              viewedAtBySession={viewedAtBySession}
-              sort={state.sort}
-              selected={hit.id === focusSessionId}
-              highlighted={hit.id === highlightedSessionId}
-              localDevice={activity.data?.device}
-              onRemoteMutate={onRemoteMutate}
-              onSessionDeleted={onSessionDeleted}
-              statusLabel={activity.statusLabel}
-              formatTime={activity.formatTime}
-              costRootRef={scrollRef}
-              onOpen={() => activity.openActivitySession(searchHitToItem(hit, activity.data?.device, activity.data?.sessions, viewedAtBySession), hit.contentMatchCount > 0 ? searchQuery.trim() : undefined)}
-              onOpenTalkMapForSession={onOpenTalkMapForSession}
-              onInjectContext={onInjectContext}
-              onCopySessionInfo={onCopySessionInfo}
-              onChanged={() => setSearchNonce((n) => n + 1)}
-              onHide={activityScope !== "hidden" ? () => activity.setHidden("session", hit.id, true, hit.device?.id) : undefined}
-              onUnhide={activityScope === "hidden" ? () => activity.setHidden("session", hit.id, false, hit.device?.id) : undefined}
-              onFavorite={() => activity.setFavorite(hit.id, true, hit.device?.id)}
-              onUnfavorite={() => activity.setFavorite(hit.id, false, hit.device?.id)}
-              onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)}
-              subprojects={activity.subprojects}
-              onMoveToSubproject={activity.moveSessionToSubproject}
-            />
-          ))
+          <ActivitySearchResultGroups
+            entries={visibleSearchResults.map((hit) => {
+              const item = searchHitToItem(hit, activity.data?.device, activity.data?.sessions, viewedAtBySession);
+              return { hit, item, subprojectId: item.session.subprojectId };
+            })}
+            group={state.group}
+            projects={activity.projects}
+            subprojects={activity.subprojects}
+            subprojectSortSettings={activity.subprojectSortSettings}
+            sort={state.sort}
+            unclassifiedLabel={t("sessionActivity.unclassified")}
+            collapsedGroups={new Set(state.collapsedGroups)}
+            onToggleGroup={(groupKey) => updateState({ collapsedGroups: state.collapsedGroups.includes(groupKey) ? state.collapsedGroups.filter((key) => key !== groupKey) : [...state.collapsedGroups, groupKey] })}
+            variant="panel"
+            renderHit={({ hit }) => (
+              <ActivitySearchHitRow
+                key={`${hit.device?.id ?? "local"}:${hit.id}`}
+                hit={hit}
+                activityItems={activity.data?.sessions}
+                visibleSubagentParentIds={visibleSubagentParentIds}
+                viewedAtBySession={viewedAtBySession}
+                sort={state.sort}
+                selected={hit.id === focusSessionId}
+                highlighted={hit.id === highlightedSessionId}
+                localDevice={activity.data?.device}
+                onRemoteMutate={onRemoteMutate}
+                onSessionDeleted={onSessionDeleted}
+                onSessionMoved={onSessionMoved}
+                statusLabel={activity.statusLabel}
+                formatTime={activity.formatTime}
+                costRootRef={scrollRef}
+                onOpen={() => activity.openActivitySession(searchHitToItem(hit, activity.data?.device, activity.data?.sessions, viewedAtBySession), hit.contentMatchCount > 0 ? searchQuery.trim() : undefined)}
+                onOpenTalkMapForSession={onOpenTalkMapForSession}
+                onInjectContext={onInjectContext}
+                onCopySessionInfo={onCopySessionInfo}
+                onChanged={() => setSearchNonce((n) => n + 1)}
+                onRemoveFromCollection={collectionView ? () => removeSessionFromCollection(hit.id, hit.device?.id) : undefined}
+                onHide={activityScope !== "hidden" ? () => activity.setHidden("session", hit.id, true, hit.device?.id) : undefined}
+                onUnhide={activityScope === "hidden" ? () => activity.setHidden("session", hit.id, false, hit.device?.id) : undefined}
+                onFavorite={() => activity.setFavorite(hit.id, true, hit.device?.id)}
+                onUnfavorite={() => activity.setFavorite(hit.id, false, hit.device?.id)}
+                onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)}
+                subprojects={activity.subprojects}
+                onMoveToSubproject={activity.moveSessionToSubproject}
+              />
+            )}
+          />
         )}
         {searchQuery.trim().length === 0 && !activity.loading && activity.hasCurrentSnapshot && !activity.incompleteSnapshot && activity.groups.length === 0 && (
           <div style={emptyStyle}>
@@ -3220,15 +3362,17 @@ export function SessionActivityPanel({
           );
           const visibleGroupSubprojects = groupSubprojects.filter((subproject) => !subproject.hidden && !autoHiddenGroupSubprojectIds.has(subproject.id));
           const visibleGroupItems = filterSubprojectItems(visibleItems, hiddenSubprojectIdsFor(groupSubprojects, autoHiddenGroupSubprojectIds));
+          const hasGroupContent = visibleGroupItems.length > 0;
           const hasProjectSessions = Boolean(groupProject?.hasSessions || visibleItems.length > 0);
           const canDeleteProject = Boolean((state.group === "project" || state.group === "worktree") && !hasProjectSessions && groupProject?.saved && groupDeviceId);
+          if (state.hideEmptyProjects && (state.group === "project" || state.group === "worktree") && !hasGroupContent) return null;
           return (
             <section key={groupKey || "all"}>
               {state.group !== "none" && (
                 <ProjectPathContextMenu
                   path={groupPath}
                   deviceId={groupDeviceId}
-                  canDelete={state.group === "project" && canDeleteProject}
+                  canDelete={canDeleteProject}
                   hasSessions={groupProject?.hasSessions ?? visibleItems.length > 0}
                   hasSubprojects={state.group === "project" && groupSubprojects.length > 0}
                   autoHideEmptySubprojects={Boolean(groupSubprojectSort?.autoHideEmptySubprojects)}
@@ -3236,25 +3380,40 @@ export function SessionActivityPanel({
                     setProjectDeleteError(null);
                     setProjectDeleteConfirmKey(groupKey);
                   }}
-                  onDelete={state.group === "project" && canDeleteProject && groupProject ? () => activity.handleDeleteKnownProject(groupProject) : undefined}
-                  onHide={state.group === "project" && !groupProject?.hidden && activityScope !== "hidden" && groupProject && groupDeviceId ? () => activity.changeProjectVisibility(groupProject, true) : undefined}
-                  onUnhide={state.group === "project" && groupProject?.hidden && groupDeviceId ? () => activity.changeProjectVisibility(groupProject, false) : undefined}
-                  onToggleAutoHideEmptySubprojects={state.group === "project" && (activityScope === "all" || activityScope === "local") && state.archiveView === "active" && groupDeviceId && groupProject ? () => toggleAutoHideEmptySubprojects(groupProject.projectKey, groupSubprojectSort, groupDeviceId, activity.mutateSubprojects, activity.refresh) : undefined}
+                  onDelete={canDeleteProject && groupProject ? () => activity.handleDeleteKnownProject(groupProject) : undefined}
+                  onHide={(state.group === "project" || state.group === "worktree") && !groupProject?.hidden && activityScope !== "hidden" && groupProject && groupDeviceId ? () => activity.changeProjectVisibility(groupProject, true) : undefined}
+                  onUnhide={(state.group === "project" || state.group === "worktree") && groupProject?.hidden && groupDeviceId ? () => activity.changeProjectVisibility(groupProject, false) : undefined}
+                  onToggleAutoHideEmptySubprojects={state.group === "project" && groupDeviceId && groupProject ? () => toggleAutoHideEmptySubprojects(groupProject.projectKey, groupSubprojectSort, groupDeviceId, activity.mutateSubprojects, activity.refresh) : undefined}
                   subprojectAction={state.group === "project" && groupProject && groupDeviceId ? <ActivitySubprojectManager projectKey={groupProject.projectKey} deviceId={groupDeviceId} definitions={groupSubprojects} sortSetting={groupSubprojectSort} sessionItems={groupAllItems} sessionSort={state.sort} mutate={activity.mutateSubprojects} /> : state.group === "worktree" && groupPath && groupProject && groupProject.isGit !== false ? <ActivityWorktreeManager projectRoot={groupPath} deviceId={groupDeviceId} localDeviceId={localDeviceId} gitKnown={groupProject.isGit === true} t={t} /> : undefined}
                   t={t}
                   style={state.group === "worktree" ? { ...groupHeaderStyle, color: "#60a5fa" } : groupHeaderStyle}
                 >
                   <div className="activity-project-header">
-                    <button className="activity-group-toggle" type="button" onClick={() => updateState({ collapsedGroups: groupCollapsed ? state.collapsedGroups.filter((key) => key !== groupKey) : [...state.collapsedGroups, groupKey] })} aria-expanded={!groupCollapsed} aria-haspopup={groupPath ? "menu" : undefined} aria-label={groupCollapsed ? t("sessionActivity.expandGroup") : t("sessionActivity.collapseGroup")} style={groupToggleStyle}>
-                      <span style={{ display: "inline-flex", flexShrink: 0, color: groupCollapsed ? "#dc2626" : undefined, transform: groupCollapsed ? "none" : "rotate(90deg)", transition: "transform 0.12s" }}><Icon name="chevron" size={13} /></span>
-                      <span className="activity-project-identity">
-                        <strong className="activity-project-name">{groupName}</strong>
-                        {groupDevice && <span className="activity-project-device">· {groupDevice}</span>}
+                    {hasGroupContent ? (
+                      <button className="activity-group-toggle" type="button" onClick={() => updateState({ collapsedGroups: groupCollapsed ? state.collapsedGroups.filter((key) => key !== groupKey) : [...state.collapsedGroups, groupKey] })} aria-expanded={!groupCollapsed} aria-haspopup={groupPath ? "menu" : undefined} aria-label={groupCollapsed ? t("sessionActivity.expandGroup") : t("sessionActivity.collapseGroup")} style={groupToggleStyle}>
+                        <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 13, height: 26, flexShrink: 0, color: groupCollapsed ? "#dc2626" : undefined, transform: groupCollapsed ? "none" : "rotate(90deg)", transition: "transform 0.12s" }}><Icon name="chevron" size={13} /></span>
+                        <span className="activity-project-identity">
+                          <strong className="activity-project-name">{groupName}</strong>
+                          {groupDevice && <span className="activity-project-device">· {groupDevice}</span>}
+                        </span>
+                      </button>
+                    ) : (
+                      <span className="activity-group-toggle activity-group-toggle-empty" aria-label={groupName} style={{ ...groupToggleStyle, cursor: "default" }}>
+                        <span aria-hidden="true" style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 13, height: 26, flexShrink: 0 }}><span style={{ width: 4, height: 4, borderRadius: "50%", background: "currentColor", opacity: 0.55 }} /></span>
+                        <span className="activity-project-identity">
+                          <strong className="activity-project-name">{groupName}</strong>
+                          {groupDevice && <span className="activity-project-device">· {groupDevice}</span>}
+                        </span>
                       </span>
-                    </button>
+                    )}
                     <div className="activity-project-action-group">
                       {(state.group === "project" || state.group === "worktree") && (
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 1 }}>
+                          {state.group === "worktree" && worktreeToggleAvailable[groupKey] && (
+                            <button className="activity-project-action" type="button" onClick={() => dispatchWorktreeBulkToggle(groupKey)} title={t("worktreeBuckets.toggleOther")} aria-label={t("worktreeBuckets.toggleOther")}>
+                              <ChevronsUpDown size={14} strokeWidth={1.8} aria-hidden="true" />
+                            </button>
+                          )}
                           {state.group === "worktree" && groupPath && groupProject && groupProject.isGit !== false && (
                             <ActivityWorktreeManager
                               triggerMode="toolbar"
@@ -3267,8 +3426,6 @@ export function SessionActivityPanel({
                           )}
                           {state.group === "project"
                             && groupSubprojects.length > 0
-                            && (activityScope === "all" || activityScope === "local")
-                            && state.archiveView === "active"
                             && groupProject
                             && groupDeviceId && (
                               <AutoHideEmptySubprojectsButton
@@ -3280,7 +3437,7 @@ export function SessionActivityPanel({
                                 t={t}
                               />
                             )}
-                          {state.group === "project"
+                          {(state.group === "project" || state.group === "worktree")
                             && groupPath
                             && groupDeviceId
                             && groupProject?.isGit === true
@@ -3347,7 +3504,7 @@ export function SessionActivityPanel({
                 </div>
               )}
               {(!groupCollapsed || state.group === "none") && (() => {
-                  if (state.group === "worktree") return <WorktreeSessionBuckets onNewSession={onNewSession ? (cwd, deviceId) => onNewSession(cwd, deviceId ? activity.devices.find((d) => d.id === deviceId) : groupDeviceInfo) : undefined} focusSessionId={focusSessionId ?? undefined} focusSessionKey={focusSessionKey ?? undefined} items={visibleGroupItems} inventoryProjectKey={groupProject?.projectKey} inventoryProjectRoot={groupPath} inventoryDeviceId={groupDeviceId} inventoryUrl={groupPath ? (groupDeviceId && groupDeviceId !== localDeviceId ? `/api/remote/worktrees?peer=${encodeURIComponent(groupDeviceId)}&cwd=${encodeURIComponent(groupPath)}` : `/api/worktrees?cwd=${encodeURIComponent(groupPath)}`) : undefined} sessionOf={item => item.session} deviceOf={item => item.device.id} mainLabel={t("sessionActivity.worktreeMain")} worktreeLabel={t("sessionActivity.worktreeLinked")} renderItems={rows => <SessionLineageBranchList variant="panel" collapsedBranchKeys={collapsedBranchKeys} nodes={buildSessionLineageTree(rows, state.sort)} renderRow={renderPanelSessionRow} />} />;
+                  if (state.group === "worktree") return <WorktreeSessionBuckets worktreeToggleScope={groupKey} onWorktreeToggleAvailabilityChange={handleWorktreeToggleAvailabilityChange} onNewSession={onNewSession ? (cwd, deviceId) => onNewSession(cwd, deviceId ? activity.devices.find((d) => d.id === deviceId) : groupDeviceInfo) : undefined} focusSessionId={focusSessionId ?? undefined} focusSessionKey={focusSessionKey ?? undefined} items={visibleGroupItems} inventoryProjectKey={groupProject?.projectKey} inventoryProjectRoot={groupPath} inventoryDeviceId={groupDeviceId} inventoryUrl={groupPath ? (groupDeviceId && groupDeviceId !== localDeviceId ? `/api/remote/worktrees?peer=${encodeURIComponent(groupDeviceId)}&cwd=${encodeURIComponent(groupPath)}` : `/api/worktrees?cwd=${encodeURIComponent(groupPath)}`) : undefined} sessionOf={item => item.session} deviceOf={item => item.device.id} mainLabel={t("sessionActivity.worktreeMain")} worktreeLabel={t("sessionActivity.worktreeLinked")} renderItems={rows => <SessionLineageBranchList variant="panel" collapsedBranchKeys={collapsedBranchKeys} nodes={buildSessionLineageTree(rows, state.sort)} renderRow={renderPanelSessionRow} />} />;
                   const definitions = state.group === "project" && groupProject
                     ? groupSubprojects
                     : [];
@@ -3376,6 +3533,16 @@ export function SessionActivityPanel({
             </section>
           );
         })}
+        </div>
+        {activity.hasCurrentSnapshot && state.archiveView === "archived" && visibleArchiveIntents.length > 0 && (
+          <div data-archive-pending-footer="panel" style={activityArchiveFooterStyle}>
+            <ArchivePendingGroup
+              intents={visibleArchiveIntents}
+              localDeviceId={localDeviceId}
+              onChanged={() => { clearSessionActivityCache(); void activity.refresh(undefined, true, true); }}
+            />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -3519,20 +3686,35 @@ function SubprojectBucketList({ items, definitions, projectKey, deviceId, projec
   return <>{buckets.map((bucket) => {
     const key = bucketKey(bucket.id);
     const collapsed = collapsedKeys.includes(key);
+    const hasItems = bucket.items.length > 0;
     const visibilityBusy = bucket.subproject && visibilityBusyId === bucket.id;
     const confirmDelete = Boolean(bucket.subproject && deleteConfirmId === bucket.id);
     const editing = Boolean(bucket.subproject && renameId === bucket.id);
-    const toggle = (
+    const indicator = hasItems ? (
+      <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 11, height: 22, flexShrink: 0, color: collapsed ? "#dc2626" : undefined, transform: collapsed ? "none" : "rotate(90deg)", transition: "transform 0.12s" }}><Icon name="chevron" size={11} /></span>
+    ) : (
+      <span aria-hidden="true" style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 11, height: 22, flexShrink: 0 }}><span style={{ width: 4, height: 4, borderRadius: "50%", background: "currentColor", opacity: 0.55 }} /></span>
+    );
+    const toggle = hasItems ? (
       <button className="activity-subproject-toggle" type="button" onClick={() => toggleBucket(bucket.id)} aria-expanded={!collapsed} aria-label={collapsed ? t("sessionActivity.expandSubproject") : t("sessionActivity.collapseSubproject")}>
-        <span style={{ display: "inline-flex", flexShrink: 0, color: collapsed ? "#dc2626" : undefined, transform: collapsed ? "none" : "rotate(90deg)", transition: "transform 0.12s" }}><Icon name="chevron" size={11} /></span>
+        {indicator}
         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{bucket.label}</span>
       </button>
+    ) : (
+      <span className="activity-subproject-toggle activity-subproject-toggle-empty" tabIndex={0} aria-label={bucket.label} style={{ cursor: "default" }}>
+        {indicator}
+        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{bucket.label}</span>
+      </span>
     );
     const title = editing ? (
       <>
-        <button className="activity-subproject-toggle activity-subproject-toggle-editing" type="button" onClick={() => toggleBucket(bucket.id)} aria-expanded={!collapsed} aria-label={collapsed ? t("sessionActivity.expandSubproject") : t("sessionActivity.collapseSubproject")}>
-          <span style={{ display: "inline-flex", flexShrink: 0, color: collapsed ? "#dc2626" : undefined, transform: collapsed ? "none" : "rotate(90deg)", transition: "transform 0.12s" }}><Icon name="chevron" size={11} /></span>
-        </button>
+        {hasItems ? (
+          <button className="activity-subproject-toggle activity-subproject-toggle-editing" type="button" onClick={() => toggleBucket(bucket.id)} aria-expanded={!collapsed} aria-label={collapsed ? t("sessionActivity.expandSubproject") : t("sessionActivity.collapseSubproject")}>
+            {indicator}
+          </button>
+        ) : (
+          <span className="activity-subproject-toggle activity-subproject-toggle-editing activity-subproject-toggle-empty" aria-hidden="true" style={{ cursor: "default" }}>{indicator}</span>
+        )}
         <div className="activity-subproject-rename activity-subproject-rename-inline" role="group" aria-label={`${t("sidebar.rename")}: ${bucket.label}`} onClick={(event) => event.stopPropagation()}>
           <input autoFocus value={renameLabel} disabled={renameBusyId !== null} onChange={(event) => setRenameLabel(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void handleRename(bucket.subproject!); if (event.key === "Escape") cancelRename(); }} aria-label={`${t("sidebar.rename")}: ${bucket.label}`} />
           <button type="button" disabled={renameBusyId !== null || !renameLabel.trim()} onClick={() => void handleRename(bucket.subproject!)} title={t("sidebar.confirm")} aria-label={t("sidebar.confirm")}><Check size={13} aria-hidden="true" /></button>
@@ -3966,6 +4148,84 @@ function useCoarsePointer() {
   return coarse;
 }
 
+const SESSION_CONTEXT_MENU_LONG_PRESS_MS = 500;
+const SESSION_CONTEXT_MENU_MOVE_THRESHOLD = 8;
+
+type SessionContextMenuGesture = {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  triggered: boolean;
+  timer: number;
+};
+
+function useSessionLongPressContextMenu(onOpen: (point: { x: number; y: number }) => void) {
+  const gestureRef = useRef<SessionContextMenuGesture | null>(null);
+  const suppressClickRef = useRef(false);
+
+  const clearGesture = useCallback(() => {
+    const gesture = gestureRef.current;
+    if (gesture) window.clearTimeout(gesture.timer);
+    gestureRef.current = null;
+  }, []);
+
+  useEffect(() => clearGesture, [clearGesture]);
+
+  const onPointerDown = useCallback((event: React.PointerEvent<HTMLElement>) => {
+    clearGesture();
+    suppressClickRef.current = false;
+    if (event.pointerType !== "touch" || event.button !== 0 || !event.isPrimary || !canStartSessionSubprojectPointerDrag(event.target)) return;
+    const gesture: SessionContextMenuGesture = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      triggered: false,
+      timer: 0,
+    };
+    gesture.timer = window.setTimeout(() => {
+      if (gestureRef.current !== gesture) return;
+      gesture.triggered = true;
+      suppressClickRef.current = true;
+      window.getSelection()?.removeAllRanges();
+      onOpen({ x: gesture.startX, y: gesture.startY });
+    }, SESSION_CONTEXT_MENU_LONG_PRESS_MS);
+    gestureRef.current = gesture;
+  }, [clearGesture, onOpen]);
+
+  const onPointerMove = useCallback((event: React.PointerEvent<HTMLElement>) => {
+    const gesture = gestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    if (gesture.triggered) {
+      event.preventDefault();
+      return;
+    }
+    if (Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) >= SESSION_CONTEXT_MENU_MOVE_THRESHOLD) clearGesture();
+  }, [clearGesture]);
+
+  const onPointerUp = useCallback((event: React.PointerEvent<HTMLElement>) => {
+    const gesture = gestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    const triggered = gesture.triggered;
+    clearGesture();
+    if (triggered) event.preventDefault();
+  }, [clearGesture]);
+
+  const onPointerCancel = useCallback((event: React.PointerEvent<HTMLElement>) => {
+    if (gestureRef.current?.pointerId === event.pointerId) clearGesture();
+  }, [clearGesture]);
+
+  const onClickCapture = useCallback((event: React.MouseEvent<HTMLElement>) => {
+    if (!suppressClickRef.current) return;
+    suppressClickRef.current = false;
+    event.preventDefault();
+    event.stopPropagation();
+  }, []);
+
+  const wasTriggered = useCallback((pointerId: number) => gestureRef.current?.pointerId === pointerId && gestureRef.current.triggered, []);
+
+  return { onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onClickCapture, wasTriggered };
+}
+
 function isSessionActionTarget(target: EventTarget | null, row: HTMLElement | null, sessionId: string): boolean {
   if (!(target instanceof Element)) return false;
   if (row?.contains(target) && target.closest(".activity-action-button")) return true;
@@ -3990,6 +4250,7 @@ function SessionActivityRow({
   onOpenTalkMapForSession,
   onInjectContext,
   onCopySessionInfo,
+  onSessionMoved,
   recapPeer,
   costRootRef,
   canMutate,
@@ -4000,11 +4261,13 @@ function SessionActivityRow({
   onUnhide,
   onRemoved,
   onRestoreRemoved,
+  onRemoveFromCollection,
   onFavorite,
   onUnfavorite,
   onSetCategory,
   subprojects = [],
   onMoveToSubproject,
+  projectTargets = [],
   hasSubagents = false,
   subagentsVisible = false,
   onToggleSubagents,
@@ -4046,6 +4309,7 @@ function SessionActivityRow({
   onRemoteMutate?: RemoteMutateFn;
   onChanged: () => void;
   onSessionDeleted?: (sessionId: string) => void;
+  onSessionMoved?: (session: SessionActivityItem["session"]) => void;
   /** 正常视图：隐藏会话（写入数据所属设备）。 */
   onHide?: () => void;
   /** 隐藏页视图：取消隐藏会话。 */
@@ -4053,12 +4317,17 @@ function SessionActivityRow({
   /** 变更成功后从列表移除；归档/恢复请求期间保留行以显示忙碌或错误。 */
   onRemoved?: (sessionId: string) => void;
   onRestoreRemoved?: (sessionId: string) => void;
+  /** 收纳页：从当前收纳集合移除会话。 */
+  onRemoveFromCollection?: () => Promise<boolean> | void;
   onFavorite?: () => Promise<boolean> | void;
   onUnfavorite?: () => Promise<boolean> | void;
   onSetCategory?: (sessionId: string, category: SessionStorageCategory | null, deviceId?: string) => Promise<boolean> | void;
   subprojects?: SessionActivityResponse["subprojects"];
   onMoveToSubproject?: (item: SessionActivityItem, subprojectId: string | null) => Promise<boolean>;
+  projectTargets?: readonly SessionProjectTarget[];
 }) {
+  const worktreeAssociationLabel = useWorktreeAssociationLabel(item.session.id);
+  const timeId = useId();
   const latest = item.latestRun;
   const subagentCompleted = hasCompletedSubagent(item);
   const durationText = formatDuration(latest);
@@ -4086,27 +4355,30 @@ function SessionActivityRow({
   const [name, setName] = useState("");
   const [editing, setEditing] = useState(false);
   const title = sessionTitle(item);
-  const modelValue = item.session.relation?.kind === "subagent" ? sessionModelValue(item.session, item.modelName) : undefined;
-  const modelLabel = item.session.relation?.kind === "subagent"
-    ? sessionModelLabel(modelValue) ?? t("sidebar.subagentModelPending")
-    : undefined;
+  const modelValue = sessionModelValue(item.session, item.modelName);
+  const modelLabel = sessionModelLabel(modelValue)
+    ?? (item.session.relation?.kind === "subagent" ? t("sidebar.subagentModelPending") : undefined);
   const pointerDrag = useSessionSubprojectPointerDrag({
     projectKey: item.projectKey,
     deviceId: item.device.id,
     disabled: item.session.transient || item.device.online === false || !onMoveToSubproject,
     onMove: (subprojectId) => onMoveToSubproject ? onMoveToSubproject(item, subprojectId) : Promise.resolve(false),
   });
+  const openContextMenu = useCallback((x: number, y: number) => {
+    hover.dismiss();
+    window.getSelection()?.removeAllRanges();
+    setContextMenuPoint({ x, y });
+  }, [hover.dismiss]);
+  const longPress = useSessionLongPressContextMenu(({ x, y }) => openContextMenu(x, y));
 
   const canRemote = !canMutate && item.device.online !== false && Boolean(onRemoteMutate);
   const canMutateAny = canMutate || canRemote;
   const mutateTitle = canMutate ? null : canRemote ? t("sessionActivity.remoteActionViaDevice") : t("sessionActivity.remoteActionUnavailable");
   const lifecycleManagedByParent = item.session.relation?.kind === "subagent";
   const lifecycleTitle = lifecycleManagedByParent ? t("sessionActivity.subagentLifecycleRequiresParent") : undefined;
-  const restoresToNormal = Boolean(onUnhide || (item.favorite && onUnfavorite) || (item.category && onSetCategory));
-  const archiveBlockedByActivity = !restoresToNormal && isSessionActivityArchiveBlocked(item);
-  const archiveTitle = archiveError ?? lifecycleTitle ?? (archiveBlockedByActivity
-    ? t("talkMap.archiveRunning")
-    : (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive")))));
+  const archiveBlockedByActivity = isSessionActivityArchiveBlocked(item);
+  const archiveActionTitle = item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive");
+  const archiveTitle = archiveError ?? lifecycleTitle ?? (archiveBlockedByActivity ? t("talkMap.archiveRunning") : archiveActionTitle);
 
   const archive = async () => {
     if (!canMutateAny || busy || lifecycleManagedByParent || archiveBlockedByActivity) return;
@@ -4114,23 +4386,17 @@ function SessionActivityRow({
     setBusy(true);
     try {
       let ok: boolean | void;
-      if (onUnhide) {
-        ok = await onUnhide();
-      } else if (item.favorite && onUnfavorite) {
-        ok = await onUnfavorite();
-      } else if (item.category && onSetCategory) {
-        ok = await onSetCategory(item.session.id, null, item.device.id);
-      } else if (canMutate) {
+      if (canMutate) {
         const response = await fetch(`/api/sessions/${encodeURIComponent(item.session.id)}/archive`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ archived: !item.session.archived }) });
         await assertSessionMutationOk(response);
         ok = true;
       } else {
         ok = await onRemoteMutate!(item.device, item.session.archived ? "unarchive" : "archive", item.session.id);
       }
-      if (ok === false) throw new Error(t(restoresToNormal ? "sessionActivity.restoreNormalFailed" : "sessionActivity.archiveFailed"));
+      if (ok === false) throw new Error(t(item.session.archived ? "sessionActivity.restoreFailed" : "sessionActivity.archiveFailed"));
       clearSessionActivityCache();
       onRemoved?.(item.session.id);
-      if (!restoresToNormal) onSessionDeleted?.(item.session.id);
+      onSessionDeleted?.(item.session.id);
       onChanged();
     } catch (error) {
       setArchiveError(error instanceof Error ? error.message : String(error));
@@ -4170,10 +4436,23 @@ function SessionActivityRow({
 
   const requestDelete = () => {
     if (!canMutateAny || busy || lifecycleManagedByParent) return;
+    setArchiveError(null);
     setConfirmDelete(true);
   };
 
+  const removeFromCollection = async () => {
+    const remove = onUnhide ?? onRemoveFromCollection;
+    if (!remove || !canMutateAny || busy) return;
+    setBusy(true);
+    try {
+      await remove();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const recapDisplay = sessionRecapDisplay(item.lastRecap);
+  const openSession = () => { setArchiveError(null); onOpen(); };
 
   const commitRename = async () => {
     const nextName = name.trim();
@@ -4196,11 +4475,11 @@ function SessionActivityRow({
       data-session-key={itemKey(item)}
       data-session-id={item.session.id}
       data-talk-map-highlighted={highlighted ? "true" : undefined}
-      onPointerDown={pointerDrag.onPointerDown}
-      onPointerMove={pointerDrag.onPointerMove}
-      onPointerUp={pointerDrag.onPointerUp}
-      onPointerCancel={pointerDrag.onPointerCancel}
-      onClickCapture={pointerDrag.onClickCapture}
+      onPointerDown={(event) => { longPress.onPointerDown(event); pointerDrag.onPointerDown(event); }}
+      onPointerMove={(event) => { longPress.onPointerMove(event); if (!longPress.wasTriggered(event.pointerId)) pointerDrag.onPointerMove(event); }}
+      onPointerUp={(event) => { longPress.onPointerUp(event); pointerDrag.onPointerUp(event); }}
+      onPointerCancel={(event) => { longPress.onPointerCancel(event); pointerDrag.onPointerCancel(event); }}
+      onClickCapture={(event) => { longPress.onClickCapture(event); pointerDrag.onClickCapture(event); }}
       onMouseEnter={hover.enter}
       onMouseLeave={hover.leave}
       onFocus={hover.enter}
@@ -4208,11 +4487,12 @@ function SessionActivityRow({
       onContextMenu={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        window.getSelection()?.removeAllRanges();
-        setContextMenuPoint({ x: event.clientX, y: event.clientY });
+        openContextMenu(event.clientX, event.clientY);
       }}
       style={{
         borderTop: "1px solid var(--border)",
+        userSelect: "none",
+        WebkitUserSelect: "none",
         borderLeft: highlighted ? "2px solid var(--accent)" : "2px solid transparent",
         background: highlighted ? "var(--bg-selected)" : "transparent",
         opacity: pointerDrag.dragging || busy ? 0.55 : 1,
@@ -4257,7 +4537,7 @@ function SessionActivityRow({
                 </button>
               ) : null}
             </div>
-            <button data-session-open="true" type="button" onClick={(event) => { event.stopPropagation(); setArchiveError(null); onOpen(); }} style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 2, flex: 1, minWidth: 0, textAlign: "left", padding: 0, border: 0, background: "none", color: "inherit", cursor: "pointer" }}>
+            <button data-session-open="true" type="button" aria-describedby={timeId} onClick={(event) => { event.stopPropagation(); openSession(); }} style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 2, flex: 1, minWidth: 0, textAlign: "left", padding: 0, border: 0, background: "none", color: "inherit", cursor: "pointer" }}>
               <div className="activity-session-title-row" style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, width: "100%", minHeight: 25 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 7, flex: 1, minWidth: 0, overflow: "hidden" }}>
                   {item.session.relation?.kind === "subagent" ? (
@@ -4267,8 +4547,8 @@ function SessionActivityRow({
                       </svg>
                     </span>
                   ) : forked ? (
-                    <span title={t("sessionActivity.forkedSession")} style={{ display: "inline-flex", flexShrink: 0 }}>
-                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="var(--text-dim)" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-label={t("sessionActivity.forkedSession")} style={{ opacity: 0.85 }}>
+                    <span title={t(forkOriginLabelKey(item.session.relation))} style={{ display: "inline-flex", flexShrink: 0 }}>
+                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="var(--text-dim)" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-label={t(forkOriginLabelKey(item.session.relation))} style={{ opacity: 0.85 }}>
                         <line x1="6" y1="3" x2="6" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" />
                       </svg>
                     </span>
@@ -4309,18 +4589,21 @@ function SessionActivityRow({
                           ? "#3b82f6"
                           : item.category === "to_revise"
                             ? "#f59e0b"
-                            : "#10b981",
+                            : item.category === "to_verify"
+                              ? "#8b5cf6"
+                              : "#10b981",
                         fontWeight: 600,
                         flexShrink: 0,
                       }}
                     >
-                      {t(`sessionActivity.${item.category === "to_discuss" ? "toDiscuss" : item.category === "to_revise" ? "toRevise" : "completed"}`)}
+                      {t(`sessionActivity.${item.category === "to_discuss" ? "toDiscuss" : item.category === "to_revise" ? "toRevise" : item.category === "to_verify" ? "toVerify" : "completed"}`)}
                     </span>
                   </>
                 )}
                 {subagentCompleted && <><MetaSeparator /><span title={t("sessionActivity.subagentCompletedHint")} style={{ color: "#2563eb", flexShrink: 0 }}>{t("sessionActivity.subagentCompleted")}</span></>}
                 <span className="activity-session-meta-extra" style={{ display: "inline-flex", alignItems: "center", flex: "1 1 auto", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
                   {contextLabel && <><MetaSeparator /><span>{contextLabel}</span></>}
+                  {worktreeAssociationLabel && <><MetaSeparator /><span>{worktreeAssociationLabel}</span></>}
                   {modelLabel && <><MetaSeparator /><span title={modelValue ?? modelLabel} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{modelLabel}</span></>}
                   {costText && <><MetaSeparator /><span title={[recordedOnly ? t("session.costPartialHint") : "", partialCost ? unpricedTitle : ""].filter(Boolean).join(" · ") || undefined} style={{ color: sessionCostColor(costValue) }}>{costText}</span></>}
                   {unpricedText && <><MetaSeparator /><span title={unpricedTitle} style={{ color: "#d97706", fontWeight: 600 }}>{unpricedText}</span></>}
@@ -4328,7 +4611,6 @@ function SessionActivityRow({
                   {cacheHitText && <><MetaSeparator /><span>{cacheHitText}</span></>}
                   {durationText && <><MetaSeparator /><span>{t("sessionActivity.runDuration", { value: durationText })}</span></>}
                 </span>
-                <span className="activity-session-time" title={`${timeLabel}: ${timeValue}`} style={{ marginLeft: "auto", flexShrink: 0, color: "var(--text-dim)", fontSize: 10, whiteSpace: "nowrap" }}>{formatTime(timeValue)}</span>
               </div>
             </button>
             {confirmDelete ? (
@@ -4342,17 +4624,17 @@ function SessionActivityRow({
                 >
                   <FileText size={12} strokeWidth={2} />
                 </ActivityActionButton>
-                <ActivityActionButton title={mutateTitle ?? t("sessionActivity.rename")} disabled={!canMutateAny || busy} onClick={() => { setName(item.session.name ?? ""); setEditing(true); }}>
-                  <Pencil size={12} strokeWidth={2} />
-                </ActivityActionButton>
+                {(onUnhide || onRemoveFromCollection) && (
+                  <ActivityActionButton title={t(onUnhide ? "sessionActivity.unhideSession" : "sessionActivity.removeFromCollection")} disabled={!canMutateAny || busy} onClick={() => void removeFromCollection()}>
+                    {onUnhide ? <EyeOff size={12} strokeWidth={2} /> : <BookmarkMinus size={12} strokeWidth={2} />}
+                  </ActivityActionButton>
+                )}
                 <ActivityActionButton title={archiveTitle} disabled={!canMutateAny || busy || lifecycleManagedByParent || archiveBlockedByActivity} onClick={() => void archive()}>
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="21 8 21 21 3 21 3 8" /><rect x="1" y="3" width="22" height="5" /><line x1="10" y1="12" x2="14" y2="12" /></svg>
-                </ActivityActionButton>
-                <ActivityActionButton title={lifecycleTitle ?? mutateTitle ?? t("sessionActivity.delete")} disabled={!canMutateAny || busy || lifecycleManagedByParent} onClick={requestDelete} danger>
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /><path d="M10 11v6M14 11v6" /><path d="M9 6V4a1 1 0 0 1 1 1h4a1 1 0 0 1 1 1v2" /></svg>
+                  {item.session.archived ? <ArchiveRestore size={12} strokeWidth={2} /> : <Archive size={12} strokeWidth={2} />}
                 </ActivityActionButton>
               </div>
             )}
+            <span id={timeId} className="activity-session-time" title={`${timeLabel}: ${timeValue}`} onClick={(event) => { event.stopPropagation(); openSession(); }} style={{ alignSelf: "flex-end", flexShrink: 0, color: "var(--text-dim)", fontSize: 10, lineHeight: 1.35, whiteSpace: "nowrap", cursor: "pointer" }}>{formatTime(timeValue)}</span>
           </div>
           {contextMenuPoint && (
             <SessionContextMenu
@@ -4362,6 +4644,9 @@ function SessionActivityRow({
               mutateTitle={mutateTitle}
               position={contextMenuPoint}
               onClose={() => setContextMenuPoint(null)}
+              projectTargets={canMutate ? projectTargets : undefined}
+              onSessionMoved={onSessionMoved}
+              onSessionMoveChanged={onChanged}
               subprojects={subprojects}
               onMoveToSubproject={onMoveToSubproject}
               hasSubagents={hasSubagents}
@@ -4375,7 +4660,7 @@ function SessionActivityRow({
               onRename={() => { setName(item.session.name ?? ""); setEditing(true); }}
               onArchive={() => void archive()}
               archiveDisabled={!canMutateAny || busy || lifecycleManagedByParent}
-              archiveTitle={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))))}
+              archiveTitle={archiveTitle}
               onDelete={requestDelete}
               deleteDisabled={!canMutateAny || busy || lifecycleManagedByParent}
               deleteTitle={lifecycleTitle ?? mutateTitle ?? t("sessionActivity.delete")}
@@ -4423,6 +4708,16 @@ const activitySidebarGroupHeaderStyle: React.CSSProperties = {
   borderTop: "1px solid color-mix(in srgb, var(--accent) 24%, var(--border))",
   borderBottom: "1px solid color-mix(in srgb, var(--accent) 24%, var(--border))",
   borderLeft: "3px solid color-mix(in srgb, var(--accent) 56%, transparent)",
+};
+
+const activityArchiveFooterStyle: React.CSSProperties = {
+  flex: "0 1 auto",
+  maxHeight: "50%",
+  minHeight: 0,
+  overflowY: "auto",
+  borderTop: "1px solid var(--border)",
+  background: "var(--bg-panel, var(--bg))",
+  scrollbarWidth: "thin",
 };
 
 const groupToggleStyle: React.CSSProperties = {
@@ -4724,12 +5019,14 @@ interface SessionActivitySidebarProps {
   favoriteView?: boolean;
   toDiscussView?: boolean;
   toReviseView?: boolean;
+  toVerifyView?: boolean;
   completedView?: boolean;
   /** 下拉选「隐藏页/收藏页/收纳分类」：外层切换数据域。 */
   onOpenHidden?: () => void;
   onOpenFavorites?: () => void;
   onOpenToDiscuss?: () => void;
   onOpenToRevise?: () => void;
+  onOpenToVerify?: () => void;
   onOpenCompleted?: () => void;
   /** Session-card Talk Map action; preserves the item device and focus session. */
   onOpenTalkMapForSession?: SessionActivityCardAction;
@@ -4737,17 +5034,31 @@ interface SessionActivitySidebarProps {
   onInjectContext?: SessionActivityCardAction;
   /** Session-card source identity copy action. */
   onCopySessionInfo?: SessionActivityCardAction;
+  /** Move an idle local parent session to another project and update the open workspace. */
+  onSessionMoved?: (session: SessionActivityItem["session"]) => void;
 }
 
-export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, highlightedSessionId, leadingControl, onOpenSession, onActivityDeviceFilterChange, onProjectCwdChange, onProjectRemoved, onNewSession, onOpenWorktreeGraph, onSessionDeleted, onRemoteMutate, soundAlerts = true, statusSoundOwner = "chat", onDeviceChange, activityScope: requestedActivityScope = "all", showDeviceSelector = true, refreshKey, viewedAtBySession, onViewedAtChange, headerOnly = false, deviceSwitchOnly = false, deviceSwitchValue, remotePeer, hiddenView = false, favoriteView = false, toDiscussView = false, toReviseView = false, completedView = false, onOpenHidden, onOpenFavorites, onOpenToDiscuss, onOpenToRevise, onOpenCompleted, onOpenTalkMapForSession, onInjectContext, onCopySessionInfo }: SessionActivitySidebarProps) {
+export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, highlightedSessionId, leadingControl, onOpenSession, onActivityDeviceFilterChange, onProjectCwdChange, onProjectRemoved, onNewSession, onOpenWorktreeGraph, onSessionDeleted, onSessionMoved, onRemoteMutate, soundAlerts = true, statusSoundOwner = "chat", onDeviceChange, activityScope: requestedActivityScope = "all", showDeviceSelector = true, refreshKey, viewedAtBySession, onViewedAtChange, headerOnly = false, deviceSwitchOnly = false, deviceSwitchValue, remotePeer, hiddenView = false, favoriteView = false, toDiscussView = false, toReviseView = false, toVerifyView = false, completedView = false, onOpenHidden, onOpenFavorites, onOpenToDiscuss, onOpenToRevise, onOpenToVerify, onOpenCompleted, onOpenTalkMapForSession, onInjectContext, onCopySessionInfo }: SessionActivitySidebarProps) {
   const { t } = useI18n();
   const visibleSubagentParentIds = useSubagentVisibility();
-  const activityScope = resolveActivityScope(requestedActivityScope, { hiddenView, favoriteView, toDiscussView, toReviseView, completedView });
+  const classificationScope = resolveActivityScope(requestedActivityScope, { hiddenView, favoriteView, toDiscussView, toReviseView, toVerifyView, completedView });
   const isMobile = useIsMobile();
   const [projectDeleteConfirmKey, setProjectDeleteConfirmKey] = useState<string | null>(null);
   const [projectDeleteBusyKey, setProjectDeleteBusyKey] = useState<string | null>(null);
   const [projectDeleteError, setProjectDeleteError] = useState<string | null>(null);
+  const [worktreeToggleAvailable, setWorktreeToggleAvailable] = useState<Record<string, boolean>>({});
+  const handleWorktreeToggleAvailabilityChange = useCallback((scope: string, available: boolean) => {
+    setWorktreeToggleAvailable((current) => {
+      if (available) return current[scope] === true ? current : { ...current, [scope]: true };
+      if (!(scope in current)) return current;
+      const next = { ...current };
+      delete next[scope];
+      return next;
+    });
+  }, []);
   const [filters, setFilters] = useSharedActivityFilters();
+  const activityScope = resolveActivityScopeForArchiveView(classificationScope, filters.archiveView);
+  const archiveViewIgnoresCollectionScope = filters.archiveView === "archived";
   const scrollRef = useRef<HTMLDivElement>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
@@ -4794,7 +5105,9 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
             ? filters.device === "all" ? "&scope=to_discuss" : `&scope=to_discuss&device=${encodeURIComponent(filters.device)}`
             : activityScope === "to_revise"
               ? filters.device === "all" ? "&scope=to_revise" : `&scope=to_revise&device=${encodeURIComponent(filters.device)}`
-              : activityScope === "completed"
+              : activityScope === "to_verify"
+                ? filters.device === "all" ? "&scope=to_verify" : `&scope=to_verify&device=${encodeURIComponent(filters.device)}`
+                : activityScope === "completed"
                 ? filters.device === "all" ? "&scope=completed" : `&scope=completed&device=${encodeURIComponent(filters.device)}`
                 : activityScope !== "all"
                   ? "&scope=local"
@@ -4843,6 +5156,11 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
     soundAlerts,
     statusSoundOwner,
   });
+  const removeSessionFromCollection = useCallback((sessionId: string, deviceId?: string) => {
+    if (activityScope === "hidden") return activity.setHidden("session", sessionId, false, deviceId);
+    if (activityScope === "favorites") return activity.setFavorite(sessionId, false, deviceId);
+    return activity.setCategory(sessionId, null, deviceId);
+  }, [activity, activityScope]);
 
   const visibleSearchResults = filterSearchResults(
     searchResults ?? [],
@@ -4864,11 +5182,13 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
     const result = await mutateSubprojects(deviceId, "PATCH", { id: subproject.id, hidden: !Boolean(subproject.hidden) });
     return result.ok;
   }, [mutateSubprojects]);
-  const hidden = hiddenView || activityScope === "hidden";
-  const favorites = favoriteView || activityScope === "favorites";
-  const toDiscuss = toDiscussView || activityScope === "to_discuss";
-  const toRevise = toReviseView || activityScope === "to_revise";
-  const completed = completedView || activityScope === "completed";
+  const hidden = !archiveViewIgnoresCollectionScope && (hiddenView || classificationScope === "hidden");
+  const favorites = !archiveViewIgnoresCollectionScope && (favoriteView || classificationScope === "favorites");
+  const toDiscuss = !archiveViewIgnoresCollectionScope && (toDiscussView || classificationScope === "to_discuss");
+  const toRevise = !archiveViewIgnoresCollectionScope && (toReviseView || classificationScope === "to_revise");
+  const toVerify = !archiveViewIgnoresCollectionScope && (toVerifyView || classificationScope === "to_verify");
+  const completed = !archiveViewIgnoresCollectionScope && (completedView || classificationScope === "completed");
+  const collectionView = !archiveViewIgnoresCollectionScope && classificationScope !== "all" && classificationScope !== "local";
   const onHideDevice = useCallback((device: SessionActivityDevice) => {
     void activity.setHidden("device", device.id, true, device.id);
   }, [activity]);
@@ -4907,7 +5227,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
     const item = node.item;
     const key = itemKey(item);
     const isBranchCollapsed = collapsedSidebarBranchKeys.has(key);
-    return <SessionActivitySidebarRow key={key} item={item} sort={filters.sort} forked={Boolean(item.session.parentSessionId)} contextInjected={Boolean(item.session.contextSourceSessionId)} selected={selectedSessionKey ? key === selectedSessionKey : item.session.id === selectedSessionId} highlighted={item.session.id === highlightedSessionId} statusLabel={activity.statusLabel} formatTime={activity.formatTime} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} contextLabel={rowContextLabel(item, filters.group, activityScope, filters.device === "all")} costPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onHide={!hidden ? () => activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={hidden ? () => activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.subagentParents, item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} t={t} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleSidebarBranch(key) : undefined} />;
+    return <SessionActivitySidebarRow key={key} item={item} sort={filters.sort} forked={Boolean(item.session.parentSessionId || item.session.relation?.kind === "fork")} contextInjected={Boolean(item.session.contextSourceSessionId)} selected={selectedSessionKey ? key === selectedSessionKey : item.session.id === selectedSessionId} highlighted={item.session.id === highlightedSessionId} statusLabel={activity.statusLabel} formatTime={activity.formatTime} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} contextLabel={rowContextLabel(item, filters.group, activityScope, filters.device === "all")} costPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} onSessionMoved={onSessionMoved} projectTargets={activity.projects.map(([, project]) => project)} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onRemoveFromCollection={collectionView ? () => removeSessionFromCollection(item.session.id, item.device.id) : undefined} onHide={!hidden ? () => activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={hidden ? () => activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.subagentParents, item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} t={t} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleSidebarBranch(key) : undefined} />;
   };
 
   return (
@@ -4938,9 +5258,11 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
                           ? TO_DISCUSS_PAGE_VALUE
                           : toRevise
                             ? TO_REVISE_PAGE_VALUE
-                            : completed
-                              ? COMPLETED_PAGE_VALUE
-                              : filters.device
+                            : toVerify
+                              ? TO_VERIFY_PAGE_VALUE
+                              : completed
+                                ? COMPLETED_PAGE_VALUE
+                                : filters.device
                   }
                   devices={activity.devices}
                   activityScope={activityScope}
@@ -4950,11 +5272,13 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
                   favoriteView={favorites}
                   toDiscussView={toDiscuss}
                   toReviseView={toRevise}
+                  toVerifyView={toVerify}
                   completedView={completed}
                   onOpenHidden={onOpenHidden}
                   onOpenFavorites={onOpenFavorites}
                   onOpenToDiscuss={onOpenToDiscuss}
                   onOpenToRevise={onOpenToRevise}
+                  onOpenToVerify={onOpenToVerify}
                   onOpenCompleted={onOpenCompleted}
                   onHideDevice={onHideDevice}
                   onChange={(value) => {
@@ -4969,6 +5293,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
                 value={filters.archiveView}
                 onChange={(value) => setFilters({ archiveView: value as ArchiveView })}
                 ariaLabel={t("sessionActivity.archiveView")}
+                toggleOption={{ label: t("sessionActivity.hideEmptyProjects"), checked: filters.hideEmptyProjects, onChange: () => setFilters({ hideEmptyProjects: !filters.hideEmptyProjects }) }}
                 compact
                 options={[
                   { value: "active", label: t("sessionActivity.activeSessions") },
@@ -4991,7 +5316,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5, marginTop: 6 }}>
           <ActivityProjectFilter
             values={filters.project}
-            allowEmptySubprojectActions={(activityScope === "all" || activityScope === "local") && filters.archiveView === "active"}
+            allowEmptySubprojectActions
             projects={activity.projects}
             devices={activity.devices}
             label={activity.projectFilterLabel}
@@ -5045,30 +5370,8 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
         )}
       </div>
       {!headerOnly && (
-      <div ref={scrollRef} style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
-        {activity.hasCurrentSnapshot && filters.archiveView === "active" && visibleArchiveIntents.length > 0 && <button
-          type="button"
-          aria-label={t("archivePending.openPending")}
-          onClick={() => setFilters({ archiveView: "archived" })}
-          style={{ display: "flex", alignItems: "center", gap: 10, width: "calc(100% - 20px)", margin: "8px 10px", padding: "10px 12px", border: "1px solid var(--border)", borderRadius: 10, background: "var(--bg-panel, var(--bg))", color: "var(--text)", textAlign: "left", cursor: "pointer", boxShadow: "0 1px 2px rgba(0,0,0,0.05)" }}
-        >
-          <span aria-hidden="true" style={{ display: "grid", placeItems: "center", width: 28, height: 28, flexShrink: 0, borderRadius: 8, background: "var(--bg-hover)", color: archiveBlocked ? "var(--warning, #d97706)" : "var(--accent)" }}>
-            <Archive size={14} strokeWidth={1.9} />
-          </span>
-          <span style={{ minWidth: 0, flex: 1 }}>
-            <span style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, fontWeight: 650, lineHeight: 1.2 }}>
-              <span>{t("archivePending.title")}</span>
-              <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", minWidth: 20, height: 20, padding: "0 6px", borderRadius: 10, background: "var(--bg-hover)", color: "var(--text-muted)", fontSize: 11, fontVariantNumeric: "tabular-nums" }}>{visibleArchiveIntents.length}</span>
-            </span>
-            <span style={{ display: "block", marginTop: 3, color: archiveBlocked ? "var(--warning, #d97706)" : "var(--text-muted)", fontSize: 11, lineHeight: 1.45 }}>{t(archiveBlocked ? "archivePending.blockedSubtitle" : "archivePending.pendingSubtitle")}</span>
-          </span>
-          <span aria-hidden="true" style={{ color: "var(--text-dim)", fontSize: 22, lineHeight: 1, flexShrink: 0 }}>›</span>
-        </button>}
-        {activity.hasCurrentSnapshot && filters.archiveView === "archived" && <ArchivePendingGroup
-          intents={visibleArchiveIntents}
-          localDeviceId={localDeviceId} onChanged={() => { clearSessionActivityCache(); void activity.refresh(undefined, true, true); }} />}
-        {activity.hasCurrentSnapshot && (activity.data?.archiveStatusUnavailable ?? []).filter((id) => matchesActivityDevice(id, filters.device, activityScope)).length > 0
-          && <div role="status" style={emptyStyle}>{t("archivePending.statusUnavailable")}: {(activity.data?.archiveStatusUnavailable ?? []).filter((id) => matchesActivityDevice(id, filters.device, activityScope)).join(", ")}</div>}
+      <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
+      <div ref={scrollRef} data-session-activity-list="sidebar" style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
         {hidden && activity.hiddenDevices.length > 0 && (
           <section>
             <div style={{ ...activitySidebarGroupHeaderStyle, width: "100%", justifyContent: "space-between" }}>
@@ -5121,44 +5424,61 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
           <div style={emptyStyle}>{t("sessionActivity.searchNoResults")}</div>
         )}
         {searchQuery.trim().length > 0 && !searchLoading && !searchError && searchResults && visibleSearchResults.length > 0 && (
-          visibleSearchResults.map((hit) => (
-            <ActivitySearchHitRow
-              key={`${hit.device?.id ?? "local"}:${hit.id}`}
-              hit={hit}
-              activityItems={activity.data?.sessions}
-              visibleSubagentParentIds={visibleSubagentParentIds}
-              viewedAtBySession={viewedAtBySession}
-              sort={filters.sort}
-              selected={selectedSessionKey ? itemKey(searchHitToItem(hit, activity.data?.device, activity.data?.sessions, viewedAtBySession)) === selectedSessionKey : hit.id === selectedSessionId}
-              highlighted={hit.id === highlightedSessionId}
-              localDevice={activity.data?.device}
-              onSessionDeleted={onSessionDeleted}
-              onRemoteMutate={onRemoteMutate}
-              statusLabel={activity.statusLabel}
-              formatTime={activity.formatTime}
-              costRootRef={scrollRef}
-              onOpen={() => activity.openActivitySession(searchHitToItem(hit, activity.data?.device, activity.data?.sessions, viewedAtBySession), hit.contentMatchCount > 0 ? searchQuery.trim() : undefined)}
-              onOpenTalkMapForSession={onOpenTalkMapForSession}
-              onInjectContext={onInjectContext}
-              onCopySessionInfo={onCopySessionInfo}
-              onChanged={() => setSearchNonce((n) => n + 1)}
-              onHide={activityScope !== "hidden" ? () => activity.setHidden("session", hit.id, true, hit.device?.id) : undefined}
-              onUnhide={activityScope === "hidden" ? () => activity.setHidden("session", hit.id, false, hit.device?.id) : undefined}
-              onFavorite={() => activity.setFavorite(hit.id, true, hit.device?.id)}
-              onUnfavorite={() => activity.setFavorite(hit.id, false, hit.device?.id)}
-              onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)}
-              subprojects={activity.subprojects}
-              onMoveToSubproject={activity.moveSessionToSubproject}
-            />
-          ))
+          <ActivitySearchResultGroups
+            entries={visibleSearchResults.map((hit) => {
+              const item = searchHitToItem(hit, activity.data?.device, activity.data?.sessions, viewedAtBySession);
+              return { hit, item, subprojectId: item.session.subprojectId };
+            })}
+            group={filters.group}
+            projects={activity.projects}
+            subprojects={activity.subprojects}
+            subprojectSortSettings={activity.subprojectSortSettings}
+            sort={filters.sort}
+            unclassifiedLabel={t("sessionActivity.unclassified")}
+            collapsedGroups={new Set(collapsedGroups)}
+            onToggleGroup={(groupKey) => setCollapsedGroups((current) => current.includes(groupKey) ? current.filter((key) => key !== groupKey) : [...current, groupKey])}
+            variant="sidebar"
+            renderHit={({ hit }) => (
+              <ActivitySearchHitRow
+                key={`${hit.device?.id ?? "local"}:${hit.id}`}
+                hit={hit}
+                activityItems={activity.data?.sessions}
+                visibleSubagentParentIds={visibleSubagentParentIds}
+                viewedAtBySession={viewedAtBySession}
+                sort={filters.sort}
+                selected={selectedSessionKey ? itemKey(searchHitToItem(hit, activity.data?.device, activity.data?.sessions, viewedAtBySession)) === selectedSessionKey : hit.id === selectedSessionId}
+                highlighted={hit.id === highlightedSessionId}
+                localDevice={activity.data?.device}
+                onSessionDeleted={onSessionDeleted}
+                onSessionMoved={onSessionMoved}
+                projectTargets={activity.projects.map(([, project]) => project)}
+                onRemoteMutate={onRemoteMutate}
+                statusLabel={activity.statusLabel}
+                formatTime={activity.formatTime}
+                costRootRef={scrollRef}
+                onOpen={() => activity.openActivitySession(searchHitToItem(hit, activity.data?.device, activity.data?.sessions, viewedAtBySession), hit.contentMatchCount > 0 ? searchQuery.trim() : undefined)}
+                onOpenTalkMapForSession={onOpenTalkMapForSession}
+                onInjectContext={onInjectContext}
+                onCopySessionInfo={onCopySessionInfo}
+                onChanged={() => setSearchNonce((n) => n + 1)}
+                onRemoveFromCollection={collectionView ? () => removeSessionFromCollection(hit.id, hit.device?.id) : undefined}
+                onHide={activityScope !== "hidden" ? () => activity.setHidden("session", hit.id, true, hit.device?.id) : undefined}
+                onUnhide={activityScope === "hidden" ? () => activity.setHidden("session", hit.id, false, hit.device?.id) : undefined}
+                onFavorite={() => activity.setFavorite(hit.id, true, hit.device?.id)}
+                onUnfavorite={() => activity.setFavorite(hit.id, false, hit.device?.id)}
+                onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)}
+                subprojects={activity.subprojects}
+                onMoveToSubproject={activity.moveSessionToSubproject}
+              />
+            )}
+          />
         )}
         {searchQuery.trim().length === 0 && activity.loading && (!activity.hasCurrentSnapshot || !activity.data || activity.data.sessions.length === 0) && <div style={emptyStyle}>{t("sessionActivity.loading")}</div>}
         <ActivityMetadataNotices warnings={activity.metadataWarnings} devices={activity.devices} />
         {searchQuery.trim().length === 0 && !activity.loading && activity.error && !activity.hasCurrentSnapshot && <div style={{ ...emptyStyle, color: "#dc2626" }}>{t("sessionActivity.loadFailed")}</div>}
-        {activity.unavailableDevices.length > 0 && <div role="status" style={emptyStyle}>{t("sessionActivity.loadFailed")}: {activity.unavailableDevices.map((device) => `${deviceLabel(device.name)} (${t("sessionActivity.offline")})`).join(", ")}</div>}
         {searchQuery.trim().length === 0 && !activity.loading && activity.hasCurrentSnapshot && !activity.incompleteSnapshot && activity.groups.length === 0 && (
           <div style={emptyStyle}>
-            <div>{hidden ? t("sessionActivity.noHidden") : favorites ? t("sessionActivity.noFavorites") : toDiscuss ? t("sessionActivity.noToDiscuss") : toRevise ? t("sessionActivity.noToRevise") : completed ? t("sessionActivity.noCompleted") : filters.archiveView === "archived" ? t("sessionActivity.noArchived") : t("sessionActivity.empty")}</div>
+            <div>{hidden ? t("sessionActivity.noHidden") : favorites ? t("sessionActivity.noFavorites") : toDiscuss ? t("sessionActivity.noToDiscuss") : toRevise ? t("sessionActivity.noToRevise") : toVerify ? t("sessionActivity.noToVerify") : completed ? t("sessionActivity.noCompleted") : filters.archiveView === "archived" ? t("sessionActivity.noArchived") : t("sessionActivity.empty")}</div>
 
           </div>
         )}
@@ -5190,15 +5510,17 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
           );
           const visibleGroupSubprojects = groupSubprojects.filter((subproject) => !subproject.hidden && !autoHiddenGroupSubprojectIds.has(subproject.id));
           const visibleGroupItems = filterSubprojectItems(visibleItems, hiddenSubprojectIdsFor(groupSubprojects, autoHiddenGroupSubprojectIds));
+          const hasGroupContent = visibleGroupItems.length > 0;
           const hasProjectSessions = Boolean(groupProject?.hasSessions || visibleItems.length > 0);
           const canDeleteProject = Boolean((filters.group === "project" || filters.group === "worktree") && !hasProjectSessions && groupProject?.saved && groupDeviceId);
+          if (filters.hideEmptyProjects && (filters.group === "project" || filters.group === "worktree") && !hasGroupContent) return null;
           return (
             <section key={groupKey || "all"}>
               {filters.group !== "none" && (
                 <ProjectPathContextMenu
                   path={groupPath}
                   deviceId={groupDeviceId}
-                  canDelete={filters.group === "project" && canDeleteProject}
+                  canDelete={canDeleteProject}
                   hasSessions={groupProject?.hasSessions ?? visibleItems.length > 0}
                   hasSubprojects={filters.group === "project" && groupSubprojects.length > 0}
                   autoHideEmptySubprojects={Boolean(groupSubprojectSort?.autoHideEmptySubprojects)}
@@ -5206,29 +5528,42 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
                     setProjectDeleteError(null);
                     setProjectDeleteConfirmKey(groupKey);
                   }}
-                  onDelete={filters.group === "project" && canDeleteProject && groupProject ? () => activity.handleDeleteKnownProject(groupProject) : undefined}
-                  onHide={filters.group === "project" && !groupProject?.hidden && !hidden && groupProject && groupDeviceId ? () => activity.changeProjectVisibility(groupProject, true) : undefined}
-                  onUnhide={filters.group === "project" && groupProject?.hidden && groupDeviceId ? () => activity.changeProjectVisibility(groupProject, false) : undefined}
-                  onToggleAutoHideEmptySubprojects={filters.group === "project" && (activityScope === "all" || activityScope === "local") && filters.archiveView === "active" && groupDeviceId && groupProject ? () => toggleAutoHideEmptySubprojects(groupProject.projectKey, groupSubprojectSort, groupDeviceId, activity.mutateSubprojects, activity.refresh) : undefined}
+                  onDelete={canDeleteProject && groupProject ? () => activity.handleDeleteKnownProject(groupProject) : undefined}
+                  onHide={(filters.group === "project" || filters.group === "worktree") && !groupProject?.hidden && !hidden && groupProject && groupDeviceId ? () => activity.changeProjectVisibility(groupProject, true) : undefined}
+                  onUnhide={(filters.group === "project" || filters.group === "worktree") && groupProject?.hidden && groupDeviceId ? () => activity.changeProjectVisibility(groupProject, false) : undefined}
+                  onToggleAutoHideEmptySubprojects={filters.group === "project" && groupDeviceId && groupProject ? () => toggleAutoHideEmptySubprojects(groupProject.projectKey, groupSubprojectSort, groupDeviceId, activity.mutateSubprojects, activity.refresh) : undefined}
                   subprojectAction={filters.group === "project" && groupProject && groupDeviceId ? <ActivitySubprojectManager projectKey={groupProject.projectKey} deviceId={groupDeviceId} definitions={groupSubprojects} sortSetting={groupSubprojectSort} sessionItems={groupAllItems} sessionSort={filters.sort} mutate={activity.mutateSubprojects} /> : filters.group === "worktree" && groupPath && groupProject && groupProject.isGit !== false ? <ActivityWorktreeManager projectRoot={groupPath} deviceId={groupDeviceId} localDeviceId={localDeviceId} gitKnown={groupProject.isGit === true} t={t} /> : undefined}
                   t={t}
                   style={{ ...activitySidebarGroupHeaderStyle, width: "100%" }}
                 >
                   <div className="activity-project-header">
-                    <button className="activity-group-toggle" type="button" onClick={() => setCollapsedGroups((current) => collapsed ? current.filter((key) => key !== groupKey) : [...current, groupKey])} aria-expanded={!collapsed} aria-haspopup={groupPath ? "menu" : undefined} style={{ ...groupToggleStyle, flex: 1, textAlign: "left" }}>
-                      <span style={{ display: "inline-flex", flexShrink: 0, color: collapsed ? "#dc2626" : undefined, transform: collapsed ? "none" : "rotate(90deg)", transition: "transform 0.12s" }}><Icon name="chevron" size={12} /></span>
-                      <span className="activity-project-identity">
-                        <strong className="activity-project-name">{groupName}</strong>
-                        {groupDevice && <span className="activity-project-device">· {groupDevice}</span>}
+                    {hasGroupContent ? (
+                      <button className="activity-group-toggle" type="button" onClick={() => setCollapsedGroups((current) => collapsed ? current.filter((key) => key !== groupKey) : [...current, groupKey])} aria-expanded={!collapsed} aria-haspopup={groupPath ? "menu" : undefined} style={{ ...groupToggleStyle, flex: 1, textAlign: "left" }}>
+                        <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 12, height: 26, flexShrink: 0, color: collapsed ? "#dc2626" : undefined, transform: collapsed ? "none" : "rotate(90deg)", transition: "transform 0.12s" }}><Icon name="chevron" size={12} /></span>
+                        <span className="activity-project-identity">
+                          <strong className="activity-project-name">{groupName}</strong>
+                          {groupDevice && <span className="activity-project-device">· {groupDevice}</span>}
+                        </span>
+                      </button>
+                    ) : (
+                      <span className="activity-group-toggle activity-group-toggle-empty" aria-label={groupName} style={{ ...groupToggleStyle, flex: 1, textAlign: "left", cursor: "default" }}>
+                        <span aria-hidden="true" style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 12, height: 26, flexShrink: 0 }}><span style={{ width: 4, height: 4, borderRadius: "50%", background: "currentColor", opacity: 0.55 }} /></span>
+                        <span className="activity-project-identity">
+                          <strong className="activity-project-name">{groupName}</strong>
+                          {groupDevice && <span className="activity-project-device">· {groupDevice}</span>}
+                        </span>
                       </span>
-                    </button>
+                    )}
                     <div className="activity-project-action-group">
                       {(filters.group === "project" || filters.group === "worktree") && (
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 1 }}>
+                          {filters.group === "worktree" && worktreeToggleAvailable[groupKey] && (
+                            <button className="activity-project-action" type="button" onClick={() => dispatchWorktreeBulkToggle(groupKey)} title={t("worktreeBuckets.toggleOther")} aria-label={t("worktreeBuckets.toggleOther")}>
+                              <ChevronsUpDown size={14} strokeWidth={1.8} aria-hidden="true" />
+                            </button>
+                          )}
                           {filters.group === "project"
                             && groupSubprojects.length > 0
-                            && (activityScope === "all" || activityScope === "local")
-                            && filters.archiveView === "active"
                             && groupProject
                             && groupDeviceId && (
                               <AutoHideEmptySubprojectsButton
@@ -5240,7 +5575,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
                                 t={t}
                               />
                             )}
-                          {filters.group === "project"
+                          {(filters.group === "project" || filters.group === "worktree")
                             && groupPath
                             && groupDeviceId
                             && groupProject?.isGit === true
@@ -5307,7 +5642,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
                 </div>
               )}
               {!collapsed && (() => {
-                  if (filters.group === "worktree") return <WorktreeSessionBuckets onNewSession={onNewSession ? (cwd, deviceId) => onNewSession(cwd, deviceId ? activity.devices.find((d) => d.id === deviceId) : groupDeviceInfo) : undefined} focusSessionKey={selectedSessionKey ?? undefined} items={visibleGroupItems} inventoryProjectKey={groupProject?.projectKey} inventoryProjectRoot={groupPath} inventoryDeviceId={groupDeviceId} inventoryUrl={groupPath ? (groupDeviceId && groupDeviceId !== localDeviceId ? `/api/remote/worktrees?peer=${encodeURIComponent(groupDeviceId)}&cwd=${encodeURIComponent(groupPath)}` : `/api/worktrees?cwd=${encodeURIComponent(groupPath)}`) : undefined} sessionOf={item => item.session} deviceOf={item => item.device.id} mainLabel={t("sessionActivity.worktreeMain")} worktreeLabel={t("sessionActivity.worktreeLinked")} renderItems={rows => <SessionLineageBranchList variant="sidebar" collapsedBranchKeys={collapsedSidebarBranchKeys} nodes={buildSessionLineageTree(rows, filters.sort)} renderRow={renderSidebarSessionRow} />} />;
+                  if (filters.group === "worktree") return <WorktreeSessionBuckets worktreeToggleScope={groupKey} onWorktreeToggleAvailabilityChange={handleWorktreeToggleAvailabilityChange} onNewSession={onNewSession ? (cwd, deviceId) => onNewSession(cwd, deviceId ? activity.devices.find((d) => d.id === deviceId) : groupDeviceInfo) : undefined} focusSessionKey={selectedSessionKey ?? undefined} items={visibleGroupItems} inventoryProjectKey={groupProject?.projectKey} inventoryProjectRoot={groupPath} inventoryDeviceId={groupDeviceId} inventoryUrl={groupPath ? (groupDeviceId && groupDeviceId !== localDeviceId ? `/api/remote/worktrees?peer=${encodeURIComponent(groupDeviceId)}&cwd=${encodeURIComponent(groupPath)}` : `/api/worktrees?cwd=${encodeURIComponent(groupPath)}`) : undefined} sessionOf={item => item.session} deviceOf={item => item.device.id} mainLabel={t("sessionActivity.worktreeMain")} worktreeLabel={t("sessionActivity.worktreeLinked")} renderItems={rows => <SessionLineageBranchList variant="sidebar" collapsedBranchKeys={collapsedSidebarBranchKeys} nodes={buildSessionLineageTree(rows, filters.sort)} renderRow={renderSidebarSessionRow} />} />;
                   const definitions = filters.group === "project" && groupProject
                     ? groupSubprojects
                     : [];
@@ -5336,6 +5671,37 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
             </section>
           );
         })}
+      </div>
+      {activity.hasCurrentSnapshot && visibleArchiveIntents.length > 0 && (
+        <div data-archive-pending-footer="sidebar" style={activityArchiveFooterStyle}>
+          {filters.archiveView === "archived" ? (
+            <ArchivePendingGroup
+              intents={visibleArchiveIntents}
+              localDeviceId={localDeviceId}
+              onChanged={() => { clearSessionActivityCache(); void activity.refresh(undefined, true, true); }}
+            />
+          ) : (
+            <button
+              type="button"
+              aria-label={t("archivePending.openPending")}
+              onClick={() => setFilters({ archiveView: "archived" })}
+              style={{ display: "flex", alignItems: "center", gap: 10, width: "calc(100% - 20px)", margin: "8px 10px", padding: "10px 12px", border: "1px solid var(--border)", borderRadius: 10, background: "var(--bg-panel, var(--bg))", color: "var(--text)", textAlign: "left", cursor: "pointer", boxShadow: "0 1px 2px rgba(0,0,0,0.05)" }}
+            >
+              <span aria-hidden="true" style={{ display: "grid", placeItems: "center", width: 28, height: 28, flexShrink: 0, borderRadius: 8, background: "var(--bg-hover)", color: archiveBlocked ? "var(--warning, #d97706)" : "var(--accent)" }}>
+                <Archive size={14} strokeWidth={1.9} />
+              </span>
+              <span style={{ minWidth: 0, flex: 1 }}>
+                <span style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, fontWeight: 650, lineHeight: 1.2 }}>
+                  <span>{t("archivePending.title")}</span>
+                  <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", minWidth: 20, height: 20, padding: "0 6px", borderRadius: 10, background: "var(--bg-hover)", color: "var(--text-muted)", fontSize: 11, fontVariantNumeric: "tabular-nums" }}>{visibleArchiveIntents.length}</span>
+                </span>
+                <span style={{ display: "block", marginTop: 3, color: archiveBlocked ? "var(--warning, #d97706)" : "var(--text-muted)", fontSize: 11, lineHeight: 1.45 }}>{t(archiveBlocked ? "archivePending.blockedSubtitle" : "archivePending.pendingSubtitle")}</span>
+              </span>
+              <span aria-hidden="true" style={{ color: "var(--text-dim)", fontSize: 22, lineHeight: 1, flexShrink: 0 }}>›</span>
+            </button>
+          )}
+        </div>
+      )}
       </div>
       )}
     </div>
@@ -5417,7 +5783,7 @@ function ActivityNewSessionButton({ cwd, device, localDeviceId, onNewSession, su
   );
 }
 
-function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, searchLabels, forked = false, contextInjected = false, sort, statusLabel, formatTime, costPeer, costRootRef, canMutate, onRemoteMutate, onOpen, onOpenTalkMapForSession, onInjectContext, onCopySessionInfo, onChanged, onSessionDeleted, onHide, onUnhide, onRemoved, onRestoreRemoved, onFavorite, onUnfavorite, onSetCategory, subprojects = [], onMoveToSubproject, hasSubagents = false, subagentsVisible = false, onToggleSubagents, t, depth = 0, hasChildren = false, branchCollapsed = false, onToggleBranch }: {
+function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, searchLabels, forked = false, contextInjected = false, sort, statusLabel, formatTime, costPeer, costRootRef, canMutate, onRemoteMutate, onOpen, onOpenTalkMapForSession, onInjectContext, onCopySessionInfo, onChanged, onSessionDeleted, onSessionMoved, onHide, onUnhide, onRemoved, onRestoreRemoved, onRemoveFromCollection, onFavorite, onUnfavorite, onSetCategory, subprojects = [], onMoveToSubproject, projectTargets = [], hasSubagents = false, subagentsVisible = false, onToggleSubagents, t, depth = 0, hasChildren = false, branchCollapsed = false, onToggleBranch }: {
   sort: SortValue;
   item: SessionActivityItem;
   selected: boolean;
@@ -5447,6 +5813,7 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
   onCopySessionInfo?: SessionActivityCardAction;
   onChanged: () => void;
   onSessionDeleted?: (sessionId: string) => void;
+  onSessionMoved?: (session: SessionActivityItem["session"]) => void;
   /** 正常视图：隐藏会话（写入数据所属设备）。 */
   onHide?: () => void;
   /** 隐藏页视图：取消隐藏会话。 */
@@ -5454,13 +5821,17 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
   /** 变更成功后从列表移除；归档/恢复请求期间保留行以显示忙碌或错误。 */
   onRemoved?: (sessionId: string) => void;
   onRestoreRemoved?: (sessionId: string) => void;
+  /** 收纳页：从当前收纳集合移除会话。 */
+  onRemoveFromCollection?: () => Promise<boolean> | void;
   onFavorite?: () => Promise<boolean> | void;
   onUnfavorite?: () => Promise<boolean> | void;
   onSetCategory?: (sessionId: string, category: SessionStorageCategory | null, deviceId?: string) => Promise<boolean> | void;
   subprojects?: SessionActivityResponse["subprojects"];
   onMoveToSubproject?: (item: SessionActivityItem, subprojectId: string | null) => Promise<boolean>;
+  projectTargets?: readonly SessionProjectTarget[];
   t: (key: string, params?: Record<string, string | number>) => string;
 }) {
+  const worktreeAssociationLabel = useWorktreeAssociationLabel(item.session.id);
   const hover = useSessionHover();
   const [contextMenuPoint, setContextMenuPoint] = useState<{ x: number; y: number } | null>(null);
   const rowRef = useRef<HTMLDivElement>(null);
@@ -5472,16 +5843,18 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const title = sessionTitle(item);
-  const modelValue = item.session.relation?.kind === "subagent" ? sessionModelValue(item.session, item.modelName) : undefined;
-  const modelLabel = item.session.relation?.kind === "subagent"
-    ? sessionModelLabel(modelValue) ?? t("sidebar.subagentModelPending")
-    : undefined;
   const pointerDrag = useSessionSubprojectPointerDrag({
     projectKey: item.projectKey,
     deviceId: item.device.id,
     disabled: item.session.transient || item.device.online === false || !onMoveToSubproject,
     onMove: (subprojectId) => onMoveToSubproject ? onMoveToSubproject(item, subprojectId) : Promise.resolve(false),
   });
+  const openContextMenu = useCallback((x: number, y: number) => {
+    hover.dismiss();
+    window.getSelection()?.removeAllRanges();
+    setContextMenuPoint({ x, y });
+  }, [hover.dismiss]);
+  const longPress = useSessionLongPressContextMenu(({ x, y }) => openContextMenu(x, y));
   const status = item.status;
   const subagentCompleted = hasCompletedSubagent(item);
   const { cost, costState, costStatus, cacheHitRate, missingPriceModels, pendingUsageCount, recordedOnly, costRef } = useLazySessionCost(item.session.id, item.session.path, item.session.modified, costPeer, costRootRef);
@@ -5503,17 +5876,26 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
   const mutateTitle = canMutate ? null : canRemote ? t("sessionActivity.remoteActionViaDevice") : t("sessionActivity.remoteActionUnavailable");
   const lifecycleManagedByParent = item.session.relation?.kind === "subagent";
   const lifecycleTitle = lifecycleManagedByParent ? t("sessionActivity.subagentLifecycleRequiresParent") : undefined;
-  const restoresToNormal = Boolean(onUnhide || (item.favorite && onUnfavorite) || (item.category && onSetCategory));
-  const archiveBlockedByActivity = !restoresToNormal && isSessionActivityArchiveBlocked(item);
-  const archiveTitle = archiveError ?? lifecycleTitle ?? (archiveBlockedByActivity
-    ? t("talkMap.archiveRunning")
-    : (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive")))));
+  const archiveBlockedByActivity = isSessionActivityArchiveBlocked(item);
+  const archiveActionTitle = item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive");
+  const archiveTitle = archiveError ?? lifecycleTitle ?? (archiveBlockedByActivity ? t("talkMap.archiveRunning") : archiveActionTitle);
   const cardActionProjectRoot = item.session.projectRoot?.trim() || item.session.cwd?.trim() || "";
   const hasFooterActions = Boolean(
     (onOpenTalkMapForSession && cardActionProjectRoot)
       || (onInjectContext && cardActionProjectRoot)
       || (onCopySessionInfo && item.session.path?.trim()),
   );
+
+  const removeFromCollection = async () => {
+    const remove = onUnhide ?? onRemoveFromCollection;
+    if (!remove || !canMutateAny || busy) return;
+    setBusy(true);
+    try {
+      await remove();
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const commitRename = async () => {
     const nextName = name.trim();
@@ -5536,23 +5918,17 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
     setBusy(true);
     try {
       let ok: boolean | void;
-      if (onUnhide) {
-        ok = await onUnhide();
-      } else if (item.favorite && onUnfavorite) {
-        ok = await onUnfavorite();
-      } else if (item.category && onSetCategory) {
-        ok = await onSetCategory(item.session.id, null, item.device.id);
-      } else if (canMutate) {
+      if (canMutate) {
         const response = await fetch(`/api/sessions/${encodeURIComponent(item.session.id)}/archive`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ archived: !item.session.archived }) });
         await assertSessionMutationOk(response);
         ok = true;
       } else {
         ok = await onRemoteMutate!(item.device, item.session.archived ? "unarchive" : "archive", item.session.id);
       }
-      if (ok === false) throw new Error(t(restoresToNormal ? "sessionActivity.restoreNormalFailed" : "sessionActivity.archiveFailed"));
+      if (ok === false) throw new Error(t(item.session.archived ? "sessionActivity.restoreFailed" : "sessionActivity.archiveFailed"));
       clearSessionActivityCache();
       onRemoved?.(item.session.id);
-      if (!restoresToNormal) onSessionDeleted?.(item.session.id);
+      onSessionDeleted?.(item.session.id);
       onChanged();
     } catch (error) {
       setArchiveError(error instanceof Error ? error.message : String(error));
@@ -5592,6 +5968,7 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
 
   const requestDelete = () => {
     if (!canMutateAny || busy || lifecycleManagedByParent) return;
+    setArchiveError(null);
     setConfirmDelete(true);
   };
 
@@ -5601,11 +5978,11 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
       className="session-activity-sidebar-row"
       data-session-id={item.session.id}
       data-talk-map-highlighted={highlighted ? "true" : undefined}
-      onPointerDown={pointerDrag.onPointerDown}
-      onPointerMove={pointerDrag.onPointerMove}
-      onPointerUp={pointerDrag.onPointerUp}
-      onPointerCancel={pointerDrag.onPointerCancel}
-      onClickCapture={pointerDrag.onClickCapture}
+      onPointerDown={(event) => { longPress.onPointerDown(event); pointerDrag.onPointerDown(event); }}
+      onPointerMove={(event) => { longPress.onPointerMove(event); if (!longPress.wasTriggered(event.pointerId)) pointerDrag.onPointerMove(event); }}
+      onPointerUp={(event) => { longPress.onPointerUp(event); pointerDrag.onPointerUp(event); }}
+      onPointerCancel={(event) => { longPress.onPointerCancel(event); pointerDrag.onPointerCancel(event); }}
+      onClickCapture={(event) => { longPress.onClickCapture(event); pointerDrag.onClickCapture(event); }}
       onMouseEnter={hover.enter}
       onMouseLeave={hover.leave}
       onFocus={hover.enter}
@@ -5613,11 +5990,12 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
       onContextMenu={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        window.getSelection()?.removeAllRanges();
-        setContextMenuPoint({ x: event.clientX, y: event.clientY });
+        openContextMenu(event.clientX, event.clientY);
       }}
       style={{
         height: 54,
+        userSelect: "none",
+        WebkitUserSelect: "none",
         display: "flex",
         alignItems: "center",
         gap: 6,
@@ -5667,8 +6045,8 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
                   </svg>
                 </span>
               ) : forked ? (
-                <span title={t("sessionActivity.forkedSession")} style={{ display: "inline-flex", flexShrink: 0 }}>
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--text-dim)" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-label={t("sessionActivity.forkedSession")} style={{ opacity: 0.85 }}>
+                <span title={t(forkOriginLabelKey(item.session.relation))} style={{ display: "inline-flex", flexShrink: 0 }}>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--text-dim)" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-label={t(forkOriginLabelKey(item.session.relation))} style={{ opacity: 0.85 }}>
                     <line x1="6" y1="3" x2="6" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" />
                   </svg>
                 </span>
@@ -5702,24 +6080,26 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
                             ? "#3b82f6"
                             : item.category === "to_revise"
                               ? "#f59e0b"
-                              : "#10b981",
+                              : item.category === "to_verify"
+                                ? "#8b5cf6"
+                                : "#10b981",
                           fontWeight: 600,
                           flexShrink: 0,
                         }}
                       >
-                        {t(`sessionActivity.${item.category === "to_discuss" ? "toDiscuss" : item.category === "to_revise" ? "toRevise" : "completed"}`)}
+                        {t(`sessionActivity.${item.category === "to_discuss" ? "toDiscuss" : item.category === "to_revise" ? "toRevise" : item.category === "to_verify" ? "toVerify" : "completed"}`)}
                       </span>
                     </>
                   )}
                   {subagentCompleted && <><span aria-hidden="true" style={{ color: "var(--text-dim)" }}>·</span><span title={t("sessionActivity.subagentCompletedHint")} style={{ color: "#2563eb" }}>{t("sessionActivity.subagentCompleted")}</span></>}
                   <span aria-hidden="true" style={{ color: "var(--text-dim)" }}>·</span>
                   <span style={{ color: "var(--text-dim)" }}>{formatTime(itemTime(item, sort))}</span>
-                  {modelLabel && <><span aria-hidden="true" style={{ color: "var(--text-dim)" }}>·</span><span title={modelValue ?? modelLabel} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{modelLabel}</span></>}
                   {costText && <><span aria-hidden="true" style={{ color: "var(--text-dim)" }}>·</span><span title={[recordedOnly ? t("session.costPartialHint") : "", partialCost ? unpricedTitle : ""].filter(Boolean).join(" · ") || undefined} style={{ color: sessionCostColor(costValue) }}>{costText}</span></>}
                   {unpricedText && <><span aria-hidden="true" style={{ color: "var(--text-dim)" }}>·</span><span title={unpricedTitle} style={{ color: "#d97706", fontWeight: 600 }}>{unpricedText}</span></>}
                   {pendingUsageText && <><span aria-hidden="true" style={{ color: "var(--text-dim)" }}>·</span><span title={pendingUsageText} style={{ color: "#d97706", fontWeight: 600 }}>{pendingUsageText}</span></>}
                   {cacheHitText && <><span aria-hidden="true" style={{ color: "var(--text-dim)" }}>·</span><span style={{ color: "var(--text-dim)" }}>{cacheHitText}</span></>}
                   {contextLabel && <><span aria-hidden="true" style={{ color: "var(--text-dim)" }}>·</span><span style={{ color: "var(--text-dim)" }}>{contextLabel}</span></>}
+                  {worktreeAssociationLabel && <><span aria-hidden="true" style={{ color: "var(--text-dim)" }}>·</span><span style={{ color: "var(--text-dim)" }}>{worktreeAssociationLabel}</span></>}
                 </span>
               </span>
               </button>
@@ -5729,28 +6109,23 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
             <SessionDeleteActions onConfirm={() => void remove()} onCancel={() => setConfirmDelete(false)} disabled={busy} t={t} />
           ) : actionsVisible && !editing && (
             <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-              <ActivityActionButton
-                title={mutateTitle ?? t("sessionActivity.rename")}
-                disabled={!canMutateAny || busy}
-                onClick={() => { setName(item.session.name ?? ""); setEditing(true); }}
-              >
-                <Pencil size={12} strokeWidth={2} />
-              </ActivityActionButton>
+              {(onUnhide || onRemoveFromCollection) && (
+                <ActivityActionButton
+                  title={t(onUnhide ? "sessionActivity.unhideSession" : "sessionActivity.removeFromCollection")}
+                  disabled={!canMutateAny || busy}
+                  onClick={() => void removeFromCollection()}
+                >
+                  {onUnhide ? <EyeOff size={12} strokeWidth={2} /> : <BookmarkMinus size={12} strokeWidth={2} />}
+                </ActivityActionButton>
+              )}
               <ActivityActionButton
                 title={archiveTitle}
                 disabled={!canMutateAny || busy || lifecycleManagedByParent || archiveBlockedByActivity}
                 onClick={() => void archive()}
               >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="21 8 21 21 3 21 3 8" /><rect x="1" y="3" width="22" height="5" /><line x1="10" y1="12" x2="14" y2="12" /></svg>
+                {item.session.archived ? <ArchiveRestore size={12} strokeWidth={2} /> : <Archive size={12} strokeWidth={2} />}
               </ActivityActionButton>
-                <ActivityActionButton
-                  title={lifecycleTitle ?? mutateTitle ?? t("sessionActivity.delete")}
-                  disabled={!canMutateAny || busy || lifecycleManagedByParent}
-                  onClick={requestDelete}
-                  danger
-                >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /><path d="M10 11v6M14 11v6" /><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" /></svg>
-                </ActivityActionButton>
+
               </div>
           )}
           {contextMenuPoint && (
@@ -5761,6 +6136,9 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
               mutateTitle={mutateTitle}
               position={contextMenuPoint}
               onClose={() => setContextMenuPoint(null)}
+              projectTargets={canMutate ? projectTargets : undefined}
+              onSessionMoved={onSessionMoved}
+              onSessionMoveChanged={onChanged}
               subprojects={subprojects}
               onMoveToSubproject={onMoveToSubproject}
               hasSubagents={hasSubagents}
@@ -5774,7 +6152,7 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
               onRename={() => { setName(item.session.name ?? ""); setEditing(true); }}
               onArchive={() => void archive()}
               archiveDisabled={!canMutateAny || busy || lifecycleManagedByParent}
-              archiveTitle={archiveError ?? lifecycleTitle ?? (mutateTitle ?? (restoresToNormal ? t("sessionActivity.restoreNormal") : (item.session.archived ? t("sessionActivity.restore") : t("sessionActivity.archive"))))}
+              archiveTitle={archiveTitle}
               onDelete={requestDelete}
               deleteDisabled={!canMutateAny || busy || lifecycleManagedByParent}
               deleteTitle={lifecycleTitle ?? mutateTitle ?? t("sessionActivity.delete")}
@@ -5784,6 +6162,7 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
           <SessionHoverPreview
             sessionId={item.session.id}
             version={item.session.modified}
+            session={item.session}
             deviceId={item.device.id}
             peer={costPeer}
             initialRecap={item.lastRecap}
@@ -5806,7 +6185,7 @@ function SessionActivitySidebarRow({ item, selected, highlighted, contextLabel, 
   );
 }
 
-function SessionRowExtraActions({ item, canMutateAny, busy, mutateTitle, onClose, onOpenTalkMapForSession, onInjectContext, onCopySessionInfo, onArchive, archiveDisabled, archiveTitle, onDelete, deleteDisabled, deleteTitle, onHide, onUnhide, onFavorite, onUnfavorite, onRename, subprojects = [], onMoveToSubproject, t, style }: {
+function SessionRowExtraActions({ item, canMutateAny, busy, mutateTitle, onClose, onOpenTalkMapForSession, onInjectContext, onCopySessionInfo, onArchive, archiveDisabled, archiveTitle, onHide, onUnhide, onFavorite, onUnfavorite, onRename, subprojects = [], onMoveToSubproject, t, style }: {
   item: SessionActivityItem;
   canMutateAny: boolean;
   busy: boolean;
@@ -5823,9 +6202,6 @@ function SessionRowExtraActions({ item, canMutateAny, busy, mutateTitle, onClose
   onArchive?: () => void;
   archiveDisabled?: boolean;
   archiveTitle?: string;
-  onDelete?: () => void;
-  deleteDisabled?: boolean;
-  deleteTitle?: string;
   subprojects?: NonNullable<SessionActivityResponse["subprojects"]>;
   onMoveToSubproject?: (item: SessionActivityItem, subprojectId: string | null) => Promise<boolean>;
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -5842,12 +6218,7 @@ function SessionRowExtraActions({ item, canMutateAny, busy, mutateTitle, onClose
       />
       {onArchive && (
         <ActivityActionButton title={archiveTitle ?? mutateTitle ?? t("sessionActivity.archive")} disabled={archiveDisabled ?? (!canMutateAny || busy)} onClick={() => { onClose(); onArchive(); }}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="21 8 21 21 3 21 3 8" /><rect x="1" y="3" width="22" height="5" /><line x1="10" y1="12" x2="14" y2="12" /></svg>
-        </ActivityActionButton>
-      )}
-      {onDelete && (
-        <ActivityActionButton title={deleteTitle ?? mutateTitle ?? t("sessionActivity.delete")} disabled={deleteDisabled ?? (!canMutateAny || busy)} onClick={() => { onClose(); onDelete(); }} danger>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /><path d="M10 11v6M14 11v6" /><path d="M9 6V4a1 1 0 0 1 1 1h4a1 1 0 0 1 1 1v2" /></svg>
+          {item.session.archived ? <ArchiveRestore size={12} strokeWidth={2} /> : <Archive size={12} strokeWidth={2} />}
         </ActivityActionButton>
       )}
       {onMoveToSubproject && !item.session.transient && (
@@ -6013,6 +6384,133 @@ const sidebarRowButtonStyle: React.CSSProperties = { display: "flex", alignItems
 const sidebarRenameInputStyle: React.CSSProperties = { boxSizing: "border-box", width: "calc(100% - 14px)", height: 28, margin: "12px 7px", padding: "0 7px", border: "1px solid var(--accent)", borderRadius: 4, outline: "none", background: "var(--bg)", color: "var(--text)", fontSize: 12 };
 
 
+interface ActivitySearchEntry {
+  hit: SessionSearchResult;
+  item: SessionActivityItem;
+  subprojectId?: string;
+}
+
+interface ActivitySearchGroup {
+  key: string;
+  items: ActivitySearchEntry[];
+  project?: ActivityProjectInfo;
+}
+
+export function groupActivitySearchResults(
+  entries: readonly ActivitySearchEntry[],
+  group: GroupValue,
+  projects: readonly ActivityProjectEntry[],
+): ActivitySearchGroup[] {
+  if (group === "none") return [{ key: "", items: [...entries] }];
+  const grouped = new Map<string, ActivitySearchGroup>();
+  const projectGroup = group === "project" || group === "worktree";
+  for (const entry of entries) {
+    const project = projectGroup
+      ? projects.find(([, info]) => info.deviceId === entry.item.device.id && projectKeysMatch(info.projectKey, entry.item.projectKey))?.[1]
+        ?? projectInfoFromSession(entry.item)
+      : undefined;
+    const key = group === "device"
+      ? `${group}:${entry.item.device.id}`
+      : `${group}:${entry.item.projectKey}:${entry.item.device.id}`;
+    const current = grouped.get(key);
+    if (current) current.items.push(entry);
+    else grouped.set(key, { key, items: [entry], ...(project ? { project } : {}) });
+  }
+  return [...grouped.values()];
+}
+
+function ActivitySearchResultGroups({ entries, group, projects, subprojects, subprojectSortSettings, sort, unclassifiedLabel, collapsedGroups, onToggleGroup, renderHit, variant }: {
+  entries: readonly ActivitySearchEntry[];
+  group: GroupValue;
+  projects: readonly ActivityProjectEntry[];
+  subprojects: NonNullable<SessionActivityResponse["subprojects"]>;
+  subprojectSortSettings: NonNullable<SessionActivityResponse["subprojectSortSettings"]>;
+  sort: SortValue;
+  unclassifiedLabel: string;
+  collapsedGroups: ReadonlySet<string>;
+  onToggleGroup: (key: string) => void;
+  renderHit: (entry: ActivitySearchEntry) => ReactNode;
+  variant: "panel" | "sidebar";
+}) {
+  const { t } = useI18n();
+  const [collapsedSubprojectKeys, setCollapsedSubprojectKeys] = useState<Set<string>>(() => new Set());
+  const groups = groupActivitySearchResults(entries, group, projects);
+  const renderRows = (items: readonly ActivitySearchEntry[]) => items.map((entry) => (
+    <Fragment key={`${entry.item.device.id}:${entry.item.session.id}`}>
+      {renderHit(entry)}
+    </Fragment>
+  ));
+  return <>{groups.map((searchGroup) => {
+    const groupProject = searchGroup.project;
+    const groupSubprojects = group === "project" && groupProject
+      ? subprojects.filter((subproject) => subproject.deviceId === groupProject.deviceId && projectKeysMatch(subproject.projectKey, groupProject.projectKey))
+      : [];
+    const groupSubprojectSort = groupProject
+      ? subprojectSortSettings.find((setting) => setting.deviceId === groupProject.deviceId && projectKeysMatch(setting.projectKey, groupProject.projectKey))
+      : undefined;
+    const buckets = groupSubprojects.length > 0 && groupProject
+      ? groupBySubproject(searchGroup.items, groupSubprojects, groupProject.projectKey, unclassifiedLabel, {
+          mode: groupSubprojectSort?.mode ?? "custom",
+          customOrder: groupSubprojectSort?.order,
+          compareItems: (left, right) => compareBySort(left.item, right.item, sort),
+        }).filter((bucket) => bucket.items.length > 0)
+      : [];
+    const groupCollapsed = group !== "none" && collapsedGroups.has(searchGroup.key);
+    const groupName = groupProject?.label ?? deviceLabel(searchGroup.items[0]?.item.device.name ?? "-");
+    const groupDevice = group === "project" || group === "worktree" ? groupProject?.deviceName ?? null : null;
+    const headerStyle = variant === "sidebar"
+      ? { ...activitySidebarGroupHeaderStyle, width: "100%" }
+      : groupHeaderStyle;
+    const effectiveHeaderStyle = group === "worktree" && variant === "panel"
+      ? { ...headerStyle, color: "#60a5fa" }
+      : headerStyle;
+    return (
+      <section key={searchGroup.key || "all"}>
+        {group !== "none" && (
+          <div style={effectiveHeaderStyle}>
+            <button className="activity-group-toggle" type="button" onClick={() => onToggleGroup(searchGroup.key)} aria-expanded={!groupCollapsed} aria-label={groupCollapsed ? t("sessionActivity.expandGroup") : t("sessionActivity.collapseGroup")} style={variant === "sidebar" ? { ...groupToggleStyle, flex: 1, textAlign: "left" } : groupToggleStyle}>
+              <span style={{ display: "inline-flex", flexShrink: 0, color: groupCollapsed ? "#dc2626" : undefined, transform: groupCollapsed ? "none" : "rotate(90deg)", transition: "transform 0.12s" }}><Icon name="chevron" size={variant === "sidebar" ? 12 : 13} /></span>
+              <span className="activity-project-identity">
+                <strong className="activity-project-name">{groupName}</strong>
+                {groupDevice && <span className="activity-project-device">· {groupDevice}</span>}
+              </span>
+            </button>
+          </div>
+        )}
+        {!groupCollapsed && (buckets.length > 0 ? buckets.map((bucket) => {
+          const bucketKey = `${searchGroup.key}:${bucket.id}`;
+          const collapsed = collapsedSubprojectKeys.has(bucketKey);
+          const hasItems = bucket.items.length > 0;
+          const indicator = hasItems ? (
+            <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 11, height: 22, flexShrink: 0, color: collapsed ? "#dc2626" : undefined, transform: collapsed ? "none" : "rotate(90deg)", transition: "transform 0.12s" }}><Icon name="chevron" size={11} /></span>
+          ) : (
+            <span aria-hidden="true" style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 11, height: 22, flexShrink: 0 }}><span style={{ width: 4, height: 4, borderRadius: "50%", background: "currentColor", opacity: 0.55 }} /></span>
+          );
+          return (
+            <section key={bucketKey}>
+              <div className="activity-subproject-header" data-unclassified={bucket.id === "__unclassified__" ? "true" : undefined} style={{ padding: "5px 14px 4px 14px" }}>
+                {hasItems ? (
+                  <button className="activity-subproject-toggle" type="button" onClick={() => setCollapsedSubprojectKeys((current) => { const next = new Set(current); if (next.has(bucketKey)) next.delete(bucketKey); else next.add(bucketKey); return next; })} aria-expanded={!collapsed} aria-label={collapsed ? t("sessionActivity.expandSubproject") : t("sessionActivity.collapseSubproject")}>
+                    {indicator}
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{bucket.label}</span>
+                  </button>
+                ) : (
+                  <span className="activity-subproject-toggle activity-subproject-toggle-empty" aria-label={bucket.label} style={{ cursor: "default" }}>
+                    {indicator}
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{bucket.label}</span>
+                  </span>
+                )}
+                <span style={{ flexShrink: 0, color: "inherit", fontSize: 10, fontWeight: 500 }}>{bucket.items.length}</span>
+              </div>
+              {!collapsed && renderRows(bucket.items)}
+            </section>
+          );
+        }) : renderRows(searchGroup.items))}
+      </section>
+    );
+  })}</>;
+}
+
 /** Lightweight row for a session-content search hit (local device only). */
 function ActivitySearchHitRow({
   hit,
@@ -6026,6 +6524,7 @@ function ActivitySearchHitRow({
   statusLabel,
   formatTime,
   onSessionDeleted,
+  onSessionMoved,
   onOpen,
   onOpenTalkMapForSession,
   onInjectContext,
@@ -6035,11 +6534,13 @@ function ActivitySearchHitRow({
   costRootRef,
   onHide,
   onUnhide,
+  onRemoveFromCollection,
   onFavorite,
   onUnfavorite,
   onSetCategory,
   subprojects = [],
   onMoveToSubproject,
+  projectTargets,
 }: {
   activityItems?: readonly SessionActivityItem[];
   visibleSubagentParentIds: ReadonlySet<string>;
@@ -6053,6 +6554,7 @@ function ActivitySearchHitRow({
   costRootRef?: CostRootRef;
   statusLabel: (status: SessionActivityStatus) => string;
   onSessionDeleted?: (sessionId: string) => void;
+  onSessionMoved?: (session: SessionActivityItem["session"]) => void;
   formatTime: (value: string) => string;
   onOpen: () => void;
   onOpenTalkMapForSession?: SessionActivityCardAction;
@@ -6061,11 +6563,13 @@ function ActivitySearchHitRow({
   onChanged: () => void;
   onHide?: () => void;
   onUnhide?: () => Promise<boolean> | void;
+  onRemoveFromCollection?: () => Promise<boolean> | void;
   onFavorite?: () => Promise<boolean> | void;
   onUnfavorite?: () => Promise<boolean> | void;
   onSetCategory?: (sessionId: string, category: SessionStorageCategory | null, deviceId?: string) => Promise<boolean> | void;
   subprojects?: SessionActivityResponse["subprojects"];
   onMoveToSubproject?: (item: SessionActivityItem, subprojectId: string | null) => Promise<boolean>;
+  projectTargets?: readonly SessionProjectTarget[];
 }) {
   const { t } = useI18n();
   const item = searchHitToItem(hit, localDevice, activityItems, viewedAtBySession);
@@ -6083,13 +6587,15 @@ function ActivitySearchHitRow({
         selected={selected}
         highlighted={highlighted}
         searchLabels={searchLabels}
-        forked={Boolean(hit.parentSessionId)}
+        forked={Boolean(hit.parentSessionId || hit.relation?.kind === "fork")}
         contextInjected={Boolean(hit.contextSourceSessionId)}
         statusLabel={statusLabel}
         formatTime={formatTime}
         costPeer={hit.device && hit.device.id !== localDevice?.id ? hit.device.id : undefined}
         costRootRef={costRootRef}
         onSessionDeleted={onSessionDeleted}
+        onSessionMoved={onSessionMoved}
+        projectTargets={projectTargets}
         canMutate={canMutate}
         onRemoteMutate={onRemoteMutate}
         onOpen={onOpen}
@@ -6099,6 +6605,7 @@ function ActivitySearchHitRow({
         onChanged={onChanged}
         onHide={onHide}
         onUnhide={onUnhide}
+        onRemoveFromCollection={onRemoveFromCollection}
         onFavorite={onFavorite}
         onUnfavorite={onUnfavorite}
         onSetCategory={onSetCategory}

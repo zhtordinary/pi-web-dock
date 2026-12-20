@@ -1,4 +1,4 @@
-import type { ChatDraft, DraftKey } from "./draft-store";
+import { draftKeyIdentity, type ChatDraft, type DraftKey } from "./draft-store";
 import { isBase64ImageWithinLimits } from "./image-attachments";
 
 /** One user submission, committed before either session creation or prompt dispatch. */
@@ -12,6 +12,7 @@ export interface PendingPrompt {
   command: Record<string, unknown>;
   draftKey?: DraftKey;
   draft?: Omit<ChatDraft, "images">;
+  handled?: boolean;
   subprojectId?: string;
   subprojectAssigned?: boolean;
   phase: "saved" | "creating" | "sending" | "unknown" | "rejected" | "admitted";
@@ -20,18 +21,45 @@ export interface PendingPrompt {
   createdAt: number;
 }
 
-export type PendingPromptSummary = Pick<PendingPrompt, "id" | "peer" | "sessionId" | "draftKey" | "phase" | "error" | "subprojectId" | "subprojectAssigned"> & {
-  createCwd?: string;
+export type PendingPromptSummary = Pick<PendingPrompt, "id" | "peer" | "sessionId" | "draftKey" | "phase" | "error" | "cancelRequested" | "subprojectId" | "subprojectAssigned"> & {
+  draftIntentId?: string;
   preview: string;
 };
 
 function summarize(prompt: PendingPrompt): PendingPromptSummary {
   return { id: prompt.id, peer: prompt.peer, phase: prompt.phase,
     ...(prompt.sessionId ? { sessionId: prompt.sessionId } : {}), ...(prompt.draftKey ? { draftKey: prompt.draftKey } : {}),
-    ...(typeof prompt.create?.cwd === "string" ? { createCwd: prompt.create.cwd } : {}),
+    ...(prompt.draft?.intentId ? { draftIntentId: prompt.draft.intentId } : {}),
     ...(prompt.subprojectId ? { subprojectId: prompt.subprojectId } : {}),
-    ...(prompt.subprojectAssigned ? { subprojectAssigned: true } : {}), ...(prompt.error ? { error: prompt.error } : {}),
+    ...(prompt.subprojectAssigned ? { subprojectAssigned: true } : {}), ...(prompt.cancelRequested ? { cancelRequested: true } : {}),
+    ...(prompt.error ? { error: prompt.error } : {}),
     preview: typeof prompt.command.message === "string" ? prompt.command.message.slice(0, 120) : "" };
+}
+
+function hasDraftContent(draft: ChatDraft | null | undefined): boolean {
+  return Boolean(draft && (draft.value || draft.images.length || draft.quotes?.length || draft.pendingSubmission));
+}
+
+export interface PendingPromptDraftMatchOptions {
+  /** Explicit recovery may open an unowned entry only in an empty composer. */
+  allowEmptyCurrentDraft?: boolean;
+}
+
+export function pendingPromptMatchesDraft(
+  prompt: Pick<PendingPrompt, "draftKey" | "draft"> | Pick<PendingPromptSummary, "draftKey" | "draftIntentId">,
+  currentDraftKey: DraftKey | null | undefined,
+  currentDraft: ChatDraft | null | undefined,
+  options: PendingPromptDraftMatchOptions = {},
+): boolean {
+  if (prompt.draftKey && (!currentDraftKey || draftKeyIdentity(prompt.draftKey) !== draftKeyIdentity(currentDraftKey))) return false;
+  if (options.allowEmptyCurrentDraft && !hasDraftContent(currentDraft)) return true;
+  const promptIntent = "draftIntentId" in prompt
+    ? prompt.draftIntentId
+    : (prompt as Pick<PendingPrompt, "draftKey" | "draft">).draft?.intentId;
+  // A stable workspace key locates a draft but does not own a submission.
+  // Automatic recovery therefore requires the exact current intent; entries
+  // without one are legacy data and stay manual-only.
+  return Boolean(promptIntent && currentDraft?.intentId && promptIntent === currentDraft.intentId);
 }
 
 const DATABASE = "pi-web-prompt-outbox";
@@ -42,7 +70,7 @@ function openOutbox(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === "undefined") return reject(new Error("IndexedDB is unavailable"));
     let blocked = false;
-    const request = indexedDB.open(DATABASE, 3);
+    const request = indexedDB.open(DATABASE, 4);
     request.onupgradeneeded = () => {
       const upgrade = request.transaction;
       if (!upgrade) throw new Error("Prompt outbox upgrade is unavailable");
@@ -50,14 +78,14 @@ function openOutbox(): Promise<IDBDatabase> {
         ? upgrade.objectStore(STORE)
         : request.result.createObjectStore(STORE, { keyPath: "id" });
       if (!store.indexNames.contains("intent")) store.createIndex("intent", "intentKey", { unique: true });
-      if (!request.result.objectStoreNames.contains(SUMMARIES)) {
-        const summaries = request.result.createObjectStore(SUMMARIES, { keyPath: "id" });
-        const cursor = store.openCursor();
-        cursor.onsuccess = () => {
-          const current = cursor.result;
-          if (current) { summaries.put(summarize(current.value as PendingPrompt)); current.continue(); }
-        };
-      }
+      const summaries = request.result.objectStoreNames.contains(SUMMARIES)
+        ? upgrade.objectStore(SUMMARIES)
+        : request.result.createObjectStore(SUMMARIES, { keyPath: "id" });
+      const cursor = store.openCursor();
+      cursor.onsuccess = () => {
+        const current = cursor.result;
+        if (current) { summaries.put(summarize(current.value as PendingPrompt)); current.continue(); }
+      };
     };
     request.onsuccess = () => { if (blocked) request.result.close(); else resolve(request.result); };
     request.onerror = () => reject(request.error ?? new Error("Prompt outbox could not be opened"));
@@ -161,4 +189,18 @@ export function updatePendingPrompt(id: string, update: (prompt: PendingPrompt) 
 
 export function removePendingPrompt(id: string): Promise<void> {
   return transaction("readwrite", (store, _done, _fail, summaries) => { store.delete(id); summaries.delete(id); });
+}
+
+/** Remove a terminal rejection without deleting a newer admitted/reconciled attempt. */
+export function removeRejectedPendingPrompt(id: string): Promise<boolean> {
+  return transaction("readwrite", (store, done, _fail, summaries) => {
+    const request = store.get(id);
+    request.onsuccess = () => {
+      const prompt = request.result as PendingPrompt | undefined;
+      if (!prompt || prompt.phase !== "rejected") { done(false); return; }
+      store.delete(id);
+      summaries.delete(id);
+      done(true);
+    };
+  });
 }

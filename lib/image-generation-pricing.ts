@@ -1,12 +1,13 @@
 import { priceTokenUsages } from "./billing";
 import { officialImageProviderForModel } from "./official-image-pricing";
-import { loadImageGenerationPackage } from "./image-generation-package";
+import { loadImageGenerationPackage, type GenerationPublicPricingFallback } from "./image-generation-package";
 
 export interface ImageGenerationQuote {
   status: "available" | "unavailable";
   model: string;
-  source?: "apimart" | "laozhang" | "openai" | "google";
+  source?: "apimart" | "laozhang" | "openai" | "google" | "manual";
   fetchedAt: string;
+  effectiveAt?: string;
   unit?: "image" | "call" | "million-tokens";
   rows: { name: string; amount: number; unit?: "image" | "call" | "million-tokens" }[];
   group?: string;
@@ -22,6 +23,23 @@ function object(value: unknown): value is Record<string, unknown> {
 
 function amount(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function manualFallbackQuote(
+  unavailable: ImageGenerationQuote,
+  fallback: GenerationPublicPricingFallback | undefined,
+): ImageGenerationQuote {
+  if (!fallback || !fallback.rows.length || !fallback.source.trim()) return unavailable;
+  return {
+    ...unavailable,
+    status: "available",
+    source: "manual",
+    unit: fallback.unit,
+    rows: fallback.rows.map((row) => ({ ...row })),
+    group: fallback.source,
+    ...(fallback.sourceUrl ? { sourceUrl: fallback.sourceUrl } : {}),
+    ...(fallback.effectiveAt ? { effectiveAt: fallback.effectiveAt } : {}),
+  };
 }
 
 /** Only payable fields enter display quotes; list prices and precharges are not rates. */
@@ -67,8 +85,16 @@ export function apimartPriceRows(data: Record<string, unknown>): Pick<ImageGener
 }
 
 /** Public display quotes never price historical calls or receive account credentials. */
-export async function imageGenerationQuote(baseUrl: string, model: string, fetcher: typeof fetch = fetch, refresh = false, providerName?: string): Promise<ImageGenerationQuote> {
+export async function imageGenerationQuote(
+  baseUrl: string,
+  model: string,
+  fetcher: typeof fetch = fetch,
+  refresh = false,
+  providerName?: string,
+  manualFallback?: GenerationPublicPricingFallback,
+): Promise<ImageGenerationQuote> {
   const unavailable: ImageGenerationQuote = { status: "unavailable", model, fetchedAt: new Date().toISOString(), rows: [] };
+  const fallback = () => manualFallbackQuote(unavailable, manualFallback);
   let provider: "apimart" | "laozhang" | "openai" | "google";
   let endpoint: URL | undefined;
   const officialProvider = officialImageProviderForModel(providerName, model);
@@ -78,7 +104,7 @@ export async function imageGenerationQuote(baseUrl: string, model: string, fetch
     } else {
       const base = new URL(baseUrl);
       if (base.protocol !== "https:" || base.username || base.password || base.port || !/^\/v1\/?$/.test(base.pathname)
-          || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(model)) return unavailable;
+          || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(model)) return fallback();
       if (base.hostname === "api.apimart.ai") {
         provider = "apimart";
         endpoint = new URL("/api/pricing/model", base);
@@ -88,10 +114,11 @@ export async function imageGenerationQuote(baseUrl: string, model: string, fetch
         endpoint = new URL("/api/pricing", base);
       } else if (base.hostname === "api.openai.com" && loadImageGenerationPackage().OPENAI_IMAGE_MODELS.includes(model)) {
         provider = "openai";
-      } else return unavailable;
+      } else return fallback();
     }
-  } catch { return unavailable; }
-  const key = `${provider}/${model}`;
+  } catch { return fallback(); }
+  const fallbackKey = manualFallback ? JSON.stringify(manualFallback) : "";
+  const key = `${provider}/${model}/${fallbackKey}`;
   const previous = cache.get(key);
   if (!refresh && previous && previous.expires > Date.now()) return previous.quote;
   const quote = (async (): Promise<ImageGenerationQuote> => {
@@ -108,33 +135,34 @@ export async function imageGenerationQuote(baseUrl: string, model: string, fetch
           const value = row?.pricing.configured && row.cost ? row.cost.total : undefined;
           return amount(value) ? [{ name: spec.name, amount: value }] : [];
         });
-        if (!rows.length) return unavailable;
+        if (!rows.length) return fallback();
         const source = rates.find((row) => row.pricing.source)?.pricing.source?.split(";")[0];
         return { ...unavailable, status: "available", source: provider, unit: "million-tokens", group: "Standard · genai-prices",
           rows, ...(source ? { sourceUrl: source } : {}) };
       }
       const res = await fetcher(endpoint!, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(5_000), cache: "no-store" });
-      if (!res.ok) return unavailable;
+      if (!res.ok) return fallback();
       const payload: unknown = await res.json();
-      if (!object(payload) || payload.success !== true) return unavailable;
+      if (!object(payload) || payload.success !== true) return fallback();
       if (provider === "laozhang") {
         const row = Array.isArray(payload.data) ? payload.data.find((item) => object(item) && item.model_name === model) : undefined;
         // Expression/tier billing may also carry a model_price used only for precharge.
-        if (!object(row) || row.quota_type !== 1 || row.billing_mode || !amount(row.model_price)) return unavailable;
+        if (!object(row) || row.quota_type !== 1 || row.billing_mode || !amount(row.model_price)) return fallback();
         return { ...unavailable, status: "available", source: provider, unit: "call", group: "default", rows: [{ name: "default", amount: row.model_price }] };
       }
-      if (!object(payload.data)) return unavailable;
+      if (!object(payload.data)) return fallback();
       const data = payload.data;
       const display = apimartPriceRows(data);
-      if (!display) return unavailable;
+      if (!display) return fallback();
       const group = display.unit === "million-tokens" && object(data.pricing) && typeof data.pricing.group === "string"
         ? data.pricing.group : "Gold/default";
       return { ...unavailable, ...display, status: "available", source: provider, sourceUrl: endpoint!.href, group };
-    } catch { return unavailable; }
+    } catch { return fallback(); }
   })();
   if (cache.size >= 100) cache.delete(cache.keys().next().value!);
   cache.set(key, { expires: Date.now() + 5 * 60_000, quote });
   const result = await quote;
   if (result.status === "unavailable" && cache.get(key)?.quote === quote) cache.set(key, { expires: Date.now() + 10_000, quote });
+  if (result.source === "manual" && cache.get(key)?.quote === quote) cache.set(key, { expires: Date.now() + 30_000, quote });
   return result;
 }

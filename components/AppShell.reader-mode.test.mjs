@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
 import { resolveAgentExecutionContext, resolveMainlineFileContext } from "../lib/file-context.ts";
+import { sessionStorageScopeFor } from "../lib/session-storage-scope.ts";
 import { getFileTabId, openFileTab, replaceFileTab } from "./file-tab-state.ts";
 
 const appPath = process.env.READER_NAVIGATION_SOURCE || new URL("./AppShell.tsx", import.meta.url);
@@ -58,8 +59,6 @@ function harness({ mobile = false, cwd = "/project", embedded = false, parentRea
     embeddedSessionRequestTimerRef: { current: null },
     activeNewSessionDraftKeyRef: { current: null },
     remoteNewSessionDraftKeyRef: { current: null },
-    newSessionDraftInstanceRef: { current: 1 },
-    advanceNewDraftInstance: ref => ++ref.current,
     EMBEDDED_LAYOUT_STATE_EVENT: "pi-web:layout-state",
     EMBEDDED_PARENT_SIDEBAR_TOGGLE_EVENT: "pi-web:parent-sidebar-toggle",
     EMBEDDED_PARENT_SIDEBAR_REQUEST_EVENT: "pi-web:parent-sidebar-request",
@@ -174,6 +173,7 @@ function harness({ mobile = false, cwd = "/project", embedded = false, parentRea
     setFavoritesView: (value) => { state.favoritesView = typeof value === "function" ? value(state.favoritesView) : value; },
     setToDiscussView: (value) => { state.toDiscussView = typeof value === "function" ? value(state.toDiscussView) : value; },
     setToReviseView: (value) => { state.toReviseView = typeof value === "function" ? value(state.toReviseView) : value; },
+    setToVerifyView: (value) => { state.toVerifyView = typeof value === "function" ? value(state.toVerifyView) : value; },
     setCompletedView: (value) => { state.completedView = typeof value === "function" ? value(state.completedView) : value; },
     setActivitySidebarMode: (value) => { state.activitySidebarMode = typeof value === "function" ? value(state.activitySidebarMode) : value; },
     setEmbeddedSessionKey: (value) => { state.embeddedSessionKey = typeof value === "function" ? value(state.embeddedSessionKey) : value; },
@@ -233,6 +233,10 @@ function harness({ mobile = false, cwd = "/project", embedded = false, parentRea
     has: () => true,
     get: (target, key) => key === Symbol.unscopables ? undefined : key in target ? target[key] : globalThis[key] ?? key,
   });
+  state.resolveSessionNavigationScope = (current, navigation) => {
+    const membership = { archived: navigation?.archived ?? false, hidden: navigation?.hidden ?? current === "hidden", favorite: navigation?.favorite ?? current === "favorites", category: navigation?.category ?? (["to_discuss", "to_revise", "to_verify", "completed"].includes(current) ? current : undefined) };
+    return { membership, scope: navigation ? sessionStorageScopeFor(membership) : current ?? "normal" };
+  };
   const parentSetters = {
     setFixedConversationSidebarPreference: (value) => { parentState.fixedConversationSidebarPreference = typeof value === "function" ? value(parentState.fixedConversationSidebarPreference) : value; },
     setFixedConversationSidebarVisible: (value) => { parentState.fixedConversationSidebarVisible = typeof value === "function" ? value(parentState.fixedConversationSidebarVisible) : value; },
@@ -1412,7 +1416,7 @@ function navigationHarness(options = {}) {
   const h = harness(options);
   const s = h.state;
   Object.assign(s, {
-    toDiscussView: false, toReviseView: false, completedView: false,
+    toDiscussView: false, toReviseView: false, toVerifyView: false, completedView: false,
     sessionKey: 0,
     pendingTalkMapGhostConversionRef: { current: null }, pendingEmbeddedNewSessionRef: { current: null },
     activeProjectKeyRef: { current: null }, workspaceRestoreTokenRef: { current: 0 }, urlRestoreTokenRef: { current: 0 },
@@ -1432,6 +1436,7 @@ function navigationHarness(options = {}) {
     readDeviceUrlCache: () => null,
   });
   s.window.location = new URL("https://parent.test:30144/");
+  s.window.history = { state: null, replaceState: (_state, _title, value) => { s.window.location = new URL(value, s.window.location); } };
   s.router.replace = (value) => { s.window.location = new URL(value, s.window.location); };
   s.posted = [];
   s.alerts = [];
@@ -1517,6 +1522,24 @@ test("navigation: local new then existing session drops old iframe and remote sl
   assert.deepEqual(s.posted, []);
 });
 
+test("navigation: opening an archived session preserves the current document and workspace", () => {
+  const h = navigationHarness();
+  const s = h.state;
+  s.window.location = new URL("https://parent.test:30144/?view=archived");
+  s.window.location.assign = () => { throw new Error("an archive click must not reload the document"); };
+  s.applyActivityArchiveView = (url) => url.searchParams.set("view", "archived");
+  const openFiles = s.fileTabs;
+  const item = localItem("archived-session");
+  item.session.archived = true;
+  s.handleOpenActivitySession(item, "needle", "device-1");
+  assert.equal(s.selectedSession.id, "archived-session");
+  assert.equal(s.highlightTerm, "needle");
+  assert.equal(s.window.location.searchParams.get("view"), "archived");
+  assert.equal(s.window.location.searchParams.get("session"), "archived-session");
+  assert.equal(s.window.location.searchParams.get("hl"), "needle");
+  assert.strictEqual(s.fileTabs, openFiles);
+});
+
 test("navigation: selecting the same local session clears stale owner before the no-remount return", () => {
   const h = navigationHarness();
   const s = h.state;
@@ -1543,7 +1566,7 @@ test("navigation: local device link restores active and archived sessions in the
     assert.equal(s.remoteSession, null);
     assert.equal(s.embeddedReaderUrl, null);
     assert.equal(s.highlightTerm, "needle");
-    assert.deepEqual(calls, ["/api/sessions?sessionId=local-session"]);
+    assert.deepEqual(calls, ["/api/sessions?sessionId=local-session&includeHidden=1"]);
   }
 });
 
@@ -1633,7 +1656,7 @@ test("navigation: mount restore releases pending and subsequent remote navigatio
 });
 
 test("navigation: collection click and restore keep scope session and search through URL synchronization", async () => {
-  for (const scope of ["hidden", "favorites", "to_discuss", "to_revise", "completed"]) {
+  for (const scope of ["hidden", "favorites", "to_discuss", "to_revise", "to_verify", "completed"]) {
     for (const restore of [false, true]) {
       const h = navigationHarness();
       const s = h.state;
@@ -1646,6 +1669,7 @@ test("navigation: collection click and restore keep scope session and search thr
         s.favoritesView = scope === "favorites";
         s.toDiscussView = scope === "to_discuss";
         s.toReviseView = scope === "to_revise";
+        s.toVerifyView = scope === "to_verify";
         s.completedView = scope === "completed";
         s.handleOpenActivitySession(localItem(), "needle");
       }
@@ -1715,7 +1739,7 @@ test("URL and list restore share one in-flight direct session lookup", async () 
   let calls = 0;
   globalThis.fetch = async (input) => {
     calls += 1;
-    assert.equal(String(input), "/api/sessions?sessionId=restore-session");
+    assert.equal(String(input), "/api/sessions?sessionId=restore-session&includeHidden=1");
     await new Promise(resolve => setImmediate(resolve));
     return { ok: true, async json() { return { sessions: [{ id: "restore-session", cwd: "/fixture" }] }; } };
   };

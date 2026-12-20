@@ -102,8 +102,8 @@ test("resource scope labels share the sub-agent presentation", async () => {
 });
 
 test("settings switches share the 36 by 20 agent detail size", async () => {
-  const track = cssSource.match(/\.config-switch \{([^}]+)\}/)?.[1];
-  const knob = cssSource.match(/\.config-switch-knob \{([^}]+)\}/)?.[1];
+  const track = cssSource.match(/(?:^|\n)\.config-switch \{([^}]+)\}/)?.[1];
+  const knob = cssSource.match(/(?:^|\n)\.config-switch-knob \{([^}]+)\}/)?.[1];
   assert.match(track, /width: 36px/);
   assert.match(track, /height: 20px/);
   assert.match(knob, /width: 14px/);
@@ -113,7 +113,7 @@ test("settings switches share the 36 by 20 agent detail size", async () => {
   assert.match(cssSource, /\.config-switch\[aria-checked="true"\] \.config-switch-knob \{\s*transform: translateX\(16px\)/);
   assert.match(cssSource, /\.config-switch::before \{[^}]*inset: -12px -4px/);
   assert.doesNotMatch(cssSource, /\.config-switch\.is-small/);
-  for (const [panel, count] of [["GeneralConfig", 7], ["AgentsConfig", 2], ["PluginsConfig", 2]]) {
+  for (const [panel, count] of [["GeneralConfig", 7], ["AgentsConfig", 3], ["PluginsConfig", 2]]) {
     const source = await readFile(new URL(`./${panel}.tsx`, import.meta.url), "utf8");
     assert.equal((source.match(/<ConfigSwitch\b/g) ?? []).length, count, panel);
     assert.doesNotMatch(source, /opacity: 0, width: 0, height: 0|function Toggle\(/);

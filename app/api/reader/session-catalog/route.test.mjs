@@ -15,12 +15,13 @@ import { isHiddenRelation } from "../../../../lib/session-family.ts";
 import { pendingArchiveSessionIds } from "../../../../lib/session-archive-visibility.ts";
 import { isSessionArchiveIntentView } from "../../../../lib/session-activity-types.ts";
 const { isHiddenInState } = await createJiti(import.meta.url).import("../../../../lib/hidden-state.ts");
+const { compactSessionListInfo } = await createJiti(import.meta.url).import("../../../../lib/session-list-payload.ts");
 
 const base = new URL("../../session-runs/route.ts", import.meta.url);
 const source = await readFile(base, "utf8");
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
 
-function fixture({ versioned = false, failedMetadata, withProject = false, sessions = [], hiddenSessions = [], hiddenProjects = [], favoriteSessions = [], peerSessions = [], categories = { to_discuss: [], to_revise: [], completed: [] }, siblingExecution = { execution: {}, complete: true }, peerUrl = "http://peer", boundPort, onListAll, onFetch } = {}) {
+function fixture({ versioned = false, failedMetadata, withProject = false, sessions = [], hiddenSessions = [], hiddenProjects = [], favoriteSessions = [], peerSessions = [], categories = { to_discuss: [], to_revise: [], to_verify: [], completed: [] }, siblingExecution = { execution: {}, complete: true }, peerUrl = "http://peer", boundPort, onListAll, onFetch } = {}) {
   let runtimeSeq = 0;
   let restores = 0;
   const listOptions = [];
@@ -42,7 +43,7 @@ function fixture({ versioned = false, failedMetadata, withProject = false, sessi
   };
   const dependencies = {
     "@/lib/catalog-metadata": {readCatalogMetadata},
-    "@/lib/session-archive-intent": { listArchiveIntents: () => [] },
+    "@/lib/session-archive-intent": { listSessionMoveIntents: () => [], projectSessionMoveIntent: intent => ({ ...intent, operation: intent.destination ?? "archive" }) },
     "@/lib/session-archive-visibility": { pendingArchiveSessionIds },
     "@/lib/session-activity-types": { isSessionArchiveIntentView },
     "@/lib/session-channel-control": { readSiblingExecution: async () => siblingExecution },
@@ -54,6 +55,7 @@ function fixture({ versioned = false, failedMetadata, withProject = false, sessi
     "@/lib/session-run-projection": {projectSessionRuns},
     "@/lib/activity-peers": { readActivityConfig: () => ({device:{id:"local"},peers:[{id:"peer",name:"peer",url:peerUrl}]}), localDeviceIdentity: () => ({id:"local",name:"local",online:true}), configuredPeerList: config => config.peers, peerUrlForChannel },
     "@/lib/session-tail-reader": { getSessionTailReadAsync: async () => undefined },
+    "@/lib/session-list-payload": { compactSessionListInfo },
     "@/lib/session-list-scanner": { recordScannedSessionActivityMetadata: () => {} },
     "@/lib/session-reader": {
       readSessionCatalogRows: async (archived, options) => {
@@ -83,7 +85,7 @@ function fixture({ versioned = false, failedMetadata, withProject = false, sessi
     "@/lib/subproject-state": { applySubprojectAssignments: (sessions) => sessions, listSubprojects: () => [], listSubprojectSortSettings: () => [] },
     "@/lib/session-category-state": { filterSessionsByCategory, sessionCategoryFromState, readSessionCategoryState: () => categories },
     "@/lib/session-storage-scope": { isSessionStorageCategory, sessionStorageScopeFor },
-    "@/lib/session-recap": {}, "@/lib/user-question": {}, "@/lib/perf": { startServerPerf: () => null },
+    "@/lib/session-recap-branch": { readEffectiveSessionRecap: async () => undefined }, "@/lib/user-question": {}, "@/lib/perf": { startServerPerf: () => null },
   };
   const fixtureModule = { exports: {} };
   const fakeFetch = async (url, init) => {
@@ -149,7 +151,7 @@ test("legacy peer contract is incomplete and never retried through the unsafe ro
   assert.equal(body.schemaVersion, 1);
   assert.ok(Array.isArray(body.devices));
   assert.ok(Array.isArray(body.sessions));
-  assert.equal(body.devices.find((d) => d.id === "peer").online, false);
+  assert.equal(body.devices.find((d) => d.id === "peer").online, true);
   assert.equal(f.fetches.length, 1);
   assert.equal(f.restores(), 0);
 });
@@ -160,7 +162,7 @@ test("catalog rejects peer responses with a missing or mismatched device identit
     const response = await f.GET(new Request("http://localhost/api/session-runs?observeOnly=1"));
     assert.equal(response.status, 200);
     const body = await response.json();
-    assert.equal(body.devices.find((device) => device.id === "peer").online, false);
+    assert.equal(body.devices.find((device) => device.id === "peer").online, true);
     assert.deepEqual(body.sessions, []);
   }
 });
@@ -209,17 +211,18 @@ test("catalog remains available with visible decorative errors but withholds pro
 });
 
 test("real catalog route applies one category priority to overlapping persisted assignments", async () => {
-  const sessions = ["overlap-discuss", "overlap-revise", "done", "ordinary"].map(id => ({
+  const sessions = ["overlap-discuss", "overlap-revise", "overlap-verify", "done", "ordinary"].map(id => ({
     id, path: `/fixture/${id}.jsonl`, cwd: "/fixture", modified: "2026-10-19T00:00:00.000Z",
   }));
   const categories = {
     to_discuss: ["overlap-discuss"],
     to_revise: ["overlap-discuss", "overlap-revise"],
-    completed: ["overlap-discuss", "overlap-revise", "done"],
+    to_verify: ["overlap-discuss", "overlap-revise", "overlap-verify"],
+    completed: ["overlap-discuss", "overlap-revise", "overlap-verify", "done"],
   };
   const f = fixture({ sessions, categories });
   const observed = [];
-  for (const [scope, expectedId] of [["to_discuss", "overlap-discuss"], ["to_revise", "overlap-revise"], ["completed", "done"], ["local", "ordinary"]]) {
+  for (const [scope, expectedId] of [["to_discuss", "overlap-discuss"], ["to_revise", "overlap-revise"], ["to_verify", "overlap-verify"], ["completed", "done"], ["local", "ordinary"]]) {
     const response = await f.GET(new Request(`http://localhost/api/session-runs?scope=${scope}&observeOnly=1`));
     assert.equal(response.status, 200);
     const body = await response.json();
@@ -234,11 +237,11 @@ test("real catalog route applies one category priority to overlapping persisted 
 
 
 test("completion view observes all storage categories without changing sidebar ownership or restoring jobs", async () => {
-  const sessions = ["ordinary", "hidden", "favorite", "discuss", "revise", "done"].map(id => ({
+  const sessions = ["ordinary", "hidden", "favorite", "discuss", "revise", "verify", "done"].map(id => ({
     id, path: `/fixture/${id}.jsonl`, cwd: "/fixture", modified: "2026-10-23T00:00:00Z",
   }));
   const f = fixture({ sessions, hiddenSessions: ["hidden"], favoriteSessions: ["favorite"],
-    categories: { to_discuss: ["discuss"], to_revise: ["revise"], completed: ["done"] } });
+    categories: { to_discuss: ["discuss"], to_revise: ["revise"], to_verify: ["verify"], completed: ["done"] } });
   const completion = await (await f.GET(new Request("http://localhost/api/session-runs?scope=local&view=completion"))).json();
   assert.equal(completion.view, "completion");
   assert.equal(completion.observation.readOnly, true);
@@ -246,7 +249,7 @@ test("completion view observes all storage categories without changing sidebar o
   assert.equal(f.restores(), 0);
   assert.deepEqual(completion.sessions.map(item => item.session.id).sort(), sessions.map(session => session.id).sort());
   for (const [scope, expected] of [["local", "ordinary"], ["hidden", "hidden"], ["favorites", "favorite"],
-    ["to_discuss", "discuss"], ["to_revise", "revise"], ["completed", "done"]]) {
+    ["to_discuss", "discuss"], ["to_revise", "revise"], ["to_verify", "verify"], ["completed", "done"]]) {
     const body = await (await f.GET(new Request(`http://localhost/api/session-runs?scope=${scope}&local=1&observeOnly=1`))).json();
     assert.equal(body.view, undefined);
     assert.deepEqual(body.sessions.map(item => item.session.id), [expected]);
@@ -266,7 +269,7 @@ test("completion view forwards its read-only proof to peers and refuses older in
   assert.equal(f.restores(), 0);
   f.legacyCompletionPeer();
   const legacy = await (await f.GET(new Request("http://localhost/api/session-runs?scope=all&view=completion&refresh=1"))).json();
-  assert.equal(legacy.devices.find(device => device.id === "peer").online, false);
+  assert.equal(legacy.devices.find(device => device.id === "peer").online, true);
   assert.deepEqual(legacy.sessions, []);
   assert.equal(f.fetches.length, 2, "no fallback to a mutating or category-filtered route");
 });

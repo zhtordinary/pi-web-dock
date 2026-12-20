@@ -3,6 +3,7 @@ import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentUsage, SessionEntry } from "./types";
 import { withTranscriptNotices, type TranscriptNotice } from "./transcript-notices";
+import { isSyntheticAgyBridgeUsage, type AssistantUsageCandidate } from "./turn-usage";
 
 // The notices pi's TUI shows when `notices.cacheMisses` is on, derived
 // from session entries so a reload, a reconnect or an older page shows the same
@@ -64,6 +65,7 @@ function assistantMessageOf(entry: SessionEntry): UsageMessage | undefined {
   if (entry.type !== "message") return undefined;
   const message = entry.message as unknown as Record<string, unknown>;
   if (message.role !== "assistant" || !isUsage(message.usage)) return undefined;
+  if (isSyntheticAgyBridgeUsage(message as AssistantUsageCandidate)) return undefined;
   return message as unknown as UsageMessage;
 }
 
@@ -304,6 +306,7 @@ export function collectLiveAssistantNotices(
 ): TranscriptNotice[] {
   if (!isRecord(message) || message.role !== "assistant" || !isUsage(message.usage)) return [];
   if (message.stopReason === "aborted" || message.stopReason === "error") return [];
+  if (isSyntheticAgyBridgeUsage(message as AssistantUsageCandidate)) return [];
   const isThis = (entry: SessionEntry) => entry.type === "message" && (entry.message as unknown) === message;
   const assistant = message as unknown as UsageMessage;
   const notices: TranscriptNotice[] = [];

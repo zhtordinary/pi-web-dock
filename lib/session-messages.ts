@@ -9,6 +9,8 @@ export type { SessionPeerDetails, SessionPeerMessage } from "./session-peer-mess
 export type MessageIdentity = {
   deviceId: string;
   deviceName: string;
+  /** Optional configured Reader URL used when opening a remote sender session. */
+  deviceUrl?: string | null;
   sessionId: string;
   sessionFile: string | null;
   title: string | null;

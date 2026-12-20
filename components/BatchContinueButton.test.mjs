@@ -24,7 +24,8 @@ function evaluate(node, context) {
   }).outputText, context);
 }
 
-test("the batch button shares candidate helpers, live events and activity refresh", () => {
+test("the batch button inventories every active storage scope", () => {
+  assert.match(source, /"\/api\/session-runs\?scope=all&view=completion"/);
   assert.match(source, /filterContinuableSessions\(data\?\.sessions\)/);
   assert.match(source, /continueAllSessions\(sessions, localDeviceId\)/);
   assert.match(source, /openReaderEventSource\(\["activity", "running", "peer_state"\]\)/);

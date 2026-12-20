@@ -37,21 +37,22 @@ import type { SchedulerState } from "@/lib/continue-logic";
 import { AgentCommandError, isPromptRejectedError, sendAgentCommand, SESSION_RESOURCES_RELOADED_EVENT } from "@/lib/agent-client";
 import { missingCwdFromBody } from "@/lib/missing-cwd";
 import { BranchNavigation, canWriteBranch, isBranchPositionError, promptWritePosition } from "@/lib/branch-navigation";
-import { listPendingPromptSummaries, pendingPromptDraft, promptIntentKey, readPendingPrompt, reservePendingPrompt, removePendingPrompt, updatePendingPrompt, type PendingPrompt, type PendingPromptSummary } from "@/lib/prompt-outbox";
+import { listPendingPromptSummaries, pendingPromptDraft, pendingPromptMatchesDraft, promptIntentKey, readPendingPrompt, reservePendingPrompt, removePendingPrompt, removeRejectedPendingPrompt, updatePendingPrompt, type PendingPrompt, type PendingPromptSummary } from "@/lib/prompt-outbox";
 import { submitSavedPrompt } from "@/lib/prompt-submission";
 import { apiPathForPeer } from "@/lib/file-api";
 import type { QuestionAnalysisPromptMetadata } from "@/lib/question-analysis";
 import { markSessionDialogInteracted } from "@/hooks/useAudio";
-import { draftKeyIdentity, getDraft, setDraft, rekeyDraft, restoreDraftSubmission, historyDraftKey, sessionDraftKey, type DraftKey, type ChatDraft, type ChatDraftImage, type HistoryEditDraft } from "@/lib/draft-store";
+import { consumeSubmittedDraft, draftKeyIdentity, getDraft, getDraftPersistenceIssue, setDraft, rekeyDraft, restoreDraftSubmission, historyDraftKey, sessionDraftKey, type DraftKey, type ChatDraft, type ChatDraftImage, type HistoryEditDraft } from "@/lib/draft-store";
 import { getPreferredToolPreset, setPreferredToolPreset } from "@/lib/tool-preset-preference";
 import { CONFIGURED_TOOL_PRESET, getPresetFromToolNames, getToolNamesForPreset, type ToolEntry, type ToolPreset } from "@/lib/tool-presets";
 import type { ModelErrorInfo, ModelListEntry } from "@/lib/models-cache";
 import { resolveDefaultThinkingLevel } from "@/lib/thinking-level";
-import { allowsResponseSpeed, fastModeStatusForCapabilities, type FastModeSelection, type FastModeStatus } from "@/lib/fast-mode";
+import { fastModeStatusForCapabilities, normalizeFastModeSelection, type FastModeSelection, type FastModeStatus } from "@/lib/fast-mode";
 import type { CompactionContextInfo, SessionStatsInfo } from "@/lib/pi-types";
 import type { SessionTimingInfo } from "@/lib/session-timing";
 import type { RuntimeInspection } from "@/lib/runtime-inspection";
 import { summarizeCompactionCosts, type SessionCompactionCost } from "@/lib/session-cost";
+import { isSyntheticAgyBridgeUsage } from "@/lib/turn-usage";
 import { ensureSessionCost, invalidateSessionDetails } from "@/lib/session-details-client";
 import { sendTransientSessionCommand } from "@/lib/session-runtime";
 import { useSessionDetails } from "@/hooks/useSessionDetails";
@@ -65,6 +66,7 @@ const EMPTY_COMPACTION_CONTEXTS: Record<string, CompactionContextInfo> = {};
 import { AgentEventConnection } from "@/lib/agent-event-connection";
 import { agentEndErrorMessage, agentEndWasAborted, isNestedToolExecutionEvent } from "@/lib/agent-event-wire";
 import { isSessionPeerAgentMessage } from "@/lib/session-peer-message";
+import { isSubagentWakeMessage } from "@/lib/session-hover-preview";
 import { getToolExecutionProgress } from "@/lib/tool-execution-progress";
 import { CODEMODE_TOOL_NAME, getCodemodeProgress } from "@/lib/codemode-view";
 import { bareMcpOpensSettings } from "@/lib/mcp-command";
@@ -73,7 +75,6 @@ import {
   enqueueExtensionUiRequest,
   removeExtensionUiRequest,
   retainExtensionUiRequests,
-  upsertExtensionUiRequest,
 } from "@/lib/extension-ui-queue";
 import { shouldShowScrollToLatest } from "@/lib/chat-lazy-load";
 import {
@@ -87,13 +88,14 @@ import {
   getQueueRecallOperation,
   beginQueueRecallOperation,
   markQueueRecallRestored,
-  assertUserQueueRecall,
+  isUserQueuedItem,
   clearQueueRecallOperation,
   savePendingQueueRecall,
   clearPendingQueueRecall,
   queuedImageCount,
   readQueuedDraftState,
   recalledQueuedDrafts,
+  type QueuedDraftKind,
   type QueuedDraftState,
   type QueuedDraftSummary,
 } from "@/lib/queued-draft";
@@ -187,6 +189,8 @@ type AgentStateResponse = {
   extensionStatuses?: ExtensionStatusItem[];
   extensionUsages?: ExtensionUsageItem[];
   extensionWidgets?: ExtensionWidgetItem[];
+  extensionHeader?: string[] | null;
+  extensionFooter?: string[] | null;
   editorSuggestion?: string | null;
   queuedMessages?: { steering?: string[]; followUp?: string[] } | null;
   queueSnapshot?: QueuedDraftState | null;
@@ -217,7 +221,6 @@ function optimisticUserMessage(message: string, images?: readonly PromptImage[])
 export interface QueuedMessages {
   recallPending?: boolean;
   recallState?: "idle" | "recalling" | "confirming" | "confirm_retry" | "server_copy";
-  recallBlocked?: "too_many_images" | "non_user";
   recovery?: QueueRecoveryView;
   steering: QueuedDraftSummary[];
   followUp: QueuedDraftSummary[];
@@ -225,11 +228,10 @@ export interface QueuedMessages {
 
 function normalizeQueuedMessages(snapshot: QueuedDraftState | null, legacy?: { steering?: string[]; followUp?: string[] } | null): QueuedMessages {
   if (snapshot) return {
-    steering: snapshot.steering.map(({ itemId, text, hasImages }) => ({ itemId, text, hasImages })),
-    followUp: snapshot.followUp.map(({ itemId, text, hasImages }) => ({ itemId, text, hasImages })),
+    steering: snapshot.steering.map(({ itemId, role, customType, text, hasImages, source }) => ({ itemId, role, customType, text, hasImages, ...(source ? { source } : {}) })),
+    followUp: snapshot.followUp.map(({ itemId, role, customType, text, hasImages, source }) => ({ itemId, role, customType, text, hasImages, ...(source ? { source } : {}) })),
   };
-  // Older peers remain readable, but their text-only queues cannot be recalled
-  // safely: handleRecallQueue refuses to mutate without an identity snapshot.
+  // Text-only queues remain readable but cannot be mutated safely without item identities.
   return {
     steering: (legacy?.steering ?? []).map(text => ({ text, hasImages: false })),
     followUp: (legacy?.followUp ?? []).map(text => ({ text, hasImages: false })),
@@ -237,7 +239,6 @@ function normalizeQueuedMessages(snapshot: QueuedDraftState | null, legacy?: { s
 }
 
 type ExtensionUiDialogRequest = Extract<ExtensionUiRequest, { method: "select" | "confirm" | "input" | "editor" }>;
-type ExtensionUiCustomRequest = Extract<ExtensionUiRequest, { method: "custom" }>;
 export type NoticeType = "info" | "success" | "warning" | "error";
 
 export type NoticeItem = {
@@ -299,6 +300,7 @@ export interface UseAgentSessionOptions {
   newSessionDraftKey: string | null;
   onAgentEnd?: (serverRunId?: string) => void;
   onAgentError?: (serverUnattended?: boolean, serverRunId?: string) => void;
+  onSessionInfoChanged?: () => void;
   onAttentionNeeded?: (request: BlockingExtensionUiRequest) => void;
   onSessionCreated?: (session: SessionInfo, sourceDraftKey: string) => void;
   onSessionReady?: (busy: boolean) => void;
@@ -312,7 +314,6 @@ export interface UseAgentSessionOptions {
   /** Registers an action that lazily starts the session and returns its system prompt. */
   onSystemPromptLoaderChange?: (loader: (() => Promise<void>) | null) => void;
   onSessionStatsPanelOpen?: () => void;
-  sessionStatsRefreshRef?: { current: (() => Promise<void>) | null };
   /** Opens Settings on a section; a bare `/mcp` the built-in MCP extension owns opens Settings › MCP. */
   onOpenSettings?: (section: SettingsSection) => void;
   setToolPreset?: (preset: ToolPreset) => void;
@@ -452,7 +453,7 @@ export interface ChatInputHandle {
   prependQueuedDraft: (text: string, images: ChatDraftImage[], operationId?: string) => boolean;
   addImages: (files: File[]) => void;
   rekeyDraft: (previousKey: DraftKey, nextKey: DraftKey) => void;
-  restoreSubmission: (text: string, images?: Array<{ data: string; mimeType: string }>, targetDraftKey?: DraftKey, quotes?: ChatDraft["quotes"]) => void;
+  restoreSubmission: (text: string, images?: Array<{ data: string; mimeType: string }>, targetDraftKey?: DraftKey, quotes?: ChatDraft["quotes"], intentId?: string) => boolean;
   restorePendingDraft?: (draft: ChatDraft) => boolean;
   confirmPendingDraft?: (draft: ChatDraft) => boolean;
 }
@@ -520,8 +521,8 @@ export function createPromptCompletionDeduper() {
 export function useAgentSession(opts: UseAgentSessionOptions) {
   const { t } = useI18n();
   const {
-    session, sessionRunning, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, newSessionDraftKey, onAgentEnd, onAgentError, onAttentionNeeded, onSessionCreated, onSessionReady, onSessionForked,
-    modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onRuntimeInspectionChange, onSystemPromptLoaderChange, onSessionStatsPanelOpen, sessionStatsRefreshRef,
+    session, sessionRunning, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, newSessionDraftKey, onAgentEnd, onAgentError, onSessionInfoChanged, onAttentionNeeded, onSessionCreated, onSessionReady, onSessionForked,
+    modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onRuntimeInspectionChange, onSystemPromptLoaderChange, onSessionStatsPanelOpen,
     remotePeer,
     onOpenSettings,
   } = opts;
@@ -674,6 +675,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       return removed ? { messages: nextMessages, entryIds: nextEntryIds } : { messages, entryIds };
     });
   }, [reader]);
+  const reconcileOptimisticPrompt = useCallback(async (id: string, sid: string, peer: string | null) => {
+    const current = reader.getState().transcript;
+    if (!current.messages.some((message, index) => !current.entryIds[index] && clientMessageId(message) === id)) return;
+    try {
+      await reader.reconcileTail({ reconcileLoaded: true });
+    } catch {
+      return;
+    }
+    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || (remotePeerRef.current ?? null) !== peer) return;
+    const persisted = [...reader.getState().transcript.items.values()].some((item) => item.clientMessageId === id);
+    if (persisted) removeOptimisticPrompt(id);
+  }, [reader, removeOptimisticPrompt]);
   const cacheKeyForSession = useCallback((sid: string, peer = remotePeerRef.current) => draftKeyIdentity(sessionDraftKey(sid, peer)), []);
   // AppShell keys ChatWindow by conversation; leaf acknowledgements and draft
   // promotion must not replace the store while a reply is in flight.
@@ -783,10 +796,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const sessionStatsRequestGenerationRef = useRef(0);
   const sessionTimingRequestGenerationRef = useRef(0);
   const [extensionDialogs, setExtensionDialogs] = useState<ExtensionUiDialogRequest[]>([]);
-  const [extensionCustomUis, setExtensionCustomUis] = useState<ExtensionUiCustomRequest[]>([]);
   const [extensionStatuses, setExtensionStatuses] = useState<ExtensionStatusItem[]>([]);
   const [extensionUsages, setExtensionUsages] = useState<ExtensionUsageItem[]>([]);
   const [extensionWidgets, setExtensionWidgets] = useState<ExtensionWidgetItem[]>([]);
+  const [extensionHeader, setExtensionHeader] = useState<string[] | null>(null);
+  const [extensionFooter, setExtensionFooter] = useState<string[] | null>(null);
   const [editorSuggestion, setEditorSuggestion] = useState<string | null>(null);
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessages>({ steering: [], followUp: [] });
   const queuedDraftProjectionRef = useRef(new QueuedDraftProjection());
@@ -874,6 +888,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const currentAgentRunIdRef = useRef<string | null>(null);
   const bashRunningRef = useRef(false);
   const handleAgentEventRef = useRef<((event: AgentEvent) => void) | null>(null);
+  const loadSessionRef = useRef<((sid: string) => void) | null>(null);
   const syncUnattendedStateRef = useRef<((state: SchedulerState | null) => void) | null>(null);
   const syncUnattendedEnabledRef = useRef<((enabled: boolean) => void) | null>(null);
   const syncServerUnattendedRef = useRef<((sid: string) => Promise<void>) | null>(null);
@@ -885,6 +900,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const sessionOpenScrollRef = useRef<SessionOpenScroll>(loadSessionOpenScroll());
   const lastUserMsgRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollToUserRef = useRef(false);
+  const openingLandingPendingRef = useRef(Boolean(session?.id));
+  const openingScopeRef = useRef<string | null | undefined>(undefined);
   const executeBashRef = useRef<((command: string, excludeFromContext: boolean) => Promise<boolean>) | undefined>(undefined);
   const handleNavigateRef = useRef<((entryId: string | null) => Promise<boolean>) | undefined>(undefined);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -983,6 +1000,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return new EventSource(`${path}${path.includes("?") ? "&" : "?"}${params}`);
       },
       onEvent: (event) => handleAgentEventRef.current?.(event as AgentEvent),
+      onResumed: (sid) => {
+        void loadSessionRef.current?.(sid);
+        void readerRef.current?.reconcileTail({ reconcileLoaded: true });
+      },
       shouldMaintain: (sid) => (
         sessionHookMountedRef.current
         && sessionIdRef.current === sid
@@ -1070,15 +1091,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     images: AttachedImage[] | undefined,
     targetDraftKey: DraftKey | undefined,
     quotes?: ChatDraft["quotes"],
-  ) => {
+    intentId?: string,
+  ): boolean => {
     const draftImages = images?.map(({ data, mimeType }) => ({ data, mimeType }));
     const destinationDraftKey = resolveComposerDraftKey(targetDraftKey);
     const input = opts.chatInputRef?.current;
-    if (input && sessionHookMountedRef.current) {
-      input.restoreSubmission(text, draftImages, destinationDraftKey, quotes);
-    } else if (destinationDraftKey) {
-      restoreDraftSubmission(destinationDraftKey, text, draftImages, quotes);
-    }
+    if (input && sessionHookMountedRef.current) return input.restoreSubmission(text, draftImages, destinationDraftKey, quotes, intentId) !== false;
+    if (!destinationDraftKey) return false;
+    restoreDraftSubmission(destinationDraftKey, text, draftImages, quotes, intentId);
+    return getDraftPersistenceIssue(destinationDraftKey) === undefined;
   }, [opts.chatInputRef, resolveComposerDraftKey]);
 
   // Timing is scoped to the viewed leaf, including when runtime navigation differs from disk.
@@ -1170,17 +1191,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [ensureSessionCost, invalidateSessionDetailsForSession, modelsRefreshKey, refreshSessionStats, session?.id, sessionDetailsVersion]);
 
   useEffect(() => {
-    if (!sessionStatsRefreshRef) return;
-    const refresh = () => {
-      void refreshSessionTiming(sessionIdRef.current);
-      return refreshSessionCost(sessionIdRef.current);
-    };
-    sessionStatsRefreshRef.current = refresh;
     return () => {
-      if (sessionStatsRefreshRef.current === refresh) sessionStatsRefreshRef.current = null;
       sessionStatsRequestGenerationRef.current += 1;
     };
-  }, [refreshSessionCost, refreshSessionTiming, sessionStatsRefreshRef]);
+  }, []);
 
   useEffect(() => {
     const sid = session?.id;
@@ -1310,9 +1324,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (msg.role === "toolResult") toolResults += 1;
       if (msg.role !== "assistant") continue;
       assistantMessages += 1;
-      const u = (msg as import("@/lib/types").AssistantMessage).usage;
-      toolCalls += (msg as import("@/lib/types").AssistantMessage).content.filter((c) => c.type === "toolCall").length;
-      if (!u || sessionUsageTotals) continue;
+      const assistant = msg as import("@/lib/types").AssistantMessage;
+      const u = assistant.usage;
+      toolCalls += assistant.content.filter((c) => c.type === "toolCall").length;
+      if (!u || sessionUsageTotals || isSyntheticAgyBridgeUsage(assistant)) continue;
       tokens.input += u.input ?? 0;
       tokens.output += u.output ?? 0;
       tokens.cacheRead += u.cacheRead ?? 0;
@@ -1425,12 +1440,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (liveState.runtimeInspection !== undefined) setRuntimeInspection(liveState.runtimeInspection ?? null);
           if (liveState.thinkingLevel !== undefined) setThinkingLevel((liveState.thinkingLevel as ThinkingLevelOption) ?? "auto");
           if (liveState.fastMode !== undefined) {
-            setFastModeSelection(liveState.fastMode.mode);
+            setFastModeSelection(normalizeFastModeSelection(liveState.fastMode.mode));
             setFastModeRuntimeStatus(liveState.fastMode);
           }
           if (liveState.extensionStatuses !== undefined) setExtensionStatuses(liveState.extensionStatuses ?? []);
           if (liveState.extensionUsages !== undefined) setExtensionUsages(liveState.extensionUsages ?? []);
           if (liveState.extensionWidgets !== undefined) setExtensionWidgets(liveState.extensionWidgets ?? []);
+          if (liveState.extensionHeader !== undefined) setExtensionHeader(liveState.extensionHeader ?? null);
+          if (liveState.extensionFooter !== undefined) setExtensionFooter(liveState.extensionFooter ?? null);
           if (liveState.editorSuggestion !== undefined) setEditorSuggestion(liveState.editorSuggestion ?? null);
         }
         sessionStatePendingRef.current = false;
@@ -1534,7 +1551,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           entryIds: [],
         },
       }));
-      setFastModeSelection(d.fastMode ?? "default");
+      setFastModeSelection(normalizeFastModeSelection(d.fastMode));
       setFastModeRuntimeStatus(null);
       setQuestionAnalysisJobs(d.questionAnalysisJobs ?? []);
       setQuestionDraftViews(d.questionDraftViews ?? {});
@@ -1555,6 +1572,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!metadataLoaded) finishLoading();
     }
   }, [apiPath, setToolPresetState]);
+  loadSessionRef.current = (sid) => { void loadSession(sid); };
 
   const loadContext = useCallback(async (sid: string, leafId: string | null, isCurrent: () => boolean = () => true): Promise<boolean> => {
     const loadGeneration = ++sessionLoadGenerationRef.current;
@@ -1624,23 +1642,32 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [onSystemToolsChange, sendAgentCommandR, setToolPresetState]);
 
-  const promoteNewSession = useCallback(async (messageCount = 0, firstMessage = "(no messages)", owner?: { sessionId: string; peer: string | null }) => {
+  const promoteNewSession = useCallback(async (messageCount = 0, firstMessage = "(no messages)", owner?: { sessionId: string; peer: string | null; draftKey?: DraftKey; draftIntentId?: string }) => {
     const promotionGeneration = newSessionLifecycleGenerationRef.current;
     const sid = owner?.sessionId ?? sessionIdRef.current;
     const promotionPeer = owner ? owner.peer : remotePeer ?? null;
     if (!isNew || !newSessionCwd || !sid) return false;
     const provisionalDraftKey = newSessionDraftKey;
     if (!provisionalDraftKey) return false;
+    const draftOwner = { draftKey: owner?.draftKey ?? provisionalDraftKey, draftIntentId: owner?.draftIntentId };
+    const draftMatches = (allowEmptyCurrentDraft = false) => pendingPromptMatchesDraft(
+      draftOwner,
+      provisionalDraftKey,
+      getDraft(provisionalDraftKey),
+      { allowEmptyCurrentDraft },
+    );
     const isCurrent = () => sessionHookMountedRef.current && promotionGeneration === newSessionLifecycleGenerationRef.current
       && sessionIdRef.current === sid && (remotePeerRef.current ?? null) === promotionPeer && newSessionDraftKey === provisionalDraftKey;
     if (isCurrent()) {
-      if (newSessionPromotedRef.current) return false;
+      if (!draftMatches(true) || newSessionPromotedRef.current) return false;
       newSessionPromotedRef.current = true;
-      const ownedDraftKey = sessionDraftKey(sid, promotionPeer);
-      draftKeyAliasesRef.current.set(provisionalDraftKey, ownedDraftKey);
-      const input = opts.chatInputRef?.current;
-      if (input) input.rekeyDraft(provisionalDraftKey, ownedDraftKey);
-      else rekeyDraft(provisionalDraftKey, ownedDraftKey);
+      if (draftMatches()) {
+        const ownedDraftKey = sessionDraftKey(sid, promotionPeer);
+        draftKeyAliasesRef.current.set(provisionalDraftKey, ownedDraftKey);
+        const input = opts.chatInputRef?.current;
+        if (input) input.rekeyDraft(provisionalDraftKey, ownedDraftKey);
+        else rekeyDraft(provisionalDraftKey, ownedDraftKey);
+      }
     }
     let assignmentError: Error | null = null;
     if (newSessionSubprojectId) {
@@ -1682,6 +1709,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (assignmentError) throw assignmentError;
       return true;
     }
+    if (!draftMatches(true)) return true;
     onSessionCreated?.({
       id: sid,
       path: "",
@@ -1729,7 +1757,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (result.fastMode) {
       fastModeAppliedRef.current = result.fastMode.mode;
       if (fastModeOverrideRef.current === selectedFastMode) {
-        setFastModeSelection(result.fastMode.mode);
+        setFastModeSelection(normalizeFastModeSelection(result.fastMode.mode));
         setFastModeRuntimeStatus(result.fastMode);
       }
     }
@@ -1946,11 +1974,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const peer = remotePeer ?? null;
     const isPromotion = previous.sessionId === null && sessionId !== null
       && previous.peer === peer && sessionIdRef.current === sessionId && newSessionPromotedRef.current;
+    const ownerChanged = previous.peer !== peer || previous.sessionId !== sessionId;
     runtimeUiOwnerRef.current = { peer, sessionId };
     if (!isPromotion) {
+      if (ownerChanged) eventConnectionRef.current?.close();
       clearSlashCommands();
       setExtensionDialogs([]);
-      setExtensionCustomUis([]);
+      setExtensionStatuses([]);
+      setExtensionUsages([]);
+      setExtensionWidgets([]);
+      setExtensionHeader(null);
+      setExtensionFooter(null);
       activeToolIdsRef.current.clear();
       toolEventRevisionRef.current += 1;
       setActiveToolResults(new Map());
@@ -2083,15 +2117,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // Selected sessions receive run snapshots and pending extension UI immediately.
   useEffect(() => {
     if (!session?.id || opts.background || session.archived) return;
+    const ownerPeer = remotePeer;
     // React Strict Mode must restore this before shouldMaintain reads the ref.
     sessionHookMountedRef.current = true;
     maintainEventsConnected(session.id);
     return () => {
       if (
-        opts.background
+        remotePeerRef.current !== ownerPeer
+        || sessionPropIdRef.current !== session.id
+        || sessionIdRef.current !== session.id
+        || opts.background
         || (
-          sessionIdRef.current === session.id
-          && !agentRunningRef.current
+          !agentRunningRef.current
           && !bashRunningRef.current
           && !eventStreamGraceActiveRef.current
           && (sessionPropIdRef.current !== session.id || !sessionRunningRef.current)
@@ -2100,7 +2137,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         eventConnectionRef.current?.close();
       }
     };
-  }, [agentRunning, bashRunning, maintainEventsConnected, opts.background, session?.id, sessionRunning]);
+  }, [agentRunning, bashRunning, maintainEventsConnected, opts.background, remotePeer, session?.id, sessionRunning]);
 
   // Only the foreground Reader owns the selected idle wrapper's browser lease.
   useEffect(() => {
@@ -2146,47 +2183,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     response: { value: string } | { confirmed: boolean } | { cancelled: true },
   ) => {
     const sid = sessionIdRef.current;
-    if (!sid) return;
+    if (!sid) return "unconfirmed" as const;
     markSessionDialogInteracted(sid);
     try {
-      await sendAgentCommandR(sid, {
+      const result = await sendAgentCommandR<{ status?: string }>(sid, {
         type: "extension_ui_response",
         id: request.id,
         runtimeGeneration: request.runtimeGeneration,
         ...response,
-      });
-      setExtensionDialogs((queue) => removeExtensionUiRequest(queue, request.id));
+      }, AbortSignal.timeout(20_000));
+      if (result?.status !== "accepted" && result?.status !== "replayed") return "unconfirmed" as const;
+      if (sid === sessionIdRef.current) setExtensionDialogs((queue) => removeExtensionUiRequest(queue, request.id));
+      return result.status;
     } catch (e) {
       console.error("Failed to send extension UI response:", e);
-    }
-  }, [sendAgentCommandR]);
-
-  const closeExtensionCustomUi = useCallback(async (request: ExtensionUiCustomRequest) => {
-    const sid = sessionIdRef.current;
-    if (!sid) return;
-    markSessionDialogInteracted(sid);
-    try {
-      await sendAgentCommandR(sid, {
-        type: "extension_ui_close",
-        id: request.id,
-      });
-    } catch (e) {
-      console.error("Failed to close extension custom UI:", e);
-    }
-  }, [sendAgentCommandR]);
-
-  const sendExtensionCustomInput = useCallback(async (request: ExtensionUiCustomRequest, data: string) => {
-    const sid = sessionIdRef.current;
-    if (!sid) return;
-    markSessionDialogInteracted(sid);
-    try {
-      await sendAgentCommandR(sid, {
-        type: "extension_ui_input",
-        id: request.id,
-        data,
-      });
-    } catch (e) {
-      console.error("Failed to send extension custom UI input:", e);
+      return "unconfirmed" as const;
     }
   }, [sendAgentCommandR]);
 
@@ -2249,6 +2260,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             : rest;
         });
         break;
+      case "setHeader":
+        setExtensionHeader(request.headerLines ?? null);
+        break;
+      case "setFooter":
+        setExtensionFooter(request.footerLines ?? null);
+        break;
       case "setExtensionUsage":
         setExtensionUsages((prev) => {
           const rest = prev.filter((item) => item.key !== request.usageKey);
@@ -2266,11 +2283,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       case "set_editor_suggestion":
         setEditorSuggestion(request.suggestion ?? null);
-        break;
-      case "custom":
-        setExtensionCustomUis((queue) => request.closed
-          ? removeExtensionUiRequest(queue, request.id)
-          : upsertExtensionUiRequest(queue, request));
         break;
     }
   }, [addNotice, invalidateSessionDetailsForSession, onAttentionNeeded, opts.chatInputRef]);
@@ -2293,17 +2305,51 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return wasRunning;
   }, [dispatch, reader]);
 
+  const markPromptAdmitted = useCallback((runId: number) => {
+    const pending = rpcPromptPendingRef.current;
+    if (typeof pending !== "object" || pending.runId !== runId || promptRunIdRef.current !== runId || pending.stopping) return;
+    rpcPromptPendingRef.current = true;
+    stateRunRevisionRef.current += 1;
+  }, []);
+
   const confirmPromptDelivery = useCallback((clientMessageId: string) => {
     const delivery = promptDeliveriesRef.current.get(clientMessageId);
     if (!delivery || delivery.sessionId !== sessionIdRef.current || delivery.peer !== (remotePeerRef.current ?? null)) return null;
     delivery.confirmed = true;
+    markPromptAdmitted(delivery.runId);
     promptDeliveriesRef.current.delete(clientMessageId);
+    void reconcileOptimisticPrompt(clientMessageId, delivery.sessionId, delivery.peer);
+    // A transport loss can leave the outbox in `unknown` even though the
+    // runtime later emits the durable user message. Finish that same draft
+    // here; otherwise a reload restores an already-admitted Side input.
+    void (async () => {
+      try {
+        const pending = await readPendingPrompt(clientMessageId);
+        if (!pending || pending.peer !== (remotePeerRef.current ?? null) || pending.phase === "rejected") return;
+        const savedDraft = pendingPromptDraft(pending);
+        if (pending.phase !== "admitted") {
+          await updatePendingPrompt(clientMessageId, (current) => current.phase === "rejected"
+            ? current
+            : { ...current, phase: "admitted" });
+        }
+        if (!savedDraft) {
+          await removePendingPrompt(clientMessageId);
+          return;
+        }
+        const input = typeof opts !== "undefined" ? opts.chatInputRef?.current : null;
+        const cleared = input?.confirmPendingDraft?.(savedDraft) === true;
+        if (cleared) await removePendingPrompt(clientMessageId);
+        refreshPromptRecoveriesRef.current();
+      } catch {
+        // The periodic recovery pass remains the safe fallback for storage races.
+      }
+    })();
     if (delivery.historyEditEntryId) {
       const key = cacheKeyForSession(delivery.sessionId, delivery.peer ?? undefined);
       if (pendingHistoryEdits.get(key)?.clientMessageId === clientMessageId) setEditRef.current(null);
     }
     return delivery;
-  }, [cacheKeyForSession]);
+  }, [cacheKeyForSession, markPromptAdmitted, reconcileOptimisticPrompt]);
 
   const notifyPromptStage = useCallback((runId: number, serverRunId?: string) => {
     if ([...promptDeliveriesRef.current.values()].some((delivery) => delivery.runId === runId
@@ -2475,7 +2521,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         || typeof data.running !== "boolean" || (data.running && !data.state)) return;
       const state = data.state;
       if (state?.fastMode && sessionIdRef.current === sid) {
-        setFastModeSelection(state.fastMode.mode);
+        setFastModeSelection(normalizeFastModeSelection(state.fastMode.mode));
         setFastModeRuntimeStatus(state.fastMode);
       }
       const bashBusy = Boolean(data.running && state?.isBashRunning);
@@ -2512,6 +2558,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (state.extensionStatuses !== undefined) setExtensionStatuses(state.extensionStatuses ?? []);
         if (state.extensionUsages !== undefined) setExtensionUsages(state.extensionUsages ?? []);
         if (state.extensionWidgets !== undefined) setExtensionWidgets(state.extensionWidgets ?? []);
+        if (state.extensionHeader !== undefined) setExtensionHeader(state.extensionHeader ?? null);
+        if (state.extensionFooter !== undefined) setExtensionFooter(state.extensionFooter ?? null);
         if (state.editorSuggestion !== undefined) setEditorSuggestion(state.editorSuggestion ?? null);
       }
       await finishPromptWithoutStream(sid, runId);
@@ -2554,6 +2602,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const handleAgentEvent = useCallback((event: AgentEvent) => {
     switch (event.type) {
+      case "session_info_changed": {
+        onSessionInfoChanged?.();
+        break;
+      }
       case "history_changed": {
         void reader.reconcileTail();
         break;
@@ -2584,7 +2636,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // The server replays what it still holds right after this event.
           const pending = new Set(event.pendingExtensionUiIds as string[]);
           setExtensionDialogs((queue) => retainExtensionUiRequests(queue, pending));
-          setExtensionCustomUis((queue) => retainExtensionUiRequests(queue, pending));
         }
         if (event.isStreaming === true || event.isPromptRunning === true) {
           cancelEventStreamGrace();
@@ -2659,6 +2710,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         dispatch({ type: "end" });
         if (sessionIdRef.current) {
           const sid = sessionIdRef.current;
+          // A read started before agent_end can finish with a snapshot that misses
+          // the final assistant message; force the loaded transcript window to
+          // reconcile before the terminal UI settles.
+          void reader.reconcileTail({ reconcileLoaded: true });
           const runGuard: SessionLoadRunGuard = {
             stateRunRevision: eventRunRevision,
             ...(serverRunId ? { serverRunId } : {}),
@@ -2695,12 +2750,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               if (d.state?.systemPrompt !== undefined) setSystemPrompt(d.state.systemPrompt ?? null);
               if (d.state?.runtimeInspection !== undefined) setRuntimeInspection(d.state.runtimeInspection ?? null);
               if (d.state?.fastMode !== undefined) {
-                setFastModeSelection(d.state.fastMode.mode);
+                setFastModeSelection(normalizeFastModeSelection(d.state.fastMode.mode));
                 setFastModeRuntimeStatus(d.state.fastMode);
               }
               if (d.state?.extensionStatuses !== undefined) setExtensionStatuses(d.state.extensionStatuses ?? []);
               if (d.state?.extensionUsages !== undefined) setExtensionUsages(d.state.extensionUsages ?? []);
               if (d.state?.extensionWidgets !== undefined) setExtensionWidgets(d.state.extensionWidgets ?? []);
+              if (d.state?.extensionHeader !== undefined) setExtensionHeader(d.state.extensionHeader ?? null);
+              if (d.state?.extensionFooter !== undefined) setExtensionFooter(d.state.extensionFooter ?? null);
               if (d.state?.editorSuggestion !== undefined) setEditorSuggestion(d.state.editorSuggestion ?? null);
             })
             .catch(() => {});
@@ -2724,6 +2781,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const wasRunning = settleUiStage();
         setIsCompacting(false);
         if (sid) {
+          void reader.reconcileTail({ reconcileLoaded: true });
           void loadSession(sid);
           scheduleEventStreamClose(sid);
         }
@@ -2883,6 +2941,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               toolCallId: id,
               toolName: name,
               content,
+              isPartial: true,
               isError: partialResult?.isError,
               details: partialResult?.details,
             });
@@ -2928,7 +2987,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       case "fast_mode_changed": {
         const status = event.fastMode as FastModeStatus | undefined;
         if (status) {
-          setFastModeSelection(status.mode);
+          setFastModeSelection(normalizeFastModeSelection(status.mode));
           setFastModeRuntimeStatus(status);
         }
         break;
@@ -3006,13 +3065,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setExtensionDialogs((queue) => removeExtensionUiRequest(queue, event.id as string));
         break;
     }
-  }, [addNotice, appendMessage, apiPath, cancelEventStreamGrace, confirmPromptDelivery, dispatch, handleExtensionUiRequest, invalidateSessionDetailsForSession, reader, loadAgentState, loadSession, notifyPromptStage, onAgentError, refreshSessionCost, restoreLoadedRunState, scrollToBottom, settleUiStage, syncQueuedDrafts, syncQueuedDraftResponse, t]);
+  }, [addNotice, appendMessage, apiPath, cancelEventStreamGrace, confirmPromptDelivery, dispatch, handleExtensionUiRequest, invalidateSessionDetailsForSession, loadAgentState, loadSession, notifyPromptStage, onAgentError, onSessionInfoChanged, reader, refreshSessionCost, restoreLoadedRunState, scrollToBottom, settleUiStage, syncQueuedDrafts, syncQueuedDraftResponse, t]);
   handleAgentEventRef.current = handleAgentEvent;
 
-  const handleSend = useCallback(async (message: string, images?: AttachedImage[], questionAnalysis?: QuestionAnalysisPromptMetadata, draft?: ChatDraft): Promise<PromptSendResult> => {
+  const handleSend = useCallback(async (message: string, images?: AttachedImage[], questionAnalysis?: QuestionAnalysisPromptMetadata, draft?: ChatDraft, onDurable?: () => true | false | "conflict" | "unavailable", canConsumeDraft?: () => boolean): Promise<PromptSendResult> => {
     const trimmedMessage = message.trim();
     const restorePrompt = () => draft
-      ? restoreSubmission(draft.value, images, composerDraftKey, draft.quotes)
+      ? restoreSubmission(draft.value, images, composerDraftKey, draft.quotes, draft.intentId)
       : restoreSubmission(message, images, composerDraftKey);
     if (!trimmedMessage && !images?.length) return { status: "early-return", reason: "empty" };
     if (sessionStatePendingRef.current || agentRunningRef.current || bashRunningRef.current) {
@@ -3056,11 +3115,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setEdit(historyEditEntryId, pendingHistoryEdit.targetLeafId, clientId);
     }
     const scope = branchScopeRef.current, peer = remotePeerRef.current;
-    const submission: { runId: number; requestStarted: boolean; stopping: boolean; restored: boolean; outboxId?: string; cancel: () => void } = { runId: promptRunId, requestStarted: false, stopping: false, restored: false, cancel: () => {
+    const submission: { runId: number; requestStarted: boolean; stopping: boolean; restored: boolean; restoredDurably: boolean; outboxId?: string; cancel: () => void } = { runId: promptRunId, requestStarted: false, stopping: false, restored: false, restoredDurably: false, cancel: () => {
       if (!submission.restored) {
         submission.restored = true;
         if (!isHistoricalEdit) removeOptimisticPrompt(clientId);
-        restorePrompt();
+        submission.restoredDurably = restorePrompt() || submission.restoredDurably;
       }
     } };
     const isCurrentSubmission = () => sessionHookMountedRef.current && branchScopeRef.current === scope
@@ -3072,6 +3131,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setAgentRunning(true);
     setAgentPhase({ kind: "starting_session" });
     dispatch({ type: "start" });
+    openingLandingPendingRef.current = false;
     pendingScrollToUserRef.current = true;
     setPromptAnchorActive(true);
 
@@ -3082,8 +3142,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!delivery?.confirmed && !submission.restored) {
         submission.restored = true;
         if (!isHistoricalEdit) removeOptimisticPrompt(clientId);
-        restorePrompt();
+        submission.restoredDurably = restorePrompt() || submission.restoredDurably;
       }
+    };
+    const clearRecoveredRejection = async () => {
+      if (!submission.outboxId || !submission.restoredDurably) return;
+      try {
+        const removed = await removeRejectedPendingPrompt(submission.outboxId);
+        if (removed && activeOutboxRef.current?.id === submission.outboxId) activeOutboxRef.current = null;
+      } catch (error) {
+        console.error("Failed to clear recovered rejected prompt:", error);
+      }
+      refreshPromptRecoveriesRef.current();
     };
     const beginDelivery = (sid: string, stage: "pending" | "dispatched" = "dispatched"): PromptDelivery => {
       if (stage === "dispatched") submission.requestStarted = true;
@@ -3098,9 +3168,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       promptDeliveriesRef.current.set(clientId, current);
       return current;
     };
-    const acceptDelivery = (current: PromptDelivery | null) => {
+    const acceptDelivery = (current: PromptDelivery | null, handled = false) => {
       if (!current) return;
       current.confirmed = true;
+      if (handled) removeOptimisticPrompt(clientId);
+      else void reconcileOptimisticPrompt(clientId, current.sessionId, current.peer);
       if (promptDeliveriesRef.current.get(clientId) === current) promptDeliveriesRef.current.delete(clientId);
     };
 
@@ -3140,9 +3212,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           ...(draft ? { draft: { value: draft.value, ...(draft.quotes ? { quotes: draft.quotes } : {}), ...(draft.intentId ? { intentId: draft.intentId } : {}) } } : {}),
           phase: "saved", createdAt: Date.now() };
         const saved = await reservePendingPrompt(candidate);
+        if (onDurable) {
+          const durability = onDurable();
+          if (durability !== true) {
+            if (durability === "conflict" && saved.id === candidate.id && saved.phase === "saved") {
+              await removePendingPrompt(saved.id);
+            } else if (durability === "unavailable") {
+              await updatePendingPrompt(saved.id, (entry) => ({ ...entry, error: t("chat.draftPersistenceUnavailable") }));
+              refreshPromptRecoveriesRef.current();
+            }
+            throw new Error(durability === "unavailable" ? t("chat.draftPersistenceUnavailable") : t("chat.draftPersistenceConflict"));
+          }
+        }
         clientId = saved.id;
         submission.outboxId = clientId;
-        if (!isHistoricalEdit) appendOptimisticPrompt(clientId, message, images);
+        if (!isHistoricalEdit && !submission.stopping && !submission.restored) appendOptimisticPrompt(clientId, message, images);
         if (isCurrentSubmission()) activeOutboxRef.current = { id: clientId, runId: promptRunId, scope, peer: peer ?? null };
         if (submission.stopping) await updatePendingPrompt(clientId, (entry) => ({ ...entry, cancelRequested: true }));
         if (saved.sessionId) {
@@ -3190,28 +3274,47 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         refreshPromptRecoveriesRef.current();
         if (result.status === "confirmed") {
           sentSessionId = result.sessionId;
-          const deliveryWasConfirmed = delivery?.confirmed === true;
-          acceptDelivery(delivery);
+          const handledCommand = result.handled === true;
+          acceptDelivery(delivery, handledCommand);
           if (isCurrentSubmission() && !submission.stopping) {
-            if (!deliveryWasConfirmed) {
-              rpcPromptPendingRef.current = true;
-              stateRunRevisionRef.current += 1;
-            }
             setPromptMissingCwd(null);
-            if (isSlashCommandPrompt) void waitForPromptSettlement(result.sessionId, promptRunId);
+            if (handledCommand) {
+              settleUiStage();
+            } else {
+              markPromptAdmitted(promptRunId);
+              if (isSlashCommandPrompt) void waitForPromptSettlement(result.sessionId, promptRunId);
+            }
           }
-          if (isNew && await promoteNewSession(1, message, { sessionId: result.sessionId, peer: peer ?? null }) && newSessionSubprojectId) {
+          if (isNew && await promoteNewSession(1, message, {
+            sessionId: result.sessionId,
+            peer: peer ?? null,
+            draftKey: composerDraftKey ?? undefined,
+            draftIntentId: saved.draft?.intentId ?? draft?.intentId,
+          }) && newSessionSubprojectId) {
             await updatePendingPrompt(clientId, (entry) => ({ ...entry, subprojectAssigned: true }));
+          }
+          try {
+            const submittedKey = resolveComposerDraftKey(composerDraftKey ?? undefined);
+            const mayConsumeDraft = !draft || !canConsumeDraft || canConsumeDraft();
+            if (mayConsumeDraft && (!draft || !submittedKey || consumeSubmittedDraft(submittedKey, draft))) await removePendingPrompt(clientId);
+            else refreshPromptRecoveriesRef.current();
+          } catch (error) {
+            console.error("Failed to clear confirmed prompt outbox:", error);
+            refreshPromptRecoveriesRef.current();
+          } finally {
+            if (activeOutboxRef.current?.id === clientId) activeOutboxRef.current = null;
           }
           return { status: "confirmed", sessionId: result.sessionId, clientMessageId: clientId };
         }
         if (result.status === "pending") {
-          if (isCurrentSubmission()) rpcPromptPendingRef.current = true;
+          if (delivery?.confirmed) return { status: "confirmed", sessionId: sentSessionId ?? undefined, clientMessageId: clientId };
+          if (isCurrentSubmission() && rpcPromptPendingRef.current === submission) rpcPromptPendingRef.current = true;
           return { status: "unknown", reason: result.reason };
         }
         if (delivery && promptDeliveriesRef.current.get(clientId) === delivery) promptDeliveriesRef.current.delete(clientId);
         if (activeOutboxRef.current?.id === clientId) activeOutboxRef.current = null;
         restoreIfUnconfirmed();
+        await clearRecoveredRejection();
         if (ownsSubmission()) {
           rpcPromptPendingRef.current = false;
           if (result.code === "branch_position_changed") branchRef.current?.markUnconfirmed(result.reason);
@@ -3236,7 +3339,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       });
       assertPromptAccepted(result);
       const submissionStillCurrent = isCurrentSubmission();
-      const deliveryWasConfirmed = delivery?.confirmed === true;
       acceptDelivery(delivery);
       if (historyEditKey && pendingHistoryEdits.get(historyEditKey)?.clientMessageId === clientId) setEdit(null);
       if (submissionStillCurrent) {
@@ -3247,10 +3349,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           reader.followPersistedTail();
         }
       }
-      if (submissionStillCurrent && !submission.stopping && !deliveryWasConfirmed) {
-        rpcPromptPendingRef.current = true;
-        stateRunRevisionRef.current += 1;
-      }
+      if (submissionStillCurrent && !submission.stopping) markPromptAdmitted(promptRunId);
       setPromptMissingCwd(null);
       return { status: "confirmed", sessionId: sentSessionId, clientMessageId: clientId };
     } catch (e) {
@@ -3262,7 +3361,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (promptDeliveriesRef.current.get(clientId) === delivery) promptDeliveriesRef.current.delete(clientId);
       }
       if (!isCurrentSubmission() || submission.stopping || rpcPromptPendingRef.current !== submission) {
-        if (definitivelyRejected) restoreIfUnconfirmed();
+        if (definitivelyRejected) {
+          restoreIfUnconfirmed();
+          await clearRecoveredRejection();
+        }
         if (delivery?.confirmed) return { status: "confirmed", sessionId: sentSessionId ?? undefined, clientMessageId: clientId };
         if (definitivelyRejected) return { status: "rejected", reason: "server-rejected" };
         return submission.requestStarted
@@ -3296,6 +3398,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
       }
       restoreIfUnconfirmed();
+      await clearRecoveredRejection();
       // A rejected prompt is never replayed. Recover the confirmed cursor and
       // reconcile idle/busy truth so an optimistic waiting indicator can settle.
       if (sentSessionId) {
@@ -3311,7 +3414,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       dispatch({ type: "end" });
       return { status: "rejected", reason: "server-rejected" };
     }
-  }, [appendOptimisticPrompt, dispatch, isNew, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, toolPreset, session, maintainEventsConnected, promoteNewSession, applyNewSessionResponse, sendAgentCommandR, waitForPromptSettlement, addNotice, cancelEventStreamGrace, closeEvents, composerDraftKey, reconcileAgentState, recoverBranchPosition, removeOptimisticPrompt, restoreSubmission, cacheKeyForSession, editEntryId, reader, setEdit, settleUiStage]);
+  }, [appendOptimisticPrompt, dispatch, isNew, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, toolPreset, session, maintainEventsConnected, promoteNewSession, applyNewSessionResponse, sendAgentCommandR, waitForPromptSettlement, addNotice, cancelEventStreamGrace, closeEvents, composerDraftKey, reconcileAgentState, recoverBranchPosition, removeOptimisticPrompt, removeRejectedPendingPrompt, reconcileOptimisticPrompt, restoreSubmission, resolveComposerDraftKey, cacheKeyForSession, editEntryId, markPromptAdmitted, reader, setEdit, settleUiStage, t]);
 
   const handleRetryContinue = useCallback(async () => {
     const sid = sessionIdRef.current ?? session?.id ?? null;
@@ -3446,26 +3549,57 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setIsCompacting(false);
       settleUiStage();
     } catch (e) {
-      if (ownsStop()) addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
+      if (ownsStop()) {
+        if (typeof pending === "object") pending.stopping = false;
+        addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
+      }
       console.error(abortingBash ? "Failed to abort bash:" : "Failed to abort:", e);
     }
   }, [addNotice, sendAgentCommandR, settleUiStage]);
 
-  const recoverSavedPrompt = useCallback(async (id: string, retryMissing = false) => {
+  const recoverSavedPrompt = useCallback(async (id: string, retryMissing = false, allowEmptyCurrentDraft = false, restoreOnly = false) => {
     if (recoveringPromptsRef.current.has(id)) return;
     recoveringPromptsRef.current.add(id);
     const scope = branchScopeRef.current, peer = remotePeerRef.current ?? null;
+    const ownsNewDraft = Boolean(isNew && !sessionIdRef.current && newSessionCwd);
     const isCurrent = () => sessionHookMountedRef.current && scope === branchScopeRef.current && peer === (remotePeerRef.current ?? null);
+    const draftMatchesCurrent = (entry: PendingPrompt) => !ownsNewDraft || pendingPromptMatchesDraft(
+      entry,
+      composerDraftKey,
+      composerDraftKey ? getDraft(composerDraftKey) : null,
+      { allowEmptyCurrentDraft },
+    );
     try {
       const entry = await readPendingPrompt(id);
       if (!entry || entry.peer !== peer || !isCurrent()) return;
+      if (!draftMatchesCurrent(entry)) {
+        if (allowEmptyCurrentDraft) setPromptRecoveryError(t("chat.promptCheckNeedsSpace"), id);
+        return;
+      }
       const active = rpcPromptPendingRef.current;
       if (typeof active === "object" && active.outboxId === id) return;
-      const savedDraft = pendingPromptDraft(entry);
       const promptMessage = typeof entry.command.message === "string" ? entry.command.message : "";
+      const savedDraft = pendingPromptDraft(entry);
       const promptImages = savedDraft?.images ?? (Array.isArray(entry.command.images) ? entry.command.images as PromptImage[] : []);
-      if (entry.phase !== "admitted" && entry.phase !== "rejected" && (promptMessage.trim() || promptImages.length > 0)) {
-        appendOptimisticPrompt(id, promptMessage, promptImages);
+      const recoveryDraft = savedDraft ?? ((promptMessage.trim() || promptImages.length > 0) ? {
+        value: promptMessage,
+        images: promptImages,
+        ...(entry.draft?.quotes ? { quotes: entry.draft.quotes } : {}),
+        ...(entry.draft?.intentId ? { intentId: entry.draft.intentId } : {}),
+      } : undefined);
+      const restoreDraft = async () => {
+        const restored = recoveryDraft && opts.chatInputRef?.current?.restorePendingDraft?.(recoveryDraft);
+        if (restored) {
+          await removePendingPrompt(id);
+          setPromptRecoveryError(null, id);
+          return true;
+        }
+        setPromptRecoveryError(t("chat.promptRestoreNeedsSpace"), id);
+        return false;
+      };
+      if (restoreOnly) {
+        await restoreDraft();
+        return;
       }
       const attach = (created: { sessionId?: string; branchPosition?: { leafId: string | null; pending: boolean }; [key: string]: unknown }) => {
         if (!isCurrent() || !created.sessionId) return;
@@ -3497,37 +3631,67 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             return true;
           }
         }
+        removeOptimisticPrompt(id);
         await removePendingPrompt(id);
         if (activeOutboxRef.current?.id === id) activeOutboxRef.current = null;
         setPromptRecoveryError(null, id);
         return true;
       };
       if (entry.sessionId && await finishPersisted(entry.sessionId)) return;
+      if (entry.phase !== "admitted" && entry.phase !== "rejected" && (promptMessage.trim() || promptImages.length > 0)) {
+        appendOptimisticPrompt(id, promptMessage, promptImages);
+      }
+      if (!isCurrent() || !draftMatchesCurrent(entry)) return;
       const result = await submitSavedPrompt(id, { retryMissing, onSession: attach });
       if (!isCurrent()) return;
       if (result.status === "rejected") {
         removeOptimisticPrompt(id);
-        const restored = savedDraft && opts.chatInputRef?.current?.restorePendingDraft?.(savedDraft);
-        if (restored) {
-          await removePendingPrompt(id);
-          setPromptRecoveryError(result.reason, id);
-        } else {
-          setPromptRecoveryError(t("chat.promptRestoreNeedsSpace"), id);
-        }
+        if (await restoreDraft()) setPromptRecoveryError(result.reason, id);
+        return;
+      } else if (result.status === "pending" && allowEmptyCurrentDraft) {
+        setPromptRecoveryError(t("chat.promptCheckUnconfirmed"), id);
         return;
       } else if (result.status === "confirmed") {
+        if (!isCurrent() || !draftMatchesCurrent(entry)) return;
+        if (result.handled) {
+          removeOptimisticPrompt(id);
+          await removePendingPrompt(id);
+          if (activeOutboxRef.current?.id === id) activeOutboxRef.current = null;
+          setPromptRecoveryError(null, id);
+          return;
+        }
         confirmPromptDelivery(id);
-        if (isNew) await promoteNewSession(1, String(entry.command.message ?? ""), { sessionId: result.sessionId, peer });
+        if (isNew) await promoteNewSession(1, String(entry.command.message ?? ""), {
+          sessionId: result.sessionId,
+          peer,
+          draftKey: entry.draftKey,
+          draftIntentId: entry.draft?.intentId,
+        });
         if (!isCurrent() || sessionIdRef.current !== result.sessionId) return;
         await finishPersisted(result.sessionId);
       }
       if (!assignmentNeedsReview) setPromptRecoveryError(null, id);
     } catch (error) {
-      if (isCurrent()) setPromptRecoveryError(error instanceof Error ? error.message : String(error), id);
+      if (isCurrent()) {
+        // A concurrent confirmed send may remove the outbox while this stale
+        // recovery still holds its earlier snapshot. That is success, not a
+        // user-visible "saved submission unavailable" failure.
+        try {
+          if (!(await readPendingPrompt(id))) {
+            removeOptimisticPrompt(id);
+            if (activeOutboxRef.current?.id === id) activeOutboxRef.current = null;
+            setPromptRecoveryError(null, id);
+            return;
+          }
+        } catch {
+          // Preserve the original error when the follow-up read is unavailable.
+        }
+        setPromptRecoveryError(error instanceof Error ? error.message : String(error), id);
+      }
     } finally {
       recoveringPromptsRef.current.delete(id);
     }
-  }, [appendOptimisticPrompt, applyNewSessionResponse, confirmPromptDelivery, isNew, maintainEventsConnected, opts.chatInputRef, promoteNewSession, reader, removeOptimisticPrompt, setPromptRecoveryError, t]);
+  }, [appendOptimisticPrompt, applyNewSessionResponse, composerDraftKey, confirmPromptDelivery, getDraft, isNew, maintainEventsConnected, newSessionCwd, opts.chatInputRef, pendingPromptMatchesDraft, promoteNewSession, reader, removeOptimisticPrompt, setPromptRecoveryError, t]);
   const recoverSavedPromptRef = useRef(recoverSavedPrompt);
   recoverSavedPromptRef.current = recoverSavedPrompt;
 
@@ -3542,22 +3706,54 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (!active || !sessionHookMountedRef.current || scope !== branchScopeRef.current || peer !== (remotePeerRef.current ?? null)) return;
         setPromptRecoveryError(null);
         const sid = sessionIdRef.current;
-        const belongs = (entry: PendingPromptSummary) => Boolean((sid && entry.sessionId === sid)
-          || (composerDraftKey && entry.draftKey && draftKeyIdentity(composerDraftKey) === draftKeyIdentity(entry.draftKey)));
-        const entries = all.filter((entry) => entry.peer === peer && (belongs(entry)
-          || (isNew && !sid && newSessionCwd && !entry.sessionId && entry.createCwd === newSessionCwd)));
-        const next = entries.filter((entry) => entry.phase !== "admitted" || !belongs(entry)
-          || Boolean(entry.subprojectId && !entry.subprojectAssigned) || Boolean(entry.error))
+        const currentDraft = composerDraftKey ? getDraft(composerDraftKey) : null;
+        const pending = rpcPromptPendingRef.current;
+        const activePromptId = (typeof pending === "object" ? pending.outboxId : undefined) ?? activeOutboxRef.current?.id;
+        const sameComposerSlot = (entry: PendingPromptSummary) => Boolean(
+          !sid && composerDraftKey && entry.draftKey
+          && draftKeyIdentity(composerDraftKey) === draftKeyIdentity(entry.draftKey),
+        );
+        const sameDraftSlot = (entry: PendingPromptSummary) => Boolean(
+          composerDraftKey && entry.draftKey
+          && draftKeyIdentity(composerDraftKey) === draftKeyIdentity(entry.draftKey),
+        );
+        const belongs = (entry: PendingPromptSummary) => Boolean(
+          (sid && entry.sessionId === sid)
+          || (sameComposerSlot(entry) && (entry.id === activePromptId || pendingPromptMatchesDraft(entry, composerDraftKey, currentDraft))),
+        );
+        const rejectedDraftMatchesCurrent = (entry: PendingPromptSummary) => entry.phase === "rejected"
+          && sameDraftSlot(entry)
+          && pendingPromptMatchesDraft(entry, composerDraftKey, currentDraft);
+        const entries = all.filter((entry) => entry.peer === peer && (belongs(entry) || sameComposerSlot(entry)));
+        const next = entries.filter((entry) => {
+          if (entry.phase === "rejected" && (entry.cancelRequested || rejectedDraftMatchesCurrent(entry))) return false;
+          return entry.phase !== "admitted" || !belongs(entry)
+            || Boolean(entry.subprojectId && !entry.subprojectAssigned) || Boolean(entry.error);
+        })
           .map((entry) => ({ id: entry.id, phase: entry.phase, foreign: !belongs(entry),
             needsAssignment: entry.phase === "admitted" && Boolean(entry.subprojectId && !entry.subprojectAssigned),
             preview: entry.preview, ...(entry.error ? { error: entry.error } : {}) }));
         setPromptRecoveries((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
         const now = Date.now();
         for (const entry of entries) {
-          const pending = rpcPromptPendingRef.current;
+          if (entry.phase === "rejected" && entry.cancelRequested) continue;
+          if (entry.phase === "rejected" && rejectedDraftMatchesCurrent(entry)) {
+            await removeRejectedPendingPrompt(entry.id);
+            setPromptRecoveryError(null, entry.id);
+            continue;
+          }
           if (!belongs(entry) || (typeof pending === "object" && pending.outboxId === entry.id)) continue;
+          if (entry.error) continue;
           if ((nextPromptRecoveryAtRef.current.get(entry.id) ?? 0) > now) continue;
           nextPromptRecoveryAtRef.current.set(entry.id, now + (entry.phase === "admitted" ? 5_000 : 15_000));
+          if (entry.phase === "admitted" && sameComposerSlot(entry)) {
+            const saved = await readPendingPrompt(entry.id);
+            if (!active || !sessionHookMountedRef.current || scope !== branchScopeRef.current || peer !== (remotePeerRef.current ?? null) || sessionIdRef.current !== sid) return;
+            const draft = saved && pendingPromptDraft(saved);
+            if (draft && opts.chatInputRef?.current?.confirmPendingDraft?.(draft)
+              && !entry.error && (!entry.subprojectId || entry.subprojectAssigned)) await removePendingPrompt(entry.id);
+            continue;
+          }
           await recoverSavedPromptRef.current(entry.id);
         }
         const ids = new Set(entries.map((entry) => entry.id));
@@ -3570,10 +3766,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     void refresh();
     const timer = window.setInterval(() => { void refresh(); }, 2000);
     return () => { active = false; window.clearInterval(timer); refreshPromptRecoveriesRef.current = () => {}; };
-  }, [branchScope, composerDraftKey, isNew, newSessionCwd, setPromptRecoveryError]);
+  }, [branchScope, composerDraftKey, getDraft, opts.chatInputRef, setPromptRecoveryError]);
 
   const retryPromptRecovery = useCallback(async (id: string) => {
-    await recoverSavedPrompt(id, true);
+    await recoverSavedPrompt(id, true, true);
+    refreshPromptRecoveriesRef.current();
+  }, [recoverSavedPrompt]);
+  const restorePromptRecovery = useCallback(async (id: string) => {
+    await recoverSavedPrompt(id, false, true, true);
+    refreshPromptRecoveriesRef.current();
+  }, [recoverSavedPrompt]);
+  const checkPromptRecovery = useCallback(async (id: string) => {
+    await recoverSavedPrompt(id, false, true);
     refreshPromptRecoveriesRef.current();
   }, [recoverSavedPrompt]);
   const dismissPromptRecoveryErrors = useCallback(() => setPromptRecoveryErrors({}), []);
@@ -3652,6 +3856,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     && session?.relation?.kind !== "subagent" && session?.relation?.kind !== "side";
 
   const navigateBranch = useCallback(async (sid: string, leafId: string | null, beforeEntryId?: string): Promise<boolean> => {
+    // In pi 1.8, navigating to the current user/custom leaf means edit-from-here
+    // and moves the leaf to its parent. A branch selection of the current leaf is
+    // already satisfied; preserve it instead.
+    if (beforeEntryId === undefined && leafId === branchRef.current?.state.runtimeLeafId) return true;
     if (branchRef.current!.state.phase === "unknown" && !await recoverBranchPosition(sid)) return false;
     const result = await branchRef.current!.navigate(
       beforeEntryId === undefined ? leafId : undefined,
@@ -3729,7 +3937,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           setCurrentThinkingOverride(actualLevel);
         }
         if (state.fastMode) {
-          setFastModeSelection(state.fastMode.mode);
+          setFastModeSelection(normalizeFastModeSelection(state.fastMode.mode));
           setFastModeRuntimeStatus(state.fastMode);
         }
       } catch { /* Keep the last confirmed configuration, not a speculative success. */ }
@@ -3749,13 +3957,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       newSessionModelOverrideRef.current = target;
       setNewSessionModel(target);
       setPendingModel(target);
-      thinkingLevelOverrideRef.current = asConcreteThinkingLevel(level);
+      thinkingLevelOverrideRef.current = null;
       setThinkingLevel(level ?? "auto");
       setNewSessionThinkingLevel(asConcreteThinkingLevel(level));
-      if (!allowsResponseSpeed(fastModeOverrideRef.current ?? undefined, modelList.find((entry) => entry.provider === provider && entry.id === modelId))) {
-        fastModeOverrideRef.current = null;
-        setFastModeSelection("default");
-      }
+      fastModeOverrideRef.current = null;
+      setFastModeSelection("default");
       setFastModeRuntimeStatus(null);
       return;
     }
@@ -3772,11 +3978,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       setFastModeRuntimeStatus(result.fastMode ?? null);
       if (result.fastMode) {
-        setFastModeSelection(result.fastMode.mode);
-        if (isNew) fastModeOverrideRef.current = result.fastMode.mode === "default" ? null : result.fastMode.mode;
+        setFastModeSelection(normalizeFastModeSelection(result.fastMode.mode));
+        if (isNew) fastModeOverrideRef.current = normalizeFastModeSelection(result.fastMode.mode);
       }
     });
-  }, [isNew, modelList, modelThinkingLevelDefaults, modelThinkingLevelPins, modelThinkingLevels, updateRuntimeSettings]);
+  }, [isNew, modelThinkingLevelDefaults, modelThinkingLevelPins, modelThinkingLevels, updateRuntimeSettings]);
 
   const handleCompact = useCallback(async () => {
     const sid = sessionIdRef.current;
@@ -4030,8 +4236,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
         case "session": {
           if (!sid) return complete({ handled: true, error: "No active session" });
-          void refreshSessionTiming(sid);
-          await refreshSessionStats(sid);
           onSessionStatsPanelOpen?.();
           return complete({ handled: true, action: "openSessionStats" });
         }
@@ -4090,7 +4294,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setIsCompacting(false);
       }
     }
-  }, [activeLeafId, addNotice, ensureNewSession, isCompacting, loadModels, loadSession, loadSlashCommands, loadTools, onSessionForked, promoteNewSession, onSessionStatsPanelOpen, refreshSessionCost, refreshSessionStats, refreshSessionTiming, sendAgentCommandR, onOpenSettings, slashCommandsForMcp]);
+  }, [activeLeafId, addNotice, ensureNewSession, isCompacting, loadModels, loadSession, loadSlashCommands, loadTools, onSessionForked, promoteNewSession, onSessionStatsPanelOpen, refreshSessionCost, sendAgentCommandR, onOpenSettings, slashCommandsForMcp]);
 
   // Let AgentSession.prompt decide atomically whether to queue against the
   // current run or start a new turn if it settled while the request was in
@@ -4228,6 +4432,135 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, serverCopyOperationRef);
 
+  const handleRecallItem = useCallback(async (kind: QueuedDraftKind, itemId: string) => {
+    const sid = sessionIdRef.current;
+    if (!sid || queueRecallInFlightRef.current) return;
+    queueRecallInFlightRef.current = true;
+    setQueueRecallState("recalling");
+    const peer = remotePeerRef.current;
+    const scope = branchScopeRef.current;
+    const key = cacheKeyForSession(sid, peer);
+    const queueGeneration = queuedDraftProjectionRef.current.generation;
+    const savedOperation = getQueueRecallOperation(key);
+    const pending = getPendingQueueRecall(key);
+    const expected = savedOperation?.expected ?? queuedDraftProjectionRef.current.snapshot;
+    const composerRef = opts.chatInputRef;
+    let input = composerRef?.current;
+    try {
+      if (savedOperation && (savedOperation.kind !== kind || savedOperation.itemId !== itemId)) {
+        throw new Error("Another queued message is being recovered; finish that recovery before recalling this item.");
+      }
+      if (savedOperation && (savedOperation.kind === undefined || savedOperation.itemId === undefined)) {
+        throw new Error("A previous queue recovery is still pending; finish it before recalling an individual message.");
+      }
+      if (!pending && !expected) throw new Error("This server does not provide queue item identities; update it before recalling queued attachments");
+      if (savedOperation?.restored) {
+        setQueueRecallState("confirming");
+        await sendAgentCommandR(sid, { type: "ack_queue_recall", queueRecallOperationId: savedOperation.operationId,
+          expectedQueueIdentity: { bootId: savedOperation.expected.bootId, queueRevision: savedOperation.expected.queueRevision } });
+        clearQueueRecallOperation(key);
+        clearPendingQueueRecall(key);
+        if (sessionHookMountedRef.current && sessionIdRef.current === sid && remotePeerRef.current === peer && branchScopeRef.current === scope) syncQueuedDrafts(sid, queuedDraftProjectionRef.current.snapshot);
+        return;
+      }
+      const selected = pending
+        ? recalledQueuedDrafts(pending)[0]
+        : expected ? expected[kind].find(item => item.itemId === itemId) : undefined;
+      if (!selected || selected.itemId !== itemId) throw new Error("The queued message is no longer available; refresh the queue and try again.");
+      if (!isUserQueuedItem(selected)) throw new Error("Only your own queued messages can be moved to the input.");
+      const toRecall = pending ?? {
+        ...expected!,
+        steering: kind === "steering" ? [selected] : [],
+        followUp: kind === "followUp" ? [selected] : [],
+      };
+      const count = queuedImageCount(toRecall);
+      const alreadyRestored = Boolean(savedOperation && input?.hasQueuedDraft(savedOperation.operationId));
+      if (!alreadyRestored && count > 10) {
+        throw new Error("This queued message has more than 10 images and cannot fit in the input. Let it run before recalling it.");
+      }
+      if (!input || (!alreadyRestored && count > input.availableImageSlots())) {
+        throw new Error("This queued message's images do not fit in the input. Remove attached images or let it run before recalling it.");
+      }
+      let cleared = pending;
+      if (!cleared) {
+        await ensureQueueRecoveryAvailable(sid, peer ?? null);
+        if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || remotePeerRef.current !== peer
+          || branchScopeRef.current !== scope || opts.chatInputRef !== composerRef || !composerRef?.current) {
+          throw Object.assign(new Error("The conversation changed; the queued message was not removed"), { notSent: true });
+        }
+        input = composerRef.current;
+        const nowRestored = Boolean(savedOperation && input.hasQueuedDraft(savedOperation.operationId));
+        if (!nowRestored && count > input.availableImageSlots()) {
+          throw Object.assign(new Error("The input changed and no longer has room for this queued message's images. The queue was not changed."), { notSent: true });
+        }
+      }
+      const operation = savedOperation ?? beginQueueRecallOperation(key, expected!, { kind, itemId });
+      if (!cleared) {
+        const result = await sendAgentCommandR<{ clearedQueue?: QueuedDraftState; queueSnapshot?: QueuedDraftState }>(sid, {
+          type: "recall_queue_item",
+          requireQueueIdentity: true,
+          queueItemKind: kind,
+          queueItemId: itemId,
+          queueRecallOperationId: operation.operationId,
+          expectedQueueIdentity: { bootId: expected!.bootId, queueRevision: expected!.queueRevision },
+        });
+        cleared = readQueuedDraftState(result?.clearedQueue);
+        if (!cleared || cleared.bootId !== expected!.bootId || cleared.queueRevision !== expected!.queueRevision) {
+          throw new Error("The server returned a different queue identity; the queued message was not verified");
+        }
+        const recalled = recalledQueuedDrafts(cleared);
+        if (recalled.length !== 1 || recalled[0].itemId !== itemId) throw new Error("The server returned a different queued message; nothing was restored");
+        savePendingQueueRecall(key, cleared);
+        if (sessionHookMountedRef.current && sessionIdRef.current === sid && remotePeerRef.current === peer && branchScopeRef.current === scope) {
+          const currentQueue = queuedDraftProjectionRef.current.snapshot;
+          syncQueuedDrafts(sid, currentQueue && result?.queueSnapshot?.bootId !== currentQueue.bootId
+            ? currentQueue : result?.queueSnapshot, undefined, queueGeneration);
+        }
+      }
+      const recalled = recalledQueuedDrafts(cleared);
+      const text = recalled[0]?.text ?? "";
+      const images = recalled[0]?.images ?? [];
+      const sameScope = sessionHookMountedRef.current && sessionIdRef.current === sid
+        && remotePeerRef.current === peer && branchScopeRef.current === scope && opts.chatInputRef === composerRef;
+      input = composerRef?.current;
+      if (!sameScope || !input || !input.prependQueuedDraft(text, images, operation.operationId)) {
+        if (sameScope) syncQueuedDrafts(sid, queuedDraftProjectionRef.current.snapshot);
+        throw new Error("This queued message is saved for the session. Make room in the input, then use Queue recovery to restore it.");
+      }
+      if (!input.isQueuedDraftDurable(operation.operationId)) {
+        clearQueueRecallOperation(key);
+        clearPendingQueueRecall(key);
+        serverCopyOperationRef.current = operation.operationId;
+        setQueueRecallState("server_copy");
+        syncQueuedDrafts(sid, queuedDraftProjectionRef.current.snapshot);
+        return;
+      }
+      markQueueRecallRestored(key);
+      setQueueRecallState("confirming");
+      await sendAgentCommandR(sid, { type: "ack_queue_recall", queueRecallOperationId: operation.operationId,
+        expectedQueueIdentity: { bootId: expected!.bootId, queueRevision: expected!.queueRevision } });
+      clearQueueRecallOperation(key);
+      clearPendingQueueRecall(key);
+      if (sessionHookMountedRef.current && sessionIdRef.current === sid && remotePeerRef.current === peer && branchScopeRef.current === scope) syncQueuedDrafts(sid, queuedDraftProjectionRef.current.snapshot);
+    } catch (e) {
+      console.error("Failed to recall queued message:", e);
+      if (e && typeof e === "object" && "accepted" in e && e.accepted === false
+        && !getPendingQueueRecall(key) && !getQueueRecallOperation(key)?.restored) clearQueueRecallOperation(key);
+      if (sessionHookMountedRef.current && sessionIdRef.current === sid && remotePeerRef.current === peer && branchScopeRef.current === scope
+        && (queuedDraftProjectionRef.current.snapshot || getPendingQueueRecall(key) || getQueueRecallOperation(key))) {
+        syncQueuedDrafts(sid, queuedDraftProjectionRef.current.snapshot);
+      }
+      if (sessionHookMountedRef.current && sessionIdRef.current === sid && remotePeerRef.current === peer && branchScopeRef.current === scope) {
+        setQueueRecallState(getQueueRecallOperation(key)?.restored ? "confirm_retry" : "idle");
+        addNotice({ type: "error", message: e instanceof Error ? e.message : "Failed to recall queued message" });
+      }
+    } finally {
+      queueRecallInFlightRef.current = false;
+      if (sessionHookMountedRef.current && sessionIdRef.current === sid && remotePeerRef.current === peer && branchScopeRef.current === scope) setQueueRecallState(previous => previous === "recalling" || previous === "confirming" ? "idle" : previous);
+      refreshQueueRecovery();
+    }
+  }, [addNotice, cacheKeyForSession, opts.chatInputRef, sendAgentCommandR, syncQueuedDrafts, refreshQueueRecovery, ensureQueueRecoveryAvailable]);
+
   const handleRecallQueue = useCallback(async () => {
     const sid = sessionIdRef.current;
     if (!sid || queueRecallInFlightRef.current) return;
@@ -4258,7 +4591,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       if (!pending && !expected) throw new Error("This server does not provide queue item identities; update it before recalling queued attachments");
       const toRecall = pending ?? expected!;
-      assertUserQueueRecall(toRecall);
       const count = queuedImageCount(toRecall);
       const alreadyRestored = savedOperation && input?.hasQueuedDraft(savedOperation.operationId);
       if (!alreadyRestored && count > 10) {
@@ -4419,14 +4751,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [toggleUnattendedLocal, unattended, isNew, flushPendingUnattended, addNotice]);
 
   const stopAutoRetry = useCallback(() => {
+    // Stop cancels only the current retry flow. The server-side Stop endpoint
+    // records the durable suspension without changing the user's preference.
     stopAutoRetryLocal();
-    if (isNew && !newSessionPromotedRef.current) unattendedOverrideRef.current = false;
-    pendingUnattendedRef.current = false;
-    const sid = sessionIdRef.current;
-    if (!sid || (!unattended && !runtimeAvailableRef.current)) return;
-    void flushPendingUnattended(sid)
-      .catch((error: unknown) => addNotice({ type: "error", message: error instanceof Error ? error.message : String(error) }));
-  }, [stopAutoRetryLocal, isNew, unattended, flushPendingUnattended, addNotice]);
+  }, [stopAutoRetryLocal]);
 
   const handleThinkingLevelChange = useCallback(async (level: ThinkingLevelOption) => {
     if (isNew && !sessionIdRef.current && !ensuringNewSessionRef.current) {
@@ -4449,17 +4777,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [isNew, updateRuntimeSettings]);
 
   const handleFastModeChange = useCallback(async (mode: FastModeSelection) => {
+    const selectedMode = normalizeFastModeSelection(mode);
     if (isNew && !sessionIdRef.current && !ensuringNewSessionRef.current) {
-      fastModeOverrideRef.current = mode === "default" ? null : mode;
-      setFastModeSelection(mode);
+      fastModeOverrideRef.current = selectedMode;
+      setFastModeSelection(selectedMode);
       setFastModeRuntimeStatus(null);
       return;
     }
-    await updateRuntimeSettings({ type: "set_fast_mode", mode }, (value) => {
+    await updateRuntimeSettings({ type: "set_fast_mode", mode: selectedMode }, (value) => {
       const status = value as FastModeStatus;
-      setFastModeSelection(status.mode);
+      setFastModeSelection(normalizeFastModeSelection(status.mode));
       setFastModeRuntimeStatus(status);
-      if (isNew) fastModeOverrideRef.current = status.mode === "default" ? null : status.mode;
+      if (isNew) fastModeOverrideRef.current = normalizeFastModeSelection(status.mode);
     });
   }, [isNew, updateRuntimeSettings]);
 
@@ -4513,7 +4842,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // closed, so those close events never arrive; drop the requests here instead
         // of leaving them queued in front of the new wrapper's.
         setExtensionDialogs([]);
-        setExtensionCustomUis([]);
         sessionIdRef.current = activeSessionId;
         if (result?.recreated && sessionPropIdRef.current === activeSessionId) {
           maintainEventsConnected(activeSessionId);
@@ -4523,6 +4851,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setExtensionStatuses([]);
       setExtensionUsages([]);
       setExtensionWidgets([]);
+      setExtensionHeader(null);
+      setExtensionFooter(null);
       setEditorSuggestion(null);
       const [state] = await Promise.all([
         sendAgentCommandR<AgentStateResponse>(activeSessionId, { type: "get_state" }),
@@ -4542,12 +4872,33 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [addNotice, cancelEventStreamGrace, clearSlashCommands, closeEvents, loadSession, loadTools, maintainEventsConnected, sendAgentCommandR, setToolPresetState, syncLiveModel, t]);
 
 
-  const scrollUserMsgToTop = useCallback((options?: { follow?: boolean }) => {
+  const scrollUserMsgToTop = useCallback((options?: { follow?: boolean; ensureTop?: boolean }) => {
     const element = lastUserMsgRef.current;
-    if (!element?.isConnected) return false;
-    viewport.scrollToEntry(element, 16, options?.follow ?? true);
+    if (!element?.isConnected || !scrollContainerRef.current) return false;
+    viewport.scrollToEntry(element, 16, options?.follow ?? true, options?.ensureTop ?? false);
     return true;
   }, [viewport]);
+
+  const landOpeningSession = useCallback(() => {
+    const { transcript, requestedScope } = reader.getState();
+    if (requestedScope?.sessionId !== sessionIdRef.current || !scrollContainerRef.current) return false;
+    if (sessionOpenScrollRef.current === "last-question") {
+      const index = transcript.messages.findLastIndex(message => message.role === "user" && !isSubagentWakeMessage(message));
+      if (index >= 0) {
+        const entryId = transcript.entryIds[index];
+        if (!lastUserMsgRef.current?.isConnected || (entryId && lastUserMsgRef.current.dataset.entryId !== entryId)) {
+          openingLandingPendingRef.current = true;
+          return false;
+        }
+        if (!scrollUserMsgToTop({ follow: false, ensureTop: true })) return false;
+      } else {
+        if (!transcript.loaded) return false;
+        scrollToBottom("auto");
+      }
+    } else scrollToBottom("auto");
+    openingLandingPendingRef.current = false;
+    return true;
+  }, [reader, scrollToBottom, scrollUserMsgToTop]);
 
   // Unknown run state stays fail-closed; a failed settings read waits for explicit retry.
   useEffect(() => {
@@ -4602,6 +4953,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // landing so last-question opens never jump to the physical bottom first.
   useEffect(() => {
     const sid = session?.id;
+    const openingScope = sid ? `${remotePeer ?? "local"}:${sid}` : null;
+    const scopeChanged = openingScopeRef.current != null && openingScope !== null && openingScopeRef.current !== openingScope;
+    if (scopeChanged) {
+      viewport.reset();
+    }
+    openingScopeRef.current = openingScope;
+    openingLandingPendingRef.current = Boolean(sid && (scopeChanged || !viewport.initialized));
     if (sid) {
       reader.setScope({ sessionId: sid, peer: remotePeer ?? null, ...(session.path ? { sessionPath: session.path } : {}) }, true);
       const owner = reader.getState().requestedScope;
@@ -4610,14 +4968,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (!result || reader.getState().requestedScope !== owner || viewport.userScrolled) return;
         const nextTailId = reader.getState().transcript.entryIds.at(-1) ?? null;
         if (viewport.initialized && nextTailId === previousTailId) return;
-        if (sessionOpenScrollRef.current !== "last-question" || !scrollUserMsgToTop({ follow: false })) scrollToBottom("auto");
+        landOpeningSession();
       });
     }
     const refresh = () => { if (document.visibilityState === "visible") void reader.reconcileTail(); };
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
     return () => { window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", refresh); reader.dispose(); };
-  }, [reader, session?.id, remotePeer, viewport, scrollUserMsgToTop, scrollToBottom]);
+  }, [reader, session?.id, remotePeer, viewport, landOpeningSession]);
 
   // Load session on mount
   useEffect(() => {
@@ -4667,9 +5025,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (!sessionHookMountedRef.current || sessionIdRef.current !== session.id) return null;
         if (result && reader.getState().requestedScope === openingScope && !viewport.userScrolled) {
           const nextTailId = reader.getState().transcript.entryIds.at(-1) ?? null;
-          if (!viewport.initialized || nextTailId !== previousTailId) {
-            if (sessionOpenScrollRef.current !== "last-question" || !scrollUserMsgToTop({ follow: false })) scrollToBottom("auto");
-          }
+          if (!viewport.initialized || nextTailId !== previousTailId) landOpeningSession();
         }
         setLoading(false);
         setHistoryReady(true);
@@ -4760,12 +5116,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (pendingScrollToUserRef.current) {
       pendingScrollToUserRef.current = false;
       scrollUserMsgToTop();
+    } else if (openingLandingPendingRef.current) {
+      if (viewport.userScrolled) openingLandingPendingRef.current = false;
+      else landOpeningSession();
     } else if (!viewport.initialized) {
       if (sessionOpenScrollRef.current !== "last-question" || !scrollUserMsgToTop({ follow: false })) scrollToBottom("auto");
     } else {
       viewport.resize();
     }
-  }, [messages, streamingStore, viewport, scrollToBottom, scrollUserMsgToTop]);
+  }, [loading, messages, streamingStore, viewport, landOpeningSession, scrollToBottom, scrollUserMsgToTop]);
 
   useEffect(() => {
     const refreshReloadedSession = (event: Event) => {
@@ -4859,8 +5218,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const extensionDialog = extensionDialogs[0] ?? null;
   const waitingExtensionDialogCount = Math.max(0, extensionDialogs.length - 1);
-  const extensionCustomUi = extensionCustomUis[0] ?? null;
-  const waitingExtensionCustomUiCount = Math.max(0, extensionCustomUis.length - 1);
 
   return {
     // State
@@ -4875,12 +5232,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     messageCosts,
     imageGenerationCosts,
     slashCommands, slashCommandsLoading, slashCommandsReloadKey, queuedMessages: { ...queuedMessages, recallState: queueRecallState,
-      recallBlocked: !queuedMessages.recallPending && queuedDraftProjectionRef.current.snapshot && [...queuedDraftProjectionRef.current.snapshot.steering, ...queuedDraftProjectionRef.current.snapshot.followUp].some(item => item.role !== "user" || item.customType !== undefined) ? "non_user" as const
-        : !queuedMessages.recallPending && queuedDraftProjectionRef.current.snapshot && queuedImageCount(queuedDraftProjectionRef.current.snapshot) > 10 ? "too_many_images" as const : undefined,
       recovery: queueRecoveryView },
     notices: noticeState.visible, addNotice, setNoticesHovered, dismissNotices,
-    promptRecoveries, promptRecoveryError, retryPromptRecovery, dismissPromptRecoveryErrors,
-    extensionDialog, waitingExtensionDialogCount, extensionCustomUi, waitingExtensionCustomUiCount, extensionStatuses, extensionUsages, extensionWidgets, editorSuggestion, respondToExtensionUi, sendExtensionCustomInput, closeExtensionCustomUi,
+    promptRecoveries, promptRecoveryError, retryPromptRecovery, restorePromptRecovery, checkPromptRecovery, dismissPromptRecoveryErrors,
+    extensionDialog, waitingExtensionDialogCount, extensionStatuses, extensionUsages, extensionWidgets, editorSuggestion, respondToExtensionUi, extensionHeader, extensionFooter,
     isAutoModelSelection: isNew && newSessionModel === null,
     isAutoThinkingSelection: isNew && newSessionThinkingLevel === null,
     defaultModel: newSessionDefaultModel,
@@ -4895,6 +5250,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     ensureSession: ensureNewSession,
     handleSend, handleAbort, handleFork, forkIntoCwd, handleNavigate, handleLeafChange, handleModelChange, handleFastModeChange,
     handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction, handleAutoCompactionChange,
+    handleRecallItem,
     handleRecallQueue,
     handleBuiltinSlashCommand,
     handleEditContent,

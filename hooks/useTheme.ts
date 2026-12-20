@@ -170,6 +170,16 @@ function nextPreference(preference: ThemePreference): ThemePreference {
 
 function withThemeTransition(apply: () => void, origin?: ToggleOrigin): void {
   const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  const root = document.documentElement;
+  root.classList.add("theme-switching");
+  const frame = (callback: () => void) => {
+    if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(callback);
+    else window.setTimeout(callback, 0);
+  };
+  // The palette changes synchronously, but existing transitions can otherwise
+  // trail the new colors. Keep them disabled for two frames, including the
+  // view-transition fallback and reduced-motion path.
+  frame(() => frame(() => root.classList.remove("theme-switching")));
   if (typeof document.startViewTransition !== "function" || reduceMotion) {
     apply();
     return;

@@ -26,7 +26,7 @@ test("applies tab session memory after mount instead of suppressing hydration", 
 test("writes the session URL when tab memory restores onto an empty address bar", () => {
   assert.match(
     source,
-    /if \(!isRestore \|\| new URLSearchParams\(window\.location\.search\)\.get\("session"\) !== session\.id\) \{[\s\S]*?params\.set\("session", session\.id\)/,
+    /if \(!skipUrlUpdate && \(!isRestore \|\| new URLSearchParams\(window\.location\.search\)\.get\("session"\) !== session\.id\)\) \{[\s\S]*?params\.set\("session", session\.id\)/,
   );
 });
 

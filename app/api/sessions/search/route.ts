@@ -6,7 +6,7 @@ import { readSessionCategoryState, sessionCategoryFromState } from "@/lib/sessio
 import { matchesSessionStorageScope, type SessionStorageScope } from "@/lib/session-storage-scope";
 import { countQueryInSessionFile, sessionIdMatchesQuery } from "@/lib/session-search";
 import { configuredPeerList, localDeviceId, localDeviceIdentity, readActivityConfig } from "@/lib/activity-peers";
-import { listArchiveIntents } from "@/lib/session-archive-intent";
+import { listSessionMoveIntents } from "@/lib/session-archive-intent";
 import { pendingArchiveSessionIds } from "@/lib/session-archive-visibility";
 import type { SessionInfo, SessionSearchResult } from "@/lib/types";
 import { applySubprojectAssignments } from "@/lib/subproject-state";
@@ -14,7 +14,7 @@ import { applySubprojectAssignments } from "@/lib/subproject-state";
 const MAX_RESULTS = 50;
 const MAX_PARALLEL = 8;
 const PEER_TIMEOUT_MS = 3_000;
-type CollectionScope = "local" | "hidden" | "favorites" | "to_discuss" | "to_revise" | "completed";
+type CollectionScope = "local" | "hidden" | "favorites" | "to_discuss" | "to_revise" | "to_verify" | "completed";
 const TIME_RANGE_VALUES = new Set(["1", "3", "7", "14", "30", "90"]);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -75,9 +75,10 @@ async function searchLocalSessions(q: string, archived: boolean, scope: Collecti
   const categoryState = readSessionCategoryState();
   const favoriteIds = new Set(readFavoriteState().sessions);
   const hiddenIds = new Set(selectHiddenSessions(listed).map((session) => session.id));
-  const pendingIds = pendingArchiveSessionIds(listArchiveIntents(localDeviceId()), listed);
+  const pendingIds = pendingArchiveSessionIds(listSessionMoveIntents(localDeviceId()), listed);
   const storageScope: SessionStorageScope = scope === "local" ? "normal" : scope;
   const sessions: SessionInfo[] = listed.filter((session) => !pendingIds.has(session.id) && matchesSessionStorageScope(storageScope, {
+    archived: session.archived,
     category: sessionCategoryFromState(categoryState, session.id),
     favorite: favoriteIds.has(session.id),
     hidden: hiddenIds.has(session.id),
@@ -148,11 +149,11 @@ async function searchLocalSessions(q: string, archived: boolean, scope: Collecti
   }
 
   const device = localDeviceIdentity(readActivityConfig(), new Date().toISOString());
-  const finalPendingIds = pendingArchiveSessionIds(listArchiveIntents(device.id), listed);
+  const finalPendingIds = pendingArchiveSessionIds(listSessionMoveIntents(device.id), listed);
   return {
     sessions: sortSearchResults(hits
       .filter((hit) => !finalPendingIds.has(hit.id) && (hit.matchCount > 0 || hit.idMatch))
-      .map((hit) => ({ ...hit, device, favorite: storageScope === "favorites" }))).slice(0, MAX_RESULTS),
+      .map((hit) => ({ ...hit, device, favorite: !archived && storageScope === "favorites" }))).slice(0, MAX_RESULTS),
     incomplete,
     unavailableDevices: [],
   };
@@ -252,7 +253,7 @@ export async function GET(req: Request) {
 
   const archived = url.searchParams.get("archived") === "1";
   const scopeParam = url.searchParams.get("scope") ?? "local";
-  const isCollection = scopeParam === "hidden" || scopeParam === "favorites" || scopeParam === "to_discuss" || scopeParam === "to_revise" || scopeParam === "completed";
+  const isCollection = scopeParam === "hidden" || scopeParam === "favorites" || scopeParam === "to_discuss" || scopeParam === "to_revise" || scopeParam === "to_verify" || scopeParam === "completed";
   const scope: CollectionScope = isCollection ? (scopeParam as CollectionScope) : "local";
   const days = parseTimeRangeDays(url.searchParams.get("days"));
   const deviceId = url.searchParams.get("device");

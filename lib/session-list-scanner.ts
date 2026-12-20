@@ -20,8 +20,15 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { writePrivateFileAtomicSync } from "./atomic-file";
 import { findPiSubagentSessionPaths } from "./session-child-tree";
 import { sessionStorageTransitionIdle } from "../bin/session-lifecycle-lease.cjs";
-import { readSessionRecap, type SessionRecapSummary } from "./session-recap";
+import { applySessionRecapEntry, readSessionRecap, type SessionRecapSummary } from "./session-recap";
+import { readEffectiveSessionRecap } from "./session-recap-branch";
 import { isContinuationPrompt, textContent } from "./user-question";
+import {
+	createWorktreeAssociationCollector,
+	parseWorktreeBindingData,
+	type WorktreeAssociationState,
+	WORKTREE_BINDING_CUSTOM_TYPE,
+} from "./worktree-bindings";
 
 export interface ScannedSessionActivityMetadata {
 	modelName?: string;
@@ -89,11 +96,16 @@ interface ResumePoint {
 	/** False while no user message had text: the row shows "(no messages)". */
 	hasFirstMessage: boolean;
 	lastActivityTime?: number;
+	recapLinear?: boolean;
+	recapHasEntries?: boolean;
+	recapLastId?: string | null;
 }
 
 interface IndexEntry {
 	fp: Fingerprint;
 	info: ScannedSessionInfo;
+	/** Present even when empty. Missing means an old index entry needs a full scan. */
+	worktree?: WorktreeAssociationState;
 	resume?: ResumePoint;
 }
 
@@ -106,6 +118,7 @@ interface ScannedFileResult {
 	info: ScannedSessionInfo;
 	resume?: ResumePoint;
 	activity?: ScannedSessionActivityMetadata;
+	worktree: WorktreeAssociationState;
 }
 
 type RawEntry = Record<string, unknown>;
@@ -115,7 +128,7 @@ function isRecord(value: unknown): value is RawEntry {
 }
 
 // Keep v2 compatible with sibling channels sharing pi-web-session-index.json;
-// activity tail metadata persists separately in pi-web-session-activity-index.json.
+// Branch-aware activity metadata uses its own sidecar so older channels cannot overwrite it.
 const INDEX_FORMAT_VERSION = 2;
 const ACTIVITY_INDEX_FORMAT_VERSION = 1;
 /** A trailing throttle: a run's rescans rewrite the index once per window. */
@@ -128,9 +141,10 @@ declare global {
 	var __piWebScanIndexFormatVersion: number | undefined;
 	var __piWebScanIndexLoaded: boolean | undefined;
 	var __piWebScanIndexSave: PendingIndexSave | undefined;
-	var __piWebActivityIndex: Map<string, ActivityIndexEntry> | undefined;
-	var __piWebActivityIndexLoaded: boolean | undefined;
-	var __piWebActivityIndexDirtyPath: string | undefined;
+	var __piWebBranchActivityIndex: Map<string, ActivityIndexEntry> | undefined;
+	var __piWebBranchActivityIndexLoaded: boolean | undefined;
+	var __piWebBranchActivityIndexDirtyPath: string | undefined;
+	var __piWebScanRevisions: { clock: number; files: Map<string, number> } | undefined;
 }
 
 /** A queued index write: where it goes and what, both fixed by the last scan that changed it. */
@@ -196,13 +210,14 @@ function hasMatchingFingerprint(
 	cached: IndexEntry | undefined,
 	fingerprint: Fingerprint,
 ): cached is IndexEntry {
-	return cached !== undefined && sameFingerprint(cached.fp, fingerprint);
+	return cached !== undefined && cached.worktree !== undefined && sameFingerprint(cached.fp, fingerprint);
 }
 
 /** Only a file larger than at its last scan may resume where that scan stopped. */
 function hasGrown(cached: IndexEntry | undefined, fingerprint: Fingerprint): cached is IndexEntry {
 	return Boolean(
-		cached?.resume
+		cached?.worktree
+		&& cached.resume
 		&& sameIdentity(cached.fp, fingerprint)
 		&& fingerprint.size > cached.fp.size
 		&& fingerprint.size >= cached.resume.offset,
@@ -343,8 +358,7 @@ function foldEntry(totals: ScanTotals, entry: RawEntry): void {
 			const model = entry.data.model;
 			if (typeof model === "string" && model.trim()) totals.modelName = model.trim();
 		}
-		const recap = readSessionRecap(entry);
-		if (recap) totals.lastRecap = recap;
+		totals.lastRecap = applySessionRecapEntry(totals.lastRecap, entry);
 		return;
 	}
 	if (entry.type !== "message") return;
@@ -486,6 +500,7 @@ async function scanSessionFile(
 	filePath: string,
 	previous?: IndexEntry,
 	previousActivity?: ScannedSessionActivityMetadata,
+	previousWorktree?: WorktreeAssociationState,
 ): Promise<ScannedFileResult | null> {
 	try {
 		const stats = await stat(filePath);
@@ -497,9 +512,20 @@ async function scanSessionFile(
 		let start = 0;
 		let sample: Buffer = Buffer.alloc(0);
 		const totals: ScanTotals = { messageCount: 0, firstMessage: "" };
+		let recapLinear = true;
+		let recapHasEntries = false;
+		let recapLastId: string | null | undefined = null;
+		const worktree = createWorktreeAssociationCollector(
+			{ id: previous?.info.id ?? "unknown", name: previous?.info.name },
+			undefined,
+			resumed ? previousWorktree : undefined,
+		);
 		const hasActivityBase = !resumed || previousActivity !== undefined;
 		if (previous?.resume && resumed) {
 			const { info, resume } = previous;
+			recapLinear = resume.recapLinear === true;
+			recapHasEntries = resume.recapHasEntries ?? true;
+			recapLastId = resume.recapLastId;
 			start = resume.offset;
 			sample = resumed.tail;
 			header = {
@@ -540,7 +566,11 @@ async function scanSessionFile(
 					headerEnd = firstLine ? end : 0;
 					continue;
 				}
+				if (typeof entry.id !== "string" || !entry.id || entry.parentId !== recapLastId) recapLinear = false;
+				recapLastId = typeof entry.id === "string" && entry.id ? entry.id : undefined;
+				if (entry.type === "custom" && (entry.customType === "session-recap-title:result" || entry.customType === "session-recap-title:attempt")) recapHasEntries = true;
 				foldEntry(totals, entry);
+				if (entry.customType === WORKTREE_BINDING_CUSTOM_TYPE || entry.customType === "pi-web:worktree-creation") worktree.add(entry);
 			}
 			return true;
 		};
@@ -551,6 +581,9 @@ async function scanSessionFile(
 		if (!scan || (scan.rest.length > 0 && !parseLines(scan.rest, null))) return null;
 		if (!header) return null;
 		const { id, cwd, created, parentSessionPath, contextSourceSessionId, time, head } = header;
+		if (hasActivityBase && !recapLinear && recapHasEntries) {
+			totals.lastRecap = await readEffectiveSessionRecap(filePath, id, fingerprintOf(stats));
+		}
 
 		const modified =
 			typeof totals.lastActivityTime === "number" && totals.lastActivityTime > 0
@@ -581,6 +614,7 @@ async function scanSessionFile(
 					hasErrorTail: totals.hasErrorTail === true,
 				},
 			} : {}),
+			worktree: worktree.state(),
 			// An inode of 0 (no stable one on this filesystem) never resumes.
 			resume: head && headerEnd > 0 && !restCounted && stats.ino > 0
 				? {
@@ -589,6 +623,9 @@ async function scanSessionFile(
 					headerEnd,
 					check: sampleCheck(head, scan.sample),
 					hasFirstMessage: totals.firstMessage !== "",
+					recapLinear,
+					recapHasEntries,
+					...(recapLastId !== undefined ? { recapLastId } : {}),
 					...(totals.lastActivityTime !== undefined ? { lastActivityTime: totals.lastActivityTime } : {}),
 				}
 				: undefined,
@@ -624,6 +661,27 @@ async function directoryVersion(path: string): Promise<string | null> {
 	}
 }
 
+async function enumerateProjectFiles(projectDir: string, readDirectory: (path: string) => Promise<Dirent[]>): Promise<string[]> {
+	const files: string[] = [];
+	for (const entry of await readDirectory(projectDir)) {
+		const member = join(projectDir, entry.name);
+		if (entry.name.endsWith(".jsonl")) files.push(member);
+		else if (entry.isDirectory() && entry.name !== "subagent-artifacts") {
+			files.push(...await findPiSubagentSessionPaths(`${member}.jsonl`, readDirectory));
+		}
+	}
+	return files;
+}
+
+/** Discover just the changed project directory using the same catalogue rules. */
+export async function readSessionProjectFiles(projectDir: string): Promise<string[]> {
+	const before = await directoryVersion(projectDir);
+	if (before === null) return [];
+	const files = await enumerateProjectFiles(projectDir, (path) => readdir(path, { withFileTypes: true }));
+	if (await directoryVersion(projectDir) !== before) throw new Error(`Session project changed while indexing: ${projectDir}`);
+	return [...new Set(files)];
+}
+
 async function enumerateSessionFiles(sessionsDir: string): Promise<SessionFileInventory> {
 	const directories = new Map<string, string | null>();
 	let complete = true;
@@ -641,14 +699,7 @@ async function enumerateSessionFiles(sessionsDir: string): Promise<SessionFileIn
 	const files: string[] = [];
 	for (const project of await readDirectory(sessionsDir)) {
 		if (!project.isDirectory() && !project.isSymbolicLink()) continue;
-		const path = join(sessionsDir, project.name);
-		for (const entry of await readDirectory(path)) {
-			const member = join(path, entry.name);
-			if (entry.name.endsWith(".jsonl")) files.push(member);
-			else if (entry.isDirectory() && entry.name !== "subagent-artifacts") {
-				files.push(...await findPiSubagentSessionPaths(`${member}.jsonl`, readDirectory));
-			}
-		}
+		files.push(...await enumerateProjectFiles(join(sessionsDir, project.name), readDirectory));
 	}
 	return {
 		files: [...new Set(files)],
@@ -719,7 +770,7 @@ function indexFilePath(agentDir = getAgentDir()): string {
 /** A persisted resume point, or undefined when it is missing or malformed (the entry stays). */
 function readResumePoint(value: unknown): ResumePoint | undefined {
 	if (!isRecord(value)) return undefined;
-	const { ino, offset, headerEnd, check, hasFirstMessage, lastActivityTime } = value;
+	const { ino, offset, headerEnd, check, hasFirstMessage, lastActivityTime, recapLinear, recapHasEntries, recapLastId } = value;
 	if (
 		typeof ino !== "number" || !Number.isFinite(ino) || ino <= 0 ||
 		typeof headerEnd !== "number" || !Number.isSafeInteger(headerEnd) || headerEnd <= 0 ||
@@ -734,35 +785,48 @@ function readResumePoint(value: unknown): ResumePoint | undefined {
 		headerEnd,
 		check,
 		hasFirstMessage,
+		...(typeof recapLinear === "boolean" ? { recapLinear } : {}),
+		...(typeof recapHasEntries === "boolean" ? { recapHasEntries } : {}),
+		...(recapLastId === null || typeof recapLastId === "string" ? { recapLastId } : {}),
 		...(lastActivityTime !== undefined ? { lastActivityTime } : {}),
 	};
 }
 
 function readPersistedRecap(value: unknown): SessionRecapSummary | undefined | null {
 	if (value === undefined) return undefined;
-	if (!isRecord(value) || typeof value.recap !== "string" || !value.recap) return null;
-	if (value.title !== undefined && typeof value.title !== "string") return null;
-	if (value.completedAt !== undefined && (typeof value.completedAt !== "number" || !Number.isFinite(value.completedAt))) return null;
-	let tasks: SessionRecapSummary["tasks"];
-	if (value.tasks !== undefined) {
-		if (!Array.isArray(value.tasks)) return null;
-		tasks = [];
-		for (const rawTask of value.tasks) {
-			if (
-				!isRecord(rawTask) ||
-				typeof rawTask.title !== "string" ||
-				!rawTask.title ||
-				(rawTask.status !== "active" && rawTask.status !== "completed" && rawTask.status !== "paused" && rawTask.status !== "blocked")
-			) return null;
-			tasks.push({ title: rawTask.title, status: rawTask.status });
-		}
+	const parsed = readSessionRecap({ type: "custom", customType: "session-recap-title:result", data: value });
+	return parsed ?? null;
+}
+
+function readPersistedWorktree(value: unknown): WorktreeAssociationState | undefined {
+	if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.bindings)
+		|| !Array.isArray(value.creations) || !Array.isArray(value.pendingCreations)
+		|| typeof value.uncertain !== "boolean") return undefined;
+	const bindings: WorktreeAssociationState["bindings"] = [];
+	for (const item of value.bindings) {
+		if (!isRecord(item) || typeof item.createdAt !== "string") return undefined;
+		const data = parseWorktreeBindingData(item.data);
+		if (!data || data.action !== "bind") return undefined;
+		bindings.push({ data, createdAt: item.createdAt });
 	}
-	return {
-		recap: value.recap,
-		...(value.title !== undefined ? { title: value.title } : {}),
-		...(tasks !== undefined ? { tasks } : {}),
-		...(value.completedAt !== undefined ? { completedAt: value.completedAt } : {}),
+	const readCreation = (item: unknown): { worktreePath: string; operationId: string; createdAt: string } | undefined => {
+		if (!isRecord(item) || typeof item.worktreePath !== "string" || typeof item.operationId !== "string"
+			|| !item.operationId || typeof item.createdAt !== "string") return undefined;
+		return { worktreePath: item.worktreePath, operationId: item.operationId, createdAt: item.createdAt };
 	};
+	const creations: WorktreeAssociationState["creations"] = [];
+	const pendingCreations: WorktreeAssociationState["pendingCreations"] = [];
+	for (const item of value.creations) {
+		const parsed = readCreation(item);
+		if (!parsed) return undefined;
+		creations.push(parsed);
+	}
+	for (const item of value.pendingCreations) {
+		const parsed = readCreation(item);
+		if (!parsed) return undefined;
+		pendingCreations.push(parsed);
+	}
+	return { version: 1, bindings, creations, pendingCreations, uncertain: value.uncertain };
 }
 
 function readPersistedActivity(value: unknown): ScannedSessionActivityMetadata | null {
@@ -785,17 +849,17 @@ function readPersistedActivity(value: unknown): ScannedSessionActivityMetadata |
 }
 
 function getActivityIndex(): Map<string, ActivityIndexEntry> {
-	if (!globalThis.__piWebActivityIndex) globalThis.__piWebActivityIndex = new Map();
-	return globalThis.__piWebActivityIndex;
+	if (!globalThis.__piWebBranchActivityIndex) globalThis.__piWebBranchActivityIndex = new Map();
+	return globalThis.__piWebBranchActivityIndex;
 }
 
 function activityIndexFilePath(agentDir = getAgentDir()): string {
-	return join(agentDir, "pi-web-session-activity-index.json");
+	return join(agentDir, "pi-web-session-branch-activity-index.json");
 }
 
 function loadPersistedActivityIndex(): void {
-	if (globalThis.__piWebActivityIndexLoaded) return;
-	globalThis.__piWebActivityIndexLoaded = true;
+	if (globalThis.__piWebBranchActivityIndexLoaded) return;
+	globalThis.__piWebBranchActivityIndexLoaded = true;
 	const path = activityIndexFilePath();
 	if (!existsSync(path)) return;
 	try {
@@ -859,8 +923,10 @@ function loadPersistedIndex(): void {
 			const created = new Date(info.created);
 			const modified = new Date(info.modified);
 			if (!Number.isFinite(created.getTime()) || !Number.isFinite(modified.getTime())) continue;
+			const worktree = readPersistedWorktree(entry.worktree ?? info.worktree);
 			index.set(pathKey, {
 				fp,
+				...(worktree ? { worktree } : {}),
 				info: {
 					path: pathKey,
 					id: info.id,
@@ -893,11 +959,11 @@ export function recordScannedSessionActivityMetadata(filePath: string, fingerpri
 	loadPersistedActivityIndex();
 	getActivityIndex().set(filePath, { fp: fingerprintOf(fingerprint), activity });
 	const target = activityIndexFilePath();
-	if (globalThis.__piWebActivityIndexDirtyPath === target) return;
-	globalThis.__piWebActivityIndexDirtyPath = target;
+	if (globalThis.__piWebBranchActivityIndexDirtyPath === target) return;
+	globalThis.__piWebBranchActivityIndexDirtyPath = target;
 	queueMicrotask(() => {
-		if (globalThis.__piWebActivityIndexDirtyPath !== target) return;
-		globalThis.__piWebActivityIndexDirtyPath = undefined;
+		if (globalThis.__piWebBranchActivityIndexDirtyPath !== target) return;
+		globalThis.__piWebBranchActivityIndexDirtyPath = undefined;
 		persistActivityIndex(target);
 	});
 }
@@ -922,7 +988,7 @@ function persistIndex(): void {
  * it holds now. Later scans of the same agent dir only replace what is written;
  * a scan of another one sends the pending write to its own dir first.
  */
-function queueIndexPersist(path: string): void {
+function queueIndexPersist(path: string, defer = false): void {
 	const entries = [...getIndex()];
 	const pending = globalThis.__piWebScanIndexSave;
 	if (pending?.path === path) {
@@ -930,6 +996,12 @@ function queueIndexPersist(path: string): void {
 		return;
 	}
 	persistIndex();
+	if (defer) {
+		const timer = setTimeout(persistIndex, INDEX_PERSIST_DELAY_MS);
+		timer.unref();
+		globalThis.__piWebScanIndexSave = { path, entries, timer };
+		return;
+	}
 	try {
 		writePrivateFileAtomicSync(
 			path,
@@ -954,12 +1026,72 @@ interface SessionScan {
 	hasHeaderlessMetadata: boolean;
 	identities: ReadonlyMap<string, ScannedSessionIdentity>;
 	activity: ReadonlyMap<string, ScannedSessionActivityMetadata>;
+	worktreeAssociations: ReadonlyMap<string, WorktreeAssociationState>;
 	isCurrent(): Promise<boolean>;
 }
 
 const scanReads = new Map<string, Promise<SessionScan>>();
 const observedRows = new Map<string, IndexEntry>();
 const observedActivity = new Map<string, ActivityIndexEntry>();
+
+function scanRevisions() {
+	return globalThis.__piWebScanRevisions ??= { clock: 0, files: new Map() };
+}
+
+function markFileRevision(filePath: string): void {
+	const revisions = scanRevisions();
+	revisions.files.set(filePath, ++revisions.clock);
+}
+
+/** Update one existing catalogue entry after a filesystem event. */
+export async function refreshScannedSession(filePath: string, sessionsDir = join(getAgentDir(), "sessions")): Promise<{ info: ScannedSessionInfo; worktree: WorktreeAssociationState } | null> {
+	loadPersistedIndex();
+	loadPersistedActivityIndex();
+	markFileRevision(filePath);
+	const index = getIndex();
+	const activity = getActivityIndex();
+	for (let attempt = 0; attempt < 3; attempt++) {
+		let stats;
+		try {
+			stats = await stat(filePath);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			markFileRevision(filePath);
+			if (index.delete(filePath)) queueIndexPersist(indexFilePath(), true);
+			if (activity.delete(filePath)) persistActivityIndex(activityIndexFilePath());
+			return null;
+		}
+		if (!stats.isFile()) throw new Error(`Session is not a file: ${filePath}`);
+		const fp = fingerprintOf(stats);
+		const cached = index.get(filePath);
+		if (hasMatchingFingerprint(cached, fp) && cached.worktree) return { info: cached.info, worktree: cached.worktree };
+		const previous = hasGrown(cached, fp) ? cached : undefined;
+		const previousActivity = previous && activity.get(filePath);
+		const scanned = await scanSessionFile(filePath, previous,
+			previousActivity && sameFingerprint(previousActivity.fp, previous!.fp) ? previousActivity.activity : undefined,
+			previous?.worktree);
+		const after = await stat(filePath).catch(() => undefined);
+		if (!after || !sameFingerprint(fp, after)) continue;
+		if (!scanned) {
+			const candidate = fp.size <= SUMMARY_HEADER_MAX_BYTES && dirname(dirname(filePath)) === resolve(sessionsDir) ? fp : undefined;
+			if (candidate && (await readSessionHeaderSummary(filePath, candidate)).headerlessMetadata) {
+				markFileRevision(filePath);
+				if (index.delete(filePath)) queueIndexPersist(indexFilePath(), true);
+				if (activity.delete(filePath)) persistActivityIndex(activityIndexFilePath());
+				return null;
+			}
+			throw new Error(`Session metadata is unavailable: ${filePath}`);
+		}
+		markFileRevision(filePath);
+		index.set(filePath, { fp, info: scanned.info, worktree: scanned.worktree, ...(scanned.resume ? { resume: scanned.resume } : {}) });
+		if (scanned.activity) activity.set(filePath, { fp, activity: scanned.activity });
+		else activity.delete(filePath);
+		queueIndexPersist(indexFilePath(), true);
+		persistActivityIndex(activityIndexFilePath());
+		return { info: scanned.info, worktree: scanned.worktree };
+	}
+	throw new Error(`Session changed while indexing: ${filePath}`);
+}
 
 export function readSessionScan(options: SessionScanOptions = {}): Promise<SessionScan> {
 	const agentDir = getAgentDir();
@@ -981,10 +1113,10 @@ export async function listSessionsIncremental(options: SessionScanOptions = {}):
 async function scanInventory(agentDir: string, sessionsDir: string, options: SessionScanOptions): Promise<SessionScan> {
 	loadPersistedIndex();
 	loadPersistedActivityIndex();
+	const revision = scanRevisions().clock;
+	const changedSinceStart = (path: string) => (scanRevisions().files.get(path) ?? 0) > revision;
 	const inventory = await readFileInventory(sessionsDir);
 	const { files } = inventory;
-	if (sessionsDir === resolve(agentDir, "sessions") && inventory.complete) globalThis.__piSessionMembership = { files: new Set(files) };
-
 	// Observe-only snapshots do not change an index that a UI request may persist.
 	const index = options.readOnly ? observedRows : getIndex();
 	const activityIndex = options.readOnly ? observedActivity : getActivityIndex();
@@ -995,7 +1127,7 @@ async function scanInventory(agentDir: string, sessionsDir: string, options: Ses
 	for (const known of index.keys()) {
 		const normalizedKnown = resolve(known);
 		const belongsToRoot = normalizedKnown === normalizedSessionsDir || normalizedKnown.startsWith(`${normalizedSessionsDir}${sep}`);
-		if (belongsToRoot && !present.has(known)) stale.push(known);
+		if (belongsToRoot && !present.has(known) && !changedSinceStart(known)) stale.push(known);
 	}
 	for (const pathKey of stale) index.delete(pathKey);
 	let indexMutated = stale.length > 0;
@@ -1003,7 +1135,7 @@ async function scanInventory(agentDir: string, sessionsDir: string, options: Ses
 	for (const known of [...activityIndex.keys()]) {
 		const normalizedKnown = resolve(known);
 		const belongsToRoot = normalizedKnown === normalizedSessionsDir || normalizedKnown.startsWith(`${normalizedSessionsDir}${sep}`);
-		if (belongsToRoot && !present.has(known)) {
+		if (belongsToRoot && !present.has(known) && !changedSinceStart(known)) {
 			activityIndex.delete(known);
 			activityMutated = true;
 		}
@@ -1025,13 +1157,14 @@ async function scanInventory(agentDir: string, sessionsDir: string, options: Ses
 	const changed: Array<{ filePath: string; fp: Fingerprint; resultIndex: number; previous?: IndexEntry }> = [];
 	const results: (ScannedSessionInfo | null)[] = new Array(files.length).fill(null);
 	const identities = new Map<string, ScannedSessionIdentity>();
+	const worktreeAssociations = new Map<string, WorktreeAssociationState>();
 	let headerlessMetadataCount = 0;
 	const residueFingerprint = (filePath: string, fp: Fingerprint) =>
 		fp.size <= SUMMARY_HEADER_MAX_BYTES && dirname(dirname(filePath)) === sessionsDir ? fp : undefined;
 	const mtimes: number[] = new Array(files.length).fill(Number.NEGATIVE_INFINITY);
 	for (const [resultIndex, { filePath, fp }] of fingerprints.entries()) {
 		if (!fp) {
-			if (index.delete(filePath)) indexMutated = true;
+			if ((options.readOnly || !changedSinceStart(filePath)) && index.delete(filePath)) indexMutated = true;
 			continue;
 		}
 		mtimes[resultIndex] = fp.mtimeMs;
@@ -1045,6 +1178,7 @@ async function scanInventory(agentDir: string, sessionsDir: string, options: Ses
 			// them would cost a request to get back what we are already holding.
 			results[resultIndex] = matching.info;
 			identities.set(filePath, matching.info);
+			if (matching.worktree) worktreeAssociations.set(filePath, matching.worktree);
 			continue;
 		}
 		if (deferDetails) {
@@ -1065,16 +1199,25 @@ async function scanInventory(agentDir: string, sessionsDir: string, options: Ses
 		if (identity) identities.set(filePath, identity);
 		const summary = deferredSessionInfo(filePath, fp, header);
 		if (summary) results[resultIndex] = summary;
-		else if (index.delete(filePath)) indexMutated = true;
+		else if ((options.readOnly || !changedSinceStart(filePath)) && index.delete(filePath)) indexMutated = true;
 	});
 
 	await runPool(changed, async ({ filePath, fp, resultIndex, previous }) => {
 		const previousActivity = previous && [activityIndex.get(filePath), getActivityIndex().get(filePath)]
 			.find(entry => entry && sameFingerprint(entry.fp, previous.fp))?.activity;
-		const scanned = await scanSessionFile(filePath, previous, previousActivity);
+		const scanned = await scanSessionFile(filePath, previous, previousActivity, previous?.worktree);
+		if (!options.readOnly && changedSinceStart(filePath)) {
+			const current = index.get(filePath);
+			if (current) {
+				results[resultIndex] = current.info;
+				identities.set(filePath, current.info);
+				if (current.worktree) worktreeAssociations.set(filePath, current.worktree);
+			}
+			return;
+		}
 		if (scanned) {
 			indexMutated = true;
-			index.set(filePath, { fp, info: scanned.info, ...(scanned.resume ? { resume: scanned.resume } : {}) });
+			index.set(filePath, { fp, info: scanned.info, worktree: scanned.worktree, ...(scanned.resume ? { resume: scanned.resume } : {}) });
 			if (scanned.activity) {
 				activityIndex.set(filePath, { fp, activity: scanned.activity });
 				activityMutated = true;
@@ -1083,6 +1226,7 @@ async function scanInventory(agentDir: string, sessionsDir: string, options: Ses
 			}
 			results[resultIndex] = scanned.info;
 			identities.set(filePath, scanned.info);
+			worktreeAssociations.set(filePath, scanned.worktree);
 		} else {
 			const candidate = residueFingerprint(filePath, fp);
 			if (candidate && (await readSessionHeaderSummary(filePath, candidate)).headerlessMetadata) headerlessMetadataCount++;
@@ -1126,6 +1270,7 @@ async function scanInventory(agentDir: string, sessionsDir: string, options: Ses
 		hasHeaderlessMetadata: headerlessMetadataCount > 0,
 		identities,
 		activity,
+		worktreeAssociations,
 		async isCurrent() {
 			let current = true;
 			await runPool(fingerprints, async ({ filePath, fp }) => {
@@ -1157,54 +1302,7 @@ export function resetSessionScanIndexForTests(): void {
 	globalThis.__piWebScanIndexFormatVersion = undefined;
 	globalThis.__piWebScanIndexLoaded = undefined;
 	globalThis.__piWebScanIndexSave = undefined;
-	globalThis.__piWebActivityIndex = undefined;
-	globalThis.__piWebActivityIndexLoaded = undefined;
-	globalThis.__piSessionMembership = undefined;
-	globalThis.__piSessionMembershipCheck = undefined;
-}
-
-// ============================================================================
-// Filename membership: sessions another process creates or deletes.
-// ============================================================================
-
-declare global {
-	/** The session files the last scan listed (or the last change a check reported). */
-	var __piSessionMembership: { files: Set<string> } | undefined;
-	var __piSessionMembershipCheck: { at: number; busy: boolean } | undefined;
-}
-
-export const SESSION_MEMBERSHIP_CHECK_MS = 1_000;
-
-/**
- * Compare the session files on disk with the last scan's and call `onChange`
- * once when they differ. Directory reads only: appends to a transcript never
- * change its name, so a running session costs nothing here. At most one check
- * per SESSION_MEMBERSHIP_CHECK_MS, never two at once, and none before the
- * first scan. Returns the check's promise, or undefined when none started.
- */
-export function checkSessionMembership(
-	sessionsDir: string,
-	onChange: () => void,
-	now = Date.now(),
-): Promise<void> | undefined {
-	const known = globalThis.__piSessionMembership;
-	const state = (globalThis.__piSessionMembershipCheck ??= { at: Number.NEGATIVE_INFINITY, busy: false });
-	if (!known || state.busy || now - state.at < SESSION_MEMBERSHIP_CHECK_MS) return undefined;
-	state.busy = true;
-	state.at = now;
-	return readFileInventory(resolve(sessionsDir))
-		.then(({ files, complete }) => {
-			if (!complete) return;
-			// A scan recorded while this read ran replaces the baseline: drop this
-			// result, the next check compares against the scan's own listing.
-			if (globalThis.__piSessionMembership !== known) return;
-			if (known.files.size === files.length && files.every((file) => known.files.has(file))) return;
-			// Record the change so it bumps once, not on every check until a rescan.
-			globalThis.__piSessionMembership = { files: new Set(files) };
-			onChange();
-		})
-		.catch(() => undefined)
-		.finally(() => {
-			state.busy = false;
-		});
+	globalThis.__piWebBranchActivityIndex = undefined;
+	globalThis.__piWebBranchActivityIndexLoaded = undefined;
+	globalThis.__piWebScanRevisions = undefined;
 }

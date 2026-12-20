@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { getRpcSession } from "@/lib/rpc-manager";
 import { openSessionManager, resolveSessionPath } from "@/lib/session-reader";
-import { computeSessionStats } from "@/lib/session-stats";
+import { computeSessionStats, MAX_SESSION_STATS_IDS, SESSION_STATS_BATCH_SIZE } from "@/lib/session-stats";
 import { computeSessionTotalActiveMs } from "@/lib/session-timing";
 const SESSION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 import type { SessionEntry } from "@/lib/types";
@@ -22,7 +22,6 @@ export const dynamic = "force-dynamic";
 // never starts an AgentSession. The switcher polls this while an agent runs,
 // so a summary is reused until its session gains an entry.
 
-const MAX_SESSION_STATS_IDS = 200;
 const NO_STORE = { "Cache-Control": "no-store" };
 
 type SessionManagerLike = ReturnType<typeof openSessionManager>;
@@ -84,12 +83,16 @@ export async function POST(req: Request) {
   if (!ids.every((id) => typeof id === "string" && SESSION_ID_PATTERN.test(id))) return refusal(400, "ids must be session ids");
 
   const stats: Record<string, SessionUsageSummary> = {};
-  for (const id of new Set(ids as string[])) {
+  const uniqueIds = [...new Set(ids as string[])];
+  for (const [index, id] of uniqueIds.entries()) {
     try {
       const summary = await readSummary(id);
       if (summary) stats[id] = summary;
     } catch {
       // Malformed or concurrently removed session: leave it out.
+    }
+    if ((index + 1) % SESSION_STATS_BATCH_SIZE === 0 && index + 1 < uniqueIds.length) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
   }
   return NextResponse.json({ stats }, { headers: NO_STORE });

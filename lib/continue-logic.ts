@@ -155,36 +155,6 @@ export function turnSchedulerKey(messages: SessionMessage[]): string | null {
   return last ? `assistant:${last.msg.timestamp ?? 0}` : null;
 }
 
-function schedulerKey(messages: AgentMessage[]): string | null {
-  const last = lastAssistantClassification(messages);
-  if (!last) return null;
-  return turnSchedulerKey(messages);
-}
-
-/**
- * True when a scheduler should continue the failed turn: the last continue
- * (or the whole tail) has no effective assistant output, and the tail is not
- * a manual user message.
- */
-export function shouldAutoRetry(messages: AgentMessage[], currentKey?: string | null): boolean {
-  if (isManualUserTail(messages, currentKey)) return false;
-  const last = lastAssistantClassification(messages);
-  if (!last || (last.kind !== "transient" && last.kind !== "fatal")) return false;
-  return hasPreviousContinueWithoutOutput(messages) || isFailedAssistant(last.msg);
-}
-
-/**
- * True when an already-scheduled retry should be canceled: a new manual user
- * message arrived, or a real assistant output was produced.
- */
-export function shouldCancelAutoRetry(messages: AgentMessage[], currentKey?: string | null): boolean {
-  if (isManualUserTail(messages, currentKey)) return true;
-  const last = lastAssistantClassification(messages);
-  if (!last) return false;
-  const retryable = last.kind === "transient" || last.kind === "fatal";
-  return !retryable || (!hasPreviousContinueWithoutOutput(messages) && !isFailedAssistant(last.msg));
-}
-
 /**
  * Decide the next unattended scheduler state given the latest messages.
  * Returns null when no state change is required (idempotent snapshot).

@@ -22,7 +22,7 @@ const jiti = createJiti(import.meta.url, {
   tsconfigPaths: true,
 });
 
-function installDom(embedded = false) {
+function installDom(embedded = false, mobile = false) {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: embedded ? "http://reader.test/?piWebEmbedded=1" : "http://reader.test/" });
   const previous = new Map();
   const globals = {
@@ -38,7 +38,7 @@ function installDom(embedded = false) {
   }
   dom.window.requestAnimationFrame = (callback) => setTimeout(() => callback(performance.now()), 0);
   dom.window.cancelAnimationFrame = (id) => clearTimeout(id);
-  dom.window.matchMedia = () => ({ matches: false, media: "", addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+  dom.window.matchMedia = (query) => ({ matches: mobile && query.includes("max-width"), media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
   const observer = class { observe() {} disconnect() {} unobserve() {} };
   dom.window.ResizeObserver = observer;
   dom.window.IntersectionObserver = observer;
@@ -84,9 +84,9 @@ async function click(selector) {
   assert.ok(button, `missing button ${selector}`);
   await React.act(async () => { button.click(); await tick(); });
 }
-async function mount(embedded = false) {
+async function mount(embedded = false, mobile = false) {
   const previous = new Map(["fetch", "EventSource", "ResizeObserver", "IntersectionObserver", "requestAnimationFrame", "cancelAnimationFrame", "__readerOwnerProbe"].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-  const restore = installDom(embedded);
+  const restore = installDom(embedded, mobile);
   const { AppShell } = await jiti.import("./AppShell.tsx");
   const { I18nProvider } = await jiti.import("@/hooks/useI18n");
   const container = document.createElement("div");
@@ -107,6 +107,46 @@ async function mount(embedded = false) {
     },
   };
 }
+
+test("mobile new local draft keeps the aggregate session drawer closed", async () => {
+  const app = await mount(false, true);
+  try {
+    await waitFor(() => document.querySelector("[data-test-activity-local]"), "the activity sidebar did not mount");
+    await click("[data-test-activity-local]");
+    await waitFor(() => document.querySelector('[data-test-chat][data-test-session="local-a"]'), "the local session did not open");
+    assert.ok(document.querySelector("#session-sidebar.sidebar-closed"), "opening the session closes the mobile drawer");
+    await click('[data-layout-control="sessions"]');
+    assert.ok(document.querySelector("#session-sidebar.sidebar-open"), "the user can open the drawer");
+    await click("[data-test-new-local]");
+    await waitFor(() => document.querySelector('[data-test-chat][data-test-session="draft"]'), "the new local draft did not open");
+    assert.ok(document.querySelector("#session-sidebar.sidebar-closed"), "the new draft must not reopen the mobile drawer");
+    assert.equal(document.querySelector(".sidebar-overlay-backdrop")?.style.pointerEvents, "none", "the backdrop must not cover the draft");
+    await click('[data-layout-control="sessions"]');
+    assert.ok(document.querySelector("#session-sidebar.sidebar-open"), "the user can reopen the drawer after creating a draft");
+    await app.rerender();
+    assert.ok(document.querySelector("#session-sidebar.sidebar-open"), "ordinary rerenders keep the user's drawer choice");
+    await click("[data-test-new-remote]");
+    await waitFor(() => document.querySelector('[data-test-chat][data-test-peer="peer-a"][data-test-session="draft"]'), "the remote draft did not open");
+    assert.ok(document.querySelector("#session-sidebar.sidebar-closed"), "a remote draft also closes the mobile drawer");
+    await click('[data-layout-control="sessions"]');
+    await click("[data-test-new-local]");
+    await waitFor(() => document.querySelector('[data-test-chat][data-test-peer="local"][data-test-session="draft"]'), "the local draft did not replace the remote draft");
+    assert.ok(document.querySelector("#session-sidebar.sidebar-closed"), "switching from a remote draft to a local draft keeps the drawer closed");
+  } finally { await app.unmount(); }
+});
+
+test("desktop new local draft preserves the open session sidebar", async () => {
+  const app = await mount();
+  try {
+    await waitFor(() => document.querySelector("[data-test-activity-local]"), "the activity sidebar did not mount");
+    if (document.querySelector("#session-sidebar.sidebar-closed")) await click('[data-layout-control="sessions"]');
+    await click("[data-test-activity-local]");
+    assert.ok(document.querySelector("#session-sidebar.sidebar-open"), "opening a session keeps the desktop sidebar open");
+    await click("[data-test-new-local]");
+    await waitFor(() => document.querySelector('[data-test-chat][data-test-session="draft"]'), "the desktop local draft did not open");
+    assert.ok(document.querySelector("#session-sidebar.sidebar-open"), "the desktop sidebar stays open after creating a draft");
+  } finally { await app.unmount(); }
+});
 
 test("AppShell releases the old local chat when opening each collection view", async () => {
   for (const collection of ["favorites", "hidden", "discuss", "revise", "completed"]) {
