@@ -78,13 +78,13 @@ async function checkEnglishSettings(page, width) {
   if (openedSessions) await sessionToggle.click();
   await page.getByRole("button", { name: "Models", exact: true }).first().click({ timeout: 20_000 });
   const settings = page.locator('[role="dialog"][aria-label="Settings"]');
+  await settings.waitFor({ state: "visible", timeout: 20_000 });
   const general = settings.getByRole("button", { name: "General", exact: true }).first();
   if (await general.count() === 0) {
     const back = settings.locator('button[aria-label^="Back:"]').first();
-    if (await back.count() > 0) {
-      await back.click();
-      await general.waitFor({ state: "visible", timeout: 20_000 });
-    }
+    await back.waitFor({ state: "visible", timeout: 20_000 });
+    await back.click();
+    await general.waitFor({ state: "visible", timeout: 20_000 });
   }
   await general.click({ timeout: 20_000 });
   await assertEnglishUi(page, '[role="dialog"][aria-label="Settings"]', `${width}px settings`);
