@@ -24,6 +24,7 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   fs.writeFileSync(join(repo, "README.md"), "fixture\n");
   execFileSync("git", ["-C", repo, "add", "README.md"]);
   execFileSync("git", ["-C", repo, "commit", "-m", "fixture"]);
+  const physicalRepo = fs.realpathSync(repo);
   process.env.PI_CODING_AGENT_DIR = agent;
   process.env.PI_WEB_FAVORITES_FILE = join(root, "favorites.json");
   process.env.PI_WEB_SESSION_CATEGORIES_FILE = join(root, "categories.json");
@@ -110,7 +111,7 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
     for (let attempt = 0; attempt < 150; attempt++) {
       const result = await response();
       assert.equal(result.status, 200);
-      const worktree = (await result.json()).graph.worktrees.find((item) => item.path === repo);
+      const worktree = (await result.json()).graph.worktrees.find((item) => item.path === physicalRepo);
       if (worktree) return worktree.associatedSessions;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
