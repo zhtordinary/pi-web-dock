@@ -36,7 +36,7 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
       + entry({ type: "message", id: `${id}-message`, parentId: null, timestamp: "2026-01-01T00:00:01.000Z", message: { role: "user", content: id } }));
     return path;
   };
-  const target = write(relevant, "target", repo);
+  const target = write(relevant, "target", physicalRepo);
   for (let index = 0; index < 80; index++) write(unrelated, `other-${index}`, other);
 
   let unrelatedStats = 0;
@@ -136,7 +136,7 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
 
   const newProject = join(agent, "sessions", "new-project");
   fs.mkdirSync(newProject);
-  write(newProject, "new-project-session", repo);
+  write(newProject, "new-project-session", physicalRepo);
   let projectRows = [];
   for (let attempt = 0; attempt < 100; attempt++) {
     projectRows = await read();
@@ -148,7 +148,7 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
 
   const identity = fs.statSync(repo);
   fs.appendFileSync(target, entry({ type: "custom", id: "binding", timestamp: "2026-01-01T00:00:02.000Z", customType: "pi-web:worktree-binding", data: {
-    version: 1, action: "bind", relation: "creator", projectRoot: repo, worktreePath: repo,
+    version: 1, action: "bind", relation: "creator", projectRoot: physicalRepo, worktreePath: physicalRepo,
     worktreeIdentity: { dev: identity.dev, ino: identity.ino },
   } }));
   let rows = [];
@@ -190,7 +190,7 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   }
   assert.equal(status, 200, "removing the duplicate restores the registered view");
 
-  const added = write(relevant, "added", repo);
+  const added = write(relevant, "added", physicalRepo);
   rows = [];
   for (let attempt = 0; attempt < 100; attempt++) {
     rows = await read();
@@ -199,7 +199,7 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   }
   assert.ok(rows.some((row) => row.id === "added"), "a created session is registered without opening a catalogue");
   sessionEvents.length = 0;
-  const replacement = write(root, "replacement", repo);
+  const replacement = write(root, "replacement", physicalRepo);
   fs.renameSync(replacement, target);
   for (let attempt = 0; attempt < 100 && (!sessionEvents.includes("target") || !sessionEvents.includes("replacement")); attempt++) {
     await read();
@@ -220,10 +220,10 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   // Pause an older full inventory after its stat, then register a newer rewrite.
   const scratch = join(root, "scratch", "project");
   fs.mkdirSync(scratch, { recursive: true });
-  const race = write(scratch, "race", repo);
-  const header = entry({ type: "session", version: 3, id: "race", cwd: repo, timestamp: "2026-01-01T00:00:00.000Z" });
+  const race = write(scratch, "race", physicalRepo);
+  const header = entry({ type: "session", version: 3, id: "race", cwd: physicalRepo, timestamp: "2026-01-01T00:00:00.000Z" });
   const binding = (relation) => entry({ type: "custom", id: relation, timestamp: "2026-01-01T00:00:02.000Z", customType: "pi-web:worktree-binding", data: {
-    version: 1, action: "bind", relation, projectRoot: repo, worktreePath: repo,
+    version: 1, action: "bind", relation, projectRoot: physicalRepo, worktreePath: physicalRepo,
   } });
   fs.appendFileSync(race, binding("creator") + entry({ type: "custom", data: "x".repeat(2048) }));
   trackedPath = race;
