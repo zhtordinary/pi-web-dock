@@ -4096,6 +4096,29 @@ body.talk-map-card-pointer-dragging {
   font-weight: 500;
   white-space: nowrap;
 }
+.async-status-open-session {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.async-status-open-session:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.async-status-open-session:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 .async-status-step-detail {
   margin: 3px 0 0 20px;
   font-size: 11px;

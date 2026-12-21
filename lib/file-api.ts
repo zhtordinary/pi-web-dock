@@ -5,8 +5,11 @@ export type FileApiType = "read" | "download" | "meta" | "preview" | "watch" | "
 const NO_SOURCE_SESSION = "_";
 
 export function apiPathForPeer(peer: string | undefined, path: string): string {
-  if (!peer) return `/api/${path}`;
-  const [route, query] = path.split("?", 2);
+  const normalized = path.startsWith("/api/") ? path.slice(5) : path;
+  // Keep an already-proxied URL intact; callers may receive one from a remote history projection.
+  if (normalized === "remote" || normalized.startsWith("remote/")) return `/api/${normalized}`;
+  if (!peer) return `/api/${normalized}`;
+  const [route, query] = normalized.split("?", 2);
   return `/api/remote/${route}?${query ? `${query}&` : ""}peer=${encodeURIComponent(peer)}`;
 }
 

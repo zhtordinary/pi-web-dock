@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, readFileSync, realpathSync, type Dirent } from 
 import { tmpdir, userInfo } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { asyncMetadataKey, asyncStatusChildId } from "./async-metadata-key";
+import { getPiSessionRoots, readSessionId } from "./session-archive";
 
 export interface AsyncModelMetadata {
   model?: string;
@@ -13,6 +14,7 @@ export interface AsyncModelMetadata {
 export interface AsyncStatusMetadataProjection {
   models: Record<string, AsyncModelMetadata>;
   childRootToWorkflow: Record<string, string>;
+  sessions: Record<string, string>;
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -110,6 +112,34 @@ function statusPathFor(root: string, entry: Dirent): string | undefined {
   }
 }
 
+function sessionIdForFile(value: unknown): string | undefined {
+  const candidate = text(value);
+  if (!candidate || !candidate.endsWith(".jsonl")) return undefined;
+  const resolvedCandidate = resolve(candidate);
+  try {
+    const stat = lstatSync(resolvedCandidate);
+    if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
+  } catch {
+    return undefined;
+  }
+
+  let canonicalCandidate: string;
+  try {
+    canonicalCandidate = realpathSync(resolvedCandidate);
+  } catch {
+    return undefined;
+  }
+  for (const root of [getPiSessionRoots().sessionsDir, getPiSessionRoots().archivedSessionsDir]) {
+    try {
+      if (!isWithin(realpathSync(root), canonicalCandidate)) continue;
+      return readSessionId(resolvedCandidate);
+    } catch {
+      // Try the next controlled session root.
+    }
+  }
+  return undefined;
+}
+
 function mergeMetadata(result: Map<string, AsyncModelMetadata>, key: string, metadata: AsyncModelMetadata | undefined): void {
   if (!metadata) return;
   const existing = result.get(key);
@@ -124,31 +154,51 @@ function setMetadata(result: Map<string, AsyncModelMetadata>, runId: string, pat
   mergeMetadata(result, asyncMetadataKey(runId, path), metadataFor(value));
 }
 
-function addNestedRun(result: Map<string, AsyncModelMetadata>, rootRunId: string, path: readonly string[], value: JsonRecord): void {
+function setSessionLink(result: Map<string, string>, runId: string, path: readonly string[], value: JsonRecord): void {
+  const sessionId = sessionIdForFile(value.sessionFile);
+  if (sessionId && result.size < MAX_IDS) result.set(asyncMetadataKey(runId, path), sessionId);
+}
+
+function addNestedRun(
+  result: Map<string, AsyncModelMetadata>,
+  sessions: Map<string, string>,
+  rootRunId: string,
+  path: readonly string[],
+  value: JsonRecord,
+): void {
   setMetadata(result, rootRunId, path, value);
+  setSessionLink(sessions, rootRunId, path, value);
   const steps = Array.isArray(value.steps) ? value.steps.filter(record) : [];
   if (steps.length === 1 && !metadataFor(value)) setMetadata(result, rootRunId, path, steps[0]);
-  steps.forEach((step, index) => addStep(result, rootRunId, path, step, index));
+  steps.forEach((step, index) => addStep(result, sessions, rootRunId, path, step, index));
   for (const key of NESTED_KEYS) {
     const nested = value[key];
     if (Array.isArray(nested)) {
       nested.filter(record).forEach((child, index) => {
         const childId = text(child.id) ?? `nested:${index}`;
-        addNestedRun(result, rootRunId, [...path, childId], child);
+        addNestedRun(result, sessions, rootRunId, [...path, childId], child);
       });
     }
   }
 }
 
-function addStep(result: Map<string, AsyncModelMetadata>, rootRunId: string, parentPath: readonly string[], step: JsonRecord, index: number): void {
+function addStep(
+  result: Map<string, AsyncModelMetadata>,
+  sessions: Map<string, string>,
+  rootRunId: string,
+  parentPath: readonly string[],
+  step: JsonRecord,
+  index: number,
+): void {
   const childId = asyncStatusChildId(step, index);
   const path = [...parentPath, childId];
   setMetadata(result, rootRunId, path, step);
+  setSessionLink(sessions, rootRunId, path, step);
   const children = step.children;
   if (Array.isArray(children)) {
     children.filter(record).forEach((child, childIndex) => {
       const nestedId = text(child.id) ?? `nested:${childIndex}`;
-      addNestedRun(result, rootRunId, [...path, nestedId], child);
+      addNestedRun(result, sessions, rootRunId, [...path, nestedId], child);
     });
   }
 }
@@ -165,17 +215,20 @@ function projectStatus(
   status: JsonRecord,
   runId: string,
   statusesByRunId: ReadonlyMap<string, JsonRecord>,
+  sessions: Map<string, string>,
 ): Map<string, AsyncModelMetadata> {
   const result = new Map<string, AsyncModelMetadata>();
-  addNestedRun(result, runId, [], status);
+  addNestedRun(result, sessions, runId, [], status);
 
   const steps = Array.isArray(status.steps) ? status.steps.filter(record) : [];
   steps.forEach((step, index) => {
     const childRunId = text(step.runId);
     const childStatus = childRunId ? statusesByRunId.get(childRunId) : undefined;
+    const key = asyncMetadataKey(runId, [asyncStatusChildId(step, index)]);
+    const childSessionId = sessionIdForFile(step.sessionFile) ?? sessionIdForFile(childStatus?.sessionFile);
+    if (childSessionId && sessions.size < MAX_IDS) sessions.set(key, childSessionId);
     const childMetadata = childStatus ? rootMetadataForStatus(childStatus) : undefined;
     if (!childMetadata) return;
-    const key = asyncMetadataKey(runId, [asyncStatusChildId(step, index)]);
     mergeMetadata(result, key, childMetadata);
     mergeMetadata(result, key, metadataFor(step));
   });
@@ -183,8 +236,11 @@ function projectStatus(
   const parentRunId = text(status.parentWorkflowRunId) ?? text(status.parentRunId);
   const workflowKey = text(status.workflowKey);
   const rootMetadata = rootMetadataForStatus(status);
-  if (parentRunId && workflowKey && rootMetadata) {
-    mergeMetadata(result, asyncMetadataKey(parentRunId, [workflowKey]), rootMetadata);
+  if (parentRunId && workflowKey) {
+    const key = asyncMetadataKey(parentRunId, [workflowKey]);
+    const sessionId = sessionIdForFile(status.sessionFile);
+    if (sessionId && sessions.size < MAX_IDS) sessions.set(key, sessionId);
+    if (rootMetadata) mergeMetadata(result, key, rootMetadata);
   }
   return result;
 }
@@ -241,16 +297,17 @@ export function readAsyncStatusMetadata(
   const requested = new Set(ids.map((id) => id.trim()).filter(Boolean).slice(0, MAX_IDS));
   const { statuses, statusesByRunId } = readSessionStatuses(sessionId);
   const childRootToWorkflow = readChildRootToWorkflow(statuses, statusesByRunId);
-  if (!sessionId.trim() || requested.size === 0) return { models: {}, childRootToWorkflow };
+  if (!sessionId.trim() || requested.size === 0) return { models: {}, childRootToWorkflow, sessions: {} };
 
   const result = new Map<string, AsyncModelMetadata>();
+  const sessions = new Map<string, string>();
   for (const { runId, status } of statuses) {
-    for (const [key, metadata] of projectStatus(status, runId, statusesByRunId)) {
+    for (const [key, metadata] of projectStatus(status, runId, statusesByRunId, sessions)) {
       if (requested.has(key)) mergeMetadata(result, key, metadata);
     }
     if (result.size >= requested.size && Array.from(requested).every((k) => Boolean(result.get(k)?.model && result.get(k)?.agent))) break;
   }
-  return { models: Object.fromEntries(result), childRootToWorkflow };
+  return { models: Object.fromEntries(result), childRootToWorkflow, sessions: Object.fromEntries(sessions) };
 }
 
 export function readAsyncModelMetadata(sessionId: string, ids: readonly string[]): Record<string, AsyncModelMetadata> {

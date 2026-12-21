@@ -7,10 +7,11 @@ const source = readFileSync(new URL("./ChatInput.tsx", import.meta.url), "utf8")
 const start = source.indexOf("    availableImageSlots() {");
 const end = source.indexOf("    prependText(text:", start);
 assert.ok(start > 0 && end > start);
-function fixture(currentCount = 0, pending = 0) {
+function fixture(currentCount = 0, pending = 0, modelMax = null) {
   const original = Array.from({ length: currentCount }, (_, i) => ({ data: `existing-${i}`, mimeType: "image/png" }));
   const ctx = {
     MAX_ATTACHED_IMAGES: 10,
+    model: null, modelList: [], imageModelMaxImagesForSelection: () => modelMax, imageModelInputFailureForSelection: () => null,
     getDraft: () => null, isRecalledDraftDurable: () => true, quotesRef: { current: [] }, setRecalledDraft() {},
     attachedImagesRef: { current: original }, pendingImageCountRef: { current: pending },
     textareaRef: { current: null }, valueRef: { current: "current" }, pendingDraftFocusRef: { current: null }, draftKey: "draft",
@@ -30,6 +31,13 @@ test("recall capacity includes existing and in-progress attachments", () => {
   assert.equal(ctx.attachedImagesRef.current.length, 6);
   assert.equal(ctx.pendingDraftFocusRef.current, null);
 });
+test("model image limits can expand queue recall capacity beyond Reader default", () => {
+  const ctx = fixture(10, 0, 20);
+  assert.equal(ctx.handle.availableImageSlots(), 10);
+  assert.equal(ctx.handle.prependQueuedDraft("queued", images(1)), true);
+  assert.equal(ctx.attachedImagesRef.current.length, 11);
+});
+
 test("an accepted queue recall keeps every image and updates refs atomically", () => {
   const ctx = fixture(7);
   assert.equal(ctx.handle.prependQueuedDraft("queued", images(3)), true);

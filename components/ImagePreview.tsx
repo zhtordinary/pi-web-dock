@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ImgHTMLAttributes, type MouseEvent, type PointerEvent, type Ref } from "react";
 import { startEmbeddedImagePreview, type EmbeddedImagePreviewLifecycle } from "@/lib/embedded-modal";
 import { useI18n } from "@/hooks/useI18n";
 import { listenForStackedDialogEscape } from "@/lib/stacked-dialog";
@@ -10,6 +10,7 @@ const IMAGE_PREVIEW_MAX_ZOOM = 3;
 const IMAGE_PREVIEW_WHEEL_STEP = 0.05;
 const IMAGE_PREVIEW_WHEEL_INTERVAL_MS = 80;
 const IMAGE_PREVIEW_DRAG_SUPPRESS_PX = 4;
+const IMAGE_RETRY_DELAYS_MS = [250, 750, 1500, 3000, 5000] as const;
 
 export interface ImagePreviewDialogLike {
   open: boolean;
@@ -65,6 +66,42 @@ export function finishImagePreviewPointerDrag(
 ): { suppressClick: boolean } {
   if (!drag) return { suppressClick: false };
   return { suppressClick: Math.hypot(clientX - drag.startX, clientY - drag.startY) >= IMAGE_PREVIEW_DRAG_SUPPRESS_PX };
+}
+
+function isRetryableImageSource(src: string): boolean {
+  return src.startsWith("/api/") || /^https?:\/\/[^/]+\/api\//.test(src);
+}
+
+export function retryImageSource(src: string, attempt: number): string {
+  if (attempt <= 0 || !isRetryableImageSource(src)) return src;
+  return `${src}${src.includes("?") ? "&" : "?"}retry=${attempt}`;
+}
+
+type RetryableImageProps = Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> & { src: string; ref?: Ref<HTMLImageElement> };
+
+export function RetryableImage({ src, onError, ref, ...props }: RetryableImageProps) {
+  const [attempt, setAttempt] = useState(0);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    setAttempt(0);
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, [src]);
+
+  const handleError: NonNullable<ImgHTMLAttributes<HTMLImageElement>["onError"]> = (event) => {
+    if (isRetryableImageSource(src) && attempt < IMAGE_RETRY_DELAYS_MS.length) {
+      const nextAttempt = attempt + 1;
+      timerRef.current = window.setTimeout(() => setAttempt(nextAttempt), IMAGE_RETRY_DELAYS_MS[attempt]);
+      return;
+    }
+    onError?.(event);
+  };
+
+  // eslint-disable-next-line @next/next/no-img-element
+  return <img {...props} ref={ref} src={retryImageSource(src, attempt)} onError={handleError} />;
 }
 
 export function activateNativeImagePreview(dialog: ImagePreviewDialogLike, focusClose: () => void): void {
@@ -419,8 +456,7 @@ export function ImagePreview({ src, alt = "", children, className, style, images
                   willChange: "transform",
                 }}
               >
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
+                <RetryableImage
                   ref={imageRef}
                   className="image-preview-image"
                   src={currentSrc}

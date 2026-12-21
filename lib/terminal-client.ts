@@ -1,5 +1,5 @@
 function appendPeer(path: string, peer?: string): string {
-  if (!peer) return path;
+  if (!peer || path === "/api/remote" || path.startsWith("/api/remote/")) return path;
   const separator = path.includes("?") ? "&" : "?";
   return `/api/remote${path.startsWith("/api") ? path.slice(4) : path}${separator}peer=${encodeURIComponent(peer)}`;
 }

@@ -4,6 +4,7 @@ import { resolveSessionPath, resolveSessionPathAtPath, SessionPathSelectionError
 import { evictStaleRpcSession, forkPersistedSessionFromFile, startRpcSession, getRpcSession, setRpcSessionTools, assertRpcSessionRuntimeBinding } from "@/lib/rpc-manager";
 import { validateSessionToolSelection } from "@/lib/session-tool-selection";
 import { validateAgentImages } from "@/lib/image-attachments";
+import type { ImageModelInfo } from "@/lib/model-image-limits";
 import { parseFastModeSelection } from "@/lib/fast-mode";
 import { isBranchPositionError, matchesExpectedLeaf } from "@/lib/branch-navigation";
 import { localDeviceIdentity, readActivityConfig } from "@/lib/activity-peers";
@@ -330,7 +331,7 @@ async function handleManagedControl(
     const images = body.images.map((image) => image && typeof image === "object"
       ? { type: "image" as const, data: (image as Record<string, unknown>).data, mimeType: (image as Record<string, unknown>).mimeType }
       : image);
-    const imageError = validateAgentImages(images);
+    const imageError = validateAgentImages(images, liveRuntime?.inner.model as ImageModelInfo | null);
     if (imageError) return NextResponse.json({ error: imageError, code: "invalid_images", accepted: false }, { status: 400 });
     validatedImages = images as Array<{ type: "image"; data: string; mimeType: string }>;
   }

@@ -7,10 +7,10 @@ const cssSource = await readFile(new URL("../app/globals.css", import.meta.url),
 
 test("composer attachments open in the shared preview with a separate remove button", async () => {
   const inputSource = await readFile(new URL("./ChatInput.tsx", import.meta.url), "utf8");
-  assert.match(inputSource, /import \{ ImagePreview \} from "\.\/ImagePreview"/);
+  assert.match(inputSource, /import \{ ImagePreview, RetryableImage \} from "\.\/ImagePreview"/);
   assert.match(
     inputSource,
-    /<ImagePreview[\s\S]*?src=\{img\.previewUrl\}[\s\S]*?images=\{attachedImages\.map\(\(image\) => image\.previewUrl\)\}[\s\S]*?initialIndex=\{i\}[\s\S]*?<img[\s\S]*?src=\{img\.previewUrl\}[\s\S]*?<\/ImagePreview>\s*<button\s*type="button"\s*onClick=\{\(\) => removeImage\(i\)\}/,
+    /<ImagePreview[\s\S]*?src=\{img\.previewUrl\}[\s\S]*?images=\{attachedImages\.map\(\(image\) => image\.previewUrl\)\}[\s\S]*?initialIndex=\{i\}[\s\S]*?<RetryableImage[\s\S]*?src=\{img\.previewUrl\}[\s\S]*?<\/ImagePreview>\s*<button\s*type="button"\s*onClick=\{\(\) => removeImage\(i\)\}/,
   );
 });
 

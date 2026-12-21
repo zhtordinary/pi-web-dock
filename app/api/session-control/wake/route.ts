@@ -13,7 +13,7 @@ async function dispatchPayload(payload: Record<string, unknown>, target: Record<
   const continuation = payload.continuation && typeof payload.continuation === "object" ? payload.continuation as Record<string, unknown> : null;
   const wake = await queueAuthorizedSessionWake({ deviceId: String(target.deviceId), sessionId: String(target.sessionId), sessionFile: typeof target.sessionFile === "string" ? target.sessionFile : null, operation: typeof payload.operation === "string" ? payload.operation : undefined, authorizedScope: Array.isArray(payload.authorizedScope) ? payload.authorizedScope.filter((value): value is string => typeof value === "string") : [], continuation, messageId: typeof payload.messageId === "string" ? payload.messageId : undefined, beforeSubmit });
   return { status: wake.status === "submitted" ? "processed" : wake.status === "queued_busy" ? "pending" : wake.status === "blocked" ? "blocked" : "unknown",
-    details: { wakeStatus: wake.status, sessionId: wake.sessionId } };
+    details: { wakeStatus: wake.status, sessionId: wake.sessionId, ...("reason" in wake && typeof wake.reason === "string" ? { reason: wake.reason } : {}) } };
 }
 
 export async function POST(request: Request) {

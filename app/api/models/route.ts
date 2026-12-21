@@ -111,6 +111,7 @@ async function loadModels(cwd: string): Promise<ModelsData> {
       ultrafastSupported: speed.ultrafastSupported,
       responseSpeedDefault: speed.defaultMode,
       input: m.input,
+      inputLimits: m.inputLimits,
     };
   });
   for (const m of shown) {

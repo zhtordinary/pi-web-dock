@@ -1,5 +1,18 @@
 type ImageLimitEntry = { inputLimits?: unknown };
 
+export type ImageModelInfo = {
+  id?: string;
+  modelId?: string;
+  provider?: string;
+  name?: string;
+  input?: readonly string[];
+  inputLimits?: unknown;
+};
+
+export type ImageModelInputFailure =
+  | { kind: "unsupported"; model: string }
+  | { kind: "too-many"; model: string; maxImages: number; count: number };
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -12,6 +25,15 @@ export function modelImageResizeLimit(entry: ImageLimitEntry): { editable: boole
   const resize = images?.resize;
   if (resize !== undefined && !isRecord(resize)) return { editable: false, present: false, value: undefined };
   return { editable: true, present: Object.hasOwn(resize ?? {}, "maxBytes"), value: resize?.maxBytes };
+}
+
+export function modelImageMessageLimit(entry: ImageLimitEntry): { editable: boolean; present: boolean; value: unknown } {
+  const limits = entry.inputLimits;
+  if (limits !== undefined && !isRecord(limits)) return { editable: false, present: false, value: undefined };
+  const images = limits?.images;
+  if (images !== undefined && !isRecord(images)) return { editable: false, present: false, value: undefined };
+  const field = Object.hasOwn(images ?? {}, "maxPerMessage") ? "maxPerMessage" : "maxPerRequest";
+  return { editable: true, present: Object.hasOwn(images ?? {}, field), value: images?.[field] };
 }
 
 export function withModelImageResizeLimit<T extends ImageLimitEntry>(entry: T, raw: string): T {
@@ -29,8 +51,11 @@ export function withModelImageResizeLimit<T extends ImageLimitEntry>(entry: T, r
 }
 
 export class ModelImageLimitError extends Error {
-  constructor(public readonly model: string) {
-    super(`${model}: image resize maxBytes must be a positive safe integer`);
+  public readonly model: string;
+
+  constructor(model: string, field = "image input limit") {
+    super(`${model}: ${field} must be a positive safe integer`);
+    this.model = model;
   }
 }
 
@@ -38,9 +63,10 @@ export function checkModelImageLimits(config: unknown): void {
   if (!isRecord(config) || !isRecord(config.providers)) return;
   const check = (entry: unknown, ref: string) => {
     if (!isRecord(entry)) return;
-    const { present, value } = modelImageResizeLimit(entry);
-    if (present && (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0)) {
-      throw new ModelImageLimitError(ref);
+    for (const [field, limit] of [["inputLimits.images.maxBytes", modelImageResizeLimit(entry)], ["inputLimits.images.maxPerMessage/maxPerRequest", modelImageMessageLimit(entry)]] as const) {
+      if (limit.present && (typeof limit.value !== "number" || !Number.isSafeInteger(limit.value) || limit.value <= 0)) {
+        throw new ModelImageLimitError(ref, field);
+      }
     }
   };
   for (const [providerId, provider] of Object.entries(config.providers)) {
@@ -54,4 +80,53 @@ export function checkModelImageLimits(config: unknown): void {
       for (const [modelId, override] of Object.entries(provider.modelOverrides)) check(override, `${providerId}/${modelId}`);
     }
   }
+}
+
+function imageModelName(model: ImageModelInfo): string {
+  return model.name?.trim() || model.id?.trim() || model.modelId?.trim() || "selected model";
+}
+
+export function imageModelMaxImages(model: ImageModelInfo | null | undefined): number | null {
+  if (!model) return null;
+  if (model.input !== undefined && !model.input.includes("image")) return 0;
+  const limit = modelImageMessageLimit(model);
+  return limit.present && typeof limit.value === "number" && Number.isSafeInteger(limit.value) && limit.value > 0
+    ? limit.value
+    : null;
+}
+
+export function imageModelInputFailure(model: ImageModelInfo | null | undefined, count: number): ImageModelInputFailure | null {
+  if (!model || count <= 0) return null;
+  const name = imageModelName(model);
+  const maxImages = imageModelMaxImages(model);
+  if (maxImages === 0) return { kind: "unsupported", model: name };
+  if (maxImages !== null && count > maxImages) return { kind: "too-many", model: name, maxImages, count };
+  return null;
+}
+
+export function imageModelInputFailureForSelection(
+  selection: { provider: string; modelId: string } | null | undefined,
+  models: readonly ImageModelInfo[] | undefined,
+  count: number,
+): ImageModelInputFailure | null {
+  if (!selection || !models) return null;
+  const model = models.find((entry) => entry.provider === selection.provider
+    && (entry.id === selection.modelId || entry.modelId === selection.modelId));
+  return imageModelInputFailure(model, count);
+}
+
+export function imageModelMaxImagesForSelection(
+  selection: { provider: string; modelId: string } | null | undefined,
+  models: readonly ImageModelInfo[] | undefined,
+): number | null {
+  if (!selection || !models) return null;
+  const model = models.find((entry) => entry.provider === selection.provider
+    && (entry.id === selection.modelId || entry.modelId === selection.modelId));
+  return imageModelMaxImages(model);
+}
+
+export function imageModelInputFailureMessage(failure: ImageModelInputFailure): string {
+  return failure.kind === "unsupported"
+    ? `The selected model (${failure.model}) does not support image input`
+    : `The selected model (${failure.model}) accepts at most ${failure.maxImages} images per message; received ${failure.count}`;
 }

@@ -15,6 +15,7 @@ export interface ModelListEntry {
   ultrafastSupported?: boolean;
   responseSpeedDefault?: ResponseSpeed;
   input?: string[];
+  inputLimits?: unknown;
 }
 
 export interface ModelErrorInfo {

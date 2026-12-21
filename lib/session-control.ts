@@ -152,7 +152,7 @@ const sessionIdentitySchema = Type.Object({
 });
 const continuationSchema = Type.Object({
   message: Type.Optional(Type.String()),
-  authorizedScope: Type.Optional(Type.Array(Type.String())),
+  authorizedScope: Type.Optional(Type.Array(stringEnum(["resume_prior_work"]), { minItems: 1, maxItems: 1, description: "Only resume_prior_work is valid for an authorized continuation." })),
   target: Type.Optional(sessionIdentitySchema),
   taskId: Type.Optional(Type.String()),
 });

@@ -30,7 +30,7 @@ import { NoticeShelf } from "./NoticeShelf";
 import { useI18n } from "@/hooks/useI18n";
 import { phaseLabel } from "@/lib/chat-phase-label";
 import type { SettingsSection } from "@/lib/settings-navigation";
-import { clampSelectionToolbarTop, isQuoteShortcut, loadStoredQuoteShortcut, QUOTE_SHORTCUT_CHANGED_EVENT, type QuoteContextItem } from "@/lib/quote-context";
+import { clampSelectionToolbarTop, getQuotePreviewPlacement, isQuoteShortcut, loadStoredQuoteShortcut, QUOTE_SHORTCUT_CHANGED_EVENT, type QuoteContextItem } from "@/lib/quote-context";
 import { QuoteAnnotationModal } from "./QuoteAnnotationModal";
 import { TranscriptHighlights, type QuoteHighlight } from "./TranscriptHighlights";
 import { EMBEDDED_QUOTE_ANNOTATION_EVENT, EMBEDDED_QUOTE_ANNOTATION_RESULT_EVENT, EMBEDDED_QUOTE_ANNOTATION_CLOSE_EVENT, EMBEDDED_QUOTE_ANNOTATION_DELETE_EVENT } from "@/lib/embedded-modal";
@@ -76,6 +76,7 @@ import {
 } from "@/lib/chat-lazy-load";
 
 const CHAT_HISTORY_PRELOAD_DISTANCE = 320;
+const QUOTE_PREVIEW_GAP = 8;
 
 interface Props {
   session: SessionInfo | null;
@@ -1946,7 +1947,13 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   const [hoveredBadgeInfo, setHoveredBadgeInfo] = useState<{
     quote: QuoteContextItem;
     top: number;
+    bottom: number;
     left: number;
+    visibleTop: number;
+  } | null>(null);
+  const [quotePreviewLayout, setQuotePreviewLayout] = useState<{
+    placement: "above" | "below";
+    maxHeight: number;
   } | null>(null);
 
   const badgeHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2229,8 +2236,44 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   const handleQuoteBadgeHover = useCallback((quote: QuoteContextItem, badgeEl: HTMLElement) => {
     keepBadgePreviewOpen();
     const rect = badgeEl.getBoundingClientRect();
-    setHoveredBadgeInfo({ quote, top: rect.top, left: rect.left + rect.width / 2 });
-  }, [keepBadgePreviewOpen]);
+    const visibleTop = Math.max(
+      window.visualViewport?.offsetTop ?? 0,
+      scrollContainerRef.current?.getBoundingClientRect().top ?? 0,
+    );
+    setQuotePreviewLayout(null);
+    setHoveredBadgeInfo({ quote, top: rect.top, bottom: rect.bottom, left: rect.left + rect.width / 2, visibleTop });
+  }, [keepBadgePreviewOpen, scrollContainerRef]);
+
+  useLayoutEffect(() => {
+    if (!hoveredBadgeInfo) {
+      setQuotePreviewLayout(null);
+      return;
+    }
+
+    const update = () => {
+      const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
+      const nextLayout = getQuotePreviewPlacement(
+        hoveredBadgeInfo.top,
+        hoveredBadgeInfo.bottom,
+        viewportHeight,
+        hoveredBadgeInfo.visibleTop,
+        QUOTE_PREVIEW_GAP,
+      );
+      setQuotePreviewLayout((current) => (
+        current?.placement === nextLayout.placement && current.maxHeight === nextLayout.maxHeight
+          ? current
+          : nextLayout
+      ));
+    };
+
+    update();
+    window.addEventListener("resize", update);
+    window.visualViewport?.addEventListener("resize", update);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.visualViewport?.removeEventListener("resize", update);
+    };
+  }, [hoveredBadgeInfo]);
 
   useEffect(() => {
     const container = messageContentRef.current;
@@ -3254,11 +3297,14 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
           className={isMobile ? "quote-preview-surface quote-preview-surface--compact" : "quote-preview-surface"}
           onMouseEnter={keepBadgePreviewOpen}
           onMouseLeave={scheduleBadgePreviewClose}
+          aria-hidden={quotePreviewLayout ? undefined : true}
           style={{
             position: "fixed",
-            top: hoveredBadgeInfo.top > 60 ? hoveredBadgeInfo.top : hoveredBadgeInfo.top + 18,
+            top: quotePreviewLayout?.placement === "below"
+              ? hoveredBadgeInfo.bottom + QUOTE_PREVIEW_GAP
+              : hoveredBadgeInfo.top - QUOTE_PREVIEW_GAP,
             left: hoveredBadgeInfo.left,
-            transform: hoveredBadgeInfo.top > 60 ? "translate(-50%, -100%)" : "translate(-50%, 0)",
+            transform: quotePreviewLayout?.placement === "below" ? "translate(-50%, 0)" : "translate(-50%, -100%)",
             zIndex: 1400,
             background: "var(--bg, #ffffff)",
             border: "1px solid var(--border, #e5e7eb)",
@@ -3269,7 +3315,8 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
             color: "var(--text, #111827)",
             wordBreak: "break-word",
             whiteSpace: "pre-wrap",
-            maxHeight: "calc(100dvh - 24px)",
+            maxHeight: quotePreviewLayout ? `${quotePreviewLayout.maxHeight}px` : "calc(100dvh - 24px)",
+            visibility: quotePreviewLayout ? "visible" : "hidden",
             overflow: "hidden",
             overflowX: "hidden",
             display: "flex",

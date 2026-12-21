@@ -376,7 +376,7 @@ async function drainLocalOwnerOutbox(): Promise<boolean> {
           : !uiRequest && admission.value?.allowed === false ? "defer" in admission.value && admission.value.defer ? "pending" : "cancelled"
           : wake.status === "queued_busy" ? uiRequest ? "queued" : "pending"
           : wake.status === "blocked" ? "blocked" : "unknown";
-        core.completeOutboxDelivery(root, channel, id, resultStatus, claimId, { wakeStatus: wake.status, sessionId: wake.sessionId });
+        core.completeOutboxDelivery(root, channel, id, resultStatus, claimId, { wakeStatus: wake.status, sessionId: wake.sessionId, ...(typeof wake.reason === "string" ? { reason: wake.reason } : {}) });
         if (resultStatus === "pending" || resultStatus === "retrying") retry = true;
       }
     } catch (error) {

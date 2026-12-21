@@ -11,7 +11,8 @@ test("normal remote execution stays silent and clears a resolved notice", () => 
   assert.match(remoteMutation, /const hideRemoteMutationNotice = useCallback/);
   assert.match(remoteMutation, /if \(receipt\.status === "completed"\) \{\s*hideRemoteMutationNotice\(\)/);
   assert.doesNotMatch(remoteMutation, /mutationRecovery\.checking|mutationRecovery\.completed/);
-  assert.doesNotMatch(remoteMutation, /setMutationRecoveryOpen|reviewRemoteMutation/);
+  assert.match(remoteMutation, /const reviewRemoteMutation = useCallback/);
+  assert.doesNotMatch(remoteMutation, /setMutationRecoveryOpen/);
 });
 
 test("only unresolved decisions can render the recovery notification", () => {
@@ -19,7 +20,8 @@ test("only unresolved decisions can render the recovery notification", () => {
   assert.match(source, /const mutationRecoveryVisible = mutationRecoveryAttention \|\| pendingRemoteMutationActions\.length > 0/);
   assert.match(recoveryRender, /role="alert"/);
   assert.doesNotMatch(recoveryRender, /pendingRemoteMutations\.map/);
-  assert.doesNotMatch(recoveryRender, /mutationRecovery\.(operation|session|review|historical|force)/);
+  assert.match(recoveryRender, /item\.receipt\.status === "unknown" && <button[\s\S]*?reviewRemoteMutation/);
+  assert.doesNotMatch(recoveryRender, /mutationRecovery\.(operation|session|historical|force)/);
 });
 
 test("all user-facing recovery keys exist in every bundled locale", () => {
@@ -39,16 +41,17 @@ test("background recovery does not publish transient refresh failures", () => {
   assert.match(source, /window\.setInterval\(\(\) => void refreshRemoteMutationRecovery\(\), 30_000\)/);
 });
 
-test("successful recovery is acknowledged by the client without a review action", () => {
+test("successful recovery is acknowledged by the client and unresolved results can be reviewed", () => {
   const client = readFileSync(new URL("../lib/remote-session-mutation.ts", import.meta.url), "utf8");
   assert.match(client, /retained\.status === "completed"/);
   assert.match(client, /pending\.delete\(keyOf\(item\.command\)\)/);
   assert.match(client, /actionRequired: PendingSessionMutation\[\]/);
-  assert.doesNotMatch(source, /mutationRecovery\.review|reviewRemoteMutation/);
+  assert.match(source, /mutationRecovery\.review|reviewRemoteMutation/);
 });
 
 test("a user choice is offered only for an unresolved original operation", () => {
   assert.match(recoveryRender, /item\.actionKnown !== false && <button[\s\S]*?continueRemoteMutation/);
+  assert.match(recoveryRender, /item\.receipt\.status === "unknown" && <button[\s\S]*?reviewRemoteMutation/);
   assert.match(recoveryRender, /mutationRecovery\.originalUnavailable/);
   assert.match(remoteMutation, /\["unknown", "not_found"\]\.includes\(receipt\.status\)/);
   assert.doesNotMatch(recoveryRender, /window\.confirm|请先在目标设备|inspect the actual state/);

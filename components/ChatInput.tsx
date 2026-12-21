@@ -41,6 +41,7 @@ import {
   MAX_ATTACHED_IMAGE_BYTES,
   MAX_ATTACHED_IMAGES,
   isBase64ImageWithinLimits,
+  isSupportedImageMime,
   compressImageFile,
 } from "@/lib/image-attachments";
 import {
@@ -50,7 +51,7 @@ import {
 import { EXPLORER_FILTER_CHANGED_EVENT, loadStoredExplorerFilter } from "@/lib/explorer-filter";
 import type { SlashFavoriteCategory } from "@/lib/slash-favorite-state";
 import { slashFavoriteCategoryLabel } from "@/lib/slash-display";
-import { ImagePreview } from "./ImagePreview";
+import { ImagePreview, RetryableImage } from "./ImagePreview";
 import { MarkdownBody } from "./MarkdownBody";
 import { ReaderFloatingSelect, announceReaderMenuOpen, useReaderMenuDismiss } from "./ReaderFloatingSelect";
 import { GEN_CONFIG_CHANGED_EVENT } from "./ImageGenConfig";
@@ -67,13 +68,16 @@ import { ChatResponseSpeedMenu } from "./ChatResponseSpeed";
 import { useI18n } from "@/hooks/useI18n";
 import { useChatAppearance } from "@/hooks/useChatAppearance";
 import { apiPathForPeer, fileApiPath } from "@/lib/file-api";
+import { imageModelInputFailureForSelection, imageModelMaxImagesForSelection, type ImageModelInputFailure } from "@/lib/model-image-limits";
 import { EMBEDDED_SLASH_DETAILS_CLOSE_EVENT, EMBEDDED_SLASH_DETAILS_EVENT, prepareEmbeddedModal } from "@/lib/embedded-modal";
 import { isSlashDetailInteractionTarget, SlashCommandDetailsSurface } from "./SlashCommandDetailsSurface";
 import { useHiddenModelProviders } from "@/hooks/useHiddenModelProviders";
-import type { ModelErrorInfo } from "@/lib/models-cache";
+import type { ModelErrorInfo, ModelListEntry } from "@/lib/models-cache";
 import type { FastModeSelection, FastModeStatus } from "@/lib/fast-mode";
 import { getThinkingChoices, type ThinkingSelection } from "@/lib/thinking-level";
 import type { ToolPreset } from "@/lib/tool-presets";
+
+type Translate = ReturnType<typeof useI18n>["t"];
 
 export interface AttachedImage {
   data: string;   // base64, no prefix
@@ -115,7 +119,7 @@ interface Props extends ChatInputArgumentCompletionProps {
   model?: { provider: string; modelId: string } | null;
   isAutoModelSelection?: boolean;
   modelNames?: Record<string, string>;
-  modelList?: { id: string; name: string; provider: string }[];
+  modelList?: ModelListEntry[];
   modelError?: ModelErrorInfo | null;
   /** The session's recorded folder no longer exists. */
   missingCwd?: string | null;
@@ -1175,6 +1179,11 @@ function ModelNoticeBanner({ tone, title, body, details }: {
   );
 }
 
+function imageModelFailureBody(failure: ImageModelInputFailure, t: Translate, selection = false): string {
+  if (failure.kind === "unsupported") return t(selection ? "chat.imageSelectionNotSupportedBody" : "chat.imageNotSupportedBody", { model: failure.model });
+  return t(selection ? "chat.imageSelectionLimitBody" : "chat.imageLimitBody", { model: failure.model, max: failure.maxImages, count: failure.count });
+}
+
 export function ModelErrorBanner({ error }: { error?: ModelErrorInfo | null }) {
   if (!error) return null;
   const title = error.code === "MODEL_DISCOVERY_FAILED"
@@ -1395,6 +1404,15 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const [attachedImages, setAttachedImages] = useState<AttachedImage[]>(() => (
     draftKey ? draftImagesToAttachedImages(getDraft(draftKey)?.images) : []
   ));
+  const [imageInputError, setImageInputError] = useState<string | null>(null);
+  const currentImageModelFailure = imageModelInputFailureForSelection(model, modelList, attachedImages.length);
+  const currentImageModelMax = imageModelMaxImagesForSelection(model, modelList) ?? MAX_ATTACHED_IMAGES;
+  const currentImageModelError = currentImageModelFailure
+    ? imageModelFailureBody(currentImageModelFailure, t)
+    : attachedImages.length > currentImageModelMax
+      ? t("chat.imageReaderLimitBody", { max: currentImageModelMax, count: attachedImages.length })
+      : null;
+  const visibleImageError = imageInputError ?? currentImageModelError;
   const [quotes, setQuotes] = useState<QuoteContextItem[]>(() => (
     draftKey ? getDraft(draftKey)?.quotes ?? [] : []
   ));
@@ -2192,7 +2210,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       return true;
     },
     availableImageSlots() {
-      return Math.max(0, MAX_ATTACHED_IMAGES - attachedImagesRef.current.length - pendingImageCountRef.current);
+      const maxImages = imageModelMaxImagesForSelection(model, modelList) ?? MAX_ATTACHED_IMAGES;
+      return Math.max(0, maxImages - attachedImagesRef.current.length - pendingImageCountRef.current);
     },
     hasQueuedDraft(operationId: string) {
       return Boolean(draftKey && getDraft(draftKey)?.recalledQueueOperations?.includes(operationId));
@@ -2204,7 +2223,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       if (operationId && draftKey && getDraft(draftKey)?.recalledQueueOperations?.includes(operationId)) return true;
       // Atomic all-or-nothing recall: inputs may change while clear_queue is
       // in flight. The caller keeps a rejected recall; never slice its images.
-      if (images.length + attachedImagesRef.current.length + pendingImageCountRef.current > MAX_ATTACHED_IMAGES
+      const maxImages = imageModelMaxImagesForSelection(model, modelList) ?? MAX_ATTACHED_IMAGES;
+      const totalImages = images.length + attachedImagesRef.current.length + pendingImageCountRef.current;
+      if (totalImages > maxImages || imageModelInputFailureForSelection(model, modelList, totalImages)
         || !images.every(isBase64ImageWithinLimits)) return false;
       const current = textareaRef.current?.value ?? valueRef.current;
       const combined = [text, current].filter(value => value.trim()).join("\n\n");
@@ -2235,12 +2256,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       valueRef.current = combined;
       setValue(combined);
       if (images?.length) {
-        setAttachedImages((prev) => {
-          const restored = draftImagesToAttachedImages(images);
-          const accepted = restored.slice(0, Math.max(0, MAX_ATTACHED_IMAGES - prev.length));
-          restored.slice(accepted.length).forEach(revokeImagePreview);
-          return [...prev, ...accepted];
-        });
+        setAttachedImages((prev) => [...draftImagesToAttachedImages(images), ...prev]);
       }
       setAtQuery(null);
     },
@@ -2436,33 +2452,48 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   const processImageFiles = useCallback(async (files: File[]) => {
     if (isStreaming && !onSteer && !onFollowUp && !onPromptWithStreamingBehavior) return;
-    const remaining = Math.max(
-      0,
-      MAX_ATTACHED_IMAGES - attachedImagesRef.current.length - pendingImageCountRef.current,
-    );
-    const imageFiles = files
-      .filter((f) => f.type.startsWith("image/") && f.size <= MAX_ATTACHED_IMAGE_BYTES)
-      .slice(0, remaining);
-    if (!imageFiles.length) return;
-    pendingImageCountRef.current += imageFiles.length;
+    if (!files.length) return;
+    if (files.some((file) => !file.type.startsWith("image/"))) {
+      setImageInputError(t("chat.imageSelectionInvalid"));
+      return;
+    }
+    if (files.some((file) => !isSupportedImageMime(file.type))) return setImageInputError(t("chat.imageSelectionUnsupported"));
+    if (files.some((file) => file.size > MAX_ATTACHED_IMAGE_BYTES)) {
+      setImageInputError(t("chat.imageSelectionTooLarge", { size: MAX_ATTACHED_IMAGE_BYTES / (1024 * 1024) }));
+      return;
+    }
+    const currentCount = attachedImagesRef.current.length + pendingImageCountRef.current;
+    const nextCount = currentCount + files.length;
+    const modelFailure = imageModelInputFailureForSelection(model, modelList, nextCount);
+    if (modelFailure) {
+      setImageInputError(imageModelFailureBody(modelFailure, t, true));
+      return;
+    }
+    const maxImages = imageModelMaxImagesForSelection(model, modelList) ?? MAX_ATTACHED_IMAGES;
+    if (nextCount > maxImages) {
+      setImageInputError(t("chat.imageReaderLimitBody", { max: maxImages, count: nextCount }));
+      return;
+    }
+    pendingImageCountRef.current += files.length;
     try {
       const newImages = await Promise.all(
-        imageFiles.map(async (file) => ({
+        files.map(async (file) => ({
           ...await compressImageFile(file),
           previewUrl: URL.createObjectURL(file),
         }))
       );
       setAttachedImages((prev) => {
-        const accepted = newImages.slice(0, Math.max(0, MAX_ATTACHED_IMAGES - prev.length));
-        newImages.slice(accepted.length).forEach(revokeImagePreview);
-        const next = [...prev, ...accepted];
+        const next = [...prev, ...newImages];
         attachedImagesRef.current = next;
         return next;
       });
+      setImageInputError(null);
+    } catch {
+      setImageInputError(t("chat.imageReadFailed"));
     } finally {
-      pendingImageCountRef.current -= imageFiles.length;
+      pendingImageCountRef.current -= files.length;
     }
-  }, [isStreaming, onSteer, onFollowUp, onPromptWithStreamingBehavior]);
+  }, [isStreaming, model, modelList, onFollowUp, onPromptWithStreamingBehavior, onSteer, t]);
 
   const removeImage = useCallback((index: number) => {
     setAttachedImages((prev) => {
@@ -2863,6 +2894,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     const submittedDraftKey = draftKeyRef.current;
     const submittedIntentId = draftIntentRef.current;
     if (!msg && !attachedImages.length && !quotes.length) return;
+    if (currentImageModelError) {
+      setImageInputError(currentImageModelError);
+      return;
+    }
     if (statePending || builtinCommandPendingRef.current) return;
     // One draft intent is one submission: the text stays visible until it is durable, so a repeated click must not send it again.
     if (submittingIntentRef.current === submittedIntentId) return;
@@ -2901,7 +2936,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     } finally {
       if (submittingIntentRef.current === submittedIntentId) { submittingIntentRef.current = null; setSubmittingIntent(null); }
     }
-  }, [value, attachedImages, quotes, statePending, onAudioUnlock, isStreaming, runBuiltinCommand, draftAnalysis, draftRewrite, clearInput, onSend, t]);
+  }, [value, attachedImages, quotes, statePending, onAudioUnlock, isStreaming, runBuiltinCommand, draftAnalysis, draftRewrite, clearInput, currentImageModelError, onSend, t]);
   const slashCommandCandidates = [
     ...BUILTIN_SLASH_COMMANDS.filter((command) => !isStreaming || (command.source === "builtin" && command.availableWhileStreaming === true)),
     ...customPrompts.map(customPromptToSlashCommand),
@@ -3095,8 +3130,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const submitInFlight = submittingIntent !== null && submittingIntent === draftIntentRef.current;
   const canQueueStreamingMessage = !statePending && !builtinCommandPending && !submitInFlight && hasStreamingMessagePayload(value, attachedImages.length, quotes.length);
   const continueAction = continueUi && continueUi.kind !== "idle" && !value.trim() ? continueUi : null;
-  const sendBlocked = builtinCommandPending || submitInFlight || Boolean(readOnlyReason) || (!continueAction && !value.trim() && !attachedImages.length && !quotes.length);
+  const sendBlocked = builtinCommandPending || submitInFlight || Boolean(readOnlyReason) || Boolean(currentImageModelError) || (!continueAction && !value.trim() && !attachedImages.length && !quotes.length);
   const sendDisabled = Boolean(statePending || sendBlocked);
+
+  useEffect(() => {
+    setImageInputError(null);
+  }, [attachedImages.length, model?.modelId, model?.provider]);
 
   // ── @ file autocomplete ──────────────────────────────────────────────────
   // Recomputed from the text before the caret on every change/caret move.
@@ -4103,6 +4142,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           />
         )}
         <ModelErrorBanner error={modelError} />
+        {visibleImageError && <ModelNoticeBanner tone="error" title={t("chat.imageInputErrorTitle")} body={visibleImageError} />}
         {missingCwd && (
           <ModelNoticeBanner
             tone="error"
@@ -4297,8 +4337,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                       images={attachedImages.map((image) => image.previewUrl)}
                       initialIndex={i}
                     >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
+                      <RetryableImage
                         src={img.previewUrl}
                         alt=""
                         style={{

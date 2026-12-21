@@ -23,6 +23,26 @@ export function getQuotePreviewMaxHeight(anchorTop: number, visibleTop: number, 
   return Math.max(0, Math.floor(anchorTop - Math.max(0, visibleTop) - gap));
 }
 
+export type QuotePreviewPlacement = "above" | "below";
+
+export function getQuotePreviewPlacement(
+  anchorTop: number,
+  anchorBottom: number,
+  viewportHeight: number,
+  visibleTop = 0,
+  gap = 8,
+): { placement: QuotePreviewPlacement; maxHeight: number } {
+  const top = Math.max(0, visibleTop);
+  const spaceAbove = Math.max(0, Math.floor(anchorTop - top - gap));
+  const spaceBelow = Math.max(0, Math.floor(viewportHeight - anchorBottom - gap));
+  const placement = spaceAbove >= spaceBelow ? "above" : "below";
+
+  return {
+    placement,
+    maxHeight: Math.max(spaceAbove, spaceBelow),
+  };
+}
+
 /** Builds the quote preamble sent with a message, worded in the current UI language. */
 export function formatQuoteItemsToMarkdown(items: QuoteContextItem[], t: (key: string, params?: Record<string, string | number>) => string): string {
   if (!items.length) return "";

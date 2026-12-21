@@ -1254,7 +1254,7 @@ function chatInputCallback(name, context) {
   return new Script(ts.transpileModule(findCallback(source).getText(source), {
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
   }).outputText).runInNewContext({ composerMountedRef: { current: true }, draftKeyRef: { current: undefined }, draftIntentRef: { current: "draft-intent" }, pendingSentIntentRef: { current: null }, submittingIntentRef: { current: null }, setSubmittingIntent: () => {}, statePending: false, builtinCommandPendingRef: { current: false }, samePromptDraft, sameSubmittedDraft, releaseSubmittedDraft, getDraftPersistenceIssue: getDraftPersistenceIssue ?? (() => undefined),
-    imageToDraftImage: ({ data, mimeType }) => ({ data, mimeType }), setDraft: () => true, setQuotes: () => {}, removePendingPrompt: async () => {},
+    imageToDraftImage: ({ data, mimeType }) => ({ data, mimeType }), currentImageModelError: null, setDraft: () => true, setQuotes: () => {}, removePendingPrompt: async () => {},
     sameDraftKey, sessionDraftKey, remotePeer: undefined, ...context });
 }
 

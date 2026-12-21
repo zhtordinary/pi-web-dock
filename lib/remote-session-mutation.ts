@@ -292,7 +292,7 @@ export function createRemoteSessionMutationClient(options: {
           const receipt = await query(item.command.operationId, item.target.id);
           if (receipt.refreshUnavailable || receipt.authenticationRequired) unavailableTargets.push(item.target);
           if (receipt.authenticationRequired) authenticationRequiredTargets.push(item.target);
-          if (!receipt.authenticationRequired && ["unknown", "not_found", "failed", "conflict"].includes(receipt.status)) {
+          if (!receipt.authenticationRequired && ["unknown", "not_found"].includes(receipt.status)) {
             actionRequired.push({ ...item, receipt });
           }
         } catch (error) {

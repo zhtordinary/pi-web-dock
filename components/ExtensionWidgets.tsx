@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
+import { ExternalLink } from "lucide-react";
 import { useI18n } from "@/hooks/useI18n";
 import { stripAnsi } from "@/lib/ansi";
 import { apiPathForPeer } from "@/lib/file-api";
@@ -81,6 +82,7 @@ export type AsyncStatusModelMetadata = Record<string, {
 }>;
 
 export type AsyncStatusChildRootCoverage = Record<string, string>;
+export type AsyncStatusSessionTargets = Record<string, string>;
 
 export function mergeAsyncStatusModelMetadata(
   previous: AsyncStatusModelMetadata,
@@ -288,6 +290,18 @@ export function collectAsyncStatusIds(snapshot: AsyncStatusSnapshot): string[] {
   return [...ids];
 }
 
+export function sessionNavigationUrl(currentHref: string, sessionId: string): string {
+  const target = new URL(currentHref);
+  target.searchParams.set("session", sessionId);
+  target.searchParams.delete("hl");
+  return `${target.pathname}${target.search}${target.hash}`;
+}
+
+function openAsyncStatusSession(sessionId: string): void {
+  if (typeof window === "undefined") return;
+  window.location.assign(sessionNavigationUrl(window.location.href, sessionId));
+}
+
 export function filterCoveredAsyncStatusRuns(
   snapshot: AsyncStatusSnapshot,
   childRootToWorkflow: AsyncStatusChildRootCoverage = {},
@@ -416,12 +430,21 @@ function AsyncStatusStepView({
   step,
   fallbackAgent,
   nowMs,
+  runId,
+  path,
+  sessionTargets,
+  openSessionLabel,
 }: {
   step: AsyncStatusNode;
   fallbackAgent?: string;
   nowMs: number;
+  runId: string;
+  path: readonly string[];
+  sessionTargets: AsyncStatusSessionTargets;
+  openSessionLabel: string;
 }) {
   const activity = step.activity;
+  const sessionId = sessionTargets[asyncMetadataKey(runId, path)];
   const durationText = formatAsyncStatusDuration(step, nowMs);
   const hostStep = step.hostStep;
   const modelBadge = formatCompactModelLabel(step);
@@ -466,6 +489,17 @@ function AsyncStatusStepView({
           </span>
         )}
         <span className="async-status-state async-status-step-state">{step.state}</span>
+        {sessionId && (
+          <button
+            type="button"
+            className="async-status-open-session"
+            aria-label={openSessionLabel}
+            title={openSessionLabel}
+            onClick={() => openAsyncStatusSession(sessionId)}
+          >
+            <ExternalLink size={12} strokeWidth={1.8} aria-hidden="true" />
+          </button>
+        )}
       </div>
       {hasSecondLine && (
         <div className="async-status-node-detail async-status-step-detail">
@@ -487,7 +521,15 @@ function AsyncStatusStepView({
       {step.children && step.children.length > 0 && (
         <ul className="async-status-tree async-status-step-children">
           {step.children.map((child, index) => (
-            <AsyncStatusStepView key={`${child.id}-${index}`} step={child} nowMs={nowMs} />
+            <AsyncStatusStepView
+              key={`${child.id}-${index}`}
+              step={child}
+              nowMs={nowMs}
+              runId={runId}
+              path={[...path, child.id]}
+              sessionTargets={sessionTargets}
+              openSessionLabel={openSessionLabel}
+            />
           ))}
         </ul>
       )}
@@ -499,10 +541,14 @@ function AsyncStatusNodeView({
   node,
   allowWorkflowTotal,
   nowMs,
+  sessionTargets,
+  openSessionLabel,
 }: {
   node: AsyncStatusNode;
   allowWorkflowTotal: boolean;
   nowMs: number;
+  sessionTargets: AsyncStatusSessionTargets;
+  openSessionLabel: string;
 }) {
   const activity = node.activity;
   const durationText = formatAsyncStatusDuration(node, nowMs);
@@ -553,6 +599,10 @@ function AsyncStatusNodeView({
               step={child}
               fallbackAgent={isAgentListWorkflow ? workflowAgents[index] : undefined}
               nowMs={nowMs}
+              runId={node.id}
+              path={[child.id]}
+              sessionTargets={sessionTargets}
+              openSessionLabel={openSessionLabel}
             />
           ))}
         </ul>
@@ -573,10 +623,14 @@ export function AsyncStatusSnapshotContent({
   snapshot,
   modelMetadata = {},
   childRootToWorkflow = {},
+  sessionTargets = {},
+  openSessionLabel = "Open sub-agent session",
 }: {
   snapshot: AsyncStatusSnapshot;
   modelMetadata?: AsyncStatusModelMetadata;
   childRootToWorkflow?: AsyncStatusChildRootCoverage;
+  sessionTargets?: AsyncStatusSessionTargets;
+  openSessionLabel?: string;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const runs = filterCoveredAsyncStatusRuns(snapshot, childRootToWorkflow);
@@ -604,6 +658,8 @@ export function AsyncStatusSnapshotContent({
               node={run}
               allowWorkflowTotal={allowWorkflowTotal}
               nowMs={nowMs}
+              sessionTargets={sessionTargets}
+              openSessionLabel={openSessionLabel}
             />
           ))}
         </ul>
@@ -686,6 +742,7 @@ export function ExtensionWidgets({
   );
   const [modelMetadata, setModelMetadata] = useState<AsyncStatusModelMetadata>({});
   const [childRootToWorkflow, setChildRootToWorkflow] = useState<AsyncStatusChildRootCoverage>({});
+  const [sessionTargets, setSessionTargets] = useState<AsyncStatusSessionTargets>({});
   const modelMetadataScopeRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -762,6 +819,7 @@ export function ExtensionWidgets({
       modelMetadataScopeRef.current = null;
       setModelMetadata({});
       setChildRootToWorkflow({});
+      setSessionTargets({});
       return () => { cancelled = true; };
     }
 
@@ -777,20 +835,32 @@ export function ExtensionWidgets({
     // Keep the last coverage during same-session refreshes; clearing it briefly
     // resurrects standalone child roots already covered by the workflow.
     if (!sameScope) setChildRootToWorkflow({});
+    if (!sameScope) setSessionTargets({});
 
     const params = new URLSearchParams({ sessionId, ids: asyncSnapshotIdsKey });
     fetch(apiPathForPeer(remotePeer, `subagents/async-metadata?${params.toString()}`), { cache: "no-store" })
       .then(async (response) => {
-        if (!response.ok) return { models: {}, childRootToWorkflow: {} };
+        if (!response.ok) return { models: {}, childRootToWorkflow: {}, sessionTargets: {} };
         const value: unknown = await response.json();
         if (!value || typeof value !== "object" || Array.isArray(value)) {
-          return { models: {}, childRootToWorkflow: {} };
+          return { models: {}, childRootToWorkflow: {}, sessionTargets: {} };
         }
         const models = (value as { models?: unknown }).models;
         const coverage = (value as { childRootToWorkflow?: unknown }).childRootToWorkflow;
+        const sessions = (value as { sessions?: unknown }).sessions;
         const parsedCoverage = coverage && typeof coverage === "object" && !Array.isArray(coverage)
           ? Object.fromEntries(
               Object.entries(coverage).filter((entry): entry is [string, string] =>
+                typeof entry[0] === "string"
+                && typeof entry[1] === "string"
+                && entry[0].trim().length > 0
+                && entry[1].trim().length > 0,
+              ),
+            )
+          : {};
+        const parsedSessionTargets = sessions && typeof sessions === "object" && !Array.isArray(sessions)
+          ? Object.fromEntries(
+              Object.entries(sessions).filter((entry): entry is [string, string] =>
                 typeof entry[0] === "string"
                 && typeof entry[1] === "string"
                 && entry[0].trim().length > 0
@@ -803,12 +873,14 @@ export function ExtensionWidgets({
             ? models as AsyncStatusModelMetadata
             : {},
           childRootToWorkflow: parsedCoverage,
+          sessionTargets: parsedSessionTargets,
         };
       })
-      .then(({ models, childRootToWorkflow: nextCoverage }) => {
+      .then(({ models, childRootToWorkflow: nextCoverage, sessionTargets: nextSessionTargets }) => {
         if (!cancelled) {
           setModelMetadata((current) => mergeAsyncStatusModelMetadata(current, models, requestedIds));
           setChildRootToWorkflow(nextCoverage);
+          setSessionTargets(nextSessionTargets);
         }
       })
       .catch(() => {
@@ -846,6 +918,8 @@ export function ExtensionWidgets({
                       snapshot={snapshot}
                       modelMetadata={modelMetadata}
                       childRootToWorkflow={childRootToWorkflow}
+                      sessionTargets={sessionTargets}
+                      openSessionLabel={t("subagent.open")}
                     />
                   ) : (
                     <pre className="extension-widget-content">

@@ -26,6 +26,7 @@ const {
   collectAsyncStatusIds,
   filterCoveredAsyncStatusRuns,
   mergeAsyncStatusModelMetadata,
+  sessionNavigationUrl,
 } = await jiti.import("./ExtensionWidgets.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 
@@ -291,6 +292,33 @@ test("formats running and terminal async durations from snapshot timestamps", ()
   );
   assert.match(html, /async-status-duration/);
   assert.equal((html.match(/data-duration="1m 4s"/g) ?? []).length, 2);
+});
+
+test("renders a resolved child-session opener and preserves the current device context", () => {
+  assert.equal(
+    sessionNavigationUrl("https://reader.test/?device=debian&session=parent&hl=task", "child-session"),
+    "/?device=debian&session=child-session",
+  );
+
+  const snapshot = {
+    kind: "pi-subagents.async-status-snapshot",
+    version: 1,
+    omitted: { runs: 0, children: 0, byteLimitExceeded: false },
+    runs: [{
+      id: "workflow-link",
+      kind: "workflow",
+      label: "worker",
+      state: "running",
+      children: [{ id: "A1", kind: "step", label: "Execute A1", state: "running" }],
+    }],
+  };
+  const html = renderToStaticMarkup(
+    React.createElement(AsyncStatusSnapshotContent, {
+      snapshot,
+      sessionTargets: { "workflow-link::A1": "child-session" },
+    }),
+  );
+  assert.equal((html.match(/async-status-open-session/g) ?? []).length, 1);
 });
 
 test("distinguishes same-label workflow and step nodes without deduplicating them", () => {

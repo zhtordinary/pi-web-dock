@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Bot, Brain, Check, ChevronDown, GitBranch, GitFork, Maximize2, MessageSquare, Minimize2, Paperclip, Plus, Send, Sparkles, Trash2, X, Zap } from "lucide-react";
-import { ImagePreview } from "./ImagePreview";
+import { ImagePreview, RetryableImage } from "./ImagePreview";
 import { imageSource } from "./MessageView";
 import { MarkdownBody } from "./MarkdownBody";
 import { SelectorRow } from "./SelectorRow";
@@ -15,6 +15,7 @@ import {
   isBase64ImageWithinLimits,
   MAX_ATTACHED_IMAGE_BYTES,
   MAX_ATTACHED_IMAGES,
+  isSupportedImageMime,
   type Base64ImageAttachment,
 } from "@/lib/image-attachments";
 import { EMBEDDED_SIDEKICK_DISMISS_EVENT, notifyEmbeddedModalState } from "@/lib/embedded-modal";
@@ -34,6 +35,7 @@ import type { ChatInputHandle } from "./ChatInput";
 import { useStreamingSelector, selectIsStreaming, selectStreamingMessage } from "@/hooks/useStreamingSelector";
 import { turnCacheHitRate } from "@/lib/turn-resources";
 import { isSyntheticAgyBridgeUsage } from "@/lib/turn-usage";
+import { imageModelInputFailureForSelection, imageModelMaxImagesForSelection, type ImageModelInputFailure } from "@/lib/model-image-limits";
 import { formatMessageTime } from "@/lib/i18n/format";
 import { clearDraft as clearStoredSessionDraft, getDraft as getStoredSessionDraft, sessionDraftKey, setDraft as setStoredSessionDraft } from "@/lib/draft-store";
 import type { AgentMessage, AssistantMessage, SessionInfo, UserMessage } from "@/lib/types";
@@ -42,13 +44,12 @@ export const SIDEKICK_RIGHT_PANEL_TARGET_ID = "reader-right-panel-sidekick";
 export const SIDEKICK_TOPBAR_PORTAL_ID = "reader-session-topbar-sidekick";
 
 const SIDEKICK_WIDTH = 410;
-// The proxy accepts 128 MiB JSON bodies. Keep the server's 10 MiB/image and
-// 10-image limits unchanged, but do not claim the base64 aggregate can cross
-// this transport boundary.
+// The proxy accepts 128 MiB JSON bodies. Keep the server's 10 MiB/image limit
+// and reject requests whose serialized image payload crosses this boundary.
 const SIDE_PROXY_BODY_LIMIT_BYTES = 128 * 1024 * 1024;
 
 type Translate = ReturnType<typeof useI18n>["t"];
-type ModelOption = { id: string; name: string; provider: string; responseSpeedDefault?: ResponseSpeed } & ResponseSpeedCapabilities;
+type ModelOption = { id: string; name: string; provider: string; input?: string[]; inputLimits?: unknown; responseSpeedDefault?: ResponseSpeed } & ResponseSpeedCapabilities;
 type SidekickDisplayImage = { previewUrl: string };
 type SidekickImage = Base64ImageAttachment & SidekickDisplayImage;
 type SideSessionInfo = SessionInfo & {
@@ -130,6 +131,12 @@ type Props = {
   defaultThinkingLevel?: string | null;
   defaultFastMode?: FastModeStatus;
 };
+
+function sidekickImageFailureBody(failure: ImageModelInputFailure, t: Translate, selection = false): string {
+  return failure.kind === "unsupported"
+    ? t(selection ? "chat.imageSelectionNotSupportedBody" : "chat.imageNotSupportedBody", { model: failure.model })
+    : t(selection ? "chat.imageSelectionLimitBody" : "chat.imageLimitBody", { model: failure.model, max: failure.maxImages, count: failure.count });
+}
 
 const sidekickActionButtonStyle: React.CSSProperties = {
   background: "var(--sidekick-action-background, transparent)",
@@ -816,8 +823,7 @@ function ImageAttachments({
       {images.map((image, index) => (
         <div key={`${image.previewUrl}-${index}`} style={{ position: "relative", width: 52, height: 52, flexShrink: 0 }}>
           <ImagePreview src={sources[index]} alt={t("sidekick.imageAttachment", { index: index + 1 })} images={sources} initialIndex={index} style={{ width: "100%", height: "100%" }}>
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={sources[index]} alt={t("sidekick.imageAttachment", { index: index + 1 })} draggable={false} style={{ width: "100%", height: "100%", objectFit: "cover", borderRadius: 5, border: "1px solid var(--border)", display: "block" }} />
+            <RetryableImage src={sources[index]} alt={t("sidekick.imageAttachment", { index: index + 1 })} draggable={false} style={{ width: "100%", height: "100%", objectFit: "cover", borderRadius: 5, border: "1px solid var(--border)", display: "block" }} />
           </ImagePreview>
           {onRemove && (
             <button type="button" onClick={() => onRemove(index)} aria-label={t("sidekick.removeImageAttachment", { index: index + 1 })} title={t("sidekick.removeImage")} style={{ position: "absolute", top: -5, right: -5, width: 17, height: 17, padding: 0, display: "grid", placeItems: "center", border: "1px solid var(--border)", borderRadius: "50%", background: "var(--bg-panel)", color: "var(--text-muted)", cursor: "pointer" }}>
@@ -1073,6 +1079,8 @@ function SidekickComposer({
   }, [filteredModels]);
   const availableThinkingLevels = useMemo(() => getSidekickThinkingLevels(currentModel, thinkingLevels), [currentModel, thinkingLevels]);
   const selectedThinkingLevel = resolveSidekickThinkingLevel(thinkingLevel ?? null, availableThinkingLevels, thinkingLevel ?? "auto");
+  const imageModelFailure = imageModelInputFailureForSelection(currentModel, modelList, images.length);
+  const imageModelError = imageModelFailure ? sidekickImageFailureBody(imageModelFailure, t) : null;
   const displayModelName = currentModel
     ? modelOptions.find((option) => option.provider === currentModel.provider && option.modelId === currentModel.modelId)?.name ?? currentModel.modelId
     : t("sidekick.selectModel");
@@ -1108,13 +1116,33 @@ function SidekickComposer({
 
   const addFiles = async (files: File[]) => {
     if (!files.length || processingImages || disabled) return;
-    const room = Math.max(0, MAX_ATTACHED_IMAGES - images.length);
-    const accepted = files.filter((file) => file.type.startsWith("image/") && file.size <= MAX_ATTACHED_IMAGE_BYTES).slice(0, room);
-    if (!accepted.length) { onError(t("sidekick.imageTooLarge", { size: MAX_ATTACHED_IMAGE_BYTES / (1024 * 1024) })); return; }
+    if (files.some((file) => !file.type.startsWith("image/"))) {
+      onError(t("chat.imageSelectionInvalid"));
+      return;
+    }
+    if (files.some((file) => !isSupportedImageMime(file.type))) {
+      onError(t("chat.imageSelectionUnsupported"));
+      return;
+    }
+    if (files.some((file) => file.size > MAX_ATTACHED_IMAGE_BYTES)) {
+      onError(t("chat.imageSelectionTooLarge", { size: MAX_ATTACHED_IMAGE_BYTES / (1024 * 1024) }));
+      return;
+    }
+    const nextCount = images.length + files.length;
+    const modelFailure = imageModelInputFailureForSelection(currentModel, modelList, nextCount);
+    if (modelFailure) {
+      onError(sidekickImageFailureBody(modelFailure, t, true));
+      return;
+    }
+    const maxImages = imageModelMaxImagesForSelection(currentModel, modelList) ?? MAX_ATTACHED_IMAGES;
+    if (nextCount > maxImages) {
+      onError(t("chat.imageReaderLimitBody", { max: maxImages, count: nextCount }));
+      return;
+    }
     setProcessingImages(true);
     try {
       const next = [...images];
-      for (const file of accepted) {
+      for (const file of files) {
         const image = await compressImageFile(file);
         if (!isBase64ImageWithinLimits(image)) throw new Error("image exceeds limit");
         next.push({ ...image, previewUrl: imageDataUrl(image) });
@@ -1122,7 +1150,7 @@ function SidekickComposer({
       setImages(next);
       onError(null);
     } catch {
-      onError(t("sidekick.imageReadFailed"));
+      onError(t("chat.imageReadFailed"));
     } finally {
       setProcessingImages(false);
     }
@@ -1176,7 +1204,7 @@ function SidekickComposer({
         <div style={{ display: "flex", flexDirection: "column", gap: 6, flex: "1 1 auto", minHeight: 64, overflow: "hidden", background: "var(--bg-panel)", border: "1px solid var(--border)", borderRadius: 6, padding: "8px 8px 6px", position: "relative" }}>
           <textarea className="chat-input-textarea" ref={textareaRef} value={draft} onChange={(event) => { setDraft(event.target.value); onError(null); }} onInput={() => resize()} onPaste={(event) => { const files = Array.from(event.clipboardData?.items ?? []).filter((item) => item.type.startsWith("image/")).map((item) => item.getAsFile()).filter((file): file is File => Boolean(file)); if (!files.length) return; event.preventDefault(); void addFiles(files); }} onKeyDown={(event) => { if (event.key !== "Enter" || event.shiftKey) return; handleExtensionDialogInputKeyDown(event.nativeEvent, compositionActiveRef.current, compositionEndAtRef.current, onSend); }} onCompositionStart={() => { compositionActiveRef.current = true; }} onCompositionEnd={() => { compositionActiveRef.current = false; compositionEndAtRef.current = Date.now(); }} onBlur={() => { compositionEndAtRef.current = getExtensionDialogInputCompositionEndAtOnBlur(compositionActiveRef.current, compositionEndAtRef.current); compositionActiveRef.current = false; }} placeholder="" rows={2} disabled={disabled} style={{ display: "block", flex: "1 1 auto", width: "100%", minWidth: 0, background: "transparent", border: 0, outline: 0, resize: "none", boxSizing: "border-box", minHeight: 56, maxHeight: 220, overflowY: "auto", overflowWrap: "anywhere", whiteSpace: "pre-wrap", fontSize: "var(--chat-content-font-size, 14px)", color: "var(--text)", lineHeight: 1.7 }} />
           <ImageAttachments images={images} onRemove={disabled ? undefined : (index) => setImages(images.filter((_, imageIndex) => imageIndex !== index))} />
-          {error && <div role="alert" style={{ color: "#ef4444", fontSize: 10 }}>{error}</div>}
+          {(imageModelError || error) && <div role="alert" style={{ color: "#ef4444", fontSize: 10 }}>{imageModelError || error}</div>}
           <input ref={fileInputRef} type="file" accept="image/*" multiple tabIndex={-1} aria-hidden="true" style={{ display: "none" }} onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ""; void addFiles(files); }} />
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginTop: 4 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
@@ -1184,7 +1212,7 @@ function SidekickComposer({
               <div ref={thinkingSelectorRef} style={{ position: "relative" }}><button type="button" onClick={openThinkingMenu} disabled={disabled} aria-label={t("sidekick.thinkingLevel")}  title={t("sidekick.thinkingLevelTitle", { level: selectedThinkingLevel })} style={{ display: "inline-flex", alignItems: "center", gap: 3, height: 22, padding: "0 6px", fontSize: 11, color: thinkingOpen ? "var(--text)" : "var(--text-muted)", background: thinkingOpen ? "var(--bg-hover)" : "transparent", border: "1px solid var(--border)", borderRadius: 4, cursor: "pointer" }}><Brain size={11} strokeWidth={1.8} /><span>{selectedThinkingLevel}</span><ChevronDown size={10} /></button></div>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-              <button type="button" onClick={() => fileInputRef.current?.click()} disabled={disabled || processingImages || images.length >= MAX_ATTACHED_IMAGES} aria-label={t("sidekick.addImage")} title={t("sidekick.addImage")} style={{ display: "grid", placeItems: "center", width: 25, height: 23, padding: 0, background: "transparent", color: "var(--text-muted)", border: "1px solid var(--border)", borderRadius: 4, cursor: "pointer", opacity: disabled || processingImages || images.length >= MAX_ATTACHED_IMAGES ? 0.45 : 1 }}><Paperclip size={13} /></button>
+              <button type="button" onClick={() => fileInputRef.current?.click()} disabled={disabled || processingImages} aria-label={t("sidekick.addImage")} title={t("sidekick.addImage")} style={{ display: "grid", placeItems: "center", width: 25, height: 23, padding: 0, background: "transparent", color: "var(--text-muted)", border: "1px solid var(--border)", borderRadius: 4, cursor: disabled || processingImages ? "not-allowed" : "pointer", opacity: disabled || processingImages ? 0.45 : 1 }}><Paperclip size={13} /></button>
               {disabled && onStop && <button type="button" onClick={onStop} style={{ ...sidekickActionButtonStyle, color: "#ef4444" }}>{t("chat.stop")}</button>}
               <button type="button" onClick={onSend} aria-label={t("chat.send")} title={t("chat.send")} disabled={disabled || processingImages || (!draft.trim() && images.length === 0)} style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 25, height: 23, padding: 0, background: "var(--accent)", color: "#fff", border: 0, borderRadius: 4, cursor: "pointer", opacity: disabled || processingImages || (!draft.trim() && images.length === 0) ? 0.45 : 1 }}><Send size={13} /></button>
             </div>
@@ -1324,6 +1352,17 @@ function SideSessionThread({
     return true;
   };
   const agent = useAgentSession({ session: info, sessionRunning: true, newSessionCwd: null, newSessionDraftKey: null, remotePeer: remotePeer ?? undefined, chatInputRef });
+  const sideModelMaxImages = imageModelMaxImagesForSelection(agent.currentModel, agent.modelList) ?? MAX_ATTACHED_IMAGES;
+  chatInputRef.current.availableImageSlots = () => Math.max(0, sideModelMaxImages - images.length);
+  chatInputRef.current.prependQueuedDraft = (text, nextImages) => {
+    const totalImages = images.length + nextImages.length;
+    if (totalImages > sideModelMaxImages
+      || imageModelInputFailureForSelection(agent.currentModel, agent.modelList, totalImages)
+      || !nextImages.every(isBase64ImageWithinLimits)) return false;
+    setDraft(draft ? `${text}\n\n${draft}` : text);
+    setImages([...nextImages.map((image) => ({ ...image, previewUrl: imageDataUrl(image) })), ...images]);
+    return true;
+  };
   const streamingMessage = useStreamingSelector(agent.streamingStore, selectStreamingMessage);
   const isStreaming = useStreamingSelector(agent.streamingStore, selectIsStreaming);
   const busy = Boolean(agent.agentRunning || agent.sessionStatePending || agent.bashRunning || isStreaming);
@@ -1351,6 +1390,16 @@ function SideSessionThread({
     const submittedDraft = draft;
     const submittedImages = images;
     if ((!text && !submittedImages.length) || busy || submittingRef.current) return;
+    const imageFailure = imageModelInputFailureForSelection(agent.currentModel, agent.modelList, submittedImages.length);
+    if (imageFailure) {
+      setComposerError(sidekickImageFailureBody(imageFailure, t));
+      return;
+    }
+    const maxImages = imageModelMaxImagesForSelection(agent.currentModel, agent.modelList) ?? MAX_ATTACHED_IMAGES;
+    if (submittedImages.length > maxImages) {
+      setComposerError(t("chat.imageReaderLimitBody", { max: maxImages, count: submittedImages.length }));
+      return;
+    }
     submittingRef.current = true;
     const submissionGeneration = submissionGenerationRef.current + 1;
     submissionGenerationRef.current = submissionGeneration;

@@ -6,7 +6,7 @@ import { Fragment, memo, useState, useRef, useEffect, useMemo, useCallback, type
 import { MarkdownBody } from "./MarkdownBody";
 import { QuestionnaireReceipt } from "./QuestionnaireReceipt";
 import { readQuestionnaireReceipt } from "@/lib/inline-questionnaire";
-import { ImagePreview } from "./ImagePreview";
+import { ImagePreview, RetryableImage } from "./ImagePreview";
 import { copyText } from "@/lib/clipboard";
 import { sendAgentCommand } from "@/lib/agent-client";
 import { apiPathForPeer, fileApiPath } from "@/lib/file-api";
@@ -659,8 +659,7 @@ function UserMessageView({ message, cwd, sessionId, questionAnalysisJob, questio
           images={previewSources}
           initialIndex={index}
         >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
+          <RetryableImage
             src={src}
             alt=""
             style={{ maxWidth: 240, maxHeight: 240, borderRadius: 6, objectFit: "contain", display: "block", border: "1px solid rgba(59,130,246,0.15)" }}
@@ -2328,8 +2327,7 @@ function PairedResult({ text, isEmpty, isError, pending = false, images, session
           {imageSources.map((src, index) => (
             <ImagePreview key={`${src}-${index}`} src={src} images={imageSources} initialIndex={index}>
               {/* Embedded WKWebView may not start lazy tool-result images inside remote iframes. */}
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={src} alt="" loading="eager" style={{ maxWidth: 240, maxHeight: 240, borderRadius: 6, objectFit: "contain", display: "block", border: "1px solid var(--border)" }} />
+              <RetryableImage src={src} alt="" loading="eager" style={{ maxWidth: 240, maxHeight: 240, borderRadius: 6, objectFit: "contain", display: "block", border: "1px solid var(--border)" }} />
             </ImagePreview>
           ))}
         </div>
@@ -2559,8 +2557,7 @@ function CustomMessageView({ message, cwd, sessionId, remotePeer, onOpenFile }: 
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: text ? 8 : 0, cursor: "zoom-in" }}>
                 {imageSources.map((src, index) => (
                   <ImagePreview key={`${src}-${index}`} src={src} images={imageSources} initialIndex={index}>
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
+                    <RetryableImage
                       src={src}
                       alt=""
                       style={{ maxWidth: 240, maxHeight: 240, borderRadius: 6, objectFit: "contain", display: "block", border: "1px solid var(--border)" }}
@@ -2697,6 +2694,7 @@ export function imageSource(img: ImageContent, remotePeer?: string, sessionId?: 
   if (img.source) {
     if (img.source.type === "base64") return `data:${img.source.media_type};base64,${img.source.data}`;
     const url = img.source.url ?? "";
+    if (url.startsWith("/api/remote/")) return url;
     if (url.startsWith("/api/")) return remotePeer ? apiPathForPeer(remotePeer, url.slice("/api/".length)) : url;
     const localPath = resolveLocalFileHref(url);
     return localPath ? fileApiPath(localPath, "read", sessionId, remotePeer) : url;

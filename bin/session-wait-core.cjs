@@ -336,7 +336,7 @@ function normalizeContinuation(value, fallbackTarget) {
   const target = value.target ? normalizeIdentity(value.target, "continuation.target") : normalizeIdentity(fallbackTarget, "continuation.target");
   const message = assertString(value.message || value.prompt, "continuation.message", 20_000);
   const scope = Array.isArray(value.authorizedScope) ? value.authorizedScope.map((item) => assertString(item, "continuation.authorizedScope", 160)).slice(0, 20) : ["resume_prior_work"];
-  if (!scope.includes("resume_prior_work")) throw new Error("continuation requires resume_prior_work scope");
+  if (scope.length !== 1 || scope[0] !== "resume_prior_work") throw new Error('continuation authorizedScope must be exactly ["resume_prior_work"]');
   return { operation: "resume_prior_work", target, message, authorizedScope: scope, ...(value.taskId ? { taskId: assertId(value.taskId, "continuation.taskId") } : {}) };
 }
 function outboxPayloadFromInput(input, messageId, recipient, target, authorizedScope) {

@@ -1,7 +1,6 @@
-import { recalledQueuedDrafts, queuedImageCount } from "./queued-draft";
+import { recalledQueuedDrafts } from "./queued-draft";
 import type { QueueRecoveryCopy, QueueRecoveryEntry } from "./queue-recall-store";
 import type { ChatDraftImage } from "./draft-store";
-import { MAX_ATTACHED_IMAGES } from "./image-attachments";
 
 export type QueueRecoveryInput = {
   availableImageSlots(): number;
@@ -156,8 +155,7 @@ export function createQueueRecoveryClient(options: {
       if (!input) return;
       if (copy.status !== "committed") throw new Error("The clear outcome is unknown. Inspect or download this copy; it will not be sent or cleared again.");
       const items = recalledQueuedDrafts(copy.queue);
-      const count = queuedImageCount(copy.queue);
-      if (!input.hasQueuedDraft(operationId) && count > MAX_ATTACHED_IMAGES) throw new Error(`This copy has ${count} images, exceeding the ${MAX_ATTACHED_IMAGES}-image input limit. Download the complete copy; no images will be discarded.`);
+      const count = items.reduce((total, item) => total + (item.imageCount ?? 0), 0);
       if (!input.hasQueuedDraft(operationId) && count > input.availableImageSlots()) throw new Error("The current input has too many attachments. Make room or download the complete copy.");
       if (!input.prependQueuedDraft(items.map(item => item.text).filter(text => text.trim()).join("\n\n"), items.flatMap(item => item.images ?? []), operationId)) throw new Error("The input changed. The complete copy is still available here.");
       options.restored?.(operationId);

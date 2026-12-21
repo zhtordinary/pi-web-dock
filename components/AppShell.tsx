@@ -4106,6 +4106,16 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       showRemoteMutationOutcome(receipt, item.target);
     } catch { showRemoteMutationNotice(translate("mutationRecovery.continueFailed"), item.target); }
   }, [getRemoteMutationClient, hideRemoteMutationNotice, showRemoteMutationAuthentication, showRemoteMutationNotice, showRemoteMutationOutcome, translate]);
+  const reviewRemoteMutation = useCallback(async (item: PendingSessionMutation) => {
+    try {
+      if (await getRemoteMutationClient().review(item.command.operationId, item.target.id)) {
+        hideRemoteMutationNotice();
+        clearSessionActivityCache(); setRefreshKey(key => key + 1);
+        return;
+      }
+      showRemoteMutationNotice(translate("mutationRecovery.reviewFailed"), item.target);
+    } catch { showRemoteMutationNotice(translate("mutationRecovery.reviewFailed"), item.target); }
+  }, [getRemoteMutationClient, hideRemoteMutationNotice, showRemoteMutationNotice, translate]);
   // Recovery owns the original operation even after its session row disappears.
   const mutateRemoteSession = useCallback(async (
     device: SessionActivityDevice,
@@ -7421,6 +7431,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
           <button type="button" disabled={item.busy} onClick={() => void queryRemoteMutation(item)}>{translate("mutationRecovery.queryOriginal")}</button>
           {item.actionKnown !== false && <button type="button" disabled={item.busy} onClick={() => void continueRemoteMutation(item)}>{translate("mutationRecovery.continueOriginal")}</button>}
+          {item.receipt.status === "unknown" && <button type="button" disabled={item.busy} onClick={() => void reviewRemoteMutation(item)}>{translate("mutationRecovery.review")}</button>}
           <a href={sessionMutationBridgeOrigin(item.target.url)} target="_blank" rel="noopener noreferrer">{translate("mutationRecovery.openDevice")}</a>
         </div>
       </div>)}

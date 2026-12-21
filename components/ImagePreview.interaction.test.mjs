@@ -15,6 +15,7 @@ const {
   getImagePreviewInitialIndex,
   getImagePreviewNextIndex,
   getImagePreviewWheelZoom,
+  retryImageSource,
 } = await jiti.import("./ImagePreview.tsx");
 const { imageSource } = await jiti.import("./MessageView.tsx");
 const { messageImages } = await jiti.import("./SidekickDrawer.tsx");
@@ -60,6 +61,13 @@ test("wheel zoom, bounded pan, pointercancel, and drag-click suppression use exe
   assert.deepEqual(finishImagePreviewPointerDrag({ startX: 10, startY: 10 }, 20, 10), { suppressClick: true });
 });
 
+test("history image retries add a cache-buster only to API sources", () => {
+  assert.equal(retryImageSource("/api/sessions/s/entries/e/image?blockIndex=1", 1), "/api/sessions/s/entries/e/image?blockIndex=1&retry=1");
+  assert.equal(retryImageSource("https://reader.test/api/sessions/s/image", 2), "https://reader.test/api/sessions/s/image?retry=2");
+  assert.equal(retryImageSource("data:image/png;base64,AQID", 1), "data:image/png;base64,AQID");
+  assert.equal(retryImageSource("blob:https://reader.test/id", 1), "blob:https://reader.test/id");
+});
+
 test("remote image sources preserve peer routing while data images remain local", () => {
   assert.equal(
     imageSource({ source: { type: "url", url: "/api/files/Pictures/photo.png" } }, "mac mini"),
@@ -67,6 +75,10 @@ test("remote image sources preserve peer routing while data images remain local"
   );
   assert.equal(
     imageSource({ source: { type: "url", url: "/api/sessions/side/entries/entry/image?blockIndex=1" } }, "mac mini", "side"),
+    "/api/remote/sessions/side/entries/entry/image?blockIndex=1&peer=mac%20mini",
+  );
+  assert.equal(
+    imageSource({ source: { type: "url", url: "/api/remote/sessions/side/entries/entry/image?blockIndex=1&peer=mac%20mini" } }, "mac mini", "side"),
     "/api/remote/sessions/side/entries/entry/image?blockIndex=1&peer=mac%20mini",
   );
   assert.equal(

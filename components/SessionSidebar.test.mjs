@@ -194,6 +194,15 @@ test("subagent rows default to hidden and expose shared model/context-menu behav
   assert.match(source, /setSubagentVisibility\(subagentContextMenu\.id/);
 });
 
+test("keeps only the selected hidden subagent visible without changing visibility settings", () => {
+  const start = source.indexOf("  const visibleSubagentSessions = useMemo(");
+  const end = source.indexOf("  const subagentParentIds = useMemo(", start);
+  assert.ok(start >= 0 && end > start);
+  const visibilityBlock = source.slice(start, end);
+  assert.match(visibilityBlock, /if \(session\.id === selectedSessionId \|\| !isHiddenRelation\(session\.relation\)\) return true;/);
+  assert.doesNotMatch(visibilityBlock, /setSubagentVisibility/);
+});
+
 test("only Shift+click bypasses session deletion confirmation", () => {
   assert.match(
     sessionItemSource,

@@ -41,6 +41,11 @@ test("remote terminal requests preserve the selected peer for shell, events, and
   assert.equal(terminalEventPath("id", "debian", 12), "/api/remote/terminal/id/events?after=12&peer=debian");
 });
 
+test("remote terminal path does not wrap an already-proxied endpoint twice", () => {
+  const proxied = "/api/remote/terminal/id?peer=debian";
+  assert.equal(terminalApiPath(proxied, "debian"), proxied);
+});
+
 test("AppShell opens manual terminals from the preserved mainline context and keeps terminal panels mounted", async () => {
   const source = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
   assert.match(source, /data-terminal-open="true"/);

@@ -471,7 +471,7 @@ export type PromptSendResult =
   | { status: "early-return"; reason: string };
 
 type SelectedModel = { provider: string; modelId: string };
-type ModelEntry = Pick<ModelListEntry, "id" | "name" | "provider" | "fastModeSupported" | "fastModeDefault" | "ultrafastSupported" | "responseSpeedDefault">;
+type ModelEntry = Pick<ModelListEntry, "id" | "name" | "provider" | "fastModeSupported" | "fastModeDefault" | "ultrafastSupported" | "responseSpeedDefault" | "input" | "inputLimits">;
 type ModelsResponse = {
   models?: Record<string, string>;
   modelList?: ModelEntry[];

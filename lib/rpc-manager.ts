@@ -25,6 +25,7 @@ import { acquireSessionRuntimeOwnership, type SessionRuntimeOwnership } from "./
 import { recordSessionMessageOutcome } from "./session-messages";
 import type { ContextUsage } from "./pi-types";
 import { validateAgentImages } from "./image-attachments";
+import type { ImageModelInfo } from "./model-image-limits";
 import { ReaderQueueIdentity } from "./reader-queue-identity";
 import { readQueueRecallResult, prepareQueueRecall, commitQueueRecall, settleQueueRecallReceipts, type QueueRecallSettlement, type QueueRecallIdentity, type QueueRecallResult } from "./queue-recall-store";
 import {
@@ -4870,7 +4871,7 @@ export class AgentSessionWrapper {
     if (command.readerControlReceiptId) this.assertManagedControlIdentity({ bootId: command.readerControlExpectedBootId, revision: command.readerControlExpectedRevision });
 
     if (type === "prompt" || type === "steer" || type === "follow_up" || type === "edit_history") {
-      const imageError = validateAgentImages(command.images);
+      const imageError = validateAgentImages(command.images, this.inner.model as ImageModelInfo | null);
       if (imageError) throw new Error(imageError);
     }
 

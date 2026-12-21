@@ -44,7 +44,9 @@ test("body quote preview stays open while entering its controls and removes only
   [...timers.values()][0]();
   assert.equal(preview, null);
   const popover = source.slice(source.indexOf('{hoveredBadgeInfo && typeof document'), source.indexOf('{!embeddedInParent && annotationModal?.isOpen'));
+  assert.match(source, /getQuotePreviewPlacement/, "body previews must resolve placement from available space");
   assert.match(popover, /className=\{isMobile \? "quote-preview-surface quote-preview-surface--compact" : "quote-preview-surface"\}/, "body previews use the shared width surface");
+  assert.match(popover, /quotePreviewLayout\?\.placement === "below"/, "body previews must support opening below the badge");
   assert.match(popover, /onMouseEnter=\{keepBadgePreviewOpen\}/);
   assert.match(popover, /onMouseLeave=\{scheduleBadgePreviewClose\}/);
   assert.match(popover, /onClick=\{\(\) => handleRemoveQuote\(hoveredBadgeInfo\.quote\.id\)\}/);
