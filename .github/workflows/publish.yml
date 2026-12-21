@@ -33,5 +33,5 @@ jobs:
       - run: npm run build
       - run: npm run verify:release-tree
       - name: Verify package tag
-        run: test "v$(node -p 'require(\"./package.json\").version')" = "$GITHUB_REF_NAME"
+        run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
       - run: npm publish --provenance --access public
