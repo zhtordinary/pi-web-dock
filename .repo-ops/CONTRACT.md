@@ -14,7 +14,7 @@
 - 开发和正式治理分离。任务 worktree 可以继续定向开发和检查；正式治理必须绑定稳定候选的完整 SHA、基线、物理仓库根和实际使用的 CLI/MCP 接口。
 - 项目启用 AOCI 时，按当前 Guide、Meta 和预算处理 `authoring_required`、`observed_*`、`scope_change_required` 与 `blocked`；同一候选执行 Verify、Check 和 Guide。无适用治理工具时明确记为不适用，不伪造命令或证明。
 - `deliver doctor` 只读核对标准层版本、schema、manifest 摘要、配置和 Git 实际忽略状态；`commit` 只接受显式文件列表，已跟踪修改须由调用者核实干净起点及本任务独占归属后使用 `--attest-owned` 声明，预存暂存改动和未列 WIP 始终拒绝。各写入命令先取得同一 Git common-dir 下的仓库级锁并复核身份（默认遇锁立即拒绝，传入 `--wait-timeout <秒>` 可有界排队等待）；尝试按候选 SHA 和 runId 保留证据。
-- `check` 校验稳定候选、当前远端基线与治理，执行项目检查；`land` 在锁内复核并按项目声明的唯一信道合入；`resume` 按持久意图先只读核验远端，同 SHA 多项未决尝试需指定 runId。结果未知时不重推；已合入但后置义务未完成时只执行受控后置恢复。
+- `check` 校验稳定候选、当前远端基线与治理，执行项目检查；`land` 在锁内复核并按项目声明的唯一信道合入；`resume` 按持久意图先只读核验远端，同 SHA 多项未决尝试需指定 runId。结果未知时不重推；已合入但后置义务未完成时只执行受控后置恢复。`recover` 只在显式 `--confirm`、候选仍是干净工作树当前 HEAD、远端主线仍等于原意图基线且不包含候选、原尝试没有非空适配器回执时，把 `unknown`/`dispatching` 尝试标记为 `abandoned` 并保留 `recovery.json`，同时生成同候选的新 `prepared` 尝试供原项目入口 `resume` 继续；它本身不推送，也不删除失败证据。`retire` 只在干净主线 checkout、显式 `--confirm`、原基线仍在远端主线历史中、适配器回执的门禁不是 `passed` 且未进入推送阶段时，把已被主线推进取代的历史 `unknown`/`dispatching` 尝试标记为 `abandoned` 并保留 `retirement.json`；它不生成新尝试、不推送、不删除失败证据。
 - `delivery.mode=external` 时项目入口负责队列、测试、构建与推送，并通过结构化回执报告门禁和后置义务；标准层注入阶段、候选、基线、远端及 runId，独立核验真实远端。`delivery.mode=builtin` 时现场重跑全部 argv 检查，以非强制推送交付；`delivery.checkMode` 默认为 `worktree`（在任务工作树执行），设为 `snapshot` 时通过 `git archive` 导出当前提交到临时干净快照再执行检查（避免 ignored 运行态文件干扰；依赖外部 `node_modules` 等未跟踪目录的检查仍使用 `worktree` 或 `external`）。内置 `secret-scan` 只扫描 Git 已跟踪文件并跳过无引号代码表达式和无正文 PEM 标记，作为通用粗筛；含带引号测试替身的项目应使用自有扫描器。`confirm` 需要明确确认，启用 `auto` 需受信控制策略授权。`landed` 仅表示远端已包含候选，必须另行证明必需后置义务。
 - `close` 从主 checkout 收尾已合入的本任务工作树与分支，须核对正式门禁、远端合入、后置义务和主 checkout 对齐的机器证据。检查失败、主线前进、候选漂移、锁竞争、推送竞争或未知远端结果时保持现场，禁止强推、reset、覆盖 WIP 或伪造完成。
 

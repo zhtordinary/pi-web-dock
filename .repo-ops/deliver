@@ -24,7 +24,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 EXPECTED_FILES = {"CONTRACT.md", "deliver", "scan-root-empty.py", "MANIFEST.sha256"}
-STANDARD_LAYER_VERSION = "2026.12.20.2"
+STANDARD_LAYER_VERSION = "2026.12.20.4"
 CONFIG_REQUIRED_KEYS = {"schemaVersion", "mainBranch", "governance", "delivery"}
 CONFIG_KEYS = CONFIG_REQUIRED_KEYS | {"remote"}
 CURRENT_LOCK_FD: int | None = None
@@ -1150,7 +1150,7 @@ def _read_intent(path: Path, candidate: str, run_id: str) -> dict[str, Any]:
     except (OSError, UnicodeError, json.JSONDecodeError, DuplicateKeyError):
         reject("交付意图不可读取")
     if (not isinstance(value, dict) or value.get("version") != 2 or value.get("candidate") != candidate
-            or value.get("runId") != run_id or value.get("phase") not in ("prepared", "dispatching", "unknown", "landed", "settled")
+            or value.get("runId") != run_id or value.get("phase") not in ("prepared", "dispatching", "unknown", "landed", "settled", "abandoned")
             or not isinstance(value.get("base"), str) or not re.fullmatch(r"[0-9a-f]{40}", value["base"])
             or not isinstance(value.get("remote"), str) or not isinstance(value.get("mainBranch"), str)
             or value.get("mode") not in ("builtin", "external")):
@@ -1214,7 +1214,7 @@ def perform_land(repo_root: Path, config: Mapping[str, Any], confirm: bool, stat
     branch, remote = config["mainBranch"], config.get("remote", "origin")
     if _git_output(repo_root, "branch", "--show-current") == branch:
         reject("land 必须从任务分支或 detached 候选运行")
-    unresolved = [value for _, value in _intents_for_candidate(state, candidate) if value["phase"] != "settled"]
+    unresolved = [value for _, value in _intents_for_candidate(state, candidate) if value["phase"] not in ("settled", "abandoned")]
     if unresolved and resume_intent is None:
         reject("候选存在未决意图；必须按原 runId 对账恢复")
     if resume_intent is not None:
@@ -1292,6 +1292,200 @@ def perform_land(repo_root: Path, config: Mapping[str, Any], confirm: bool, stat
         reject("远端已包含候选，但正式门禁或后置义务未获完整证明")
 
 
+def _recovery_adapter_evidence(intent: Mapping[str, Any], attempt: Path) -> dict[str, Any] | None:
+    raw = intent.get("adapterReceipt")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw:
+        reject("交付意图的适配器回执路径无效")
+    path = Path(raw)
+    if path.parent != attempt or path.name != "land.adapter.json":
+        reject("交付意图的适配器回执不属于原尝试")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {"path": str(path), "exists": False}
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077:
+        reject("适配器回执身份不安全")
+    if info.st_size != 0:
+        reject("适配器已产生回执，不能按无写入恢复")
+    return {"path": str(path), "exists": True, "size": 0}
+
+
+def perform_recover(repo_root: Path, config: Mapping[str, Any], candidate: str, requested_run: str | None,
+                    confirm: bool, state: Path, run_id: str) -> None:
+    if not confirm:
+        reject("recover 需要显式 --confirm 才能对账未知交付意图")
+    ensure_git_root(repo_root)
+    ensure_clean(repo_root)
+    if _candidate_sha(repo_root) != candidate:
+        reject("recover 必须使用原候选和干净工作树")
+    intents = _intents_for_candidate(state, candidate)
+    if requested_run is not None:
+        if not re.fullmatch(r"[0-9a-f]{32}", requested_run):
+            reject("recover 需要合法 runId")
+        intents = [(path, intent) for path, intent in intents if intent["runId"] == requested_run]
+    else:
+        intents = [(path, intent) for path, intent in intents if intent["phase"] in ("unknown", "dispatching")]
+    if len(intents) != 1:
+        reject("recover 必须匹配唯一未知交付尝试；多条尝试需 --run-id")
+    path, intent = intents[0]
+    if intent["phase"] not in ("unknown", "dispatching"):
+        reject("recover 只处理 phase=unknown 或 dispatching 的交付意图")
+    if intent["remote"] != config.get("remote", "origin") or intent["mainBranch"] != config["mainBranch"] or intent["mode"] != config["delivery"]["mode"]:
+        reject("recover 配置与原意图不一致")
+    approval = _require_control(repo_root, config, candidate, intent["base"])
+    observed = _fetch_remote(repo_root, intent["remote"], intent["mainBranch"])
+    if observed != intent["base"]:
+        reject("远端主线已变化；不能按原基线恢复")
+    if _run_git(repo_root, ["merge-base", "--is-ancestor", candidate, observed], check=False).returncode == 0:
+        reject("远端已包含候选；请使用 resume 对账")
+    _ensure_candidate_descends(repo_root, observed, candidate)
+    if "remoteHead" in intent and intent["remoteHead"] != observed:
+        reject("远端主线与失败记录不一致；拒绝恢复")
+    attempt = path.parent
+    adapter = _recovery_adapter_evidence(intent, attempt)
+    recovered_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    recovery = {
+        "version": 1,
+        "candidate": candidate,
+        "runId": intent["runId"],
+        "base": intent["base"],
+        "remote": intent["remote"],
+        "mainBranch": intent["mainBranch"],
+        "mode": intent["mode"],
+        "previousPhase": intent["phase"],
+        "executionExitCode": intent.get("executionExitCode"),
+        "remoteHead": observed,
+        "adapterReceipt": adapter,
+        "controlManifestSha256": approval["manifestSha256"],
+        "recoveredAt": recovered_at,
+        "reason": "remote does not contain candidate and remote head equals base; explicit operator confirmation",
+    }
+    recovery_path = attempt / "recovery.json"
+    _write_json(recovery_path, recovery)
+    _write_json(path, {**intent, "phase": "abandoned", "recoveryRecord": str(recovery_path), "recoveredAt": recovered_at})
+    replacement_run = _new_run_id()
+    replacement = {
+        "version": 2,
+        "candidate": candidate,
+        "runId": replacement_run,
+        "base": intent["base"],
+        "remote": intent["remote"],
+        "mainBranch": intent["mainBranch"],
+        "mode": intent["mode"],
+        "phase": "prepared",
+        "governance": intent.get("governance"),
+        "controlManifestSha256": approval["manifestSha256"],
+        "controlChanges": approval["controlChanges"],
+        "taskId": approval["taskId"],
+        "recoveredFromRunId": intent["runId"],
+        "recoveryRecord": str(recovery_path),
+    }
+    _write_json(_attempt_dir(state, candidate, replacement_run) / "intent.json", replacement)
+    record_success(state, candidate=candidate, status="recovered", mode="recover", base=intent["base"], run_id=run_id,
+                   details={"recoveredRunId": intent["runId"], "replacementRunId": replacement_run,
+                            "recoveryRecord": str(recovery_path), "remoteHead": observed, "nextAction": "resume"})
+    print(json.dumps({"candidate": candidate, "runId": intent["runId"], "replacementRunId": replacement_run,
+                      "remoteHead": observed, "recoveryRecord": str(recovery_path), "status": "recovered",
+                      "nextAction": "resume"}, sort_keys=True))
+
+
+def _retire_adapter_evidence(intent: Mapping[str, Any], attempt: Path) -> dict[str, Any] | None:
+    raw = intent.get("adapterReceipt")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw:
+        reject("交付意图的适配器回执路径无效")
+    path = Path(raw)
+    if path.parent != attempt or path.name != "land.adapter.json":
+        reject("交付意图的适配器回执不属于原尝试")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {"path": str(path), "exists": False}
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077 or info.st_size > 65536:
+        reject("适配器回执身份不安全")
+    if info.st_size == 0:
+        return {"path": str(path), "exists": True, "size": 0}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_pairs)
+    except (OSError, UnicodeError, json.JSONDecodeError, DuplicateKeyError):
+        reject("适配器回执不可读取")
+    if (not isinstance(value, dict) or value.get("protocol") not in (2, "2") or value.get("candidate") != intent["candidate"]
+            or value.get("base") != intent["base"] or value.get("runId") != intent["runId"] or value.get("stage") != "land"):
+        reject("适配器回执身份与原尝试不符")
+    gate = value.get("gateResult")
+    followup = value.get("followupResult")
+    if gate not in ("failed", "unknown"):
+        reject("适配器门禁已通过，不能按历史失败退役")
+    if value.get("pushPhase") not in (None, "not-started"):
+        reject("适配器记录已进入推送阶段，不能按未推送退役")
+    if value.get("pushPhase") is None and followup not in ("failed", "unknown"):
+        reject("适配器后置结果不是失败或未知，不能按历史失败退役")
+    return {"path": str(path), "exists": True, "size": info.st_size, "gateResult": gate,
+            "followupResult": followup, "pushPhase": value.get("pushPhase")}
+
+
+def perform_retire(repo_root: Path, config: Mapping[str, Any], candidate: str, requested_run: str | None,
+                   confirm: bool, state: Path, run_id: str) -> None:
+    if not confirm:
+        reject("retire 需要显式 --confirm 才能退役历史失败交付意图")
+    ensure_git_root(repo_root)
+    ensure_clean(repo_root)
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate):
+        reject("retire 需要完整候选 SHA")
+    if _git_output(repo_root, "branch", "--show-current") != config["mainBranch"]:
+        reject("retire 必须在干净主线 checkout 运行")
+    intents = _intents_for_candidate(state, candidate)
+    if requested_run is not None:
+        if not re.fullmatch(r"[0-9a-f]{32}", requested_run):
+            reject("retire 需要合法 runId")
+        intents = [(path, intent) for path, intent in intents if intent["runId"] == requested_run]
+    else:
+        intents = [(path, intent) for path, intent in intents if intent["phase"] in ("unknown", "dispatching")]
+    if len(intents) != 1:
+        reject("retire 必须匹配唯一历史未知交付尝试；多条尝试需 --run-id")
+    path, intent = intents[0]
+    if intent["phase"] not in ("unknown", "dispatching"):
+        reject("retire 只处理 phase=unknown 或 dispatching 的交付意图")
+    if intent["remote"] != config.get("remote", "origin") or intent["mainBranch"] != config["mainBranch"] or intent["mode"] != config["delivery"]["mode"]:
+        reject("retire 配置与原意图不一致")
+    observed = _fetch_remote(repo_root, intent["remote"], intent["mainBranch"])
+    if _run_git(repo_root, ["merge-base", "--is-ancestor", intent["base"], observed], check=False).returncode != 0:
+        reject("原基线不在远端主线历史中，无法证明历史推进")
+    included = _run_git(repo_root, ["merge-base", "--is-ancestor", candidate, observed], check=False).returncode == 0
+    attempt = path.parent
+    adapter = _retire_adapter_evidence(intent, attempt)
+    retired_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    retirement = {
+        "version": 1,
+        "candidate": candidate,
+        "runId": intent["runId"],
+        "base": intent["base"],
+        "remote": intent["remote"],
+        "mainBranch": intent["mainBranch"],
+        "mode": intent["mode"],
+        "previousPhase": intent["phase"],
+        "executionExitCode": intent.get("executionExitCode"),
+        "remoteHead": observed,
+        "baseInRemoteHistory": True,
+        "candidateInRemoteMain": included,
+        "adapterReceipt": adapter,
+        "retiredAt": retired_at,
+        "reason": "historical failed attempt superseded; adapter gate did not pass and remote main history was not rewritten",
+    }
+    retirement_path = attempt / "retirement.json"
+    _write_json(retirement_path, retirement)
+    _write_json(path, {**intent, "phase": "abandoned", "retirementRecord": str(retirement_path), "retiredAt": retired_at})
+    record_success(state, candidate=candidate, status="retired", mode="retire", base=intent["base"], run_id=run_id,
+                   details={"retiredRunId": intent["runId"], "retirementRecord": str(retirement_path),
+                            "remoteHead": observed, "candidateInRemoteMain": included})
+    print(json.dumps({"candidate": candidate, "runId": intent["runId"], "remoteHead": observed,
+                      "candidateInRemoteMain": included, "retirementRecord": str(retirement_path),
+                      "status": "retired"}, ensure_ascii=False, sort_keys=True))
+
+
 def perform_resume(repo_root: Path, config: Mapping[str, Any], candidate: str, requested_run: str | None,
                    confirm: bool, state: Path) -> None:
     ensure_git_root(repo_root)
@@ -1304,7 +1498,7 @@ def perform_resume(repo_root: Path, config: Mapping[str, Any], candidate: str, r
             reject("resume 需要合法 runId")
         intents = [(path, intent) for path, intent in intents if intent["runId"] == requested_run]
     else:
-        unresolved = [(path, intent) for path, intent in intents if intent["phase"] != "settled"]
+        unresolved = [(path, intent) for path, intent in intents if intent["phase"] not in ("settled", "abandoned")]
         intents = unresolved or intents
     if len(intents) != 1:
         reject("resume 必须匹配唯一持久意图；多条尝试需 --run-id")
@@ -1364,10 +1558,12 @@ def _close_delivery_proof(repo_root: Path, config: Mapping[str, Any], state: Pat
     if not re.fullmatch(r"[0-9a-f]{40}", candidate):
         reject("close 需要完整候选 SHA")
     intents = _intents_for_candidate(state, candidate)
-    if not intents or any(value["phase"] != "settled" for _, value in intents):
+    if not intents or any(value["phase"] not in ("settled", "abandoned") for _, value in intents):
         reject("交付意图缺失或远端/后置状态仍未解决")
     digest = hashlib.sha256((_active_snapshot(repo_root) / "MANIFEST.sha256").read_bytes()).hexdigest()
     for path, intent in intents:
+        if intent["phase"] == "abandoned":
+            continue
         receipt_path = path.parent / "landed.json"
         if not receipt_path.exists() and not receipt_path.is_symlink():
             continue
@@ -2208,6 +2404,18 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--confirm", action="store_true")
     resume.add_argument("--run-id", help="指定原交付尝试的 runId")
     resume.add_argument("--wait-timeout", type=int, default=0, help="等待仓库交付锁的秒数（默认 0 立即拒绝）")
+    recover = sub.add_parser("recover", help="在远端确认未合入后对账未知交付意图")
+    recover.add_argument("sha", nargs="?")
+    recover.add_argument("--sha", dest="sha_option")
+    recover.add_argument("--confirm", action="store_true")
+    recover.add_argument("--run-id", help="指定原交付尝试的 runId")
+    recover.add_argument("--wait-timeout", type=int, default=0, help="等待仓库交付锁的秒数（默认 0 立即拒绝）")
+    retire = sub.add_parser("retire", help="退役已证明未推送且被主线推进取代的历史失败意图")
+    retire.add_argument("sha", nargs="?")
+    retire.add_argument("--sha", dest="sha_option")
+    retire.add_argument("--confirm", action="store_true")
+    retire.add_argument("--run-id", help="指定原交付尝试的 runId")
+    retire.add_argument("--wait-timeout", type=int, default=0, help="等待仓库交付锁的秒数（默认 0 立即拒绝）")
     close = sub.add_parser("close", help="核验并收尾已合入的本任务工作树和分支")
     close.add_argument("--worktree", required=True, help="主 checkout 下任务工作树的规范绝对路径")
     close.add_argument("--branch", required=True, help="已合入的精确任务分支")
@@ -2267,7 +2475,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reject("不是已激活的候选外受信快照")
         elif args.command == "authorize-task":
             reject("任务规则意图只能由候选外受信入口登记")
-        elif args.command in ("commit", "check", "land", "resume", "close", "ignored"):
+        elif args.command in ("commit", "check", "land", "resume", "recover", "retire", "close", "ignored"):
             snapshot = _active_snapshot(root)
             if repo_ops != snapshot:
                 if args.command == "close":
@@ -2300,6 +2508,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if not sha or not re.fullmatch(r"[0-9a-f]{40}", sha):
                         reject("resume 需要完整候选 SHA")
                     perform_resume(root, config, sha, args.run_id, args.confirm, state)
+                elif args.command == "recover":
+                    sha = args.sha_option or args.sha
+                    if not sha or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                        reject("recover 需要完整候选 SHA")
+                    perform_recover(root, config, sha, args.run_id, args.confirm, state, run_id)
+                elif args.command == "retire":
+                    sha = args.sha_option or args.sha
+                    if not sha or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                        reject("retire 需要完整候选 SHA")
+                    perform_retire(root, config, sha, args.run_id, args.confirm, state, run_id)
                 elif args.command == "close":
                     perform_close(root, config, args.worktree, args.branch, args.sha, args.attest_reviewed, args.shared_ssh, state, run_id)
                 elif args.command == "ignored":
