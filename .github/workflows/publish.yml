@@ -24,6 +24,7 @@ jobs:
         with:
           node-version: 26.4.0
           registry-url: https://registry.npmjs.org
+      - run: npm install --global npm@11.5.1
       - run: npm ci
       - run: npm run lint
       - run: npx tsc --noEmit
