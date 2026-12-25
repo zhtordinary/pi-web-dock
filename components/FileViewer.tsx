@@ -81,7 +81,7 @@ interface Props {
   onAnchorApplied?: () => void;
   onOpenFile?: (filePath: string, page?: number, anchor?: string) => void;
   onMentionLines?: (filePath: string, startLine: number, endLine: number) => void;
-  /** Insert this file's source path into the chat input (@ mention). */
+  /** Insert this file's source path into the chat input. */
   onAtMention?: (filePath: string, isDir: boolean) => void;
   gitRefreshKey?: number;
   /** False when the parent right panel is collapsed; hides viewport-fixed chrome. */
@@ -1746,6 +1746,9 @@ function TextFileViewer({
   const [htmlPickerOn, setHtmlPickerOn] = useState(false);
   const [htmlPickerReady, setHtmlPickerReady] = useState(false);
   const [selectedLineRange, setSelectedLineRange] = useState<SelectedLineRange | null>(null);
+  const sendHtmlPickerHello = useCallback(() => {
+    htmlPreviewFrameRef.current?.contentWindow?.postMessage({ type: PICK_HELLO }, "*");
+  }, []);
 
   onStateChangeRef.current = onStateChange;
 
@@ -2152,8 +2155,11 @@ function TextFileViewer({
       if (event.data.keep !== true) setHtmlPickerOn(false);
     };
     window.addEventListener("message", handleMessage);
+    // The iframe can finish before this effect installs the parent listener.
+    // Send a second hello now; the onLoad hello covers the opposite ordering.
+    sendHtmlPickerHello();
     return () => window.removeEventListener("message", handleMessage);
-  }, [effectiveDisplayMode, filePath, isHtml, onMentionLines, remotePeer, sourceSessionId]);
+  }, [effectiveDisplayMode, filePath, isHtml, onMentionLines, remotePeer, sendHtmlPickerHello, sourceSessionId]);
 
   useEffect(() => {
     const frame = htmlPreviewFrameRef.current;
@@ -2787,7 +2793,7 @@ function TextFileViewer({
                 onClick={() => {
                   // Mention selected lines when a range is active (and line
                   // mention is wired up); otherwise fall back to a whole-file
-                  // @mention. Same button, behavior follows the selection.
+                  // Plain path mention. Same button, behavior follows the selection.
                   if (selectedLineRange && onMentionLines) {
                     mentionLineRange(selectedLineRange);
                   } else {
@@ -2979,7 +2985,7 @@ function TextFileViewer({
               htmlPreviewResourceBase(filePath, sourceSessionId, remotePeer),
             )}
             sandbox="allow-scripts allow-popups"
-            onLoad={() => htmlPreviewFrameRef.current?.contentWindow?.postMessage({ type: PICK_HELLO }, "*")}
+            onLoad={sendHtmlPickerHello}
             style={{ width: "100%", height: "100%", border: "none", background: "var(--bg)" }}
             title={t("i18n.htmlPreview")}
           />

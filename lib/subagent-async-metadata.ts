@@ -113,7 +113,7 @@ function statusPathFor(root: string, entry: Dirent): string | undefined {
 }
 
 function sessionIdForFile(value: unknown): string | undefined {
-  const candidate = text(value);
+  const candidate = typeof value === "string" ? value.trim() : undefined;
   if (!candidate || !candidate.endsWith(".jsonl")) return undefined;
   const resolvedCandidate = resolve(candidate);
   try {

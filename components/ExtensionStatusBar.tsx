@@ -1,6 +1,7 @@
 "use client";
 
 import { stripAnsi } from "@/lib/ansi";
+import { useEffect, useRef, useState } from "react";
 import type { ExtensionStatusItem, ExtensionWidgetItem } from "@/lib/types";
 import { AnsiText } from "./AnsiText";
 import { ExtensionWidgets, getVisibleExtensionWidgets } from "./ExtensionWidgets";
@@ -26,18 +27,54 @@ export function ExtensionHeader({ lines }: { lines: string[] | null }) {
   return <pre className="extension-header"><AnsiText text={lines.join("\n")} cells /></pre>;
 }
 
+function ExtensionFooter({ text, onResize, resizeRevision }: { text: string; onResize?: (columns: number) => void; resizeRevision?: number }) {
+  const [element, setElement] = useState<HTMLPreElement | null>(null);
+  const lastColumns = useRef<number | null>(null);
+  useEffect(() => {
+    if (!element || !onResize) return;
+    const columns = () => Math.max(20, Math.min(400, Math.floor((element.clientWidth || element.parentElement?.clientWidth || 0) / 8)));
+    const report = (force = false) => {
+      const value = columns();
+      if (force || value !== lastColumns.current) {
+        lastColumns.current = value;
+        onResize(value);
+      }
+    };
+    if (typeof ResizeObserver === "undefined") {
+      report(true);
+      return;
+    }
+    const resize = new ResizeObserver(() => report());
+    resize.observe(element);
+    report(true);
+    const onFocus = () => report(true);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("resize", onFocus);
+    return () => {
+      resize.disconnect();
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("resize", onFocus);
+    };
+  }, [element, onResize, resizeRevision, text]);
+  return <pre ref={setElement} className="extension-footer"><AnsiText text={text} cells /></pre>;
+}
+
 export function ExtensionStatusBar({
   statuses,
   widgets = [],
   footer = null,
   sessionId,
   remotePeer,
+  onFooterResize,
+  footerResizeRevision,
 }: {
   statuses: ExtensionStatusItem[];
   widgets?: ExtensionWidgetItem[];
   footer?: string[] | null;
   sessionId?: string;
   remotePeer?: string;
+  onFooterResize?: (columns: number) => void;
+  footerResizeRevision?: number;
 }) {
   const visibleWidgets = getVisibleExtensionWidgets(widgets);
   const hasCustomFooter = footer !== null;
@@ -57,7 +94,7 @@ export function ExtensionStatusBar({
           <span className="extension-status-text"><AnsiText text={statusLine} /></span>
         </div>
       )}
-      {footerText && <pre className="extension-footer"><AnsiText text={footerText} cells /></pre>}
+      {footerText && <ExtensionFooter text={footerText} onResize={onFooterResize} resizeRevision={footerResizeRevision} />}
     </div>
   );
 }

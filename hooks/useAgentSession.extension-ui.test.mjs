@@ -98,6 +98,13 @@ test("replays extension header and footer updates through the live event handler
   h.event({ type: "connected", pendingExtensionUiIds: [] });
 });
 
+test("queues footer resize until the runtime generation is available", () => {
+  assert.match(source, /pendingExtensionFooterColumnsRef/);
+  assert.match(source, /pendingExtensionFooterColumnsRef\.current = columns/);
+  assert.match(source, /if \(!sid \|\| !runtimeGeneration\) return/);
+  assert.match(source, /extensionRuntimeGenerationRef\.current = extensionRuntimeGeneration/);
+});
+
 test("session and peer ownership cleanup drops extension snapshots and old render state", () => {
   const state = { effects: [], statuses: ["old-status"], usages: ["old-usage"], widgets: ["old-widget"], header: ["old-header"], footer: ["old-footer"], activeResults: new Map([["old-tool", "result"]]) };
   const context = {
@@ -105,6 +112,7 @@ test("session and peer ownership cleanup drops extension snapshots and old rende
     useEffect: (effect) => effect(),
     session: { id: "new-session" }, remotePeer: "new-peer", newSessionPromotedRef: { current: false },
     sessionIdRef: { current: "new-session" }, eventConnectionRef: { current: { close: () => state.effects.push("close") } },
+    extensionRuntimeGenerationRef: { current: "old-generation" }, pendingExtensionFooterColumnsRef: { current: 80 },
     clearSlashCommands: () => state.effects.push("clear-slash"),
     setExtensionDialogs: () => state.effects.push("clear-dialogs"),
     setExtensionStatuses: (value) => { state.statuses = value; },

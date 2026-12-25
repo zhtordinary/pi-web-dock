@@ -489,7 +489,7 @@ function validatePlanResult(event, plan) {
   return result;
 }
 function eventIdentity(event) { return normalizeIdentity(event.identity || { deviceId: event.deviceId, sessionId: event.sessionId, sessionFile: event.sessionFile }, "event.identity"); }
-function matchingWait(wait, event) { if (!wait || !["waiting", "running", "retrying"].includes(wait.status)) return false; const identity = eventIdentity(event); if (!sameIdentity(identity, wait.target)) return false; if (wait.target.sessionFile && identity.sessionFile !== wait.target.sessionFile) return false; if (wait.condition === "ui_request") return event.type === "ui_request" && event.runtimeGeneration === wait.runtimeGeneration; if (wait.taskId && event.taskId !== wait.taskId) return false; if (wait.planId) { if (wait.taskId && event.taskId !== wait.taskId || event.generation !== wait.generation || event.round !== wait.round) return false; } else { if (event.generation !== undefined && event.generation !== wait.generation) return false; if (event.round !== undefined && event.round !== wait.round) return false; } return event.type === "progress" || event.type === "task_failed" || eventCondition(event.type) === wait.condition; }
+function matchingWait(wait, event) { if (!wait || !["waiting", "running", "retrying"].includes(wait.status)) return false; const identity = eventIdentity(event); if (!sameIdentity(identity, wait.target)) return false; if (wait.target.sessionFile && identity.sessionFile !== wait.target.sessionFile) return false; if (wait.condition === "ui_request") return event.type === "ui_request" && event.runtimeGeneration === wait.runtimeGeneration; const taskBound = wait.condition !== "turn_settled"; if (taskBound && wait.taskId && event.taskId !== wait.taskId) return false; if (wait.planId) { if (taskBound && wait.taskId && event.taskId !== wait.taskId || event.generation !== wait.generation || event.round !== wait.round) return false; } else { if (event.generation !== undefined && event.generation !== wait.generation) return false; if (event.round !== undefined && event.round !== wait.round) return false; } return event.type === "progress" || event.type === "task_failed" || eventCondition(event.type) === wait.condition; }
 function planNode(plan) { return plan.nodes.find((node) => node.id === plan.currentNodeId); }
 function markWait(wait, status, reason, event) { wait.status = status; wait.updatedAt = isoNow(); wait.reason = reason || null; wait.lastEventId = event?.id || wait.lastEventId; wait.eventCursor += 1; wait.nextAction = status === "completed" || status === "cancelled" ? "none" : "inspect_or_resume"; }
 function advancePlan(state, plan, event, result) {
@@ -514,7 +514,7 @@ function remoteBindingForEvent(state, event, identity) {
     !binding.consumedAt && binding.waitId === event.waitId
     && (!binding.planId || binding.planId === event.planId)
     && sameIdentity(binding.target, identity)
-    && (!binding.taskId || binding.taskId === event.taskId)
+    && (binding.condition === "turn_settled" || !binding.taskId || binding.taskId === event.taskId)
     && (binding.generation === undefined || event.generation === undefined || binding.generation === event.generation)
     && (binding.round === undefined || event.round === undefined || binding.round === event.round)
   );
@@ -598,7 +598,7 @@ function applyEventInState(state, event) {
         && (event.type === "task_failed" || binding.condition === event.type)
         && sameIdentity(binding.target, identity)
         && (!binding.target.sessionFile || binding.target.sessionFile === identity.sessionFile)
-        && (!binding.taskId || binding.taskId === event.taskId)
+        && (binding.condition === "turn_settled" || !binding.taskId || binding.taskId === event.taskId)
         && (event.generation === undefined || binding.generation === undefined || event.generation === binding.generation)
         && (event.round === undefined || binding.round === undefined || event.round === binding.round));
       for (const binding of bindings) {

@@ -68,10 +68,16 @@ function entryExists(name) {
 // must also be absent: mode bits do not represent Darwin's extended grants.
 function openStagingParent(candidates, target, enter, aclFree) {
   const uid = BigInt(process.getuid());
+  let overflowRoot = false;
+  try {
+    const map = fs.readFileSync("/proc/self/uid_map", "utf8").trim().split("\n");
+    overflowRoot = map.length === 1 && !/^0\s+0\s+/.test(map[0]);
+  } catch { /* non-Linux or no user namespace map */ }
+  const systemOwner = (stat) => stat.uid === 0n || (overflowRoot && stat.uid === 65534n);
   function check(fd) {
     const stat = fdStat(fd);
-    if (!stat.isDirectory() || (stat.uid !== 0n && stat.uid !== uid)
-      || ((stat.mode & 0o022n) && !(stat.uid === 0n && (stat.mode & 0o1000n))) || !aclFree(fd)) {
+    if (!stat.isDirectory() || (!systemOwner(stat) && stat.uid !== uid)
+      || ((stat.mode & 0o022n) && !(systemOwner(stat) && (stat.mode & 0o1000n))) || !aclFree(fd)) {
       throw new Error("Unprotected temporary directory");
     }
     return stat;

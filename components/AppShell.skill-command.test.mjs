@@ -10,7 +10,7 @@ const { parseSkillCommand } = await jiti.import("../lib/skill-runtime-policy.ts"
 const appSource = readFileSync(new URL("./AppShell.tsx", import.meta.url), "utf8");
 const inputSource = readFileSync(new URL("./ChatInput.tsx", import.meta.url), "utf8");
 const handlerStart = appSource.indexOf("  const handleChatInputReady =");
-const handlerEnd = appSource.indexOf("  // Same @mention format", handlerStart);
+const handlerEnd = appSource.indexOf("  // Use the same plain-path format", handlerStart);
 const prependStart = inputSource.indexOf("    prependText(text:");
 const prependEnd = inputSource.indexOf("    rekeyDraft(", prependStart);
 assert.ok(handlerStart > 0 && handlerEnd > handlerStart && prependStart > 0 && prependEnd > prependStart);

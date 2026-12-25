@@ -98,12 +98,20 @@ function rewriteEscapedInlineCodeBackticks(line: string): string {
 }
 
 const inlineCodeSpanPattern = /(^|[^`])(`+)(?!`)[^\n]*?[^`\n]\2(?!`)/g;
+// A later backtick makes it a code span, not a fence: ```npm test```.
+const codeFencePattern = /^ {0,3}(`{3,}(?!.*`)|~{3,})/;
+// Keep repeated list-marker groups bounded so long spaced markers stay linear.
+const listItemFencePattern = /^( {0,3}(?:(?:[-+*]|\d{1,9}[.)]) {1,4})+)(`{3,}(?!.*`)|~{3,})/;
+
+function leavesListItem(line: string, indent: number): boolean {
+  return line.trim() !== "" && !/^ *\t/.test(line) && line.search(/[^ ]/) < indent;
+}
 
 export function normalizeDisplayMath(markdown: string): string {
   const lineBreak = markdown.includes("\r\n") ? "\r\n" : "\n";
   const lines = markdown.split(/\r?\n/);
   const normalized: string[] = [];
-  let fence: { marker: string; size: number } | null = null;
+  let fence: { marker: string; size: number; indent: number } | null = null;
   let inlineCodeMarkerSize = 0;
   let rawCodeTag: string | null = null;
   const unmatchedDisplayMathUntil = new Map<string, number>();
@@ -117,12 +125,15 @@ export function normalizeDisplayMath(markdown: string): string {
       continue;
     }
 
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fence && leavesListItem(line, fence.indent)) fence = null;
+    const listItemFence: RegExpMatchArray | null = fence ? null : line.match(listItemFencePattern);
+    const fenceLine = line.slice(listItemFence?.[1].length ?? fence?.indent ?? 0);
+    const fenceMatch = fenceLine.match(codeFencePattern);
     if (fenceMatch) {
       const marker = fenceMatch[1][0];
       const size = fenceMatch[1].length;
-      if (!fence) fence = { marker, size };
-      else if (marker === fence.marker && size >= fence.size) fence = null;
+      if (!fence) fence = { marker, size, indent: listItemFence?.[1].length ?? 0 };
+      else if (marker === fence.marker && size >= fence.size && /^[ \t]*$/.test(fenceLine.slice(fenceMatch[0].length))) fence = null;
       inlineCodeMarkerSize = 0;
       normalized.push(line);
       continue;

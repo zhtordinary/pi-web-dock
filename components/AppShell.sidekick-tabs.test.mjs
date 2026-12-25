@@ -18,6 +18,8 @@ registerHooks({
 
 const jiti = createJiti(import.meta.url, { fsCache: false, jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const source = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
+const chatWindowSource = await readFile(new URL("./ChatWindow.tsx", import.meta.url), "utf8");
+const chatInputSource = await readFile(new URL("./ChatInput.tsx", import.meta.url), "utf8");
 const sidekickSource = await readFile(new URL("./app-shell-sidekick.tsx", import.meta.url), "utf8");
 const drawerSource = await readFile(new URL("./SidekickDrawer.tsx", import.meta.url), "utf8");
 const { useAppShellSidekick, useAppShellSidekickLifecycle, buildSidekickButtonLabel, SidekickMessageIcon, AppShellSidekickRightPanel } = await jiti.import("./app-shell-sidekick.tsx");
@@ -45,11 +47,12 @@ function createWebLocksCoordinator() {
 
 const sideDraftLocks = createWebLocksCoordinator();
 
-function installDom() {
+function installDom(mobile = false) {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://reader.test/" });
   const raf = (callback) => setTimeout(() => callback(dom.window.performance.now()), 0);
   const caf = (id) => clearTimeout(id);
   const previousLocks = Object.getOwnPropertyDescriptor(dom.window.navigator, "locks");
+  const previousMatchMedia = Object.getOwnPropertyDescriptor(dom.window, "matchMedia");
   const elementPrototype = dom.window.HTMLElement.prototype;
   Object.defineProperty(elementPrototype, "attachEvent", { configurable: true, writable: true, value(type, handler) {
     this.addEventListener(String(type).replace(/^on/u, ""), handler);
@@ -58,6 +61,12 @@ function installDom() {
     this.removeEventListener(String(type).replace(/^on/u, ""), handler);
   } });
   Object.defineProperty(dom.window.navigator, "locks", { configurable: true, value: sideDraftLocks });
+  Object.defineProperty(dom.window, "matchMedia", { configurable: true, value: (query) => ({
+    matches: mobile && query === "(max-width: 640px)",
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+  }) });
   dom.window.requestAnimationFrame = raf;
   dom.window.cancelAnimationFrame = caf;
   const previous = new Map();
@@ -92,6 +101,8 @@ function installDom() {
   return () => {
     if (previousLocks) Object.defineProperty(dom.window.navigator, "locks", previousLocks);
     else delete dom.window.navigator.locks;
+    if (previousMatchMedia) Object.defineProperty(dom.window, "matchMedia", previousMatchMedia);
+    else delete dom.window.matchMedia;
     dom.window.close();
     for (const [name, descriptor] of previous) {
       if (descriptor) Object.defineProperty(globalThis, name, descriptor);
@@ -315,8 +326,13 @@ function sidekickHistory(info) {
   };
 }
 
-async function mountDrawer({ messagesInfo = sideInfo, historyImpl = sidekickHistory, sessionId = "parent-session", fetchImpl, agentFetchImpl, eventSourceClass, busy = false, remotePeer = null, modelList = [{ id: "fixture-model", name: "Fixture model", provider: "fixture" }], defaultModel = { provider: "fixture", modelId: "fixture-model" }, defaultThinkingLevel = "low", storage = null, indexedDb = null, locks = sideDraftLocks }) {
-  const restoreDom = installDom();
+async function mountDrawer({ messagesInfo = sideInfo, historyImpl = sidekickHistory, sessionId = "parent-session", fetchImpl, agentFetchImpl, eventSourceClass, busy = false, remotePeer = null, modelList = [{ id: "fixture-model", name: "Fixture model", provider: "fixture" }], defaultModel = { provider: "fixture", modelId: "fixture-model" }, defaultThinkingLevel = "low", storage = null, indexedDb = null, locks = sideDraftLocks, mobile = false, portal = false }) {
+  const restoreDom = installDom(mobile);
+  if (portal) {
+    const topbarPortal = document.createElement("div");
+    topbarPortal.id = "reader-session-topbar-sidekick";
+    document.body.appendChild(topbarPortal);
+  }
   if (storage) Object.defineProperty(window, "localStorage", { configurable: true, value: storage });
   if (indexedDb) Object.defineProperty(window, "indexedDB", { configurable: true, value: indexedDb });
   if (locks) Object.defineProperty(window.navigator, "locks", { configurable: true, value: locks });
@@ -861,6 +877,34 @@ test("Sidekick enters pending before reserve and preserves a switched draft thro
     if (resolvePost) resolvePost(jsonResponse({ error: "test cleanup" }, false, 500));
     await mounted.unmount();
   }
+});
+
+test("Sidekick keeps the mobile topic header inside the drawer", async () => {
+  const mounted = await mountDrawer({
+    mobile: true,
+    portal: true,
+    fetchImpl: async (_input, init = {}) => (init.method ?? "GET") === "GET"
+      ? jsonResponse({ sessions: [] })
+      : jsonResponse({ error: "unexpected POST" }, false, 500),
+  });
+  try {
+    await waitForDom(() => mounted.container.querySelector("textarea"), "the mobile Sidekick composer did not mount");
+    const header = mounted.container.querySelector('[data-sidekick-header="true"]');
+    assert.ok(header, "the mobile topic header must stay inside the drawer");
+    assert.equal(header.parentElement?.getAttribute("data-sidekick-drawer"), "true");
+    assert.equal(document.getElementById("reader-session-topbar-sidekick")?.querySelector('[data-sidekick-header="true"]'), null, "mobile must not portal the topic header into the session top bar");
+    assert.ok(mounted.container.querySelector('button[aria-label="New topic"]'), "the mobile new-topic action must remain discoverable");
+    assert.match(source, /sidekickOpen && !isMobile/, "mobile must not reserve the top bar for a non-portaled header");
+  } finally {
+    await mounted.unmount();
+  }
+});
+
+test("mobile Sidekick suppresses the main composer controls while the Sidekick remains mounted", () => {
+  assert.match(chatInputSource, /hidden\?: boolean/);
+  assert.match(chatInputSource, /display: hidden \? "none" : undefined/);
+  assert.match(chatWindowSource, /const mainComposerHidden = isMobile && \(sidekickIsOpen \|\| sidekickRightPanelIsOpen\);/);
+  assert.match(chatWindowSource, /<ChatInput[\s\S]*hidden=\{mainComposerHidden\}/);
 });
 
 test("Sidekick lists topics newest first and opens the newest topic", async () => {

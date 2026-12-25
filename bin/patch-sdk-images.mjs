@@ -8,6 +8,10 @@ const identitiesByVersion = {
     module: ["275b252679b76476d7f83042a9771c77d46321b9d7a3e20e1f8365b2eff2254e", "660c9c48c452f7e3ead3ecf71bf67be9c400409bd179db8ee3897e0cd1439698"],
     bundle: ["f8f5dae87c418ee7e0ea6e4db3c5edf1a53697f400ac75851bfbf3190167994b", "6a8175ff7030c9f888efb4bf09349c0ae3c2fd1df2422a02b9053e9d2bf2b5c1"],
   },
+  "1.11.0": {
+    module: ["275b252679b76476d7f83042a9771c77d46321b9d7a3e20e1f8365b2eff2254e", "660c9c48c452f7e3ead3ecf71bf67be9c400409bd179db8ee3897e0cd1439698"],
+    bundle: ["afff3e906a831c6806a07cce8b11aed4b3f6ebefc2dfda5f9e184e75d715dbec", "23c13158117e17bc3b1ae7049b6ef70b3037eec780e97447d25985ba7828602c"],
+  },
 };
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");

@@ -2692,6 +2692,10 @@ span.token.table {
    reads as pointer, so wrapper containers (device/filter/tab rows and the gaps
    between them) stop toggling to the default arrow while their inner buttons
    stay pointer. Only editable inputs keep the text (I-beam) cursor. */
+.session-activity-sidebar,
+.session-activity-panel {
+  container-type: inline-size;
+}
 .session-activity-sidebar {
   cursor: pointer;
 }
@@ -3160,6 +3164,58 @@ body.session-subproject-pointer-dragging {
   background: var(--bg-selected);
   color: var(--accent);
   outline: none;
+}
+.session-hide-empty-toggle {
+  box-shadow: 0 1px 0 rgba(30, 42, 58, 0.02);
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+.session-hide-empty-toggle:hover,
+.session-hide-empty-toggle:focus-visible {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border)) !important;
+  background: var(--bg-selected) !important;
+}
+.session-hide-empty-toggle[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border)) !important;
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg)) !important;
+  color: var(--accent) !important;
+}
+.session-hide-empty-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.session-hide-empty-toggle-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  opacity: 0.62;
+}
+.session-hide-empty-toggle[aria-pressed="true"] .session-hide-empty-toggle-mark {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--bg);
+  opacity: 1;
+}
+.session-hide-empty-projects-label-short {
+  display: none;
+}
+@container (max-width: 299px) {
+  .session-hide-empty-projects-label-full {
+    display: none;
+  }
+  .session-hide-empty-projects-label-short {
+    display: inline;
+  }
+}
+@container (max-width: 259px) {
+  [data-session-search-layout] {
+    grid-template-columns: minmax(0, 1fr) !important;
+    row-gap: 5px;
+  }
 }
 .session-search-control {
   position: relative;

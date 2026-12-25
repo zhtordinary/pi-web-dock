@@ -399,7 +399,7 @@ test("search uses one compact control across Reader surfaces", () => {
   assert.match(sessionSidebar, /<SessionSearchInput[\s\S]*sidebar\.searchPlaceholder/);
   // Activity panel: filters row first, search on its own full-width row below.
   assert.match(activityPanel, /flexWrap: "wrap", gap: 6, padding: "8px 14px 0", flexShrink: 0 \}\}>[\s\S]*?<ActivityProjectFilter/);
-  assert.match(activityPanel, /padding: "8px 14px", borderBottom: "1px solid var\(--border\)", flexShrink: 0 \}\}>\n\s*<SessionSearchInput/);
+  assert.match(activityPanel, /padding: "8px 14px", borderBottom: "1px solid var\(--border\)", flexShrink: 0 \}\}>\n\s*<div\n\s*data-session-search-layout[\s\S]*?<SessionSearchInput/);
   // Inside the activity panel (not the sidebar), search must come after the filters row.
   const panelMain = activityPanel.slice(activityPanel.indexOf("export function SessionActivityPanel"), activityPanel.indexOf("export function SessionActivitySidebar"));
   assert.ok(panelMain.indexOf("<ActivityProjectFilter") < panelMain.indexOf("<SessionSearchInput"));

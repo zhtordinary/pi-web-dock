@@ -191,6 +191,7 @@ type AgentStateResponse = {
   extensionWidgets?: ExtensionWidgetItem[];
   extensionHeader?: string[] | null;
   extensionFooter?: string[] | null;
+  runtimeGeneration?: string;
   editorSuggestion?: string | null;
   queuedMessages?: { steering?: string[]; followUp?: string[] } | null;
   queueSnapshot?: QueuedDraftState | null;
@@ -246,6 +247,15 @@ export type NoticeItem = {
   message: string;
   type: NoticeType;
   exiting?: boolean;
+};
+
+export type PromptRecoveryEntry = {
+  id: string;
+  phase: PendingPrompt["phase"];
+  preview: string;
+  foreign: boolean;
+  needsAssignment: boolean;
+  error?: string;
 };
 
 type NoticeState = {
@@ -801,6 +811,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [extensionWidgets, setExtensionWidgets] = useState<ExtensionWidgetItem[]>([]);
   const [extensionHeader, setExtensionHeader] = useState<string[] | null>(null);
   const [extensionFooter, setExtensionFooter] = useState<string[] | null>(null);
+  const [extensionRuntimeGeneration, setExtensionRuntimeGeneration] = useState<string | null>(null);
+  const extensionRuntimeGenerationRef = useRef<string | null>(null);
+  const pendingExtensionFooterColumnsRef = useRef<number | null>(null);
+  const [extensionFooterResizeRevision, setExtensionFooterResizeRevision] = useState(0);
   const [editorSuggestion, setEditorSuggestion] = useState<string | null>(null);
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessages>({ steering: [], followUp: [] });
   const queuedDraftProjectionRef = useRef(new QueuedDraftProjection());
@@ -864,8 +878,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const rpcPromptPendingRef = useRef<boolean | { runId: number; requestStarted: boolean; stopping: boolean; outboxId?: string; cancel?: () => void }>(false);
   const activeOutboxRef = useRef<{ id: string; runId: number; scope: string; peer: string | null } | null>(null);
   const promptDeliveriesRef = useRef(new Map<string, PromptDelivery>());
-  const [promptRecoveries, setPromptRecoveries] = useState<Array<{ id: string; phase: PendingPrompt["phase"]; preview: string; foreign: boolean; needsAssignment: boolean; error?: string }>>([]);
+  const [promptRecoveries, setPromptRecoveries] = useState<PromptRecoveryEntry[]>([]);
   const [promptRecoveryErrors, setPromptRecoveryErrors] = useState<Record<string, string>>({});
+  const dismissedPromptRecoveriesRef = useRef(new Set<string>());
   const setPromptRecoveryError = useCallback((message: string | null, owner = "storage") => {
     setPromptRecoveryErrors((previous) => {
       if (message === null && !(owner in previous)) return previous;
@@ -882,6 +897,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   useEffect(() => {
     setPromptRecoveries([]);
     setPromptRecoveryErrors({});
+    dismissedPromptRecoveriesRef.current.clear();
     nextPromptRecoveryAtRef.current.clear();
   }, [branchScope]);
   const promptCompletionDeduperRef = useRef(createPromptCompletionDeduper());
@@ -1448,6 +1464,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (liveState.extensionWidgets !== undefined) setExtensionWidgets(liveState.extensionWidgets ?? []);
           if (liveState.extensionHeader !== undefined) setExtensionHeader(liveState.extensionHeader ?? null);
           if (liveState.extensionFooter !== undefined) setExtensionFooter(liveState.extensionFooter ?? null);
+          if (liveState.runtimeGeneration !== undefined) setExtensionRuntimeGeneration(liveState.runtimeGeneration ?? null);
           if (liveState.editorSuggestion !== undefined) setEditorSuggestion(liveState.editorSuggestion ?? null);
         }
         sessionStatePendingRef.current = false;
@@ -1976,6 +1993,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       && previous.peer === peer && sessionIdRef.current === sessionId && newSessionPromotedRef.current;
     const ownerChanged = previous.peer !== peer || previous.sessionId !== sessionId;
     runtimeUiOwnerRef.current = { peer, sessionId };
+    if (ownerChanged) {
+      extensionRuntimeGenerationRef.current = null;
+      pendingExtensionFooterColumnsRef.current = null;
+    }
     if (!isPromotion) {
       if (ownerChanged) eventConnectionRef.current?.close();
       clearSlashCommands();
@@ -1985,6 +2006,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setExtensionWidgets([]);
       setExtensionHeader(null);
       setExtensionFooter(null);
+      if (typeof setExtensionRuntimeGeneration === "function") setExtensionRuntimeGeneration(null);
+      if (typeof setExtensionFooterResizeRevision === "function") setExtensionFooterResizeRevision(0);
       activeToolIdsRef.current.clear();
       toolEventRevisionRef.current += 1;
       setActiveToolResults(new Map());
@@ -2213,6 +2236,36 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       },
     });
   }, []);
+
+  useEffect(() => {
+    extensionRuntimeGenerationRef.current = extensionRuntimeGeneration;
+    const sid = sessionIdRef.current;
+    const columns = pendingExtensionFooterColumnsRef.current;
+    if (!sid || !extensionRuntimeGeneration || columns === null) return;
+    pendingExtensionFooterColumnsRef.current = null;
+    void sendAgentCommandR(sid, {
+      type: "extension_footer_resize",
+      columns,
+      runtimeGeneration: extensionRuntimeGeneration,
+    }).catch(() => {
+      if (sessionIdRef.current === sid && extensionRuntimeGenerationRef.current === extensionRuntimeGeneration) {
+        pendingExtensionFooterColumnsRef.current = columns;
+      }
+    });
+  }, [extensionRuntimeGeneration, sendAgentCommandR]);
+
+  const resizeExtensionFooter = useCallback((columns: number) => {
+    pendingExtensionFooterColumnsRef.current = columns;
+    const sid = sessionIdRef.current;
+    const runtimeGeneration = extensionRuntimeGenerationRef.current;
+    if (!sid || !runtimeGeneration) return;
+    pendingExtensionFooterColumnsRef.current = null;
+    void sendAgentCommandR(sid, { type: "extension_footer_resize", columns, runtimeGeneration }).catch(() => {
+      if (sessionIdRef.current === sid && extensionRuntimeGenerationRef.current === runtimeGeneration) {
+        pendingExtensionFooterColumnsRef.current = columns;
+      }
+    });
+  }, [sendAgentCommandR]);
 
   const setNoticesHovered = useCallback((hovered: boolean) => {
     noticeHoverRef.current = hovered;
@@ -2560,6 +2613,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (state.extensionWidgets !== undefined) setExtensionWidgets(state.extensionWidgets ?? []);
         if (state.extensionHeader !== undefined) setExtensionHeader(state.extensionHeader ?? null);
         if (state.extensionFooter !== undefined) setExtensionFooter(state.extensionFooter ?? null);
+        if (state.runtimeGeneration !== undefined) setExtensionRuntimeGeneration(state.runtimeGeneration ?? null);
         if (state.editorSuggestion !== undefined) setEditorSuggestion(state.editorSuggestion ?? null);
       }
       await finishPromptWithoutStream(sid, runId);
@@ -2611,6 +2665,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       }
       case "connected": {
+        if (typeof setExtensionFooterResizeRevision === "function") setExtensionFooterResizeRevision((revision) => revision + 1);
         const sid = sessionIdRef.current;
         const revision = ++stateRunRevisionRef.current;
         activeToolIdsRef.current.clear();
@@ -2758,6 +2813,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               if (d.state?.extensionWidgets !== undefined) setExtensionWidgets(d.state.extensionWidgets ?? []);
               if (d.state?.extensionHeader !== undefined) setExtensionHeader(d.state.extensionHeader ?? null);
               if (d.state?.extensionFooter !== undefined) setExtensionFooter(d.state.extensionFooter ?? null);
+              if (d.state?.runtimeGeneration !== undefined) setExtensionRuntimeGeneration(d.state.runtimeGeneration ?? null);
               if (d.state?.editorSuggestion !== undefined) setEditorSuggestion(d.state.editorSuggestion ?? null);
             })
             .catch(() => {});
@@ -3730,12 +3786,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           return entry.phase !== "admitted" || !belongs(entry)
             || Boolean(entry.subprojectId && !entry.subprojectAssigned) || Boolean(entry.error);
         })
+          .filter((entry) => !dismissedPromptRecoveriesRef.current.has(entry.id))
           .map((entry) => ({ id: entry.id, phase: entry.phase, foreign: !belongs(entry),
             needsAssignment: entry.phase === "admitted" && Boolean(entry.subprojectId && !entry.subprojectAssigned),
             preview: entry.preview, ...(entry.error ? { error: entry.error } : {}) }));
         setPromptRecoveries((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
         const now = Date.now();
         for (const entry of entries) {
+          if (dismissedPromptRecoveriesRef.current.has(entry.id)) continue;
           if (entry.phase === "rejected" && entry.cancelRequested) continue;
           if (entry.phase === "rejected" && rejectedDraftMatchesCurrent(entry)) {
             await removeRejectedPendingPrompt(entry.id);
@@ -3758,6 +3816,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
         const ids = new Set(entries.map((entry) => entry.id));
         for (const id of nextPromptRecoveryAtRef.current.keys()) if (!ids.has(id)) nextPromptRecoveryAtRef.current.delete(id);
+        for (const id of dismissedPromptRecoveriesRef.current) if (!ids.has(id)) dismissedPromptRecoveriesRef.current.delete(id);
       } catch (error) {
         if (active && scope === branchScopeRef.current) setPromptRecoveryError(error instanceof Error ? error.message : String(error));
       } finally { refreshing = false; }
@@ -3780,6 +3839,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     await recoverSavedPrompt(id, false, true);
     refreshPromptRecoveriesRef.current();
   }, [recoverSavedPrompt]);
+  const dismissPromptRecovery = useCallback((id: string) => {
+    dismissedPromptRecoveriesRef.current.add(id);
+    setPromptRecoveries((previous) => previous.filter((entry) => entry.id !== id));
+    setPromptRecoveryError(null, id);
+  }, [setPromptRecoveryError]);
+  const dismissPromptRecoveries = useCallback(() => {
+    setPromptRecoveries((previous) => {
+      for (const entry of previous) dismissedPromptRecoveriesRef.current.add(entry.id);
+      return [];
+    });
+    setPromptRecoveryErrors({});
+  }, []);
   const dismissPromptRecoveryErrors = useCallback(() => setPromptRecoveryErrors({}), []);
 
   const handleFork = useCallback(async (entryId: string) => {
@@ -4853,6 +4924,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setExtensionWidgets([]);
       setExtensionHeader(null);
       setExtensionFooter(null);
+      if (typeof setExtensionRuntimeGeneration === "function") setExtensionRuntimeGeneration(null);
       setEditorSuggestion(null);
       const [state] = await Promise.all([
         sendAgentCommandR<AgentStateResponse>(activeSessionId, { type: "get_state" }),
@@ -5234,8 +5306,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     slashCommands, slashCommandsLoading, slashCommandsReloadKey, queuedMessages: { ...queuedMessages, recallState: queueRecallState,
       recovery: queueRecoveryView },
     notices: noticeState.visible, addNotice, setNoticesHovered, dismissNotices,
-    promptRecoveries, promptRecoveryError, retryPromptRecovery, restorePromptRecovery, checkPromptRecovery, dismissPromptRecoveryErrors,
-    extensionDialog, waitingExtensionDialogCount, extensionStatuses, extensionUsages, extensionWidgets, editorSuggestion, respondToExtensionUi, extensionHeader, extensionFooter,
+    promptRecoveries, promptRecoveryError, retryPromptRecovery, restorePromptRecovery, checkPromptRecovery, dismissPromptRecovery, dismissPromptRecoveries, dismissPromptRecoveryErrors,
+    extensionDialog, waitingExtensionDialogCount, extensionStatuses, extensionUsages, extensionWidgets, editorSuggestion, respondToExtensionUi, resizeExtensionFooter, extensionHeader, extensionFooter, extensionRuntimeGeneration, extensionFooterResizeRevision,
     isAutoModelSelection: isNew && newSessionModel === null,
     isAutoThinkingSelection: isNew && newSessionThinkingLevel === null,
     defaultModel: newSessionDefaultModel,

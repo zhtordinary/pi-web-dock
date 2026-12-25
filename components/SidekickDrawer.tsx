@@ -6,6 +6,7 @@ import { Bot, Brain, Check, ChevronDown, GitBranch, GitFork, Maximize2, MessageS
 import { ImagePreview, RetryableImage } from "./ImagePreview";
 import { imageSource } from "./MessageView";
 import { MarkdownBody } from "./MarkdownBody";
+import { PromptRecoveryPanel } from "./PromptRecoveryPanel";
 import { SelectorRow } from "./SelectorRow";
 import { ChatResponseSpeedMenu } from "./ChatResponseSpeed";
 import { allowsResponseSpeed, fastModeStatusForCapabilities, parseFastModeSelection, type FastModeSelection, type FastModeStatus, type ResponseSpeed, type ResponseSpeedCapabilities } from "@/lib/fast-mode";
@@ -24,6 +25,7 @@ import {
   handleExtensionDialogInputKeyDown,
 } from "@/lib/extension-dialog-keyboard";
 import { useHiddenModelProviders } from "@/hooks/useHiddenModelProviders";
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { useI18n } from "@/hooks/useI18n";
 import {
   useAgentSession,
@@ -1492,15 +1494,17 @@ function SideSessionThread({
         {isStreaming && streamingMessage?.role === "assistant" && <div style={{ display: "flex", flexDirection: "column", gap: 8 }}><div style={{ alignSelf: "flex-start", width: "100%", background: "var(--bg)", border: "1px solid rgba(16,185,129,0.4)", borderRadius: 8, padding: "10px 12px" }}><SidekickAnswer messages={[streamingMessage]} /><div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", marginTop: 6, paddingTop: 4, borderTop: "1px solid var(--border)", fontSize: 10, color: "#10b981" }}><span>{t("sidekick.generating")}</span></div></div></div>}
         {agent.error && <div role="alert" style={{ color: "#dc2626", fontSize: 12, whiteSpace: "pre-wrap" }}>{String(agent.error)}</div>}
       </div>
-      {agent.promptRecoveryError && <div role="alert" style={{ color: "var(--error)", fontSize: 12 }}>{agent.promptRecoveryError} <button type="button" onClick={agent.dismissPromptRecoveryErrors}>{t("chat.close")}</button></div>}
-      {agent.promptRecoveries.filter((entry) => entry.error || entry.needsAssignment || entry.phase === "rejected").map((entry) => <div key={entry.id} role="status" style={{ fontSize: 12, color: "var(--text-muted)" }}>
-        {entry.phase === "rejected" && t("chat.promptRejectedSaved")}
-        {entry.preview && ` · ${entry.preview}`}
-        {entry.error && entry.phase !== "rejected" && <span role="alert">{entry.error}</span>}
-        {entry.needsAssignment && t("chat.promptSubprojectNeedsReview")}
-        {entry.phase === "rejected" && <button type="button" onClick={() => void agent.restorePromptRecovery(entry.id)}>{t("chat.promptRestoreSaved")}</button>}
-        {entry.needsAssignment && <button type="button" onClick={() => void agent.retryPromptRecovery(entry.id)}>{t("chat.promptCheckAssignment")}</button>}
-      </div>)}
+      <PromptRecoveryPanel
+        entries={agent.promptRecoveries}
+        error={agent.promptRecoveryError}
+        onRetry={(id) => void agent.retryPromptRecovery(id)}
+        onRestore={(id) => void agent.restorePromptRecovery(id)}
+        onCheck={(id) => void agent.checkPromptRecovery(id)}
+        onDismiss={agent.dismissPromptRecovery}
+        onDismissAll={agent.dismissPromptRecoveries}
+        onDismissError={agent.dismissPromptRecoveryErrors}
+        compact
+      />
       <SidekickComposer draft={draft} setDraft={setDraft} focusRequest={focusRequest} images={images} setImages={setImages} error={composerError} onError={setComposerError} onSend={() => void send()} disabled={busy} modelList={agent.modelList as ModelOption[]} modelNames={agent.modelNames} currentModel={agent.currentModel} sessionId={info.id} remotePeer={remotePeer} thinkingLevels={agent.modelThinkingLevels} thinkingLevel={agent.thinkingLevel} onModelChange={(provider, modelId) => void agent.handleModelChange(provider, modelId)} onThinkingChange={(level) => void agent.handleThinkingLevelChange(level)} fastMode={agent.fastMode} onFastModeChange={(mode) => void agent.handleFastModeChange(mode)} onStop={() => void agent.handleAbort()} />
     </div>
   );
@@ -1575,7 +1579,8 @@ export function SidekickDrawer({
   const loadSerialRef = useRef(0);
   const activeIdRef = useRef("");
   const isRightPanelPlacement = placement === "right-panel";
-  const shouldPortalToTopbar = placement === "sidebar" && !expanded;
+  const isMobile = useIsMobile();
+  const shouldPortalToTopbar = placement === "sidebar" && !expanded && !isMobile;
   const [topbarTarget, setTopbarTarget] = useState<HTMLElement | null>(null);
   const drawerRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);

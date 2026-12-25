@@ -483,6 +483,8 @@ test("starts pending-skill analysis as a resumable background job", async () => 
   assert.match(source, /window\.setInterval/);
   assert.match(source, /pendingAnalysisSkills/);
   assert.match(source, /<Sparkles /);
+  assert.match(source, /const displayedAnalysisJob = analysisJob;/);
+  assert.doesNotMatch(source, /analysisJob\.status === "completed" && pendingAnalysisCount > 0/);
 });
 
 

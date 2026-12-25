@@ -283,17 +283,24 @@ export async function loadSkillsWithInstallInfo(
   if (!_options.readOnly && canPruneSkillTriggerMetadata(loaded.diagnostics)) {
     // Use every resolved resource, not only collision winners, so a valid loser
     // is not mistaken for an orphan when its package is still installed.
-    const triggerCatalog = selectedResources.map((resource) => ({
-      filePath: resource.path,
-      sourceInfo: {
-        path: resource.path,
-        source: resource.metadata.source,
-        scope: resource.metadata.scope,
-        origin: resource.metadata.origin,
-        baseDir: resource.metadata.baseDir,
-      },
-      pluginResourceKey: pluginResourceKey(resource),
-    }));
+    const installByPath = new Map(
+      annotatedSkills.map((skill) => [pathKey(skill.filePath), skill.install]),
+    );
+    const triggerCatalog = selectedResources.map((resource) => {
+      const install = installByPath.get(pathKey(resource.path));
+      return {
+        filePath: resource.path,
+        sourceInfo: {
+          path: resource.path,
+          source: resource.metadata.source,
+          scope: resource.metadata.scope,
+          origin: resource.metadata.origin,
+          baseDir: resource.metadata.baseDir,
+        },
+        pluginResourceKey: pluginResourceKey(resource),
+        ...(install ? { install } : {}),
+      };
+    });
     const pruneResult = pruneSkillTriggerMetadata(triggerCatalog, agentDir, "global", cwd);
     if (pruneResult.deferred) console.warn("[skills/trigger-mode] cache cleanup deferred because the metadata store is busy");
   }

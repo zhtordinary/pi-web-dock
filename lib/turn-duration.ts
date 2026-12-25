@@ -1,6 +1,6 @@
 import type { AgentMessage } from "./types";
 
-function recordedMs(value: unknown): number | undefined {
+export function recordedMs(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 

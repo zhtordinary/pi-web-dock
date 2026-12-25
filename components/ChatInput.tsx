@@ -2,6 +2,7 @@
 
 import { QueueRecoveryPanel } from "./QueueRecoveryPanel";
 import { ChatInputRecoveryStatus } from "./ChatInputRecovery";
+import { DismissButton } from "./DismissButton";
 import { useLongPressDraggable } from "./chat-input-long-press-dnd";
 import React, { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useImperativeHandle, forwardRef, KeyboardEvent } from "react";
 import { ChevronDown, Info, Paperclip, Search, Star, X } from "lucide-react";
@@ -45,7 +46,7 @@ import {
   compressImageFile,
 } from "@/lib/image-attachments";
 import {
-  buildEntriesFromFiles, buildAtInsertText, extractAtQuery, filterFileEntries, isExplicitPathLikeQuery,
+  buildEntriesFromFiles, buildAtInsertText, extractAtQuery, nextAtQuery, filterFileEntries, isExplicitPathLikeQuery,
   type AtQueryMatch, type FileIndexEntry,
 } from "@/lib/file-fuzzy";
 import { EXPLORER_FILTER_CHANGED_EVENT, loadStoredExplorerFilter } from "@/lib/explorer-filter";
@@ -191,8 +192,7 @@ interface Props extends ChatInputArgumentCompletionProps {
   onQuotesChange?: (quotes: QuoteContextItem[]) => void;
   onEditQuote?: (quote: QuoteContextItem) => void;
   onJumpToQuote?: (id: string) => void;
-  /** An extension panel owns Esc while it waits for user input. */
-  extensionUiWaiting?: boolean;
+  extensionUiWaiting?: boolean; hidden?: boolean;
 }
 
 export interface ChatInputHandle {
@@ -1361,6 +1361,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   remotePeer,
   onReady,
   onUpwardMenuOpenChange,
+  hidden = false,
   constrainWidth = true,
   onQuotesChange,
   onEditQuote,
@@ -1498,6 +1499,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const [slashCaret, setSlashCaret] = useState<number | null>(null);
   const [slashMenuMaxHeight, setSlashMenuMaxHeight] = useState<number | null>(null);
   const [atQuery, setAtQuery] = useState<AtQueryMatch | null>(null);
+  // Tracks the last plain-path completion so Backspace can reopen the menu,
+  // matching the TUI without putting @ back into the draft.
+  const pickedFileRef = useRef<AtQueryMatch["folder"]>(undefined);
   const [atMenuOpen, setAtMenuOpen] = useState(false);
   const [atActiveIndex, setAtActiveIndex] = useState(0);
   const [historyMenuOpen, setHistoryMenuOpen] = useState(false);
@@ -3146,7 +3150,20 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       return;
     }
     const pos = cursor ?? text.length;
-    setAtQuery(extractAtQuery(text.slice(0, pos)));
+    const picked = pickedFileRef.current;
+    if (picked) {
+      const pickedText = `${picked.before}${picked.inserted}`;
+      if (text.slice(0, pos) === `${pickedText} `) {
+        setAtQuery(null);
+        return;
+      }
+      if (text.slice(0, pos).startsWith(pickedText)) {
+        setAtQuery(nextAtQuery({ start: picked.before.length, query: "", quoted: false, folder: picked }, text, pos));
+        return;
+      }
+      pickedFileRef.current = undefined;
+    }
+    setAtQuery(nextAtQuery(null, text, pos));
   }, [cwd]);
 
   const closeSlashCommandMenu = useCallback(() => {
@@ -3369,10 +3386,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     const newValue = before + insert.text + after;
     const newPos = before.length + insert.cursorOffset;
     setValue(newValue);
-    // setValue alone does not fire onChange — re-derive the token here. Files
-    // end with a space (token closes, menu hides); directories end with "/"
-    // before the caret (token stays open for drill-down into the directory).
-    setAtQuery(extractAtQuery(newValue.slice(0, newPos)));
+    const inserted = insert.text.endsWith(" ") ? insert.text.trimEnd() : insert.text.slice(0, insert.cursorOffset);
+    const folder = { before, inserted };
+    pickedFileRef.current = entry.isDir ? undefined : folder;
+    // setValue alone does not fire onChange. Directories keep the menu open for
+    // drill-down; files close it until Backspace enters their path.
+    setAtQuery(nextAtQuery(entry.isDir ? { ...atQuery, folder } : null, newValue, newPos));
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
@@ -4079,6 +4098,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       aria-busy={builtinCommandPending}
       className="chat-input-shell"
       style={{
+        display: hidden ? "none" : undefined,
         boxSizing: "border-box",
         width: "100%",
         minWidth: 0,
@@ -4161,6 +4181,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             tone="warning"
             title={t("chat.draftPersistenceTitle")}
             body={t(draftPersistenceIssue === "conflict" ? "chat.draftPersistenceConflict" : "chat.draftPersistenceUnavailable")}
+            details={<DismissButton onClick={() => setDraftPersistenceIssue(null)} title={t("chat.close")} />}
           />
         )}
         {hasLegacyDraft && legacyRecoveryKey !== dismissedLegacyDraft && (

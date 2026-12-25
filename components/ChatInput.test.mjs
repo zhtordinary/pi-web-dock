@@ -1374,16 +1374,16 @@ test("keeps @ file completion and Escape cancellation local to the composer", ()
     quoted: false,
   });
   assert.deepEqual(buildAtInsertText("src/components", true), {
-    text: "@src/components/",
-    cursorOffset: "@src/components/".length,
+    text: "src/components/",
+    cursorOffset: "src/components/".length,
   });
   assert.deepEqual(buildAtInsertText("docs/my file.md", false), {
-    text: '@"docs/my file.md" ',
-    cursorOffset: '@"docs/my file.md" '.length,
+    text: '"docs/my file.md" ',
+    cursorOffset: '"docs/my file.md" '.length,
   });
   assert.deepEqual(buildAtInsertText("docs/my dir", true, true), {
-    text: '@"docs/my dir/"',
-    cursorOffset: '@"docs/my dir/"'.length - 1,
+    text: '"docs/my dir/"',
+    cursorOffset: '"docs/my dir/"'.length - 1,
   });
 
   const atMenuStart = chatInputSource.indexOf("      // @ file menu");
@@ -1395,6 +1395,7 @@ test("keeps @ file completion and Escape cancellation local to the composer", ()
   assert.match(chatInputSource, /atMenuOpen && atQuery !== null && !isComposing/);
   assert.match(chatInputSource, /const before = value\.slice\(0, atQuery\.start\)/);
   assert.match(chatInputSource, /const newPos = before\.length \+ insert\.cursorOffset/);
+  assert.match(chatInputSource, /const pickedText = `\$\{picked\.before\}\$\{picked\.inserted\}`;[\s\S]*?text\.slice\(0, pos\)\.startsWith\(pickedText\)/);
 });
 
 test("routes explicit @ paths through the guarded direct-child request", () => {

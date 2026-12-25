@@ -120,6 +120,49 @@ export function SessionSearchMatchFilterSelect({ value, onChange }: {
   );
 }
 
+function SessionActivityHideEmptyProjectsToggle({ checked, fullLabel, shortLabel, onChange }: {
+  checked: boolean;
+  fullLabel: string;
+  shortLabel: string;
+  onChange: () => void;
+}) {
+  return (
+    <button
+      className="session-hide-empty-toggle"
+      type="button"
+      title={fullLabel}
+      aria-label={fullLabel}
+      aria-pressed={checked}
+      onClick={onChange}
+      style={{
+        ...sidebarSelectStyle,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 4,
+        width: "100%",
+        minWidth: 0,
+        overflow: "hidden",
+        whiteSpace: "nowrap",
+        textAlign: "left",
+        fontSize: 11,
+        fontWeight: 500,
+        lineHeight: 1.2,
+        cursor: "pointer",
+        color: checked ? "var(--accent)" : "var(--text-muted)",
+      }}
+    >
+      <span className="session-hide-empty-projects-label" style={{ flex: "1 1 auto", minWidth: 0, overflow: "hidden", whiteSpace: "nowrap" }}>
+        <span className="session-hide-empty-projects-label-full">{fullLabel}</span>
+        <span className="session-hide-empty-projects-label-short">{shortLabel}</span>
+      </span>
+      <span className="session-hide-empty-toggle-mark" aria-hidden="true">
+        {checked && <Check size={11} strokeWidth={2.3} />}
+      </span>
+    </button>
+  );
+}
+
 function matchesActivityDevice(deviceId: string, selectedDevice: string, activityScope: ActivityScope): boolean {
   return activityScope === "local" || selectedDevice === "all" || deviceId === selectedDevice;
 }
@@ -2892,6 +2935,8 @@ export function SessionActivityPanel({
   }, [focusSessionId, setSharedFilters]);
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
+  const searchExpanded = searchFocused || searchQuery.trim().length > 0;
   const [searchResults, setSearchResults] = useState<SessionSearchResult[] | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -3163,7 +3208,6 @@ export function SessionActivityPanel({
             value={state.archiveView}
             onChange={(value) => updateState({ archiveView: value as ArchiveView })}
             ariaLabel={t("sessionActivity.archiveView")}
-            toggleOption={{ label: t("sessionActivity.hideEmptyProjects"), checked: state.hideEmptyProjects, onChange: () => updateState({ hideEmptyProjects: !state.hideEmptyProjects }) }}
             compact
             options={[{ value: "active", label: t("sessionActivity.activeSessions") }, { value: "archived", label: t("sessionActivity.archivedSessions") }]}
           />
@@ -3231,13 +3275,22 @@ export function SessionActivityPanel({
       </div>
 
       <div style={{ padding: "8px 14px", borderBottom: "1px solid var(--border)", flexShrink: 0 }}>
-        <SessionSearchInput
-          value={searchQuery}
-          onChange={setSearchQuery}
-          placeholder={t("sessionActivity.searchPlaceholder")}
-          title={t("sessionActivity.searchHint")}
-          clearLabel={t("sessionActivity.clearSearch")}
-        />
+        <div
+          data-session-search-layout
+          data-session-search-expanded={searchExpanded ? "true" : "false"}
+          style={{ display: "grid", gridTemplateColumns: searchExpanded ? "minmax(0, 1fr)" : "minmax(0, 1fr) minmax(0, 1fr)", gap: 6 }}
+        >
+          <SessionSearchInput
+            value={searchQuery}
+            onChange={setSearchQuery}
+            onFocus={() => setSearchFocused(true)}
+            onBlur={() => setSearchFocused(false)}
+            placeholder={t("sessionActivity.searchPlaceholder")}
+            title={t("sessionActivity.searchHint")}
+            clearLabel={t("sessionActivity.clearSearch")}
+          />
+          {!searchExpanded && <SessionActivityHideEmptyProjectsToggle checked={state.hideEmptyProjects} fullLabel={t("sessionActivity.hideEmptyProjects")} shortLabel={t("sessionActivity.hideEmptyProjectsShort")} onChange={() => updateState({ hideEmptyProjects: !state.hideEmptyProjects })} />}
+        </div>
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
@@ -5062,6 +5115,8 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
+  const searchExpanded = searchFocused || searchQuery.trim().length > 0;
   const [searchResults, setSearchResults] = useState<SessionSearchResult[] | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -5293,7 +5348,6 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
                 value={filters.archiveView}
                 onChange={(value) => setFilters({ archiveView: value as ArchiveView })}
                 ariaLabel={t("sessionActivity.archiveView")}
-                toggleOption={{ label: t("sessionActivity.hideEmptyProjects"), checked: filters.hideEmptyProjects, onChange: () => setFilters({ hideEmptyProjects: !filters.hideEmptyProjects }) }}
                 compact
                 options={[
                   { value: "active", label: t("sessionActivity.activeSessions") },
@@ -5306,13 +5360,22 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
         </div>
         {!headerOnly && (
         <div style={{ padding: "8px 8px 6px", flexShrink: 0 }}>
-          <SessionSearchInput
-            value={searchQuery}
-            onChange={setSearchQuery}
-            placeholder={t("sessionActivity.searchPlaceholder")}
-            title={t("sessionActivity.searchHint")}
-            clearLabel={t("sessionActivity.clearSearch")}
-          />
+          <div
+            data-session-search-layout
+            data-session-search-expanded={searchExpanded ? "true" : "false"}
+            style={{ display: "grid", gridTemplateColumns: searchExpanded ? "minmax(0, 1fr)" : "minmax(0, 1fr) minmax(0, 1fr)", gap: 5 }}
+          >
+            <SessionSearchInput
+              value={searchQuery}
+              onChange={setSearchQuery}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
+              placeholder={t("sessionActivity.searchPlaceholder")}
+              title={t("sessionActivity.searchHint")}
+              clearLabel={t("sessionActivity.clearSearch")}
+            />
+            {!searchExpanded && <SessionActivityHideEmptyProjectsToggle checked={filters.hideEmptyProjects} fullLabel={t("sessionActivity.hideEmptyProjects")} shortLabel={t("sessionActivity.hideEmptyProjectsShort")} onChange={() => setFilters({ hideEmptyProjects: !filters.hideEmptyProjects })} />}
+          </div>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5, marginTop: 6 }}>
           <ActivityProjectFilter
             values={filters.project}

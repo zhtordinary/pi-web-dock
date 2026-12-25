@@ -11,6 +11,7 @@ import { createJiti } from "jiti";
 // helper and the actual ChatWindow/useAgentSession source contracts.
 const source = await readFile(new URL("./ChatWindow.tsx", import.meta.url), "utf8");
 const sidekickSource = await readFile(new URL("./SidekickDrawer.tsx", import.meta.url), "utf8");
+const panelSource = await readFile(new URL("./PromptRecoveryPanel.tsx", import.meta.url), "utf8");
 const hookSource = await readFile(new URL("../hooks/useAgentSession.ts", import.meta.url), "utf8");
 const completionBlock = source.slice(
   source.indexOf("const wrappedOnAgentEnd"),
@@ -59,9 +60,9 @@ test("explains the in-page fork draft guard in every locale", async () => {
 test("keeps durable recovery actionable without exposing transient send phases", async () => {
   assert.doesNotMatch(source, /chat\.promptDeliveryUnconfirmed|hasUnconfirmedPrompt/);
   assert.match(source, /actionablePromptRecoveries = useMemo\([\s\S]*entry\.phase === "rejected"/);
-  assert.match(source, /actionablePromptRecoveries\.map[\s\S]*?retryPromptRecovery\(entry\.id\)/);
-  assert.match(source, /entry\.phase === "rejected" && <button[\s\S]*?restorePromptRecovery\(entry\.id\)/);
-  assert.match(source, /promptRecoveryError && <div role="alert">/);
+  assert.match(source, /<PromptRecoveryPanel[\s\S]*onRetry=\{\(id\) => void retryPromptRecovery\(id\)\}/);
+  assert.match(panelSource, /entry\.phase === "rejected"[\s\S]*onRestore\(entry\.id\)/);
+  assert.match(source, /error=\{promptRecoveryError\}/);
   assert.match(hookSource, /recoverSavedPromptRef\.current = recoverSavedPrompt/);
   assert.match(hookSource, /listPendingPromptSummaries\(\)[\s\S]*?recoverSavedPromptRef\.current\(entry\.id\)/);
   assert.match(hookSource, /submitSavedPrompt\(id, \{ retryMissing/);
@@ -75,8 +76,8 @@ test("keeps durable recovery actionable without exposing transient send phases",
 test("does not expose the internal reconciliation copy", () => {
   assert.doesNotMatch(source, /chat\.promptSyncing/);
   assert.doesNotMatch(source, /entry\.phase !== "admitted" && <span>/);
-  assert.match(source, /entry\.phase === "rejected" && <span>/);
-  assert.match(hookSource, /const next = entries\.filter\(\(entry\) => \{[\s\S]*?return entry\.phase !== "admitted"[\s\S]*?\}\)\s*\.map/);
+  assert.match(panelSource, /entry\.phase === "rejected"/);
+  assert.match(hookSource, /const next = entries\.filter\(\(entry\) => \{[\s\S]*?return entry\.phase !== "admitted"[\s\S]*?\}\)[\s\S]*?\.map/);
 });
 
 test("does not keep user-cancelled admission records as visible recovery work", () => {
@@ -86,17 +87,17 @@ test("does not keep user-cancelled admission records as visible recovery work", 
 });
 
 test("gives a rejected send one restore action instead of an error retry", () => {
-  assert.match(source, /entry\.error && entry\.phase !== "rejected" && <span role="alert">/);
-  assert.match(source, /entry\.error && entry\.phase !== "rejected" && <button/);
-  assert.doesNotMatch(source, /entry\.error && <button type="button" onClick=\{\(\) => void retryPromptRecovery\(entry\.id\)\}/);
-  assert.match(sidekickSource, /entry\.phase === "rejected" && <button type="button" onClick=\{\(\) => void agent\.restorePromptRecovery\(entry\.id\)\}/);
+  assert.doesNotMatch(panelSource, /entry\.error && entry\.phase !== "rejected" && <span role="alert">/);
+  assert.match(panelSource, /entry\.error[\s\S]*onRetry\(entry\.id\)/);
+  assert.match(panelSource, /entry\.phase === "rejected"[\s\S]*onRestore\(entry\.id\)/);
+  assert.match(sidekickSource, /<PromptRecoveryPanel[\s\S]*agent\.restorePromptRecovery/);
   assert.doesNotMatch(sidekickSource, /entry\.phase === "rejected" \|\| entry\.needsAssignment/);
 });
 
 test("offers explicit checks for other saved sends without auto-recovering them", () => {
   assert.match(hookSource, /entry\.peer === peer && \(belongs\(entry\) \|\| sameComposerSlot\(entry\)\)/);
   assert.match(hookSource, /if \(!belongs\(entry\) \|\|/);
-  assert.match(source, /entry\.foreign && entry\.phase !== "rejected"[\s\S]*?checkPromptRecovery\(entry\.id\)/);
+  assert.match(panelSource, /entry\.foreign && entry\.phase === "saved"[\s\S]*?onRetry\(entry\.id\)/);
   assert.match(hookSource, /checkPromptRecovery[\s\S]*?recoverSavedPrompt\(id, false, true\)/);
 });
 
@@ -107,6 +108,7 @@ test("does not expose the active new-session submission as a foreign recovery", 
 
 test("aligns prompt recovery notices with the composer column", () => {
   assert.match(source, /const promptRecoveryElement = \(promptRecoveryError \|\| actionablePromptRecoveries\.length > 0\)/);
+  assert.match(source, /<PromptRecoveryPanel[\s\S]*onDismissAll=\{dismissPromptRecoveries\}/);
   assert.match(source, /\{!isEmptyNew && promptRecoveryElement\}/);
   assert.match(source, /<div style=\{isEmptyNew \? \{ width: "100%", maxWidth: "var\(--chat-content-max-width, 90%\)" \} : undefined\}>\s*\{isEmptyNew && promptRecoveryElement\}/);
   assert.match(source, /paddingRight: `calc\(\$\{isMobile \? 16 : 52\}px \+ var\(--chat-scrollbar, 0px\)\)`/);

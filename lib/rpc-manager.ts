@@ -50,12 +50,9 @@ import {
   buildSte100RewritePrompt,
   extractAssistantText,
   QUESTION_ANALYSIS_MAX_CHARS,
-  QUESTION_ANALYSIS_MAX_TOKENS,
   QUESTION_ANALYSIS_SYSTEM_PROMPT,
-  QUESTION_REWRITE_MAX_TOKENS,
   QUESTION_REWRITE_TERMS_MAX_CHARS,
   QUESTION_REWRITE_SYSTEM_PROMPT,
-  STE100_REWRITE_MAX_TOKENS,
   STE100_REWRITE_SYSTEM_PROMPT,
   type QuestionAnalysisMode,
   type QuestionAnalysisPromptMetadata,
@@ -900,6 +897,7 @@ export class AgentSessionWrapper {
   private extensionWidgets = new Map<string, ExtensionWidgetItem>();
   private extensionHeader: string[] | null = null;
   private extensionFooter: string[] | null = null;
+  private extensionFooterColumns = DEFAULT_EXTENSION_WIDGET_COLUMNS;
   private editorSuggestion: string | null = null;
   private readonly projectSkillRuntime?: ProjectSkillRuntime;
   private readonly skillRuntimeContext?: RuntimeSkillPolicyContext;
@@ -3870,7 +3868,6 @@ export class AgentSessionWrapper {
     systemPrompt: string,
     userPrompt: string,
     modelRef: { provider: string; modelId: string },
-    maxTokens: number,
   ): Promise<QuestionAnalysisResult> {
     const controller = new AbortController();
     this.questionTaskControllers.add(controller);
@@ -3910,7 +3907,6 @@ export class AgentSessionWrapper {
       }],
     };
     const response = await runtime.completeSimple(model, context, {
-      maxTokens,
       signal: controller.signal,
       maxRetries: configured.maxRetries,
       timeoutMs: 90_000,
@@ -3955,7 +3951,6 @@ export class AgentSessionWrapper {
       QUESTION_ANALYSIS_SYSTEM_PROMPT,
       buildQuestionAnalysisPrompt(job.question, job.priorContext || undefined),
       job.model,
-      QUESTION_ANALYSIS_MAX_TOKENS,
     );
     return {
       ...result,
@@ -3974,7 +3969,6 @@ export class AgentSessionWrapper {
       QUESTION_ANALYSIS_SYSTEM_PROMPT,
       buildQuestionAnalysisPrompt(normalizedQuestion, contextInfo.text || undefined),
       { provider: currentModel.provider, modelId: currentModel.id },
-      QUESTION_ANALYSIS_MAX_TOKENS,
     );
     return {
       ...result,
@@ -4002,7 +3996,6 @@ export class AgentSessionWrapper {
       QUESTION_REWRITE_SYSTEM_PROMPT,
       buildQuestionRewritePrompt(normalizedQuestion, normalizedTerms),
       { provider: currentModel.provider, modelId: currentModel.id },
-      QUESTION_REWRITE_MAX_TOKENS,
     );
   }
 
@@ -4014,7 +4007,6 @@ export class AgentSessionWrapper {
       STE100_REWRITE_SYSTEM_PROMPT,
       buildSte100RewritePrompt(normalizedText),
       { provider: currentModel.provider, modelId: currentModel.id },
-      STE100_REWRITE_MAX_TOKENS,
     );
   }
 
@@ -5361,6 +5353,7 @@ export class AgentSessionWrapper {
           extensionWidgets: this.getExtensionWidgets(),
           extensionHeader: this.extensionHeader,
           extensionFooter: this.extensionFooter,
+          runtimeGeneration: this.liveEventBootId,
           editorSuggestion: this.editorSuggestion,
         };
         return state;
@@ -5888,6 +5881,17 @@ export class AgentSessionWrapper {
 
       case "abort_compaction": {
         this.inner.abortCompaction();
+        return null;
+      }
+
+      case "extension_footer_resize": {
+        if (command.runtimeGeneration !== this.liveEventBootId) return null;
+        const columns = command.columns;
+        if (typeof columns !== "number" || !Number.isInteger(columns) || columns < 20 || columns > 400) return null;
+        if (columns === this.extensionFooterColumns) return null;
+        this.extensionFooterColumns = columns;
+        const active = this.activeExtensionPanels.get("footer");
+        if (active) this.renderExtensionPanel(active);
         return null;
       }
 
@@ -6447,6 +6451,7 @@ export class AgentSessionWrapper {
 
   private clearExtensionPanel(slot: ExtensionPanelSlot, emitClear = true): number {
     const generation = this.nextExtensionPanelGeneration(slot);
+    if (slot === "footer") this.extensionFooterColumns = DEFAULT_EXTENSION_WIDGET_COLUMNS;
     const active = this.activeExtensionPanels.get(slot);
     this.activeExtensionPanels.delete(slot);
     this.setExtensionPanelLines(slot, null);
@@ -6504,7 +6509,7 @@ export class AgentSessionWrapper {
 
     let lines: unknown;
     try {
-      lines = active.component.render(DEFAULT_EXTENSION_WIDGET_COLUMNS);
+      lines = active.component.render(active.slot === "footer" ? this.extensionFooterColumns : DEFAULT_EXTENSION_WIDGET_COLUMNS);
     } catch (error) {
       this.failExtensionPanel(active.slot, active.generation, error, active.clearEmitted);
       return;

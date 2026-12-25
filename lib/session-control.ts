@@ -1096,7 +1096,7 @@ export function createSessionControlExtension(runtime: SessionControlRuntime = {
           condition: Type.Optional(stringEnum(["turn_settled", "task_completed", "acceptance_passed", "ui_request"], {
             description: "register_wait condition; completion/acceptance requires report_result.",
           })),
-          taskId: Type.Optional(Type.String({ description: "Task correlation id (not a child run id or authority grant)." })),
+          taskId: Type.Optional(Type.String({ description: "Logical task correlation for task_completed/acceptance_passed; turn_settled lifecycle observation does not match this field." })),
           message: Type.Optional(Type.String({ description: "Optional pause/cancel reason." })),
           authorizedScope: Type.Optional(Type.Array(Type.String())),
           continuation: Type.Optional(continuationSchema),

@@ -35,6 +35,8 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
   let hunkNewRemaining = 0;
   let removed: PendingChangeLine[] = [];
   let added: PendingChangeLine[] = [];
+  // A patch written without @@ headers has no trustworthy line numbers.
+  const numbered = new Set<SplitDiffFile>();
 
   const emptyCell = (): SplitDiffCell => ({ lineNo: null, text: "", type: "empty" });
   const flushChanges = () => {
@@ -57,20 +59,22 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
     added = [];
   };
 
-  for (const line of text.split(/\r?\n/)) {
+  // The final line break terminates the patch; do not turn its empty split
+  // result into a blank context row.
+  for (const line of text.replace(/\r?\n$/, "").split(/\r?\n/)) {
     const insideHunk = hunkOldRemaining > 0 || hunkNewRemaining > 0;
 
     // File headers only appear between hunks, never inside a hunk body.
     if (!insideHunk) {
       if (line.startsWith("--- ")) {
         flushChanges();
-        pendingOldPath = cleanPatchPath(line.slice(4));
+        pendingOldPath = cleanPatchPath(line.slice(4), "a/");
         continue;
       }
 
       if (line.startsWith("+++ ")) {
         flushChanges();
-        current = { oldPath: pendingOldPath, newPath: cleanPatchPath(line.slice(4)), rows: [] };
+        current = { oldPath: pendingOldPath, newPath: cleanPatchPath(line.slice(4), "b/"), rows: [] };
         files.push(current);
         continue;
       }
@@ -87,6 +91,7 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
       newLineNo = Number(hunk[3]);
       hunkOldRemaining = hunk[2] === undefined ? 1 : Number(hunk[2]);
       hunkNewRemaining = hunk[4] === undefined ? 1 : Number(hunk[4]);
+      numbered.add(current);
       current.rows.push({ type: "hunk", text: line });
       continue;
     }
@@ -102,7 +107,8 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
     const prefix = line[0];
     const content = line.slice(1);
 
-    if (prefix === " ") {
+    const blankContext = line === "" && hunkOldRemaining > 0 && hunkNewRemaining > 0;
+    if (prefix === " " || blankContext) {
       flushChanges();
       current.rows.push({
         type: "line",
@@ -125,10 +131,24 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
 
   flushChanges();
 
+  // A patch without an @@ header must not invent line number 0 or 1.
+  for (const file of files) {
+    if (numbered.has(file)) continue;
+    for (const row of file.rows) {
+      if (row.type !== "line") continue;
+      row.left.lineNo = null;
+      row.right.lineNo = null;
+    }
+  }
+
   const parsed = files.filter((file) => file.rows.some((row) => row.type === "line"));
   return parsed.length > 0 ? parsed : null;
 }
 
-function cleanPatchPath(path: string): string {
-  return path.split("\t")[0].trim();
+// /dev/null has no file on that side. Git's a/ and b/ prefixes are metadata,
+// not part of the displayed path.
+function cleanPatchPath(path: string, gitPrefix: "a/" | "b/"): string | undefined {
+  const cleaned = path.split("\t")[0].trim();
+  if (cleaned === "/dev/null") return undefined;
+  return cleaned.startsWith(gitPrefix) ? cleaned.slice(gitPrefix.length) : cleaned;
 }

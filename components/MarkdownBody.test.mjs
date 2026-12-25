@@ -68,6 +68,16 @@ test("Windows drive links survive sanitization without allowing other schemes", 
   assert.match(preview, /href="file:\/\/\/C:\/work\/file\.md"/);
 });
 
+test("renders closed diff and patch fences as safe split views while keeping prose code untouched", () => {
+  const diff = renderMarkdown("```diff\n--- a/demo.ts\n+++ b/demo.ts\n@@ -1 +1 @@\n-old\n+new\n```");
+  assert.match(diff, /data-patch-fence/);
+  assert.match(diff, /demo\.ts/);
+  assert.match(diff, /markdown-code-action/);
+  const prose = renderMarkdown("```diff\nthis is not a unified patch\n```");
+  assert.doesNotMatch(prose, /data-patch-fence/);
+  assert.match(prose, /this is not a unified patch/);
+});
+
 test("keeps standalone inline code and table-cell Markdown text selectable", () => {
   const standalone = renderMarkdown("`standalone-token`");
   const table = renderMarkdown(

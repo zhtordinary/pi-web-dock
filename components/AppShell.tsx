@@ -2428,8 +2428,8 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     return () => window.removeEventListener("message", handleEmbeddedSkillInsert);
   }, []);
 
-  // Same @mention format as the chat input's @ autocomplete, so the agent's
-  // read tool resolves it the same way (it strips the @ prefix).
+  // Use the same plain-path format as the chat input's file autocomplete, so
+  // the agent's read tool receives the path verbatim.
   const handleAtMention = useCallback((filePath: string, isDir: boolean) => {
     const text = buildAtMentionText(resolveFileReferencePath(filePath, manualFileContextRef.current), isDir);
     if (chatInputRef.current) {
@@ -6074,9 +6074,9 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
             alignItems: "center",
             height: "100%",
             flexShrink: 0,
-            ...(sidekickOpen ? {
-              width: isMobile ? "100%" : 410,
-              maxWidth: isMobile ? "100vw" : "94vw",
+            ...(sidekickOpen && !isMobile ? {
+              width: 410,
+              maxWidth: "94vw",
               boxSizing: "border-box",
               borderLeft: "1px solid var(--border)",
               background: "var(--bg-panel)",

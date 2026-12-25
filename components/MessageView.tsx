@@ -25,7 +25,8 @@ import { calculateResponseDurationMs, formatResponseDuration, normalizeMeasuredD
 import { formatMetricNumber } from "@/lib/format-metric-number";
 import { computeAssistantTiming } from "@/lib/session-timing";
 import { getAssistantErrorMessage, hasAssistantAnswer, isAssistantTruncated, isDisplayableAssistantBlock, splitThinkingPieces } from "@/lib/message-display";
-import { formatTurnDuration } from "@/lib/turn-duration";
+import { formatTurnDuration, recordedMs } from "@/lib/turn-duration";
+import { formatStepStart, toolCallStartTimes } from "@/lib/step-start";
 import { getTranscriptNotices } from "@/lib/transcript-notices";
 import { TRANSCRIPT_NOTICE_WARNING_COLOR, transcriptNoticeText } from "@/components/TranscriptNotices";
 import { parseUnifiedPatch, type SplitDiffCell, type SplitDiffFile } from "@/lib/patch";
@@ -1306,6 +1307,7 @@ function AssistantMessageView({
   // Persisted tool boundaries identify a single wall-clock batch, not reliable
   // per-tool start times. Show it once, on the first tool call, and never make
   // a later serial tool look like it includes all earlier tools.
+  const toolCallStarts = useMemo(() => toolCallStartTimes(message, toolResults), [message, toolResults]);
   const toolBatchTiming = useMemo<{ durationMs: number; firstToolCallId: string } | undefined>(() => {
     const toolCalls = (message.content ?? []).filter((block): block is ToolCallContent => block.type === "toolCall");
     if (!toolResults || toolCalls.length === 0) return undefined;
@@ -1400,7 +1402,7 @@ function AssistantMessageView({
         {/* Not keyed by the entry id: a message of this run gets one when the file is
             read again, and its blocks keep their state across that read (#1184). */}
         {blockItems.map(({ block, originalIndex }) => (
-          <BlockView key={originalIndex} block={block} toolResults={toolResults} isStreaming={isStreaming} notRun={message.stopReason === "aborted" || message.stopReason === "error"} streamingDuration={block.type === "thinking" ? streamingDurations.get(originalIndex) : undefined} toolBatchDurationMs={toolBatchTiming?.durationMs} toolBatchCallId={toolBatchTiming?.firstToolCallId} cwd={cwd} remotePeer={remotePeer} onOpenFile={onOpenFile} sessionId={sessionId} entryId={entryId} blockIndex={originalIndex} imageGenerationCosts={imageGenerationCosts} />
+          <BlockView key={originalIndex} block={block} toolResults={toolResults} isStreaming={isStreaming} notRun={message.stopReason === "aborted" || message.stopReason === "error"} streamingDuration={block.type === "thinking" ? streamingDurations.get(originalIndex) : undefined} toolBatchDurationMs={toolBatchTiming?.durationMs} toolBatchCallId={toolBatchTiming?.firstToolCallId} toolCallStarts={toolCallStarts} stepStartedAt={recordedMs(message.timestamp)} cwd={cwd} remotePeer={remotePeer} onOpenFile={onOpenFile} sessionId={sessionId} entryId={entryId} blockIndex={originalIndex} imageGenerationCosts={imageGenerationCosts} />
         ))}
       </div>
 
@@ -1681,12 +1683,12 @@ export function TurnResourcesPanel({ resources, loading = false }: { resources: 
   );
 }
 
-function BlockView({ block, toolResults, isStreaming, notRun, streamingDuration, toolBatchDurationMs, toolBatchCallId, cwd, remotePeer, onOpenFile, sessionId, entryId, blockIndex, imageGenerationCosts }: { block: AssistantContentBlock; toolResults?: Map<string, ToolResultMessage>; isStreaming?: boolean; notRun?: boolean; streamingDuration?: number; toolBatchDurationMs?: number; toolBatchCallId?: string; cwd?: string; remotePeer?: string; onOpenFile?: (filePath: string) => void; sessionId?: string; entryId?: string; blockIndex: number; imageGenerationCosts?: readonly ImageCost[] }) {
+function BlockView({ block, toolResults, isStreaming, notRun, streamingDuration, toolBatchDurationMs, toolBatchCallId, toolCallStarts, stepStartedAt, cwd, remotePeer, onOpenFile, sessionId, entryId, blockIndex, imageGenerationCosts }: { block: AssistantContentBlock; toolResults?: Map<string, ToolResultMessage>; isStreaming?: boolean; notRun?: boolean; streamingDuration?: number; toolBatchDurationMs?: number; toolBatchCallId?: string; toolCallStarts?: ReadonlyMap<string, number>; stepStartedAt?: number; cwd?: string; remotePeer?: string; onOpenFile?: (filePath: string) => void; sessionId?: string; entryId?: string; blockIndex: number; imageGenerationCosts?: readonly ImageCost[] }) {
   if (block.type === "text") {
     return <TextBlock block={block as TextContent} isStreaming={isStreaming} cwd={cwd} remotePeer={remotePeer} sessionId={sessionId} onOpenFile={onOpenFile} imageGenerationCosts={imageGenerationCosts} />;
   }
   if (block.type === "thinking") {
-    return <ThinkingBlock block={block as ThinkingContent} duration={streamingDuration} />;
+    return <ThinkingBlock block={block as ThinkingContent} duration={streamingDuration} startedAt={stepStartedAt} />;
   }
   if (block.type === "toolCall") {
     const tc = block as ToolCallContent;
@@ -1694,7 +1696,7 @@ function BlockView({ block, toolResults, isStreaming, notRun, streamingDuration,
     const durationMs = result?.durationMs !== undefined
       ? normalizeMeasuredDurationMs(result.durationMs)
       : tc.toolCallId === toolBatchCallId ? toolBatchDurationMs : undefined;
-    return <ToolCallBlock block={tc} result={result} notRun={notRun} durationMs={durationMs} sessionId={sessionId} remotePeer={remotePeer} imageGenerationCosts={imageGenerationCosts} />;
+    return <ToolCallBlock block={tc} result={result} notRun={notRun} durationMs={durationMs} startedAt={toolCallStarts?.get(tc.toolCallId)} sessionId={sessionId} remotePeer={remotePeer} imageGenerationCosts={imageGenerationCosts} />;
   }
   return null;
 }
@@ -1717,7 +1719,7 @@ function ThinkingText({ text }: { text: string }) {
   return pieces.map((piece, index) => <div key={index}>{piece.text}</div>);
 }
 
-function ThinkingBlock({ block, duration }: { block: ThinkingContent; duration?: number }) {
+function ThinkingBlock({ block, duration, startedAt }: { block: ThinkingContent; duration?: number; startedAt?: number }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const toggle = () => setExpanded((value) => !value);
@@ -1749,7 +1751,7 @@ function ThinkingBlock({ block, duration }: { block: ThinkingContent; duration?:
       >
          <span>{t("i18n.thinking")}</span>
         {duration !== undefined && (
-          <span title={t("chat.streamingBlockDurationTitle")} style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-dim)", fontVariantNumeric: "tabular-nums" }}>
+          <span title={startedAt !== undefined ? t("chat.stepStarted", { time: formatStepStart(startedAt) }) : t("chat.streamingBlockDurationTitle")} style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-dim)", fontVariantNumeric: "tabular-nums" }}>
             {t("chat.streamingBlockDuration", { duration: `${duration}s` })}
           </span>
         )}
@@ -1780,7 +1782,7 @@ function isSubagentToolDetails(value: unknown): value is SubagentToolDetails {
   return details.kind === "pi-web-subagent" && typeof details.sessionId === "string";
 }
 
-function ToolCallBlock({ block, result, notRun = false, durationMs, sessionId, remotePeer, onOpenSession, imageGenerationCosts }: { block: ToolCallContent; result?: ToolResultMessage; notRun?: boolean; durationMs?: number; sessionId?: string; remotePeer?: string; onOpenSession?: (sessionId: string) => void; imageGenerationCosts?: readonly ImageCost[] }) {
+function ToolCallBlock({ block, result, notRun = false, durationMs, startedAt, sessionId, remotePeer, onOpenSession, imageGenerationCosts }: { block: ToolCallContent; result?: ToolResultMessage; notRun?: boolean; durationMs?: number; startedAt?: number; sessionId?: string; remotePeer?: string; onOpenSession?: (sessionId: string) => void; imageGenerationCosts?: readonly ImageCost[] }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(() => isToolCallExpanded(block.toolCallId));
   const [fullResultText, setFullResultText] = useState<string | null>(null);
@@ -1822,8 +1824,7 @@ function ToolCallBlock({ block, result, notRun = false, durationMs, sessionId, r
     const files = parseUnifiedPatch(resultDiff.text);
     if (files?.length !== 1) return null;
     const file = files[0];
-    const path = file.newPath && file.newPath !== "/dev/null" ? file.newPath : file.oldPath && file.oldPath !== "/dev/null" ? file.oldPath : null;
-    return path && file.oldPath?.startsWith("a/") && file.newPath?.startsWith("b/") ? path.slice(2) : path;
+    return file.newPath ?? file.oldPath ?? null;
   }, [resultDiff?.text]);
   const patchFiles = getApplyPatchFiles(block, result);
   const patchLabel = isApplyPatchToolName(block.toolName)
@@ -1918,7 +1919,7 @@ function ToolCallBlock({ block, result, notRun = false, durationMs, sessionId, r
           </span>
         )}
         {durationMs !== undefined && (
-          <span title={t("chat.toolBatchDurationTitle")} style={{ fontSize: 11, color: "var(--text-dim)", flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>
+          <span title={startedAt !== undefined ? t("chat.stepStarted", { time: formatStepStart(startedAt) }) : t("chat.toolBatchDurationTitle")} style={{ fontSize: 11, color: "var(--text-dim)", flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>
             {t("chat.toolBatchDuration", { duration: formatResponseDuration(durationMs) })}
           </span>
         )}
@@ -2057,9 +2058,10 @@ function PairedDiffResult({ diff, divider }: {
   );
 }
 
-function SplitFilesView({ files }: { files: SplitDiffFile[] }) {
+function SplitFilesView({ files, noToolHeader = false }: { files: SplitDiffFile[]; noToolHeader?: boolean }) {
   const { t } = useI18n();
   const showFileHeaders = files.length > 1;
+  const showHeader = (file: SplitDiffFile) => showFileHeaders || (noToolHeader && Boolean(file.oldPath || file.newPath));
 
   return (
     <div style={{ maxHeight: 560, overflowY: "auto", overflowX: "hidden", background: "var(--bg)" }}>
@@ -2074,7 +2076,7 @@ function SplitFilesView({ files }: { files: SplitDiffFile[] }) {
             lineHeight: 1.55,
           }}
         >
-          {showFileHeaders && (
+          {showHeader(file) && (
             <div
               style={{
                 display: "grid",
@@ -2086,8 +2088,9 @@ function SplitFilesView({ files }: { files: SplitDiffFile[] }) {
                 borderBottom: "1px solid var(--border)",
               }}
             >
-               <SplitDiffHeader title={file.oldPath || t("i18n.before")} side="left" />
-               <SplitDiffHeader title={file.newPath || t("i18n.after")} side="right" />
+               {/* A missing path beside a present one is an added or deleted file. */}
+               <SplitDiffHeader title={file.oldPath || t(file.newPath ? "i18n.newFile" : "i18n.before")} side="left" />
+               <SplitDiffHeader title={file.newPath || t(file.oldPath ? "i18n.deletedFile" : "i18n.after")} side="right" />
             </div>
           )}
 
@@ -2111,10 +2114,10 @@ function SplitFilesView({ files }: { files: SplitDiffFile[] }) {
   );
 }
 
-function SplitPatchView({ text }: { text: string }) {
+export function SplitPatchView({ text, noToolHeader = false }: { text: string; noToolHeader?: boolean }) {
   const files = useMemo(() => parseUnifiedPatch(text), [text]);
   if (!files) return <PatchTextView text={text} />;
-  return <SplitFilesView files={files} />;
+  return <SplitFilesView files={files} noToolHeader={noToolHeader} />;
 }
 
 function getApplyPatchFiles(block: ToolCallContent, result?: ToolResultMessage): SplitDiffFile[] | null {

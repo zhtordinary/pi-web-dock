@@ -1,4 +1,5 @@
-const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE = /^ {0,3}(`{3,}(?!.*`)|~{3,})/;
+const LIST_ITEM_FENCE = /^( {0,3}(?:(?:[-+*]|\d{1,9}[.)]) {1,4})+)(`{3,}(?!.*`)|~{3,})/;
 const LIST_ITEM = /^(?:[*+-]|\d{1,9}[.)])(?:[ \t]|$)/;
 const HTML_TAG = /<[A-Za-z!/?]/;
 const INLINE_CODE = /`[^`]*`/g;
@@ -8,24 +9,27 @@ export function splitMarkdownBlocks(markdown: string): string[] {
   const lines = markdown.split("\n");
   const blocks: string[] = [];
   let current: string[] = [];
-  let fence: { marker: string; size: number } | null = null;
+  let fence: { marker: string; size: number; indent: number } | null = null;
   let inMath = false;
   let rawHtml = false;
   let afterBlank = false;
   for (const line of lines) {
     const blank = line.trim() === "";
+    if (fence && !blank && !/^ *\t/.test(line) && line.search(/[^ ]/) < fence.indent) fence = null;
     if (afterBlank && !blank && !fence && !inMath && !rawHtml && current.length > 0
       && !/^[ \t]/.test(line) && !LIST_ITEM.test(line)) {
       blocks.push(current.join("\n") + "\n");
       current = [];
     }
     current.push(line);
-    const fenceMatch = line.match(FENCE);
+    const listItemFence: RegExpMatchArray | null = fence ? null : line.match(LIST_ITEM_FENCE);
+    const fenceLine = line.slice(listItemFence?.[1].length ?? fence?.indent ?? 0);
+    const fenceMatch = fenceLine.match(FENCE);
     if (fenceMatch) {
       const marker = fenceMatch[1][0];
       const size = fenceMatch[1].length;
-      if (!fence) fence = { marker, size };
-      else if (marker === fence.marker && size >= fence.size && /^[ \t]*\r?$/.test(line.slice(fenceMatch[0].length))) fence = null;
+      if (!fence) fence = { marker, size, indent: listItemFence?.[1].length ?? 0 };
+      else if (marker === fence.marker && size >= fence.size && /^[ \t]*\r?$/.test(fenceLine.slice(fenceMatch[0].length))) fence = null;
     } else if (!fence) {
       if (DEFINITION.test(line)) return [markdown];
       const prose = line.replace(INLINE_CODE, "");

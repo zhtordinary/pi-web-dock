@@ -1,7 +1,7 @@
 "use client";
 
 import { X } from "lucide-react";
-import type { KeyboardEvent, Ref } from "react";
+import type { FocusEventHandler, KeyboardEvent, Ref } from "react";
 
 interface SessionSearchInputProps {
   value: string;
@@ -10,6 +10,8 @@ interface SessionSearchInputProps {
   title: string;
   clearLabel: string;
   inputRef?: Ref<HTMLInputElement>;
+  onFocus?: FocusEventHandler<HTMLInputElement>;
+  onBlur?: FocusEventHandler<HTMLInputElement>;
   onKeyDown?: (event: KeyboardEvent<HTMLInputElement>) => void;
 }
 
@@ -20,6 +22,8 @@ export function SessionSearchInput({
   title,
   clearLabel,
   inputRef,
+  onFocus,
+  onBlur,
   onKeyDown,
 }: SessionSearchInputProps) {
   return (
@@ -29,6 +33,8 @@ export function SessionSearchInput({
         className="session-search-input"
         value={value}
         onChange={(event) => onChange(event.currentTarget.value)}
+        onFocus={onFocus}
+        onBlur={onBlur}
         onKeyDown={(event) => {
           onKeyDown?.(event);
           if (event.defaultPrevented) return;

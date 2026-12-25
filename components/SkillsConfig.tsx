@@ -3192,14 +3192,7 @@ export function SkillsConfig({
     [pluginPackages, searchQuery, showAutomatic, showDisabled, showExplicitOnly, skills, viewScope],
   );
   const pendingAnalysisCount = pendingAnalysisSkills.length;
-  const displayedAnalysisJob = useMemo(() => {
-    if (!analysisJob) return null;
-    if (analysisJob.status === "running") return analysisJob;
-    if (analysisJob.status === "completed" && pendingAnalysisCount > 0) {
-      return null;
-    }
-    return analysisJob;
-  }, [analysisJob, pendingAnalysisCount]);
+  const displayedAnalysisJob = analysisJob;
   const projectFilterCounts = useMemo(
     () => projectSkillFilterCounts(filterableSkills),
     [filterableSkills],

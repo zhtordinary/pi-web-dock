@@ -6,6 +6,7 @@ const ANSI_ESCAPE_AT_START_RE = /^\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[
 const ANSI_SGR_RE = /\x1B\[([0-9;]*)m/g;
 export const TUI_CURSOR_MARKER = "\x1B_pi:c\x07";
 const TUI_CURSOR_MARKER_RE = /\x1B_pi:c\x07/g;
+const ANSI_SGR_MARK_RE = /\x1B\[[0-9;]*m/;
 
 const ANSI_8_COLORS = [
   "#1f2937",
@@ -36,6 +37,11 @@ export interface AnsiSegment {
 
 export function stripAnsi(text: string): string {
   return text.replace(TUI_CURSOR_MARKER_RE, "").replace(ANSI_ESCAPE_RE, "");
+}
+
+/** A plain blank row may be trimmed; a painted blank row is visible padding. */
+export function isBlankAnsiLine(text: string): boolean {
+  return !ANSI_SGR_MARK_RE.test(text) && stripAnsi(text).trim() === "";
 }
 
 function visibleCharPositions(text: string): Array<{ start: number; end: number; char: string }> {
@@ -125,8 +131,8 @@ export function normalizeCustomPanelLines(lines: string[]): string[] {
     normalized.push(cursorVisibleIndex === null ? line : insertVisibleMarker(line, cursorVisibleIndex));
   }
 
-  while (normalized.length > 0 && !normalized[0].includes(TUI_CURSOR_MARKER) && stripAnsi(normalized[0]).trim() === "") normalized.shift();
-  while (normalized.length > 0 && !normalized[normalized.length - 1].includes(TUI_CURSOR_MARKER) && stripAnsi(normalized[normalized.length - 1]).trim() === "") normalized.pop();
+  while (normalized.length > 0 && !normalized[0].includes(TUI_CURSOR_MARKER) && isBlankAnsiLine(normalized[0])) normalized.shift();
+  while (normalized.length > 0 && !normalized[normalized.length - 1].includes(TUI_CURSOR_MARKER) && isBlankAnsiLine(normalized[normalized.length - 1])) normalized.pop();
   return normalized.length ? normalized : lines;
 }
 

@@ -16,6 +16,12 @@ test("PDF preview offers a user-initiated top-level link without changing the if
   assert.match(document, /<iframe[\s\S]*?src=\{previewUrl\}/);
 });
 
+test("HTML picker retries its hello after the parent listener is installed", () => {
+  assert.match(source, /const sendHtmlPickerHello = useCallback\(\(\) =>/);
+  assert.match(source, /window\.addEventListener\("message", handleMessage\);[\s\S]*?sendHtmlPickerHello\(\);/);
+  assert.match(source, /onLoad=\{sendHtmlPickerHello\}/);
+});
+
 test("every open-file viewer exposes a manual refresh control", () => {
   assert.match(source, /function RefreshButton\(/);
   assert.equal((source.match(/<RefreshButton onClick=\{onRefresh\}/g) ?? []).length, 6);

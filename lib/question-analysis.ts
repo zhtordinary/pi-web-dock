@@ -2,9 +2,6 @@ import type { AgentMessage, SessionEntry } from "./types";
 import type { BillingCost, BillingPricing, BillingUsage } from "./billing";
 
 export const QUESTION_ANALYSIS_MAX_CHARS = 20_000;
-export const QUESTION_ANALYSIS_MAX_TOKENS = 500;
-export const QUESTION_REWRITE_MAX_TOKENS = 300;
-export const STE100_REWRITE_MAX_TOKENS = 500;
 export const QUESTION_REWRITE_TERMS_MAX_CHARS = 8_000;
 export const QUESTION_ANALYSIS_SUMMARY_MAX_CHARS = 2_400;
 export const QUESTION_ANALYSIS_RECENT_MAX_CHARS = 3_200;

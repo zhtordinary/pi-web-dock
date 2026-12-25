@@ -260,11 +260,21 @@ async function readStatusEntries(
   return parseGitPorcelainV1(output);
 }
 
+/** `git rev-parse` exits 1 only when HEAD is absent; other failures stay errors. */
+async function isUnbornHead(repositoryRoot: string, signal?: AbortSignal): Promise<boolean> {
+  try {
+    await git(repositoryRoot, ["rev-parse", "--verify", "--quiet", "HEAD"], GIT_STATUS_MAX_BUFFER, signal);
+    return false;
+  } catch (error) {
+    return (error as { code?: unknown }).code === 1;
+  }
+}
+
 async function readTrackedLineStats(
   repositoryRoot: string,
   cwd: string,
   signal?: AbortSignal,
-): Promise<{ additions: number; deletions: number }> {
+): Promise<{ additions: number; deletions: number } | null> {
   const relativeCwd = toGitPath(path.relative(repositoryRoot, cwd));
   const pathspec = relativeCwd || ".";
   try {
@@ -289,21 +299,40 @@ async function readTrackedLineStats(
     }
     return { additions, deletions };
   } catch {
-    return { additions: 0, deletions: 0 };
+    return await isUnbornHead(repositoryRoot, signal) ? null : { additions: 0, deletions: 0 };
   }
 }
 
-function countUntrackedTextLines(filePath: string): number {
+async function countNewFileTextLines(filePath: string, signal?: AbortSignal): Promise<number> {
   try {
-    const stat = fs.lstatSync(filePath);
-    if (!stat.isFile() || stat.size > TEXT_PREVIEW_MAX_BYTES) return 0;
-    const content = fs.readFileSync(filePath);
-    if (hasNullByte(content) || content.length === 0) return 0;
+    signal?.throwIfAborted();
+    const stat = await fs.promises.lstat(filePath);
+    if (!stat.isFile() || stat.size > TEXT_PREVIEW_MAX_BYTES || stat.size === 0) return 0;
+    const content = await fs.promises.readFile(filePath);
+    signal?.throwIfAborted();
+    if (hasNullByte(content)) return 0;
     const text = content.toString("utf8");
     return text.endsWith("\n") ? text.split("\n").length - 1 : text.split("\n").length;
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw error;
     return 0;
   }
+}
+
+/** Count bounded new-file contents without blocking the event loop on a large tree. */
+async function countNewFileLines(filePaths: readonly string[], signal?: AbortSignal): Promise<number> {
+  let next = 0;
+  let total = 0;
+  const worker = async () => {
+    while (next < filePaths.length) {
+      signal?.throwIfAborted();
+      const filePath = filePaths[next++];
+      total += await countNewFileTextLines(filePath, signal);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, filePaths.length) }, worker));
+  return total;
 }
 
 export async function getGitStatus(cwd: string, signal?: AbortSignal): Promise<GitStatusResponse> {
@@ -346,9 +375,9 @@ export async function getGitStatus(cwd: string, signal?: AbortSignal): Promise<G
       worktreeStatus: entry.worktreeStatus,
     }];
   });
-  const untrackedAdditions = files.reduce(
-    (total, file) => total + (file.status === "untracked" ? countUntrackedTextLines(file.filePath) : 0),
-    0,
+  const newFileAdditions = await countNewFileLines(
+    files.flatMap((file) => file.status === "untracked" || trackedLineStats === null ? [file.filePath] : []),
+    signal,
   );
 
   return {
@@ -356,8 +385,8 @@ export async function getGitStatus(cwd: string, signal?: AbortSignal): Promise<G
     repositoryRoot,
     ...gitInfo,
     files,
-    additions: trackedLineStats.additions + untrackedAdditions,
-    deletions: trackedLineStats.deletions,
+    additions: (trackedLineStats?.additions ?? 0) + newFileAdditions,
+    deletions: trackedLineStats?.deletions ?? 0,
   };
 }
 

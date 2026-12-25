@@ -24,6 +24,10 @@ const identitiesByVersion = {
     module: ["085b382b0f94c4fcbcdefcd7085edb36821362f8460c80c3127b13cf42aa403c", "4f40d06b0916ebea2e87fb21026bbc171f58ccdf67f7d5d87e217d7380f53267"],
     bundle: ["2175d4ef778df5a818e2a7a6a167f53d594c4d704a1b38a0589bee58a5f5abe6", "f8f5dae87c418ee7e0ea6e4db3c5edf1a53697f400ac75851bfbf3190167994b", "6a8175ff7030c9f888efb4bf09349c0ae3c2fd1df2422a02b9053e9d2bf2b5c1"],
   },
+  "1.11.0": {
+    module: ["ad48475c7374e08b158af6acc5d883b79ffd27713e7e552326b0ddfe4ed6c5f0", "ba6ba86f1d0d00f5ddbb11c560b1df1d252efc7c34fefe6c249d2283bda906d5"],
+    bundle: ["95e8cbd2e2e44e9544f671331e5e98f44a6b62520bdaf419366a0061808be1ab", "afff3e906a831c6806a07cce8b11aed4b3f6ebefc2dfda5f9e184e75d715dbec", "23c13158117e17bc3b1ae7049b6ef70b3037eec780e97447d25985ba7828602c"],
+  },
 };
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 const app = realpathSync.native(join(dirname(fileURLToPath(import.meta.url)), ".."));

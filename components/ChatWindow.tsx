@@ -27,6 +27,7 @@ import { takeGraphemes, takeLastGraphemes, truncateGraphemes } from "@/lib/text-
 import { ChatMinimap, useMessageRefs } from "./ChatMinimap";
 import { ExtensionHeader, ExtensionStatusBar } from "./ExtensionStatusBar";
 import { NoticeShelf } from "./NoticeShelf";
+import { PromptRecoveryPanel } from "./PromptRecoveryPanel";
 import { useI18n } from "@/hooks/useI18n";
 import { phaseLabel } from "@/lib/chat-phase-label";
 import type { SettingsSection } from "@/lib/settings-navigation";
@@ -680,7 +681,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
     imageGenerationCosts,
     compactionCosts, compactionContexts,
     slashCommands, slashCommandsLoading, slashCommandsReloadKey, queuedMessages,
-    notices, addNotice, setNoticesHovered, dismissNotices, promptRecoveries, promptRecoveryError, retryPromptRecovery, restorePromptRecovery, checkPromptRecovery, dismissPromptRecoveryErrors, extensionDialog, waitingExtensionDialogCount, extensionStatuses, extensionWidgets, extensionHeader, extensionFooter, editorSuggestion, respondToExtensionUi,
+    notices, addNotice, setNoticesHovered, dismissNotices, promptRecoveries, promptRecoveryError, retryPromptRecovery, restorePromptRecovery, checkPromptRecovery, dismissPromptRecovery, dismissPromptRecoveries, dismissPromptRecoveryErrors, extensionDialog, waitingExtensionDialogCount, extensionStatuses, extensionWidgets, extensionHeader, extensionFooter, extensionFooterResizeRevision, editorSuggestion, respondToExtensionUi, resizeExtensionFooter,
     isAutoModelSelection,
     defaultModel, savedDefaultThinkingLevel, editEntryId, cancelEdit,
     activeToolResults,
@@ -878,6 +879,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   const [localSidekickOpen, setLocalSidekickOpen] = useState(false);
   const sidekickIsOpen = sidekickOpen ?? localSidekickOpen;
   const sidekickRightPanelIsOpen = sidekickRightPanelOpen && Boolean(session);
+  const mainComposerHidden = isMobile && (sidekickIsOpen || sidekickRightPanelIsOpen);
   const closeSidekick = useCallback(() => {
     if (sidekickRightPanelIsOpen && onCloseSidekickRightPanel) onCloseSidekickRightPanel();
     else if (sidekickOpen && onToggleSidekick) onToggleSidekick();
@@ -2346,6 +2348,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   const chatInputElement = (
     <ChatInput
       ref={chatInputRef}
+      hidden={mainComposerHidden}
       constrainWidth={!isEmptyNew}
       onReady={onChatInputReady}
       onUpwardMenuOpenChange={setComposerMenuOpen}
@@ -2436,26 +2439,20 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
         minWidth: 0,
         padding: "6px 16px",
         paddingRight: `calc(${isMobile ? 16 : 52}px + var(--chat-scrollbar, 0px))`,
-        color: "var(--text-muted)",
-        fontSize: 12,
         flexShrink: 0,
       }}
     >
       <div style={{ width: "100%", minWidth: 0, maxWidth: isEmptyNew ? "100%" : "var(--chat-content-max-width, 90%)", margin: "0 auto" }}>
-        {promptRecoveryError && <div role="alert">{promptRecoveryError} <button type="button" onClick={dismissPromptRecoveryErrors}>{t("chat.close")}</button></div>}
-        {actionablePromptRecoveries.map((entry) => (
-          <div key={entry.id} role="status" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            {entry.phase === "rejected" && <span>{t("chat.promptRejectedSaved")}</span>}
-            {entry.preview && <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 280 }}>{entry.preview}</span>}
-            {entry.error && entry.phase !== "rejected" && <span role="alert">{entry.error}</span>}
-            {entry.needsAssignment && <span>{t("chat.promptSubprojectNeedsReview")}</span>}
-            {entry.phase === "rejected" && <button type="button" onClick={() => void restorePromptRecovery(entry.id)}>{t("chat.promptRestoreSaved")}</button>}
-            {entry.needsAssignment && <button type="button" onClick={() => void retryPromptRecovery(entry.id)}>{t("chat.promptCheckAssignment")}</button>}
-            {entry.foreign && entry.phase !== "rejected" && !entry.needsAssignment && <button type="button" onClick={() => void checkPromptRecovery(entry.id)}>{t("chat.promptCheckSaved")}</button>}
-            {entry.foreign && entry.phase === "saved" && <button type="button" onClick={() => void retryPromptRecovery(entry.id)}>{t("chat.promptSendSaved")}</button>}
-            {entry.error && entry.phase !== "rejected" && <button type="button" onClick={() => void retryPromptRecovery(entry.id)}>{t("chat.promptRetrySaved")}</button>}
-          </div>
-        ))}
+        <PromptRecoveryPanel
+          entries={actionablePromptRecoveries}
+          error={promptRecoveryError}
+          onRetry={(id) => void retryPromptRecovery(id)}
+          onRestore={(id) => void restorePromptRecovery(id)}
+          onCheck={(id) => void checkPromptRecovery(id)}
+          onDismiss={dismissPromptRecovery}
+          onDismissAll={dismissPromptRecoveries}
+          onDismissError={dismissPromptRecoveryErrors}
+        />
       </div>
     </div>
   ) : null;
@@ -3218,7 +3215,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
         )}
         {chatInputElement}
         {extensionFooter !== null ? (
-          <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} footer={extensionFooter} sessionId={session?.id} remotePeer={remotePeer} />
+          <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} footer={extensionFooter} sessionId={session?.id} remotePeer={remotePeer} onFooterResize={resizeExtensionFooter} footerResizeRevision={extensionFooterResizeRevision} />
         ) : (
           <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} sessionId={session?.id} remotePeer={remotePeer} />
         )}

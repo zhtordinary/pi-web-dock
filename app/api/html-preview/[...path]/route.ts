@@ -4,6 +4,7 @@ import path from "path";
 import { NextRequest, NextResponse } from "next/server";
 import { isWindowsAbsolutePath, toSlashPath as normalizeSlashes } from "@/lib/paths";
 import { getExtensionMime, getImageMime } from "@/lib/file-types";
+import { htmlPreviewCharset } from "@/lib/html-preview";
 
 const MAX_RESOURCE_BYTES = 10 * 1024 * 1024;
 
@@ -118,15 +119,20 @@ export async function GET(
       return NextResponse.json({ error: "Preview resource too large (>10MB)" }, { status: 413 });
     }
 
+    let responseContentType = contentType;
+    if (/^text\/html\b/i.test(contentType)) {
+      const charset = htmlPreviewCharset(fs.readFileSync(filePath));
+      responseContentType = charset ? `text/html; charset=${charset}` : "text/html";
+    }
     const headers: Record<string, string> = {
-      "Content-Type": contentType,
+      "Content-Type": responseContentType,
       "Content-Length": String(stat.size),
       "Cache-Control": "no-cache",
       "Content-Disposition": "inline",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
     };
-    if (contentType === "text/html; charset=utf-8") {
+    if (/^text\/html\b/i.test(responseContentType)) {
       // A card opened from the sandboxed graph must stay sandboxed too.
       headers["Content-Security-Policy"] = "sandbox allow-scripts allow-popups; frame-ancestors 'self'";
     } else if (contentType === "image/svg+xml") {

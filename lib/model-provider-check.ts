@@ -35,6 +35,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const OVERRIDE_FIELDS = ["modelOverrides", "imageModelOverrides", "classifierModelOverrides"] as const;
+
+/** Whether the entry overrides any built-in model; empty maps override nothing. */
+export function hasModelOverrides(entry: Record<string, unknown>): boolean {
+  return OVERRIDE_FIELDS.some((field) => {
+    const overrides = (entry as Record<string, unknown>)[field];
+    return isRecord(overrides) && Object.keys(overrides).length > 0;
+  });
+}
+
+/** Whether an entry consists only of non-empty model override maps. */
+export function isOverridesOnly(entry: Record<string, unknown>): boolean {
+  return hasModelOverrides(entry)
+    && Object.keys(entry).every((key) => (OVERRIDE_FIELDS as readonly string[]).includes(key));
+}
+
 /** The store drops models with a blank id before writing, so pi never sees them. */
 function isWrittenModel(model: unknown): boolean {
   return !isRecord(model) || typeof model.id !== "string" || model.id.trim().length > 0;
@@ -48,7 +64,7 @@ export function checkProviderEntries(config: { providers?: unknown }): void {
     if (!isRecord(entry)) continue;
     if (entry.oauth && !entry.baseUrl) throw new ProviderEntryError(providerId, "baseUrl");
     const hasModels = Array.isArray(entry.models) && entry.models.some(isWrittenModel);
-    const hasOverrides = isRecord(entry.modelOverrides) && Object.keys(entry.modelOverrides).length > 0;
+    const hasOverrides = hasModelOverrides(entry);
     if (!hasModels && !entry.baseUrl && !entry.headers && !entry.compat && !hasOverrides
       && !entry.apiKey && !entry.oauth && entry.authHeader === undefined) {
       throw new ProviderEntryError(providerId, "empty");

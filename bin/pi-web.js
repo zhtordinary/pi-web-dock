@@ -115,10 +115,10 @@ function startPiWeb({
   }
 
   try {
-    rotateSecrets(path.join(nextDir, "prerender-manifest.json"), { fsModule });
+    // Rotate both Next preview manifests before spawning Next. Do not print the
+    // underlying error: neither manifest nor its secrets may reach output.
+    rotateSecrets(nextDir, { fsModule });
   } catch {
-    // Do not print the underlying error: it may contain a path from a malformed
-    // fixture, while the manifest itself must never be echoed with its secrets.
     return {
       help: false,
       started: false,

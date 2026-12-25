@@ -1,4 +1,4 @@
-import { getRelativeFilePath, normalizeFilePathSlashes } from "./file-paths";
+import { getRelativeFilePath, normalizeFilePathSlashes } from "./file-paths.ts";
 
 export const PICK_CANCEL = "pi-web/pick-cancel";
 export const PICK_DONE = "pi-web/picked";

@@ -1,14 +1,17 @@
 // Pure helpers for the chat input's @ file autocomplete. Mirrors the pi TUI's
 // behavior: @ triggers at line start or after whitespace, entries are ranked
-// with the TUI's scoreEntry ladder, and completions insert "@relative/path ".
+// with the TUI's scoreEntry ladder, and completions insert a plain path.
+// The @ is a menu trigger, not part of the path copied into a model prompt.
 
 export interface AtQueryMatch {
-  /** Index of the "@" character in the text */
+  /** Index of the @ character, or the path token after a directory was picked. */
   start: number;
-  /** Text typed after the "@" (quotes stripped); may be empty */
+  /** Text typed after the @ (quotes stripped); may be empty */
   query: string;
-  /** True when the token uses the @"..." quoted form */
+  /** True when the token uses the "..." quoted form. */
   quoted: boolean;
+  /** The directory/file token inserted by the previous completion. */
+  folder?: { before: string; inserted: string };
 }
 
 export interface FileIndexEntry {
@@ -118,6 +121,24 @@ export function extractAtQuery(textBeforeCursor: string): AtQueryMatch | null {
   return null;
 }
 
+/**
+ * Re-derive the active file menu after a completion removed the @ marker.
+ * A picked directory keeps the menu open while the user drills into it; a
+ * picked file re-opens it when Backspace removes its trailing separator.
+ */
+export function nextAtQuery(previous: AtQueryMatch | null, text: string, caret: number): AtQueryMatch | null {
+  const beforeCaret = text.slice(0, caret);
+  const folder = previous?.folder;
+  if (folder && beforeCaret.startsWith(folder.before + folder.inserted)) {
+    const token = beforeCaret.slice(folder.before.length);
+    const quoted = token.startsWith('"');
+    if (quoted ? /^"[^"\n]*$/.test(token) : /^[^\s"]*$/.test(token)) {
+      return { start: folder.before.length, query: quoted ? token.slice(1) : token, quoted, folder };
+    }
+  }
+  return extractAtQuery(beforeCaret);
+}
+
 function pathDepth(p: string): number {
   let depth = 0;
   for (let i = 0; i < p.length; i++) {
@@ -165,7 +186,7 @@ function isSubsequence(needle: string, haystack: string): boolean {
  * fuzzy queries like "chinp" still find components/ChatInput.tsx.
  *
  * Queries containing "/" are ranked against the full relative path instead of
- * the basename — this is what makes drill-down work: after inserting "@src/",
+ * the basename — this is what makes drill-down work: after inserting "src/",
  * the query "src/" prefix-matches every entry inside src/ (and excludes the
  * src directory itself, since "src" does not start with "src/").
  */
@@ -220,50 +241,45 @@ export interface AtInsertion {
 }
 
 /**
- * Replacement for the @token when a suggestion is confirmed. Mirrors the
- * TUI's buildCompletionValue/applyCompletion:
- * - Files close the token and add a trailing space (quoted when the path
- *   contains spaces),
- *   caret after the trailing space.
- * - Directories keep the menu open for drill-down: "@dir/" with no trailing
- *   space. Quoted directories are inserted CLOSED (@"my dir/") with the caret
- *   placed before the closing quote, so both further typing and manual
- *   completion keep the token well-formed.
+ * Replacement for the @ token when a suggestion is confirmed. The TUI writes
+ * a plain path, quotes whitespace, and protects command-like prefixes.
  */
 function pathSeparator(path: string): "/" | "\\" {
   return path.includes("\\") && !path.includes("/") ? "\\" : "/";
 }
 
+function pathText(entryPath: string, forceQuotes = false): string {
+  const path = entryPath.startsWith("!") ? `./${entryPath}` : entryPath;
+  // A root child at the beginning of a prompt would be parsed as a slash
+  // command, so quote it just like the Pi TUI.
+  const needsQuotes = forceQuotes || /\s/.test(path) || /^\/[^/]+$/.test(path);
+  return needsQuotes ? `"${path}"` : path;
+}
+
 export function buildAtInsertText(entryPath: string, isDir: boolean, forceQuotes = false): AtInsertion {
   const separator = pathSeparator(entryPath);
-  const p = isDir && !entryPath.endsWith("/") && !entryPath.endsWith("\\") ? `${entryPath}${separator}` : entryPath;
-  const needsQuotes = forceQuotes || p.includes(" ");
-  if (isDir) {
-    const text = needsQuotes ? `@"${p}"` : `@${p}`;
-    return { text, cursorOffset: needsQuotes ? text.length - 1 : text.length };
-  }
-  const text = needsQuotes ? `@"${p}" ` : `@${p} `;
-  return { text, cursorOffset: text.length };
+  const path = isDir && !entryPath.endsWith("/") && !entryPath.endsWith("\\") ? `${entryPath}${separator}` : entryPath;
+  const text = pathText(path, forceQuotes);
+  if (isDir) return { text, cursorOffset: text.endsWith('"') ? text.length - 1 : text.length };
+  return { text: `${text} `, cursorOffset: text.length + 1 };
 }
 
 /**
- * Closed @mention for one-shot inserts (e.g. the file explorer's @ button).
- * Unlike buildAtInsertText there is no drill-down: directories are closed
- * too, with a trailing "/" and a trailing space.
+ * Closed path insert for one-shot inserts (for example, the file explorer's
+ * mention button). Directories are closed too, with a trailing slash/space.
  */
 export function buildAtMentionText(entryPath: string, isDir: boolean): string {
   const separator = pathSeparator(entryPath);
-  const p = isDir && !entryPath.endsWith("/") && !entryPath.endsWith("\\") ? `${entryPath}${separator}` : entryPath;
-  return p.includes(" ") ? `@"${p}" ` : `@${p} `;
+  const path = isDir && !entryPath.endsWith("/") && !entryPath.endsWith("\\") ? `${entryPath}${separator}` : entryPath;
+  return `${pathText(path)} `;
 }
 
 /** Closed file @mention scoped to one logical line or an inclusive line range. */
 export function buildFileLineMentionText(entryPath: string, startLine: number, endLine: number): string {
   const firstLine = Math.max(1, Math.min(startLine, endLine));
   const lastLine = Math.max(1, Math.max(startLine, endLine));
-  const pathMention = entryPath.includes(" ") ? `@"${entryPath}"` : `@${entryPath}`;
   const lineSuffix = firstLine === lastLine ? `:${firstLine}` : `:${firstLine}-${lastLine}`;
-  return `${pathMention}${lineSuffix} `;
+  return `${pathText(entryPath)}${lineSuffix} `;
 }
 
 export function buildFileAtMentionsText(entryPaths: string[]): string {

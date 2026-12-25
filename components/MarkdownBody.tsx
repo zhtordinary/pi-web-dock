@@ -16,11 +16,37 @@ import { isAudioPath, isVideoPath } from "@/lib/file-types";
 import { ImageGenerationCost } from "./ImageGenerationCost";
 import { ImageLightbox } from "./ImageLightbox";
 import { MermaidBlock, CodeBlock } from "./MermaidBlock";
+import { parseUnifiedPatch } from "@/lib/patch";
+import { SplitPatchView } from "./MessageView";
 import { SvgBlock } from "./SvgBlock";
 import { MarkdownTable } from "./MarkdownTable";
 import { parseFenceBlock, splitMarkdownBlocks } from "@/lib/markdown-blocks";
 
 const MarkdownLinkContext = createContext(false);
+
+function isUnifiedPatchFence(lang: string | undefined, code: string): boolean {
+  return (lang === "diff" || lang === "patch") && parseUnifiedPatch(code) !== null;
+}
+
+function PatchFence({ lang, code }: { lang: string; code: string }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    void copyText(code).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }).catch(() => {});
+  };
+  return (
+    <div className="markdown-code-frame" data-patch-fence>
+      <div className="markdown-code-header">
+        <span>{lang}</span>
+        <button type="button" className="markdown-code-action" onClick={copy}>{copied ? t("i18n.copied") : t("i18n.copy")}</button>
+      </div>
+      <SplitPatchView text={code} noToolHeader />
+    </div>
+  );
+}
 
 /**
  * Media extensions that Markdown can only express as an image. Rendering them
@@ -285,7 +311,9 @@ export function MarkdownBody({ children, className, isStreaming, cwd, sessionId,
           // out of the page DOM and out of the Reader origin.
           return <SvgBlock code={raw.replace(/\n$/, "")} isStreaming={isStreaming} />;
         }
-        return <CodeBlock code={raw.replace(/\n$/, "")} lang={lang ?? ""} isStreaming={isStreaming} />;
+        const code = raw.replace(/\n$/, "");
+        if (!isStreaming && isUnifiedPatchFence(lang, code)) return <PatchFence lang={lang!} code={code} />;
+        return <CodeBlock code={code} lang={lang ?? ""} isStreaming={isStreaming} />;
       }
       return (
         <code
@@ -410,6 +438,9 @@ export function MarkdownBody({ children, className, isStreaming, cwd, sessionId,
     <div ref={rootRef} dir="auto" className={`markdown-body markdown-bidi ${className || ""}`}>
       {markdownBlocks.map((block, index) => {
         const fence = isStreaming ? parseFenceBlock(block) : null;
+        if (fence && isUnifiedPatchFence(fence.lang, fence.code) && fence.closed) {
+          return <PatchFence key={`patch-fence-${index}`} lang={fence.lang} code={fence.code} />;
+        }
         if (fence && ["mermaid", "svg"].includes(fence.lang)) {
           const diagramStreaming = !fence.closed;
           return (

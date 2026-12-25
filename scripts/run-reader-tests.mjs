@@ -5,6 +5,8 @@ import { join, resolve } from "node:path";
 
 const TEST_ROOTS = ["app", "bin", "components", "hooks", "lib", "public", "scripts", "packages"];
 const TEST_PATTERNS = TEST_ROOTS.map((root) => `${root}/**/*.test.mjs`);
+const HOST_BOUNDARY_TEST = "scripts/tests/reader-validation-boundary.test.mjs";
+const managedValidation = Boolean(process.env.READER_VALIDATION_TMP);
 // These are the slow files measured on Debian; keep ordinary release contracts in the fast layer.
 const RELEASE_TEST_FILES = new Set([
   "lib/image-generation-catalog.test.mjs",
@@ -37,9 +39,17 @@ function collectTestFiles() {
   return files.sort();
 }
 
+function isHostBoundary(file) {
+  if (resolve(file) === resolve(HOST_BOUNDARY_TEST)) return true;
+  const boundary = statSync(HOST_BOUNDARY_TEST, { throwIfNoEntry: false, bigint: true });
+  const candidate = statSync(file, { throwIfNoEntry: false, bigint: true });
+  return Boolean(boundary && candidate && boundary.dev === candidate.dev && boundary.ino === candidate.ino);
+}
+
 function filesForLayer(layer) {
-  if (layer === "all") return TEST_PATTERNS;
-  const files = collectTestFiles();
+  if (layer === "all" && !managedValidation) return TEST_PATTERNS;
+  const files = collectTestFiles().filter((file) => !managedValidation || !isHostBoundary(file));
+  if (layer === "all") return files;
   if (layer === "release") return files.filter((file) => RELEASE_TEST_FILES.has(file));
   if (layer === "benchmark") return files.filter((file) => BENCHMARK_TEST_FILES.has(file));
   return files.filter((file) => !RELEASE_TEST_FILES.has(file) && !BENCHMARK_TEST_FILES.has(file));
@@ -116,6 +126,7 @@ try {
   if (testFiles.length === 0) throw new Error(separator >= 0 ? "-- requires at least one test file" : `test layer ${layer} has no test files`);
   if (separator >= 0) {
     for (const file of testFiles) {
+      if (managedValidation && isHostBoundary(file)) throw new Error("Boundary self-test must run through the host supervisor");
       if (!statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error(`Explicit test file does not exist: ${file}`);
     }
   }
@@ -128,10 +139,12 @@ try {
 }
 
 // Node expands CLI test arguments as globs; parameter-route names must stay literal.
-const patterns = separator < 0 && layer === "all"
+const patterns = separator < 0 && layer === "all" && !managedValidation
   ? testFiles
   : testFiles.map((file) => resolve(file).replace(/[*?\[\]{}()]/g, (char) => `[${char}]`));
 const testTempRoot = mkdtempSync(join(tmpdir(), "pi-web-reader-tests-"));
+const childEnv = { ...process.env, TMPDIR: testTempRoot, TMP: testTempRoot, TEMP: testTempRoot };
+delete childEnv.NODE_TEST_CONTEXT;
 const child = spawnSync(process.execPath, [
   "--experimental-strip-types",
   "--test",
@@ -141,7 +154,7 @@ const child = spawnSync(process.execPath, [
   ...patterns,
 ], {
   stdio: "inherit",
-  env: { ...process.env, TMPDIR: testTempRoot, TMP: testTempRoot, TEMP: testTempRoot },
+  env: childEnv,
 });
 
 let exitCode;
@@ -156,11 +169,14 @@ if (child.error) {
   exitCode = child.status ?? 1;
 }
 
-try {
-  rmSync(testTempRoot, { recursive: true, force: true });
-} catch (error) {
-  console.error(`Reader test temporary root retained: ${testTempRoot}; ${error.message}`);
-  exitCode = exitCode === 0 ? 1 : exitCode;
+// The validation owner removes its temporary root after observing namespace exit.
+if (process.env.READER_VALIDATION_TMP !== tmpdir()) {
+  try {
+    rmSync(testTempRoot, { recursive: true, force: true });
+  } catch (error) {
+    console.error(`Reader test temporary root retained: ${testTempRoot}; ${error.message}`);
+    exitCode = exitCode === 0 ? 1 : exitCode;
+  }
 }
 
 if (signal) {

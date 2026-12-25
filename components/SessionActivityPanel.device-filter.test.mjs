@@ -7,6 +7,7 @@ const panelPath = fileURLToPath(new URL("./SessionActivityPanel.tsx", import.met
 const source = readFileSync(panelPath, "utf8");
 const panel = source.slice(source.indexOf("export function SessionActivityPanel"), source.indexOf("export function SessionActivitySidebar"));
 const row = source.slice(source.indexOf("function SessionActivityRow"), source.indexOf("function SessionActivitySidebarRow"));
+const globalsCss = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
 
 test("activity panel header keeps sidebar filter order", () => {
   const device = panel.indexOf('activityScope !== "local"');
@@ -22,16 +23,32 @@ test("archived view removes only collection scope while preserving shared filter
   assert.match(source.slice(source.indexOf("export function SessionActivitySidebar")), /const activityScope = resolveActivityScopeForArchiveView\(classificationScope, filters\.archiveView\)/);
 });
 
-test("archive dropdown owns an independent current-filter empty-project toggle", () => {
+test("hide-empty-project toggle shares the search row and search expands on focus", () => {
   assert.match(source, /hideEmptyProjects: boolean/);
-  assert.match(source, /toggleOption=\{\{ label: t\("sessionActivity\.hideEmptyProjects"\), checked: state\.hideEmptyProjects/);
-  assert.match(source, /toggleOption=\{\{ label: t\("sessionActivity\.hideEmptyProjects"\), checked: filters\.hideEmptyProjects/);
+  assert.match(source, /function SessionActivityHideEmptyProjectsToggle/);
+  assert.match(source, /fullLabel: string/);
+  assert.match(source, /shortLabel: string/);
+  assert.match(source, /className="session-hide-empty-projects-label-full"/);
+  assert.match(source, /className="session-hide-empty-projects-label-short"/);
+  assert.match(source, /aria-pressed=\{checked\}/);
+  assert.match(source, /className="session-hide-empty-toggle-mark"/);
+  assert.match(source, /fontSize: 11/);
+  assert.equal((source.match(/toggleOption=\{\{/g) ?? []).length, 0);
+  assert.match(globalsCss, /\.session-activity-sidebar,\s*\.session-activity-panel \{\s*container-type: inline-size;/);
+  assert.match(globalsCss, /@container \(max-width: 299px\)/);
+  assert.match(globalsCss, /@container \(max-width: 259px\)[\s\S]*?grid-template-columns: minmax\(0, 1fr\) !important/);
+  assert.equal((source.match(/data-session-search-layout/g) ?? []).length, 2);
+  assert.equal((source.match(/data-session-search-expanded=\{searchExpanded \? "true" : "false"\}/g) ?? []).length, 2);
+  assert.match(source, /const searchExpanded = searchFocused \|\| searchQuery\.trim\(\)\.length > 0/);
+  assert.equal((source.match(/onFocus=\{\(\) => setSearchFocused\(true\)\}/g) ?? []).length, 2);
+  assert.equal((source.match(/onBlur=\{\(\) => setSearchFocused\(false\)\}/g) ?? []).length, 2);
+  const panelSearch = panel.slice(panel.indexOf("data-session-search-layout"), panel.indexOf("data-session-search-layout") + 900);
+  assert.match(panelSearch, /SessionActivityHideEmptyProjectsToggle checked=\{state\.hideEmptyProjects\}/);
+  const sidebar = source.slice(source.indexOf("export function SessionActivitySidebar"));
+  const sidebarSearch = sidebar.slice(sidebar.indexOf("data-session-search-layout"), sidebar.indexOf("data-session-search-layout") + 900);
+  assert.match(sidebarSearch, /SessionActivityHideEmptyProjectsToggle checked=\{filters\.hideEmptyProjects\}/);
   assert.match(source, /filters\.hideEmptyProjects && isProjectGroup/);
   assert.match(source, /sorted\.filter\(\(\[, items\]\) => items\.length > 0\)/);
-  const floatingSource = readFileSync(new URL("./ReaderFloatingSelect.tsx", import.meta.url), "utf8");
-  assert.match(floatingSource, /kind\?: "option" \| "group" \| "toggle"/);
-  assert.match(floatingSource, /if \(option\.kind === "toggle"\)/);
-  assert.match(floatingSource, /data-reader-floating-toggle/);
 });
 
 test("expanded recap renders body without repeating title", () => {
