@@ -27,6 +27,7 @@ const {
   filterCoveredAsyncStatusRuns,
   mergeAsyncStatusModelMetadata,
   sessionNavigationUrl,
+  openAsyncStatusSession,
 } = await jiti.import("./ExtensionWidgets.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 
@@ -319,6 +320,33 @@ test("renders a resolved child-session opener and preserves the current device c
     }),
   );
   assert.equal((html.match(/async-status-open-session/g) ?? []).length, 1);
+});
+
+test("uses in-app subagent navigation before the full-document fallback", () => {
+  const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const assigned = [];
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    writable: true,
+    value: {
+      location: {
+        href: "https://reader.test/?device=debian&session=parent&hl=task",
+        assign(value) { assigned.push(value); },
+      },
+    },
+  });
+  try {
+    const opened = [];
+    openAsyncStatusSession("child-session", (sessionId) => opened.push(sessionId));
+    assert.deepEqual(opened, ["child-session"]);
+    assert.deepEqual(assigned, []);
+
+    openAsyncStatusSession("child-session");
+    assert.deepEqual(assigned, ["/?device=debian&session=child-session"]);
+  } finally {
+    if (originalDescriptor) Object.defineProperty(globalThis, "window", originalDescriptor);
+    else delete globalThis.window;
+  }
 });
 
 test("distinguishes same-label workflow and step nodes without deduplicating them", () => {

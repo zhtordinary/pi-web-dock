@@ -17,6 +17,7 @@ const {
   sanitizeExtensionStatusText,
 } = await jiti.import("./ExtensionStatusBar.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const statusSource = await readFile(new URL("./ExtensionStatusBar.tsx", import.meta.url), "utf8");
 
 function renderStatusBar(props) {
   return renderToStaticMarkup(
@@ -104,6 +105,11 @@ test("renders widgets and status text in one footer", () => {
   assert.match(html, /extension-widget-triggers/);
   assert.match(html, /usage/);
   assert.match(html, /connected/);
+});
+
+test("forwards the in-app subagent opener to widgets", () => {
+  assert.match(statusSource, /onOpenSession\?: \(sessionId: string\) => void/);
+  assert.match(statusSource, /<ExtensionWidgets[\s\S]*onOpenSession=\{onOpenSession\}/);
 });
 
 test("custom footer replaces the regular status line but keeps widgets", () => {

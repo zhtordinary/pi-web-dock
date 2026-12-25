@@ -297,7 +297,11 @@ export function sessionNavigationUrl(currentHref: string, sessionId: string): st
   return `${target.pathname}${target.search}${target.hash}`;
 }
 
-function openAsyncStatusSession(sessionId: string): void {
+export function openAsyncStatusSession(sessionId: string, onOpenSession?: (sessionId: string) => void): void {
+  if (onOpenSession) {
+    onOpenSession(sessionId);
+    return;
+  }
   if (typeof window === "undefined") return;
   window.location.assign(sessionNavigationUrl(window.location.href, sessionId));
 }
@@ -434,6 +438,7 @@ function AsyncStatusStepView({
   path,
   sessionTargets,
   openSessionLabel,
+  onOpenSession,
 }: {
   step: AsyncStatusNode;
   fallbackAgent?: string;
@@ -442,6 +447,7 @@ function AsyncStatusStepView({
   path: readonly string[];
   sessionTargets: AsyncStatusSessionTargets;
   openSessionLabel: string;
+  onOpenSession?: (sessionId: string) => void;
 }) {
   const activity = step.activity;
   const sessionId = sessionTargets[asyncMetadataKey(runId, path)];
@@ -495,7 +501,7 @@ function AsyncStatusStepView({
             className="async-status-open-session"
             aria-label={openSessionLabel}
             title={openSessionLabel}
-            onClick={() => openAsyncStatusSession(sessionId)}
+            onClick={() => openAsyncStatusSession(sessionId, onOpenSession)}
           >
             <ExternalLink size={12} strokeWidth={1.8} aria-hidden="true" />
           </button>
@@ -529,6 +535,7 @@ function AsyncStatusStepView({
               path={[...path, child.id]}
               sessionTargets={sessionTargets}
               openSessionLabel={openSessionLabel}
+              onOpenSession={onOpenSession}
             />
           ))}
         </ul>
@@ -543,12 +550,14 @@ function AsyncStatusNodeView({
   nowMs,
   sessionTargets,
   openSessionLabel,
+  onOpenSession,
 }: {
   node: AsyncStatusNode;
   allowWorkflowTotal: boolean;
   nowMs: number;
   sessionTargets: AsyncStatusSessionTargets;
   openSessionLabel: string;
+  onOpenSession?: (sessionId: string) => void;
 }) {
   const activity = node.activity;
   const durationText = formatAsyncStatusDuration(node, nowMs);
@@ -603,6 +612,7 @@ function AsyncStatusNodeView({
               path={[child.id]}
               sessionTargets={sessionTargets}
               openSessionLabel={openSessionLabel}
+              onOpenSession={onOpenSession}
             />
           ))}
         </ul>
@@ -625,12 +635,14 @@ export function AsyncStatusSnapshotContent({
   childRootToWorkflow = {},
   sessionTargets = {},
   openSessionLabel = "Open sub-agent session",
+  onOpenSession,
 }: {
   snapshot: AsyncStatusSnapshot;
   modelMetadata?: AsyncStatusModelMetadata;
   childRootToWorkflow?: AsyncStatusChildRootCoverage;
   sessionTargets?: AsyncStatusSessionTargets;
   openSessionLabel?: string;
+  onOpenSession?: (sessionId: string) => void;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const runs = filterCoveredAsyncStatusRuns(snapshot, childRootToWorkflow);
@@ -660,6 +672,7 @@ export function AsyncStatusSnapshotContent({
               nowMs={nowMs}
               sessionTargets={sessionTargets}
               openSessionLabel={openSessionLabel}
+              onOpenSession={onOpenSession}
             />
           ))}
         </ul>
@@ -724,10 +737,12 @@ export function ExtensionWidgets({
   widgets,
   sessionId,
   remotePeer,
+  onOpenSession,
 }: {
   widgets: ExtensionWidgetItem[];
   sessionId?: string;
   remotePeer?: string;
+  onOpenSession?: (sessionId: string) => void;
 }) {
   const { t } = useI18n();
   const idPrefix = useId();
@@ -920,6 +935,7 @@ export function ExtensionWidgets({
                       childRootToWorkflow={childRootToWorkflow}
                       sessionTargets={sessionTargets}
                       openSessionLabel={t("subagent.open")}
+                      onOpenSession={onOpenSession}
                     />
                   ) : (
                     <pre className="extension-widget-content">

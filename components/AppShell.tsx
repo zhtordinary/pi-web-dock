@@ -2902,6 +2902,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
     }
     openRemoteSession({ ...resolvedDevice, online: true, lastSeenAt: new Date().toISOString() }, sessionId);
   }, [embeddedReaderMode, localDeviceId, openRemoteSession, readDeviceUrlCache]);
+  const handleOpenSubagentSession = useCallback((sessionId: string) => handleOpenRelatedSession(remoteSession?.device ?? { id: localDeviceId, name: localDeviceName }, sessionId), [handleOpenRelatedSession, localDeviceId, localDeviceName, remoteSession?.device]);
   // 嵌入页（大面板恒为全部设备）点异设备会话时，外层壳收到 open-session
   // 消息后切换 iframe 到该会话（session-only 嵌入）。
   useEffect(() => {
@@ -6110,6 +6111,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
       session={selectedSession}
       deviceName={localDeviceName ?? undefined}
       onOpenRelatedSession={handleOpenRelatedSession}
+      onOpenSubagentSession={handleOpenSubagentSession}
       sessionRunning={Boolean(selectedSession && runningSessionIds.has(selectedSession.id))}
       newSessionCwd={effectiveNewSessionCwd}
       newSessionSubprojectId={effectiveNewSessionSubprojectId}
@@ -7026,6 +7028,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
                       sessionRunning={Boolean(remoteSession.sessionInfo && remoteSession.sessionRunning)}
                       deviceName={remoteSession.device.name}
                       onOpenRelatedSession={handleOpenRelatedSession}
+                      onOpenSubagentSession={handleOpenSubagentSession}
                       remotePeer={remoteSession.device.id}
                       newSessionCwd={null}
                       newSessionDraftKey={null}
@@ -7066,6 +7069,7 @@ export function AppShell({ localDeviceId, localDeviceName }: { localDeviceId: st
                       key={remoteSession.draftInstanceKey ?? `new:${remoteSession.device.id}:${remoteSession.newSessionCwd ?? ""}:${remoteSession.newSessionSubprojectId ?? ""}:${remoteSession.newSessionSubprojectLabel ?? ""}:${remoteSession.newSessionContextSourceId ?? ""}`}
                       session={null}
                       deviceName={remoteSession.device.name}
+                      onOpenSubagentSession={handleOpenSubagentSession}
                       remotePeer={remoteSession.device.id}
                       newSessionCwd={remoteSession.newSessionCwd}
                       newSessionSubprojectId={remoteSession.newSessionSubprojectId ?? null}

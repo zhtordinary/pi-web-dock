@@ -134,6 +134,7 @@ interface Props {
    * owns the device name in the status bar; this is the in-chat label). */
   deviceName?: string;
   onOpenRelatedSession?: (device: { id: string; name: string; url?: string }, sessionId: string) => void;
+  onOpenSubagentSession?: (sessionId: string) => void;
   /** Full Monitor iframe delegates status sounds to its outer activity panel. */
   statusSoundOwner?: "chat" | "activity";
   /** Forked/subagent sessions never own user-facing sound or attention cues. */
@@ -590,7 +591,7 @@ function findQuoteHighlights(container: HTMLElement, quotes: QuoteContextItem[])
   return highlights;
 }
 
-export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, newSessionPrefill, newSessionDraftKey, onAgentEnd, onAgentError, onSessionInfoChanged, onAttentionNeeded, onSessionCreated, onSessionForked, restoreMessage, onRestoreMessageApplied, modelsRefreshKey, chatInputRef, onChatInputReady, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onRuntimeInspectionChange, onSystemPromptLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenSettings, onContextUsageChange, onOpenFile, onOpenRelatedSession, renderProbe, background = false, panel = false, initialPrompt, onInitialPromptConsumed, onSessionReady, highlightTerm = null, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, canPlaySound: canPlaySoundProp = () => false, unlockAudio, remotePeer, deviceName, statusSoundOwner = "chat", suppressStatusSounds = false, sidekickOpen, sidekickRightPanelOpen = false, onToggleSidekick, onCloseSidekickRightPanel, onSidekickCountChange, quoteSelectionEnabled: quoteSelectionEnabledProp, onSelectionToolbarChange }: Props) {
+export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionSubprojectId, newSessionContextSourceId, newSessionWorktreeBinding, newSessionPrefill, newSessionDraftKey, onAgentEnd, onAgentError, onSessionInfoChanged, onAttentionNeeded, onSessionCreated, onSessionForked, restoreMessage, onRestoreMessageApplied, modelsRefreshKey, chatInputRef, onChatInputReady, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onRuntimeInspectionChange, onSystemPromptLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenSettings, onContextUsageChange, onOpenFile, onOpenRelatedSession, onOpenSubagentSession, renderProbe, background = false, panel = false, initialPrompt, onInitialPromptConsumed, onSessionReady, highlightTerm = null, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, canPlaySound: canPlaySoundProp = () => false, unlockAudio, remotePeer, deviceName, statusSoundOwner = "chat", suppressStatusSounds = false, sidekickOpen, sidekickRightPanelOpen = false, onToggleSidekick, onCloseSidekickRightPanel, onSidekickCountChange, quoteSelectionEnabled: quoteSelectionEnabledProp, onSelectionToolbarChange }: Props) {
   renderProbe?.("ChatWindow");
   const { t } = useI18n();
   useChatAppearance();
@@ -3215,9 +3216,9 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
         )}
         {chatInputElement}
         {extensionFooter !== null ? (
-          <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} footer={extensionFooter} sessionId={session?.id} remotePeer={remotePeer} onFooterResize={resizeExtensionFooter} footerResizeRevision={extensionFooterResizeRevision} />
+          <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} footer={extensionFooter} sessionId={session?.id} remotePeer={remotePeer} onOpenSession={onOpenSubagentSession} onFooterResize={resizeExtensionFooter} footerResizeRevision={extensionFooterResizeRevision} />
         ) : (
-          <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} sessionId={session?.id} remotePeer={remotePeer} />
+          <ExtensionStatusBar statuses={extensionStatuses} widgets={extensionWidgets} sessionId={session?.id} remotePeer={remotePeer} onOpenSession={onOpenSubagentSession} />
         )}
         {forkPickerOpen && (
           <DirectoryPicker

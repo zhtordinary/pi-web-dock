@@ -1501,7 +1501,7 @@ test("aggregate remote new sessions stay in the outer ChatWindow", () => {
 
 test("remote ChatWindow keeps extension status shelf visible", () => {
   assert.equal((chatWindow.match(/!remotePeer && <ExtensionStatusBar/g) ?? []).length, 0);
-  assert.equal((chatWindow.match(/<ExtensionStatusBar statuses=\{extensionStatuses\} widgets=\{extensionWidgets\} sessionId=\{session\?\.id\} remotePeer=\{remotePeer\} \/>/g) ?? []).length, 1, "the shared composer renders one shelf for local and remote sessions");
+  assert.equal((chatWindow.match(/<ExtensionStatusBar statuses=\{extensionStatuses\} widgets=\{extensionWidgets\} sessionId=\{session\?\.id\} remotePeer=\{remotePeer\} onOpenSession=\{onOpenSubagentSession\} \/>/g) ?? []).length, 1, "the shared composer renders one shelf for local and remote sessions");
 });
 
 test("reader mode keeps only the target file explorer in aggregate activity mode", () => {

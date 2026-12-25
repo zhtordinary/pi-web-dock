@@ -44,3 +44,8 @@ test("chat renders the extension header and forwards a custom footer", () => {
   assert.match(source, /<ExtensionStatusBar statuses=\{extensionStatuses\} widgets=\{extensionWidgets\} footer=\{extensionFooter\}/);
   assert.match(source, /extensionFooter !== null/);
 });
+
+test("chat forwards the shell-owned subagent opener to the shared status shelf", () => {
+  assert.match(source, /onOpenSubagentSession\?: \(sessionId: string\) => void/);
+  assert.equal((source.match(/onOpenSession=\{onOpenSubagentSession\}/g) ?? []).length, 2);
+});

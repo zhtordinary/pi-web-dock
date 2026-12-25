@@ -65,6 +65,7 @@ export function ExtensionStatusBar({
   footer = null,
   sessionId,
   remotePeer,
+  onOpenSession,
   onFooterResize,
   footerResizeRevision,
 }: {
@@ -73,6 +74,7 @@ export function ExtensionStatusBar({
   footer?: string[] | null;
   sessionId?: string;
   remotePeer?: string;
+  onOpenSession?: (sessionId: string) => void;
   onFooterResize?: (columns: number) => void;
   footerResizeRevision?: number;
 }) {
@@ -88,7 +90,7 @@ export function ExtensionStatusBar({
     <div
       className={`extension-status-shelf${visibleWidgets.length > 0 ? " has-widgets" : ""}${statuses.length > 0 ? " has-status" : ""}${footerText ? " has-footer" : ""}`}
     >
-      {visibleWidgets.length > 0 && <ExtensionWidgets widgets={visibleWidgets} sessionId={sessionId} remotePeer={remotePeer} />}
+      {visibleWidgets.length > 0 && <ExtensionWidgets widgets={visibleWidgets} sessionId={sessionId} remotePeer={remotePeer} onOpenSession={onOpenSession} />}
       {statuses.length > 0 && !hasCustomFooter && (
         <div role="status" className="extension-status-line" aria-label={plainStatusLine} title={plainStatusLine}>
           <span className="extension-status-text"><AnsiText text={statusLine} /></span>

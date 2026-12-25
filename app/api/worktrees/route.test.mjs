@@ -357,16 +357,18 @@ test("GET associates hidden, categorized and archived sessions until their files
     return new Map(rows.map((row) => [row.id, row]));
   };
   const waitForRows = async (matches) => {
-    let rows;
-    for (let attempt = 0; attempt < 100; attempt++) {
+    let rows, lastError;
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
       try {
         rows = await readRows();
         if (matches(rows)) return rows;
       } catch (error) {
-        if (attempt === 99) throw error;
+        lastError = error;
       }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
+    if (lastError) throw lastError;
     return rows;
   };
   const expectedIds = ["project-hidden", "session-hidden", "favorite", "completed", "archived-hidden", "moved", "vanished", "live-moved", "live-vanished", "live-new"].sort();

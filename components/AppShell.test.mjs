@@ -267,6 +267,16 @@ test("session selection closes an open Talk Map before navigation", () => {
   assert.match(source.slice(activityStart, activityEnd), /closeTalkMap\(\)/);
 });
 
+test("subagent widget navigation reuses the current session route", () => {
+  const start = source.indexOf("const handleOpenSubagentSession");
+  const end = source.indexOf("// 嵌入页（大面板恒为全部设备）", start);
+  assert.ok(start >= 0 && end > start);
+  const handler = source.slice(start, end);
+  assert.match(handler, /remoteSession\?\.device \?\? \{ id: localDeviceId, name: localDeviceName \}/);
+  assert.match(handler, /handleOpenRelatedSession\(remoteSession\?\.device \?\? \{ id: localDeviceId, name: localDeviceName \}, sessionId\)/);
+  assert.equal((source.match(/onOpenSubagentSession=\{handleOpenSubagentSession\}/g) ?? []).length, 3);
+});
+
 test("session search updates highlight when clicking current session", () => {
   const start = source.indexOf("const handleSelectSession");
   const end = source.indexOf("const handleNewSession", start);
