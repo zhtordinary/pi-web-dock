@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { join, relative, sep } from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
 
@@ -26,7 +26,7 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   fs.writeFileSync(join(repo, "README.md"), "fixture\n");
   execFileSync("git", ["-C", repo, "add", "README.md"]);
   execFileSync("git", ["-C", repo, "commit", "-m", "fixture"]);
-  const physicalRepo = fs.realpathSync(repo);
+  const physicalRepo = fs.realpathSync.native(repo);
   process.env.PI_CODING_AGENT_DIR = agent;
   process.env.PI_WEB_FAVORITES_FILE = join(root, "favorites.json");
   process.env.PI_WEB_SESSION_CATEGORIES_FILE = join(root, "categories.json");
@@ -119,14 +119,17 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   ({ resetSessionScanIndexForTests } = scanner);
   const response = () => GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1`));
   const read = async () => {
+    let paths = [];
     for (let attempt = 0; attempt < 150; attempt++) {
       const result = await response();
       assert.equal(result.status, 200);
-      const worktree = (await result.json()).graph.worktrees.find((item) => item.path === physicalRepo);
+      const worktrees = (await result.json()).graph.worktrees;
+      paths = worktrees.map((item) => item.path);
+      const worktree = worktrees.find((item) => relative(fs.realpathSync.native(item.path), physicalRepo) === "");
       if (worktree) return worktree.associatedSessions;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    assert.fail("registered worktree did not appear");
+    assert.fail(`registered worktree did not appear: expected ${physicalRepo}, observed ${JSON.stringify(paths)}`);
   };
   assert.equal((await response()).status, 500, "an unavailable watcher fails closed");
   for (let attempt = 0; attempt < 150 && failedWatchers < 2; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));

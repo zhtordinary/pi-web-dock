@@ -128,7 +128,11 @@ for (const { count, strict } of [{ count: 80, strict: false }, { count: 320, str
     lastRecap: { title: `标题 ${index}`, recap: `摘要 ${index}`, tasks: [], completedAt: 1 },
   }));
   const body = { scope: "all", device, devices: [device], sessions, knownProjects: [], subprojects: [], subprojectSortSettings: [] };
-  const historyPage = (sessionId, older) => ({ kind: "window", sessionId, leafId: "answer", revision: "v1", totalMessages: 4, firstUserEntryId: "old-question", lastUserEntryId: "question", nodeCount: 2, nodeOffset: older ? 0 : 1, before: older ? null : "question", after: older ? "question" : null, coverage: { start: older, end: !older }, items: older ? [
+  const historyNodes = [
+    { entryId: "old-question", orderKey: [0, 1, 0], nodeIndex: 0, messageIndex: 0, kind: "question", questionIndex: 0, preview: "earlier question" },
+    { entryId: "question", orderKey: [2, 1, 2], nodeIndex: 1, messageIndex: 2, kind: "question", questionIndex: 1, preview: "synthetic question" },
+  ];
+  const historyPage = (sessionId, older) => ({ kind: "window", sessionId, leafId: "answer", revision: "v1", totalMessages: 4, firstUserEntryId: "old-question", lastUserEntryId: "question", nodeCount: historyNodes.length, nodeOffset: older ? 0 : 1, before: older ? null : "question", after: older ? "question" : null, coverage: { start: older, end: !older }, items: older ? [
     { entryId: "old-question", orderKey: [0, 1, 0], role: "user", sourceType: "message", messageIndex: 0, turnAnchor: { entryId: "old-question", messageIndex: 0, questionIndex: 0, preview: "earlier question" }, message: { role: "user", content: "earlier question" }, contentState: "full", process: false, toolCallCount: 0, deferred: [] },
     { entryId: "old-answer", orderKey: [1, 1, 1], role: "assistant", sourceType: "message", messageIndex: 1, turnAnchor: null, message: { role: "assistant", content: [{ type: "text", text: "earlier answer" }], provider: "fixture", model: "fixture", stopReason: "stop" }, contentState: "full", process: false, toolCallCount: 0, deferred: [] },
   ] : [
@@ -149,7 +153,7 @@ for (const { count, strict } of [{ count: 80, strict: false }, { count: 320, str
       const history = url.match(/\/sessions\/([^/?]+)\/history\?/);
       const params = new URL(url, "http://reader.test").searchParams;
       const result = history && params.get("mode") === "index"
-        ? { kind: "index", sessionId: history[1], leafId: "answer", revision: "v1", nodes: [], offset: 0, total: 0, totalMessages: 4, before: null, after: null }
+        ? { kind: "index", sessionId: history[1], leafId: "answer", revision: "v1", nodes: historyNodes, offset: 0, total: historyNodes.length, totalMessages: 4, before: null, after: null }
         : history ? historyPage(history[1], params.has("before")) : url.startsWith("/api/session-runs") ? body : {};
       return { ok: true, status: 200, json: async () => result };
     },
@@ -212,10 +216,12 @@ for (const { count, strict } of [{ count: 80, strict: false }, { count: 320, str
     while (Date.now() < sentinelDeadline) {
       sentinel = document.querySelector('[data-history-sentinel="earlier"]');
       observer = observers.find((value) => value.targets.has(sentinel));
-      if (observer) break;
+      if (observer && document.querySelectorAll("[data-minimap-node-index]").length === historyNodes.length) break;
       await React.act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
     }
     assert.ok(observer && sentinel, "the previous-page sentinel is observed");
+    assert.ok(requests.some((url) => url.includes("mode=index")), "the history index is requested");
+    assert.deepEqual([...document.querySelectorAll("[data-minimap-node-index]")].map((node) => Number(node.dataset.minimapNodeIndex)), historyNodes.map((node) => node.nodeIndex), "the minimap renders both index nodes");
     await React.act(async () => { observer.callback([{ target: sentinel, isIntersecting: true }], observer); await new Promise((resolve) => setTimeout(resolve, 0)); });
     for (let attempt = 0; attempt < 50 && !document.querySelector('[data-entry-id="old-answer"]') && !errors.length; attempt += 1) {
       await React.act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
