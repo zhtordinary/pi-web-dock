@@ -599,7 +599,9 @@ export function getHistoryWindow(projection: HistoryProjection, options: History
   const rangeEnd = end;
   const makePage = (): HistoryWindowPage => makePageFrom(slices, rangeEnd);
   let page = makePage();
-  while (byteLength(page) > HISTORY_PAGE_BYTES && slices.length > 1) {
+  for (;;) {
+    if (byteLength(page) <= HISTORY_PAGE_BYTES) return page;
+    if (slices.length <= 1) break;
     let removeEnd = range || options.after !== undefined;
     if (target !== undefined) {
       const first = slices[0], last = slices.at(-1)!;
@@ -608,13 +610,12 @@ export function getHistoryWindow(projection: HistoryProjection, options: History
     if (removeEnd) slices.pop(); else slices.shift();
     page = makePage();
   }
-  if (byteLength(page) > HISTORY_PAGE_BYTES) {
-    for (const slice of slices) for (const item of slice.items) {
-      if (item.message && !item.deferred.length) Object.assign(item, deferredMessage(item.message, item.contentState === "answer" ? "answer" : "message"));
-    }
-    page = makePage();
+  for (const slice of slices) for (const item of slice.items) {
+    if (item.message && !item.deferred.length) Object.assign(item, deferredMessage(item.message, item.contentState === "answer" ? "answer" : "message"));
   }
-  if (byteLength(page) > HISTORY_PAGE_BYTES && slices[0]?.items.length > 1) {
+  page = makePage();
+  if (slices[0]?.items.length > 1) {
+    if (byteLength(page) <= HISTORY_PAGE_BYTES) return page;
     const slice = slices[0], all = slice.items;
     const focus = target === undefined ? 0 : Math.max(0, all.findIndex(item => item.messageIndex! >= target));
     const take = (count: number) => {

@@ -39,6 +39,7 @@ const MEMBERS = {
   McpServerConnection: { module: "mcpRuntime", kind: "class" },
   createDefaultTransport: { module: "mcpRuntime", kind: "function" },
   StdioTransport: { module: "mcpClient", kind: "class" },
+  McpConnectionClosedError: { module: "mcpClient", kind: "class" },
   loadMcpConfig: { module: "mcpConfig", kind: "function" },
   addMcpServerConfig: { module: "mcpConfig", kind: "function" },
   updateMcpServerConfig: { module: "mcpConfig", kind: "function" },
@@ -208,6 +209,8 @@ export interface PiSdkInternals {
   createDefaultTransport: McpTransportFactory;
   /** The class the SDK's `McpServerConnection` recognizes as a stdio transport. */
   StdioTransport: new (options: StdioTransportOptions) => StdioTransport;
+  /** The connection-lost error class used by the same pi-mcp copy. */
+  McpConnectionClosedError: new (message?: string) => Error;
   loadMcpConfig: (options: { agentDir: string; cwd: string; projectTrusted: boolean }) => LoadedMcpConfig;
   /** Returns true when an entry with the same name was replaced. */
   addMcpServerConfig: (path: string, name: string, config: McpServerConfig) => boolean;

@@ -5,7 +5,7 @@ import {
   buildSessionContext as piBuildSessionContext,
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync, type BigIntStats } from "fs";
 import { basename, isAbsolute, join, normalize as normalizePath, relative, resolve as resolvePath, sep } from "path";
 import { getPiSessionRoots } from "./session-archive";
 import { pruneOrphanedSubprojectAssignments } from "./subproject-state";
@@ -195,14 +195,14 @@ function resolveCandidateParentPath(parentId: string, childPath?: string): strin
   return undefined;
 }
 
-function readExternalParentInfo(parentPath: string): ExternalParentInfo | null {
+function readExternalParentInfo(parentPath: string, parentId: string): ExternalParentInfo | null {
   let header: SessionHeader | null = null;
   try {
     header = readSessionHeader(parentPath);
   } catch {
     return null;
   }
-  if (!header) return null;
+  if (!header || header.id !== parentId) return null;
 
   let nextParentId: string | undefined;
   try {
@@ -248,26 +248,36 @@ function projectMetadataFields(project: ProjectInfo | undefined): Partial<Sessio
   };
 }
 
-export async function attachSessionProjectInfo(sessions: SessionInfo[], projectSessionIds?: ReadonlySet<string>): Promise<SessionInfo[]> {
+export async function attachSessionProjectInfo(sessions: SessionInfo[], projectSessionIds?: ReadonlySet<string>, identityRead?: SessionIdentityRead): Promise<SessionInfo[]> {
   const targetSessions = projectSessionIds
     ? sessions.filter((session) => projectSessionIds.has(session.id))
     : sessions;
   const byId = new Map(sessions.map((session) => [session.id, session]));
-  const externalParents = new Map<string, ExternalParentInfo | null>();
+  const externalParents = new Map<string, ExternalParentInfo>();
+  const fallbackPaths = new Map<string, Promise<string | null>>();
 
   const lookupExternalParent = async (parentId: string, childPath?: string): Promise<ExternalParentInfo | null> => {
-    if (externalParents.has(parentId)) return externalParents.get(parentId)!;
-    let parentPath: string | undefined;
+    const cached = externalParents.get(parentId);
+    if (cached) return cached;
     try {
-      parentPath = resolveCandidateParentPath(parentId, childPath)
-        ?? (await resolveSessionPathReadOnly(parentId))
-        ?? undefined;
+      let parentPath = resolveCandidateParentPath(parentId, childPath);
+      if (!parentPath) {
+        let pending = fallbackPaths.get(parentId);
+        if (!pending) {
+          pending = identityRead ? identityRead.resolvePath(parentId) : resolveSessionPathReadOnly(parentId);
+          fallbackPaths.set(parentId, pending);
+        }
+        parentPath = (await pending) ?? undefined;
+      }
+      if (!parentPath) return null;
+      const resolved = externalParents.get(parentId);
+      if (resolved?.path === parentPath) return resolved;
+      const info = identityRead ? identityRead.readParent(parentPath, parentId) : readExternalParentInfo(parentPath, parentId);
+      if (info) externalParents.set(parentId, info);
+      return info;
     } catch {
-      parentPath = undefined;
+      return null;
     }
-    const info = parentPath ? readExternalParentInfo(parentPath) : null;
-    externalParents.set(parentId, info);
-    return info;
   };
 
   const resolveHiddenAncestorCwd = async (session: SessionInfo): Promise<string | undefined> => {
@@ -749,7 +759,7 @@ function piSubagentRelation(
   return detectPiSubagentRelation(childPath, firstMessage, parentSessionPath, parentSessionId);
 }
 
-export function buildScannedSessionList(scanned: ScannedSessionInfo[], archived = false, projectSessionIds?: ReadonlySet<string>): Promise<SessionInfo[]> {
+export function buildScannedSessionList(scanned: ScannedSessionInfo[], archived = false, projectSessionIds?: ReadonlySet<string>, identityRead?: SessionIdentityRead): Promise<SessionInfo[]> {
   const pathToId = new Map<string, string>();
   for (const session of scanned) pathToId.set(sessionPathKey(session.path), session.id);
   const parentLookupCache = new Map<string, string | null>();
@@ -795,7 +805,7 @@ export function buildScannedSessionList(scanned: ScannedSessionInfo[], archived 
       ...(item.detailsPending ? { detailsPending: true } : {}),
     };
   });
-  return attachSessionProjectInfo(sessions, projectSessionIds);
+  return attachSessionProjectInfo(sessions, projectSessionIds, identityRead);
 }
 
 async function loadAllSessions(projectSessionIds?: ReadonlySet<string>): Promise<SessionInfo[]> {
@@ -956,7 +966,7 @@ export class SessionInventoryError extends Error {
   }
 }
 
-export async function readSessionCatalogRows(archived: boolean, options: SessionListOptions) {
+export async function readSessionCatalogRows(archived: boolean, options: SessionListOptions, identityRead?: SessionIdentityRead) {
   const version = getSessionInventoryVersion();
   const sessionsDir = archived ? getPiSessionRoots().archivedSessionsDir : undefined;
   // Catalog reads can share one scan even when they enrich different projects.
@@ -967,7 +977,7 @@ export async function readSessionCatalogRows(archived: boolean, options: Session
     if (ids.has(id)) throw new SessionPathConflictError(id);
     ids.add(id);
   }
-  const sessions = await buildScannedSessionList(scan.rows, archived, options.projectSessionIds);
+  const sessions = await buildScannedSessionList(scan.rows, archived, options.projectSessionIds, identityRead);
   return {
     sessions,
     activity: scan.activity,
@@ -1207,13 +1217,10 @@ function getCachedSessionPath(sessionId: string, archived?: boolean): string | u
   return currentCachedPath(getPathCache().get(sessionId), scope, sessionId);
 }
 
-export async function readSessionIdentityLookup(archived: boolean, requireComplete = true) {
-  const version = getSessionInventoryVersion();
+async function collectSessionIdentities(archived: boolean, requireComplete: boolean) {
   const { sessionsDir, archivedSessionsDir } = getPiSessionRoots();
   const scan = await readSessionScan({ sessionsDir: archived ? archivedSessionsDir : sessionsDir, readOnly: true, deferDetails: true });
   if (requireComplete && !scan.identityComplete) throw new SessionInventoryError("unavailable");
-  const current = await scan.isCurrent();
-  if (!current || getSessionInventoryVersion() !== version) throw new SessionInventoryError("changed");
   const byId = new Map<string, ScannedSessionIdentity | null>();
   for (const row of scan.identities.values()) byId.set(row.id, byId.has(row.id) ? null : row);
   return {
@@ -1224,6 +1231,78 @@ export async function readSessionIdentityLookup(archived: boolean, requireComple
       return row;
     },
     isCurrent: scan.isCurrent,
+  };
+}
+
+export async function readSessionIdentityLookup(archived: boolean, requireComplete = true) {
+  const version = getSessionInventoryVersion();
+  const lookup = await collectSessionIdentities(archived, requireComplete);
+  if (!await lookup.isCurrent() || getSessionInventoryVersion() !== version) throw new SessionInventoryError("changed");
+  return lookup;
+}
+
+type SessionIdentityRead = ReturnType<typeof createSessionIdentityRead>;
+
+function sameParentFile(a: BigIntStats, b: BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+/** One activity response attempt: share the inventory, but verify after both roots and all enrichment have settled. */
+export function createSessionIdentityRead() {
+  type Lookup = Awaited<ReturnType<typeof collectSessionIdentities>>;
+  const version = getSessionInventoryVersion();
+  let active: Promise<Lookup> | undefined;
+  let archived: Promise<Lookup> | undefined;
+  const used = new Set<Lookup>();
+  const parents = new Map<string, { id: string; stat: BigIntStats; info: ExternalParentInfo }>();
+  let parentChanged = false;
+  return {
+    async readArchived() {
+      const lookup = await (archived ??= collectSessionIdentities(true, true));
+      used.add(lookup);
+      return lookup;
+    },
+    async resolvePath(id: string) {
+      if (!SESSION_ID_PATTERN.test(id)) return null;
+      const [a, b] = await Promise.all([active ??= collectSessionIdentities(false, true), archived ??= collectSessionIdentities(true, true)]);
+      used.add(a);
+      used.add(b);
+      const foundActive = a.find(id), foundArchived = b.find(id);
+      if (foundActive && foundArchived) throw new SessionPathConflictError(id);
+      return foundActive?.path ?? foundArchived?.path ?? null;
+    },
+    readParent(path: string, id: string): ExternalParentInfo | null {
+      const seen = parents.get(path);
+      if (seen?.id === id) return seen.info;
+      try {
+        const stat = statSync(path, { bigint: true });
+        const info = !seen && stat.isFile() ? readExternalParentInfo(path, id) : null;
+        if (info && sameParentFile(stat, statSync(path, { bigint: true }))) {
+          parents.set(path, { id, stat, info });
+          return info;
+        }
+      } catch { /* The path was already resolved; failure here means the view may have changed. */ }
+      parentChanged = true;
+      return null;
+    },
+    async verify(verifyCatalog: () => Promise<void>) {
+      if (parentChanged) throw new SessionInventoryError("changed");
+      if (used.size === 0 && parents.size === 0) return verifyCatalog();
+      const [current] = await Promise.all([Promise.all([...used].map(lookup => lookup.isCurrent())), verifyCatalog()]);
+      if (!current.every(Boolean) || getSessionInventoryVersion() !== version) throw new SessionInventoryError("changed");
+      for (const [path, { id, stat: before, info }] of parents) {
+        try {
+          const stat = statSync(path, { bigint: true });
+          if (stat.isFile() && stat.dev === before.dev && stat.ino === before.ino) {
+            if (sameParentFile(stat, before)) continue;
+            // A normal message append need not invalidate an unchanged project lineage.
+            const fresh = readExternalParentInfo(path, id);
+            if (fresh && fresh.cwd === info.cwd && fresh.parentId === info.parentId && sameParentFile(stat, statSync(path, { bigint: true }))) continue;
+          }
+        } catch { /* Missing or unreadable parents invalidate the response. */ }
+        throw new SessionInventoryError("changed");
+      }
+    },
   };
 }
 
@@ -1516,8 +1595,7 @@ export function readSessionHeader(filePath: string): SessionHeader | null {
 }
 
 /**
- * Resolve one explicitly requested session without scanning active or archived
- * session directories. The returned row is intentionally bounded metadata;
+ * Resolve one explicitly requested session and return bounded metadata;
  * the detail route remains the authority for complete stats and relationships.
  */
 export async function readSessionInfoReadOnly(sessionId: string): Promise<SessionInfo | null> {

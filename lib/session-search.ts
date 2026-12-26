@@ -369,6 +369,8 @@ async function readSearchSurface(filePath: string, signal?: AbortSignal): Promis
   } catch {
     return surface;
   }
+  // A concurrent reader may have filled this path while we awaited I/O. Keep its entry and charge it only once.
+  if (searchCache.has(filePath)) return surface;
   if (!surface.incomplete && surface.chars <= SEARCH_CACHE_MAX_CHARS && Object.entries(stamp).every(([key, value]) => after[key as keyof typeof stamp] === value)) {
     while (searchCache.size >= SEARCH_CACHE_MAX_ENTRIES || searchCacheChars + surface.chars > SEARCH_CACHE_MAX_CHARS) {
       const oldest = searchCache.entries().next().value as [string, SearchCacheEntry] | undefined;

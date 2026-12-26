@@ -58,6 +58,7 @@ function fixture({ versioned = false, failedMetadata, withProject = false, sessi
     "@/lib/session-list-payload": { compactSessionListInfo },
     "@/lib/session-list-scanner": { recordScannedSessionActivityMetadata: () => {} },
     "@/lib/session-reader": {
+      createSessionIdentityRead: () => ({ verify: verifyCatalog => verifyCatalog() }),
       readSessionCatalogRows: async (archived, options) => {
         listOptions.push(options);
         if (!archived && onListAll) await onListAll();
@@ -78,8 +79,8 @@ function fixture({ versioned = false, failedMetadata, withProject = false, sessi
     "@/lib/rpc-manager": { restorePersistedQuestionAnalysisJobs: () => { restores += 1; },
       getRpcSession: () => undefined, getRpcSessionInfos: () => [], getRunningRpcSessionIds: () => [], getWaitingForUserRpcSessionIds: () => [], getWaitingForUserRequests: () => [] },
     "@/lib/project-identity": {projectIdentityKey:p=>p, getProjectIdentity:p=>({key:p,label:p})}, "@/lib/worktree": { peekProject: () => ({ isGit: false }) }, "@/lib/known-projects": { listKnownProjects: () => withProject ? [{path:"/private",addedAt:"fixture"}] : [] },
-    "@/lib/session-activity": { getSessionRunRecords: () => [], listPersistedUnattendedStates: () => [] }, "@/lib/session-activity-status": { shouldShowRetryingStatus: () => false },
-    "@/lib/subagent-activity": { getSubagentActivityForSessions: () => new Map() },
+    "@/lib/session-activity": { readSessionActivitySnapshot: () => ({ records: [], unattendedSessionIds: new Set() }) }, "@/lib/session-activity-status": { shouldShowRetryingStatus: () => false },
+    "@/lib/subagent-activity": { readSubagentActivitySnapshot: () => [], getSubagentActivityForSessions: () => new Map() },
     "@/lib/hidden-state": { isHiddenInState, readHiddenState: () => {if(failedMetadata === "hidden")throw new Error("corrupt hidden");return {...emptyState(), sessions: hiddenSessions, projects: hiddenProjects}} }, "@/lib/favorite-state": { readFavoriteState: () => {if(failedMetadata === "favorites")throw new Error("corrupt favorites");return {...emptyState(), sessions: favoriteSessions}} },
     "@/lib/viewed-state": { readViewedState: () => ({}) },
     "@/lib/subproject-state": { applySubprojectAssignments: (sessions) => sessions, listSubprojects: () => [], listSubprojectSortSettings: () => [] },
@@ -282,7 +283,7 @@ test("session-runs overlaps peer fetches with local assembly, shares in-flight p
   let localDone = false;
   let failPeer = false;
   const f = fixture({
-    peerUrl: "https://peer.tail.ts.net:30143",
+    peerUrl: "https://peer.example.test:30143",
     boundPort: "30142",
     onListAll: async () => {
       if (localGate) await localGate;
@@ -302,14 +303,14 @@ test("session-runs overlaps peer fetches with local assembly, shares in-flight p
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(peerStartedBeforeLocalResolved, true, "peer fetch must start before local assembly completes");
   assert.equal(f.fetches.length, 1, "concurrent callers must share one in-flight peer fetch");
-  assert.match(f.fetches[0], /^https:\/\/peer\.tail\.ts\.net:30144\/api\/session-runs\?/, "preview channel must query peer preview :30144");
+  assert.match(f.fetches[0], /^https:\/\/peer\.example\.test:30144\/api\/session-runs\?/, "preview channel must query peer preview :30144");
   releaseLocal();
   localGate = null;
   finishPeer();
   const [r1, r2] = await Promise.all([firstReq, secondReq]);
   const b1 = await r1.json();
   assert.equal(r2.status, 200);
-  assert.equal(b1.devices.find((d) => d.id === "peer").url, "https://peer.tail.ts.net:30143", "response keeps configured peer url");
+  assert.equal(b1.devices.find((d) => d.id === "peer").url, "https://peer.example.test:30143", "response keeps configured peer url");
 
   // Failure cooldown prevents generic refresh=1 polls from re-stalling, while force=1 or targeted refresh=<peer> re-probes.
   releasePeer = null;

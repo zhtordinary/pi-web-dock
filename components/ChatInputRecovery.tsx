@@ -42,7 +42,7 @@ export function ChatInputRecoveryStatus({
           </span>
         </div>
       )}
-      {continueUi && continueUi.kind !== "idle" && !retryInfo && continueUi.errorText && (
+      {continueUi && continueUi.kind !== "idle" && continueUi.kind !== "running" && !retryInfo && continueUi.errorText && (
         <div
           role="alert"
           aria-live="polite"

@@ -1,4 +1,4 @@
-import { isHidden } from "./hidden-state";
+import { isHiddenInState, readHiddenState } from "./hidden-state";
 import { localDeviceIdentity, readActivityConfig } from "./activity-peers";
 import type { SessionInfo } from "./types";
 
@@ -14,11 +14,15 @@ export function localDeviceId(): string {
  */
 export function filterHiddenSessions(sessions: SessionInfo[]): SessionInfo[] {
   const deviceId = localDeviceId();
-  return sessions.filter((session) => !isHidden(deviceId, session.id, session.projectRoot ?? session.cwd, session.archived));
+  if (!sessions.length) return [];
+  const state = readHiddenState();
+  return sessions.filter((session) => !isHiddenInState(state, deviceId, session.id, session.projectRoot ?? session.cwd, session.archived));
 }
 
 /** 与 filterHiddenSessions 互逆：只保留被会话/项目/设备标记收纳的条目。 */
 export function selectHiddenSessions(sessions: SessionInfo[]): SessionInfo[] {
   const deviceId = localDeviceId();
-  return sessions.filter((session) => isHidden(deviceId, session.id, session.projectRoot ?? session.cwd, session.archived));
+  if (!sessions.length) return [];
+  const state = readHiddenState();
+  return sessions.filter((session) => isHiddenInState(state, deviceId, session.id, session.projectRoot ?? session.cwd, session.archived));
 }

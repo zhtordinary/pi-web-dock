@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, type BigIntStats } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { SubagentTerminalState } from "./session-activity-types.ts";
@@ -57,28 +57,60 @@ function asyncRunRoot(): string {
   return join(configured ? resolve(configured) : join(tmpdir(), `pi-subagents-${tempScopeId()}`), "async-subagent-runs");
 }
 
-function samePath(left: string, right: string): boolean {
-  try {
-    const a = resolve(left);
-    const b = resolve(right);
-    return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
-  } catch {
-    return left === right;
-  }
+function ownerPath(path: string): string {
+  const absolute = resolve(path);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
 }
 
-function sessionForOwner(owner: string, sessions: readonly SubagentSessionIdentity[]): SubagentSessionIdentity | undefined {
-  return sessions.find((session) => session.id === owner || session.path === owner || samePath(session.path, owner)
-    || (basename(owner) === basename(session.path) && basename(owner).endsWith(`_${session.id}.jsonl`)));
+function parseStatus(text: string): RawSubagentStatus | undefined {
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { return undefined; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const raw = parsed as RawSubagentStatus;
+  const { sessionId, sessionFile, state, activityState, currentTool, pid, startedAt, endedAt, lastUpdate } = raw;
+  // Historical result payloads can be large; the observation only needs status fields.
+  return { sessionId, sessionFile, state, activityState, currentTool, pid, startedAt, endedAt, lastUpdate,
+    processTerminal: { state: raw.processTerminal?.state },
+    steps: statusSteps(raw).map(({ sessionFile, status, activityState, currentTool }) => ({ sessionFile, status, activityState, currentTool })),
+  };
 }
 
-function readStatus(path: string): RawSubagentStatus | undefined {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as RawSubagentStatus : undefined;
-  } catch {
-    return undefined;
+function sameStatusFile(a: BigIntStats, b: BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+type ParsedStatus = { stat: BigIntStats; status?: RawSubagentStatus };
+
+function readStatus(path: string, observe: boolean, cached?: ParsedStatus): ParsedStatus | undefined {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let stat;
+    try {
+      stat = lstatSync(path, { bigint: true });
+      if (!stat.isFile()) {
+        if (attempt === 0) return;
+        continue;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (attempt === 0) return;
+      continue;
+    }
+    if (cached && sameStatusFile(cached.stat, stat)) return cached;
+    try {
+      if (!observe) return { stat, status: parseStatus(readFileSync(path, "utf8")) };
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        if (!sameStatusFile(stat, fstatSync(fd, { bigint: true }))) continue;
+        const text = readFileSync(fd, "utf8");
+        if (sameStatusFile(stat, lstatSync(path, { bigint: true }))) return { stat, status: parseStatus(text) };
+      } finally { closeSync(fd); }
+    } catch (error) {
+      if (!observe) return;
+      if (!["ENOENT", "ENOTDIR", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    }
   }
+  // A sibling's execution snapshot can authorize worktree removal; a racing file isn't idle.
+  throw Object.assign(new Error("Subagent status changed during observation"), { code: "EAGAIN" });
 }
 
 function liveState(value: unknown): boolean {
@@ -161,37 +193,52 @@ interface StatusEntry {
   status: RawSubagentStatus;
 }
 
-function readStatusEntries(): StatusEntry[] {
+let parsedStatuses: { root: string; entries: Map<string, ParsedStatus> } | undefined;
+
+function readStatusEntries(cache = false): StatusEntry[] {
   const root = asyncRunRoot();
+  const previous = cache && parsedStatuses?.root === root ? parsedStatuses.entries : undefined;
+  const next = cache ? new Map<string, ParsedStatus>() : undefined;
   let entries;
   try { entries = readdirSync(root, { withFileTypes: true }); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (cache) parsedStatuses = undefined;
+    return [];
   }
   const result: StatusEntry[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     const path = join(root, entry.name, "status.json");
-    try {
-      const stat = lstatSync(path);
-      if (!stat.isFile() || stat.isSymbolicLink()) continue;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
-    }
-    const status = readStatus(path);
+    const parsed = readStatus(path, cache, previous?.get(entry.name));
+    if (!parsed) continue;
+    next?.set(entry.name, parsed);
+    const { status } = parsed;
     if (status && typeof status.sessionId === "string") result.push({ runId: entry.name, status });
   }
+  if (next) parsedStatuses = { root, entries: next };
   return result;
 }
 
-function* sessionSubagentActivities(sessions: readonly SubagentSessionIdentity[]) {
+export type SubagentActivitySnapshot = readonly StatusEntry[];
+
+/** Capture fresh file membership and reuse parsed content, never process liveness. */
+export function readSubagentActivitySnapshot(): SubagentActivitySnapshot {
+  return readStatusEntries(true);
+}
+
+function* sessionSubagentActivities(sessions: readonly SubagentSessionIdentity[], snapshot?: SubagentActivitySnapshot) {
   if (!sessions.length) return;
-  for (const { runId, status } of readStatusEntries()) {
-    const owner = sessionForOwner(status.sessionId as string, sessions);
+  const targets = sessions.map(session => ({ session, path: ownerPath(session.path), name: basename(session.path) }));
+  const sessionForOwner = (owner: string) => {
+    const path = ownerPath(owner), name = basename(owner);
+    return targets.find(target => target.session.id === owner || target.session.path === owner || target.path === path
+      || (target.name === name && name.endsWith(`_${target.session.id}.jsonl`)))?.session;
+  };
+  for (const { runId, status } of snapshot ?? readStatusEntries()) {
+    const owner = sessionForOwner(status.sessionId as string);
     const childTargets = childSessionFiles(status)
-      .map((sessionFile) => sessionForOwner(sessionFile, sessions))
+      .map(sessionForOwner)
       .filter((session): session is SubagentSessionIdentity => Boolean(session));
     if (!owner && childTargets.length === 0) continue;
     const activity = activityForStatus(status);
@@ -235,7 +282,7 @@ let subagentActivityWatcher: SubagentActivityWatcher | undefined;
 
 function watchedSubagentRuns(): Map<string, WatchedSubagentRun> | undefined {
   try {
-    return new Map(readStatusEntries().map(({ runId, status }) => [runId, {
+    return new Map(readSubagentActivitySnapshot().map(({ runId, status }) => [runId, {
       sessionId: sessionIdForOwner(status.sessionId as string),
       fingerprint: watchedFingerprint(status),
     }]));
@@ -288,16 +335,17 @@ export function subscribeSubagentActivityChanges(
 }
 
 /** The same owned run inventory drives activity, stop and archive admission. */
-export function getSessionBackgroundRunIds(session: SubagentSessionIdentity): string[] {
-  return [...sessionSubagentActivities([session])].filter(item => item.activity.active).map(item => item.runId);
+export function getSessionBackgroundRunIds(session: SubagentSessionIdentity, snapshot?: SubagentActivitySnapshot): string[] {
+  return [...sessionSubagentActivities([session], snapshot)].filter(item => item.activity.active).map(item => item.runId);
 }
 
 /** Read live async pi-subagents state and project it onto owning Pi sessions. */
 export function getSubagentActivityForSessions(
   sessions: readonly SubagentSessionIdentity[],
+  snapshot?: SubagentActivitySnapshot,
 ): Map<string, SubagentSessionActivity> {
   const result = new Map<string, SubagentSessionActivity>();
-  for (const { owner, activity } of sessionSubagentActivities(sessions)) {
+  for (const { owner, activity } of sessionSubagentActivities(sessions, snapshot)) {
     const previous = result.get(owner.id);
     let previousTerminalState = previous?.terminalState;
     let previousTerminalAt = previous?.terminalAt;

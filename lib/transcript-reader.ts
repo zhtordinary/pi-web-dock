@@ -14,6 +14,7 @@ export interface TranscriptReaderState {
   phase: "idle" | "loading" | "ready" | "error";
   error: { message: string; retryable: boolean; code?: string } | null;
   index: { pages: HistoryIndexPage[]; current: HistoryIndexPage | null };
+  indexError: TranscriptReaderState["error"];
   search: { current: HistorySearchPage | null };
   content: { page: HistoryContentPage | null };
 }
@@ -21,6 +22,7 @@ export class TranscriptReader {
   private state: TranscriptReaderState;
   private listeners = new Set<() => void>();
   private generation = 0;
+  private indexDemand = false;
   private requests = new Map<string, AbortController>();
   private reads = new Map<string, Promise<unknown>>();
   private tailAfterRead: Promise<unknown> | null = null;
@@ -29,7 +31,7 @@ export class TranscriptReader {
   constructor(scope: TranscriptScope | null, private fetcher: HistoryFetcher = fetchSessionHistory, snapshotMeta?: SessionViewSnapshotMeta) {
     this.snapshotMeta = snapshotMeta;
     this.state = { unseenEntryIds: new Set(), transcript: scope ? getSessionViewSnapshot(scope, snapshotMeta) ?? emptyTranscript() : emptyTranscript(), requestedScope: scope, physicalScope: null,
-      phase: "idle", error: null, index: { pages: [], current: null }, search: { current: null }, content: { page: null } };
+      phase: "idle", error: null, index: { pages: [], current: null }, indexError: null, search: { current: null }, content: { page: null } };
   }
   getState = () => this.state;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
@@ -55,7 +57,7 @@ export class TranscriptReader {
     if (JSON.stringify(scope) === JSON.stringify(this.state.requestedScope)) return;
     const promoteDraft = preserve && this.state.requestedScope === null;
     this.cancel();
-    this.patch({ requestedScope: scope, physicalScope: null, unseenEntryIds: new Set(), transcript: promoteDraft ? this.state.transcript : emptyTranscript(), index: { pages: [], current: null }, search: { current: null }, content: { page: null }, error: null }, false);
+    this.patch({ requestedScope: scope, physicalScope: null, unseenEntryIds: new Set(), transcript: promoteDraft ? this.state.transcript : emptyTranscript(), index: { pages: [], current: null }, indexError: null, search: { current: null }, content: { page: null }, error: null }, false);
   }
   /** A persisted runtime message advances the selected branch to the file tail. */
   followPersistedTail(): boolean {
@@ -63,7 +65,7 @@ export class TranscriptReader {
     if (!scope || scope.leafId === undefined) return false;
     this.cancel();
     this.patch({ requestedScope: { sessionId: scope.sessionId, peer: scope.peer, ...(scope.sessionPath ? { sessionPath: scope.sessionPath } : {}) }, physicalScope: null,
-      phase: this.state.transcript.loaded ? "ready" : "idle", index: { pages: [], current: null },
+      phase: this.state.transcript.loaded ? "ready" : "idle", index: { pages: [], current: null }, indexError: null,
       search: { current: null }, content: { page: null }, error: null }, false);
     return true;
   }
@@ -99,7 +101,11 @@ export class TranscriptReader {
         // The file's branch changed; no old-scope response may write after reset.
         this.cancel();
         void this.reset();
-      } else this.patch({ phase: "error", error: failure ?? { message: error instanceof Error ? error.message : String(error), retryable: true } });
+      } else {
+        const readError = failure ?? { message: error instanceof Error ? error.message : String(error), retryable: true };
+        if (lane === "index-all") this.patch({ indexError: readError });
+        else this.patch({ phase: "error", error: readError });
+      }
       return null;
     }).finally(() => {
       if (this.requests.get(lane) === controller) { this.requests.delete(lane); this.reads.delete(lane); if (lane === "window" && this.state.phase === "loading") this.patch({ phase: "ready" }); }
@@ -272,12 +278,21 @@ export class TranscriptReader {
     this.patch({ index: { pages: [...pages, page], current: page } }); return page;
     });
   };
-  loadFullIndex = (): Promise<HistoryIndexPage | null> => this.task("index-all", async (signal, generation) => {
+  setIndexDemand(needed: boolean): void {
+    this.indexDemand = needed;
+    if (needed) return;
+    this.requests.get("index-all")?.abort();
+    this.requests.delete("index-all");
+    this.reads.delete("index-all");
+    if (this.state.indexError) this.patch({ indexError: null });
+  }
+  loadFullIndex = (): Promise<HistoryIndexPage | null> => this.indexDemand ? this.task("index-all", async (signal, generation) => {
     let offset = 0;
     let restarted = false;
     let pages: HistoryIndexPage[] = [];
     for (;;) {
       const page = await this.read({ mode: "index", offset }, signal, generation) as HistoryIndexPage;
+      if (signal.aborted || generation !== this.generation) return null;
       const previous = pages.at(-1)?.nodes.at(-1);
       const first = page.nodes[0];
       if (previous && first && compareOrderKeys(first.orderKey, previous.orderKey) <= 0) {
@@ -285,12 +300,12 @@ export class TranscriptReader {
         restarted = true; pages = []; offset = 0; continue;
       }
       pages.push(page);
-      if (!page.after) { this.patch({ index: { pages, current: page } }); return page; }
+      if (!page.after) { this.patch({ index: { pages, current: page }, indexError: null }); return page; }
       const next = page.offset + page.nodes.length;
       if (next <= offset) throw new Error("History index did not advance");
       offset = next;
     }
-  });
+  }) : Promise.resolve(null);
   goToNodeIndex = async (index: number) => { const generation = this.generation; const page = await this.loadIndex({ offset: index }); if (generation !== this.generation) return; const node = page?.nodes.find(node => node.nodeIndex === index); if (node) await this.goToEntry(node.entryId); };
   searchHistory = (options: HistorySearchOptions): Promise<HistorySearchPage | null> => {
     this.requests.get("search")?.abort(); this.reads.delete("search");

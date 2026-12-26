@@ -1171,6 +1171,12 @@ test("unattended mode uses one switch and keeps only actionable recovery feedbac
   assert.doesNotMatch(continueStopSource, /setUnattended\(false\)/);
   assert.doesNotMatch(useContinueController, /stopContinue/);
 });
+
+test("active continuation does not keep showing its previous error", async () => {
+  const recovery = await readFile(new URL("./ChatInputRecovery.tsx", import.meta.url), "utf8");
+  assert.match(recovery, /continueUi && continueUi\.kind !== "idle" && continueUi\.kind !== "running" && !retryInfo && continueUi\.errorText/);
+});
+
 test("countdown intervals always clear the previous one (no orphan flicker)", () => {
   // 本地 effect 创建倒计时 interval 前必须先 clearTimer()：直接覆盖
   // countdownTimerRef 会把旧 interval 变成孤儿，其曲线耗尽后每 250ms 写
@@ -1238,7 +1244,7 @@ test("session lineage preserves hierarchy across missing intermediate nodes", ()
   assert.match(activityPanel, /function registerSessionLineage\(/);
   assert.match(activityPanel, /for \(const \[key, parentKey\] of knownSessionParents\) \{\s*parentOf\.set\(key, parentKey\);\s*\}/);
   assert.match(sessionRunsRoute, /resolveNearestLineageAncestorAsync/);
-  assert.match(sessionRunsRoute, /storedParents \?\?= readSessionIdentityLookup\(true\)/);
+  assert.match(sessionRunsRoute, /storedParents \?\?= identityRead\.readArchived\(\)/);
   assert.match(sessionRunsRoute, /session\.parentSessionId = nearest/);
 });
 

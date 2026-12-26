@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -71,6 +73,36 @@ test.beforeEach(async () => {
   await Promise.all([process.env.PI_WEB_HIDDEN_FILE, process.env.PI_WEB_FAVORITES_FILE, process.env.PI_WEB_SESSION_CATEGORIES_FILE].map(file => rm(file, { force: true })));
 });
 test.after(() => rm(directory, { recursive: true, force: true }));
+
+test("each nonempty filter observes fresh hidden state once, including external changes", (t) => {
+  const file = process.env.PI_WEB_HIDDEN_FILE;
+  const rows = Array.from({ length: 1000 }, (_, i) => ({ id: String(i), cwd: "", archived: i === 0 }));
+  const read = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, "readFileSync", (target, ...rest) => {
+    if (target === file) reads++;
+    return read(target, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    fs.writeFileSync(file, JSON.stringify({ devices: ["local"] }));
+    assert.deepEqual(filters.selectHiddenSessions(rows), rows.slice(1));
+    const selected = reads;
+    fs.writeFileSync(file, JSON.stringify({ sessions: ["1"] }));
+    assert.deepEqual(filters.filterHiddenSessions(rows), [rows[0], ...rows.slice(2)]);
+    console.log("reader-repeat hidden rows=%d select=%d filter=%d", rows.length, selected, reads - selected);
+    assert.equal(selected, 1);
+    assert.equal(reads - selected, 1);
+    fs.writeFileSync(file, "{");
+    assert.deepEqual(filters.filterHiddenSessions([]), []);
+    assert.deepEqual(filters.selectHiddenSessions([]), []);
+    assert.throws(() => filters.selectHiddenSessions(rows), SyntaxError);
+    assert.throws(() => filters.filterHiddenSessions(rows), SyntaxError);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
 
 test("restoring a project restores all its sessions while preserving favorites and categories", async () => {
   favorites.setFavorite("favorite", true);

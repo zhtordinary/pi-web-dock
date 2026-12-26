@@ -201,6 +201,9 @@ function installDom() {
     previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
     Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
   }
+  for (const name of ["requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver", "IntersectionObserver"]) {
+    previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+  }
   const raf = (callback) => setTimeout(() => callback(performance.now()), 0);
   const caf = (id) => clearTimeout(id);
   dom.window.requestAnimationFrame = raf;
@@ -224,6 +227,14 @@ function installDom() {
     }
   };
 }
+
+test("DOM fixture restores browser global descriptors", () => {
+  const names = ["requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver", "IntersectionObserver"];
+  const previous = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+  const restoreDom = installDom();
+  restoreDom();
+  assert.deepEqual(names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name)), previous);
+});
 
 function tick() {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -427,6 +438,74 @@ test("production ChatWindow isolates 100 streaming deltas to StreamingReply in r
     globalThis.EventSource = previousEventSource;
     window.EventSource = previousWindowEventSource;
     restoreDom();
+  }
+});
+
+test("ChatWindow recovers narrow history without loading the index and reuses it after widening", async (t) => {
+  const restoreDom = installDom();
+  const previousFetch = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+  const previousEventSource = Object.getOwnPropertyDescriptor(globalThis, "EventSource");
+  t.after(() => {
+    if (previousFetch) Object.defineProperty(globalThis, "fetch", previousFetch); else delete globalThis.fetch;
+    if (previousEventSource) Object.defineProperty(globalThis, "EventSource", previousEventSource); else delete globalThis.EventSource;
+    restoreDom();
+  });
+  globalThis.EventSource = window.EventSource = ControlledEventSource;
+  Object.defineProperty(document, "visibilityState", { value: "visible" });
+  const viewport = Object.assign(new window.EventTarget(), { matches: true });
+  const matchMedia = window.matchMedia;
+  window.matchMedia = query => query === "(max-width: 640px)" ? viewport : matchMedia(query);
+  const fixture = { ...session, id: "minimap-demand", path: "/tmp/minimap-demand.jsonl" };
+  let offline = true;
+  const offsets = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input), window.location.href);
+    if (url.pathname === `/api/sessions/${fixture.id}/history`) {
+      if (url.searchParams.get("mode") === "index") {
+        offsets.push(url.searchParams.get("offset"));
+        return response({ kind: "index", sessionId: fixture.id, leafId: null, revision: historyPage.revision, offset: 0, total: 1, after: null,
+          nodes: [{ entryId: HISTORY_USER_ID, nodeIndex: 0, orderKey: [0, 0, 0], kind: "question" }] });
+      }
+      return offline ? response({ error: "Fixture history offline" }, false, 503)
+        : response({ ...historyPage, sessionId: fixture.id, nodeCount: 1, items: url.searchParams.has("after") ? [] : historyPage.items });
+    }
+    if (url.pathname === `/api/sessions/${fixture.id}`) return response({ ...metadata, sessionId: fixture.id, filePath: fixture.path });
+    if (url.pathname.endsWith("/state")) return response(idleState);
+    if (url.pathname.startsWith("/api/agent/") && init?.method === "POST") return response({ success: true, data: idleState.state });
+    return response({});
+  };
+  const { ChatWindow } = await jiti.import("./ChatWindow.tsx");
+  const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const hasRow = () => Boolean(container.querySelector(`[data-entry-id="${HISTORY_ASSISTANT_ID}"]`));
+  const hasMinimap = () => Boolean(container.querySelector("[data-minimap-node-index]"));
+  const resize = matches => React.act(async () => {
+    viewport.matches = matches;
+    viewport.dispatchEvent(new window.Event("change"));
+    await tick();
+  });
+  try {
+    await React.act(async () => root.render(React.createElement(I18nProvider, { initialLocale: "en" },
+      React.createElement(ChatWindow, { session: fixture, sessionRunning: false, newSessionCwd: null }))));
+    await waitFor(() => container.textContent.includes("Fixture history offline"), "fixture did not show its body read error");
+    assert.deepEqual(offsets, []);
+    offline = false;
+    await React.act(async () => { window.dispatchEvent(new window.Event("online")); await tick(); });
+    await waitFor(hasRow, "online recovery did not load the narrow transcript");
+    assert.deepEqual(offsets, []);
+    assert.equal(hasMinimap(), false);
+    await resize(false);
+    await waitFor(hasMinimap, "widening did not fill the minimap");
+    assert.deepEqual(offsets, ["0"]);
+    await resize(true);
+    assert.equal(hasMinimap(), false);
+    await resize(false);
+    await waitFor(hasMinimap, "widening again did not reuse the minimap");
+    assert.deepEqual(offsets, ["0"]);
+    assert.equal(hasRow(), true);
+  } finally {
+    await React.act(async () => { root.unmount(); await tick(); });
   }
 });
 
@@ -1164,7 +1243,7 @@ test("a late fork RPC from an unmounted session cannot navigate the new peer", a
   }
 });
 
-async function mountLiveMinimap(atLiveTail, withToolTurn = false) {
+async function mountLiveMinimap(atLiveTail, withToolTurn = false, prepare) {
   const { ChatMinimap } = await jiti.import("./ChatMinimap.tsx");
   const { createStreamingStore } = await jiti.import("../lib/streaming-message.ts");
   const { I18nProvider } = await jiti.import("@/hooks/useI18n");
@@ -1192,13 +1271,14 @@ async function mountLiveMinimap(atLiveTail, withToolTurn = false) {
   const historyNodes = withToolTurn
     ? [{ entryId: "earlier", nodeIndex: 0, kind: "turn", preview: "Earlier question" }, { entryId: "question", nodeIndex: 1, kind: "turn", preview: "History question" }]
     : [{ entryId: "question", nodeIndex: 0, kind: "turn", preview: "History question" }];
+  const navigation = prepare?.(scroll, row, historyNodes);
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
   const render = (live) => React.createElement(I18nProvider, { initialLocale: "en" }, React.createElement(ChatMinimap, {
     messages, entryIds, historyNodes, historyNodeCount: historyNodes.length, scrollContainer, messageRefs, streamingMessageRef,
     streamingStore: store, atLiveTail: live,
-    onReadHistory() {}, onScrollToEntry() {}, onScrollToBottom() {},
+    onReadHistory() {}, onScrollToEntry() {}, onScrollToBottom() {}, ...navigation,
   }));
   await React.act(async () => { root.render(render(atLiveTail)); await tick(); await tick(); });
   await waitFor(() => container.querySelector("[data-minimap-node-index]"), "the minimap did not measure its visible node");
@@ -1207,6 +1287,45 @@ async function mountLiveMinimap(atLiveTail, withToolTurn = false) {
   assert.ok(container.querySelector("[data-minimap-preview-box]"), "the real preview must be open");
   return { root, store, container, rerender: async (live) => React.act(async () => { root.render(render(live)); await tick(); }) };
 }
+
+test("minimap measures the first mounted row once per pass across a sparse index", async () => {
+  const restoreDom = installDom();
+  let mounted, pendingRow, passes = 0, queries = 0, rects = 0, duplicates = 0;
+  const jumps = [];
+  try {
+    mounted = await mountLiveMinimap(true, true, (scroll, row, nodes) => {
+      for (let i = 2; i < 200; i++) nodes.push({ entryId: String(i), nodeIndex: i, kind: "turn" });
+      const query = scroll.querySelectorAll.bind(scroll);
+      scroll.querySelectorAll = (selector) => { queries++; return query(selector); };
+      scroll.getBoundingClientRect = () => { rects++; return { top: 0 }; };
+      row.getBoundingClientRect = () => { passes++; return { top: 12, bottom: 20 }; };
+      const duplicate = row.cloneNode();
+      duplicate.getBoundingClientRect = () => { duplicates++; return { top: 500, bottom: 550 }; };
+      row.after(duplicate);
+      pendingRow = row.cloneNode();
+      pendingRow.dataset.entryId = "earlier";
+      return {
+        onNavigateEntry: id => jumps.push(id),
+        onScrollToEntry: element => jumps.push(element),
+      };
+    });
+    assert.ok(passes > 0);
+    assert.equal(duplicates, 0);
+    assert.equal(queries, passes);
+    assert.equal(rects, passes);
+    assert.equal(mounted.container.querySelectorAll("[data-minimap-node-index]").length, 200);
+    assert.equal(mounted.container.querySelector("[data-minimap-node-active]").dataset.minimapNodeIndex, "1");
+    console.log("reader-repeat minimap nodes=200 queries/pass=%d containerRects/pass=%d", queries / passes, rects / passes);
+    await React.act(async () => { mounted.container.querySelector('[data-minimap-preview-user="0"]').click(); });
+    assert.deepEqual(jumps, ["earlier"]);
+    document.querySelector('[data-chat-message-row][data-entry-id="question"]').before(pendingRow);
+    await mounted.rerender(false);
+    assert.deepEqual(jumps, ["earlier", pendingRow]);
+  } finally {
+    if (mounted) await React.act(async () => { mounted.root.unmount(); await tick(); });
+    restoreDom();
+  }
+});
 
 test("minimap never attaches a live answer to a historical window", async () => {
   const restoreDom = installDom();

@@ -103,8 +103,8 @@ function joinInFlightHistoryRequest(entry: InFlightHistoryRequest, signal: Abort
       finish(() => reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError")));
       if (entry.waiters === 0) entry.controller.abort(signal.reason);
     };
-    if (signal.aborted) return onAbort();
     entry.waiters += 1;
+    if (signal.aborted) return onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
     entry.promise.then(
       page => finish(() => resolve(page)),
@@ -123,10 +123,10 @@ export function fetchSessionHistory(
   const prefetched = consumePrefetchedHistory(path);
   if (prefetched) return Promise.resolve(prefetched);
   let entry = inFlightHistoryRequests.get(path);
-  if (!entry) {
+  if (!entry || entry.controller.signal.aborted) {
     const controller = new AbortController();
     const legacyPath = request.mode === "content" && request.bulk ? buildHistoryPath(scope, { ...request, bulk: false }) : undefined;
-    const promise = fetchSessionHistoryOnce(scope, path, AbortSignal.any([controller.signal, signal]), legacyPath).finally(() => {
+    const promise = fetchSessionHistoryOnce(scope, path, controller.signal, legacyPath).finally(() => {
       if (inFlightHistoryRequests.get(path)?.promise === promise) inFlightHistoryRequests.delete(path);
     });
     entry = { controller, promise, waiters: 0 };

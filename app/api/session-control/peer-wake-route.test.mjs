@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createRequire } from "node:module";
 import { createJiti } from "jiti";
+import { MISSING_TEST_PID, withMissingTestPid } from "../../../test-support/test-process.mjs";
 const require = createRequire(import.meta.url); const core = require("../../../bin/session-wait-core.cjs");
 
 test("actual peer wake route submits a pre-authorized continuation to the exact live session", async (t) => {
@@ -32,8 +33,9 @@ for (const deadClaim of [false, true]) test(`peer wake recovery scan preserves a
   const previous = globalThis.__piSessions; let submitted = 0;
   globalThis.__piSessions = new Map([[target.sessionId, { sessionId: target.sessionId, sessionFile: target.sessionFile, isAlive: () => true, isRunning: () => false, inner: {}, sendNativePeerMessage: async (_message, options) => {
     await Promise.resolve();
-    if (deadClaim) core.withTransaction(root, "reader", state => { if (state.inbox[envelope.messageId].claim) state.inbox[envelope.messageId].claim.pid = 99999999; });
-    core.recoverState(root, "reader");
+    if (deadClaim) core.withTransaction(root, "reader", state => { if (state.inbox[envelope.messageId].claim) state.inbox[envelope.messageId].claim.pid = MISSING_TEST_PID; });
+    if (deadClaim) withMissingTestPid(() => core.recoverState(root, "reader"));
+    else core.recoverState(root, "reader");
     if (options.beforeSubmit && !options.beforeSubmit()) throw new Error("notification_no_longer_pending");
     submitted += 1;
   } }]]);

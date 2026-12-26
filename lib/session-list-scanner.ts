@@ -177,7 +177,7 @@ async function isUnbundledFile(filePath: string, fp: Fingerprint): Promise<boole
 	);
 }
 
-async function readSessionHeaderSummary(filePath: string, residueFingerprint?: Fingerprint): Promise<{ header?: RawEntry; headerlessMetadata?: true }> {
+async function readSessionHeaderSummary(filePath: string, residueFingerprint?: Fingerprint, cacheFingerprint?: Fingerprint): Promise<{ header?: RawEntry; headerlessMetadata?: true; cacheable?: boolean }> {
 	let handle: FileHandle | undefined;
 	try {
 		handle = await open(filePath, "r");
@@ -187,7 +187,7 @@ async function readSessionHeaderSummary(filePath: string, residueFingerprint?: F
 		for (const line of source.split("\n")) {
 			const entry = parseLine(line.replace(/\r$/, ""));
 			if (!entry) continue;
-			if (entry.type === "session") return { header: entry };
+			if (entry.type === "session") return { header: entry, cacheable: cacheFingerprint && sameFingerprint(cacheFingerprint, await handle.stat()) };
 			// A late plan-state append can recreate a moved path without any session identity.
 			if (residueFingerprint && bytesRead === residueFingerprint.size && source.indexOf("\n") === source.length - 1
 				&& entry.type === "custom" && entry.customType === "plan-mode-state" && isSessionId(entry.id)
@@ -737,15 +737,14 @@ const MAX_CONCURRENT_SCANS = 10;
 
 async function runPool<T>(items: T[], worker: (item: T) => Promise<void>) {
 	let next = 0;
-	const inFlight = new Set<Promise<void>>();
-	while (next < items.length || inFlight.size > 0) {
-		while (next < items.length && inFlight.size < MAX_CONCURRENT_SCANS) {
-			const item = items[next++];
-			const task = worker(item).finally(() => inFlight.delete(task));
-			inFlight.add(task);
+	await Promise.all(Array.from({ length: Math.min(items.length, MAX_CONCURRENT_SCANS) }, async () => {
+		try {
+			while (next < items.length) await worker(items[next++]);
+		} catch (error) {
+			next = items.length;
+			throw error;
 		}
-		if (inFlight.size > 0) await Promise.race(inFlight);
-	}
+	}));
 }
 
 function ensureIndexFormat(): void {
@@ -1031,8 +1030,10 @@ interface SessionScan {
 }
 
 const scanReads = new Map<string, Promise<SessionScan>>();
+const MAX_OBSERVED_ROWS = 2_000;
 const observedRows = new Map<string, IndexEntry>();
 const observedActivity = new Map<string, ActivityIndexEntry>();
+const observedHeaders = new Map<string, { fp: Fingerprint; info: ScannedSessionInfo }>();
 
 function scanRevisions() {
 	return globalThis.__piWebScanRevisions ??= { clock: 0, files: new Map() };
@@ -1182,9 +1183,12 @@ async function scanInventory(agentDir: string, sessionsDir: string, options: Ses
 			continue;
 		}
 		if (deferDetails) {
-			// Header and stat only: a later normal listing fills in the transcript
-			// details, so a first paint does not wait on parsing every file.
-			deferred.push({ filePath, fp, resultIndex });
+			// Header-only rows never replace a complete transcript entry.
+			const header = options.readOnly ? observedHeaders.get(filePath) : undefined;
+			if (header && sameFingerprint(header.fp, fp)) {
+				results[resultIndex] = header.info;
+				identities.set(filePath, header.info);
+			} else deferred.push({ filePath, fp, resultIndex });
 			continue;
 		}
 		// A running session's file grows on every append: parse only the tail.
@@ -1193,13 +1197,21 @@ async function scanInventory(agentDir: string, sessionsDir: string, options: Ses
 	}
 
 	await runPool(deferred, async ({ filePath, fp, resultIndex }) => {
-		const { header, headerlessMetadata } = await readSessionHeaderSummary(filePath, residueFingerprint(filePath, fp));
+		const { header, headerlessMetadata, cacheable } = await readSessionHeaderSummary(filePath, residueFingerprint(filePath, fp), options.readOnly ? fp : undefined);
 		if (headerlessMetadata) headerlessMetadataCount++;
 		const identity = sessionIdentity(filePath, header);
 		if (identity) identities.set(filePath, identity);
 		const summary = deferredSessionInfo(filePath, fp, header);
-		if (summary) results[resultIndex] = summary;
-		else if ((options.readOnly || !changedSinceStart(filePath)) && index.delete(filePath)) indexMutated = true;
+		if (summary) {
+			results[resultIndex] = summary;
+			if (cacheable) {
+				observedHeaders.set(filePath, { fp, info: summary });
+				if (observedHeaders.size > MAX_OBSERVED_ROWS) {
+					const oldest = observedHeaders.keys().next().value;
+					if (oldest !== undefined) observedHeaders.delete(oldest);
+				}
+			}
+		} else if ((options.readOnly || !changedSinceStart(filePath)) && index.delete(filePath)) indexMutated = true;
 	});
 
 	await runPool(changed, async ({ filePath, fp, resultIndex, previous }) => {
@@ -1236,7 +1248,7 @@ async function scanInventory(agentDir: string, sessionsDir: string, options: Ses
 	});
 
 	if (options.readOnly) {
-		while (index.size > 2_000) {
+		while (index.size > MAX_OBSERVED_ROWS) {
 			const oldest = index.keys().next().value;
 			if (oldest === undefined) break;
 			index.delete(oldest);
@@ -1297,6 +1309,7 @@ export function resetSessionScanIndexForTests(): void {
 	inventories.clear();
 	observedRows.clear();
 	observedActivity.clear();
+	observedHeaders.clear();
 	clearTimeout(globalThis.__piWebScanIndexSave?.timer);
 	globalThis.__piWebScanIndex = undefined;
 	globalThis.__piWebScanIndexFormatVersion = undefined;

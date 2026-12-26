@@ -145,7 +145,7 @@ import {
   type RemoteClaudeHostBinding,
 } from "./remote-claude-host";
 import { applySubagentRetrySettings, getSubagentSettingsPath, isBuiltInSubagentsEnabled, readSubagentSettings } from "./subagent-settings";
-import { getSessionBackgroundRunIds } from "./subagent-activity";
+import { getSessionBackgroundRunIds, readSubagentActivitySnapshot, type SubagentActivitySnapshot } from "./subagent-activity";
 import { assertSessionFileExecutable } from "./session-archive";
 import { assertArchiveRuntimeAllowed } from "./session-archive-admission";
 import { ARCHIVE_BARRIER_UPDATE_EVENT, requestArchiveBarrier, type ArchiveRuntimeBarrier } from "./session-archive-barrier";
@@ -2327,14 +2327,14 @@ export class AgentSessionWrapper {
 
   isStopRequested(): boolean { return this.abortRequested || this.stopAllRequested; }
 
-  getExecutionState() {
+  getExecutionState(subagentSnapshot?: SubagentActivitySnapshot) {
     return sessionExecutionState({
       parentActive: this.isPromptRunning || this.pendingForkHooks > 0 || this.pendingArgumentCompletions.size > 0 || this.inner.isStreaming || this.inner.isBashRunning || this.inner.isCompacting || this.manualCompactionWork.size > 0
         || this.questionAnalysisJobs.size > 0 || this.questionTaskControllers.size > 0 || this.promptAdmissionCount > 0 || this.mcpPromptWait !== null,
       retrying: !this.inner.isStreaming && (this.isRetryInFlight() || this.getSchedulerState()?.active === true),
       unattended: this.unattendedEnabled,
       backgroundRunIds: [...new Set([
-        ...getSessionBackgroundRunIds({ id: this.sessionId, path: this.sessionFile }),
+        ...getSessionBackgroundRunIds({ id: this.sessionId, path: this.sessionFile }, subagentSnapshot),
         ...activeSubagentIdsForParent(this.sessionId),
       ])],
       queuedCount: this.getQueueIdentity().counts.total,
@@ -6992,9 +6992,10 @@ export function getRpcSessionTree(sessionFile: string): AgentSessionWrapper[] {
   });
 }
 
-export function getSessionExecutionSnapshots() {
-  return Object.fromEntries([...(globalThis.__piSessions?.values() ?? [])]
-    .filter(session => session.isAlive()).map(session => [session.sessionId, session.getExecutionState()]));
+export function getSessionExecutionSnapshots({ reuseParsedSubagents = false } = {}) {
+  const sessions = [...(globalThis.__piSessions?.values() ?? [])].filter(session => session.isAlive());
+  const snapshot = reuseParsedSubagents && sessions.length ? readSubagentActivitySnapshot() : undefined;
+  return Object.fromEntries(sessions.map(session => [session.sessionId, session.getExecutionState(snapshot)]));
 }
 
 /** Replay the existing bounded ledger without resolving a session or creating a runtime. */

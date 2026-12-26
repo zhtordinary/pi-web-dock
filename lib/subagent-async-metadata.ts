@@ -245,7 +245,7 @@ function projectStatus(
   return result;
 }
 
-function readSessionStatuses(sessionId: string): {
+function readSessionStatuses(sessionId: string, requestedRunIds: ReadonlySet<string> = new Set()): {
   statuses: Array<{ runId: string; status: JsonRecord }>;
   statusesByRunId: Map<string, JsonRecord>;
 } {
@@ -261,7 +261,15 @@ function readSessionStatuses(sessionId: string): {
   }
 
   const root = asyncRunRoot();
-  for (const entry of entries.slice(0, MAX_RUNS)) {
+  const entriesByName = new Map(entries.map((entry) => [entry.name, entry]));
+  const selectedEntries = new Map<string, Dirent>();
+  for (const entry of entries.slice(0, MAX_RUNS)) selectedEntries.set(entry.name, entry);
+  for (const runId of requestedRunIds) {
+    const entry = entriesByName.get(runId);
+    if (entry) selectedEntries.set(runId, entry);
+  }
+
+  for (const entry of selectedEntries.values()) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     const statusPath = statusPathFor(root, entry);
     const status = statusPath ? readJson(statusPath) : undefined;
@@ -271,6 +279,21 @@ function readSessionStatuses(sessionId: string): {
     statusesByRunId.set(runId, status);
   }
   return { statuses, statusesByRunId };
+}
+
+function requestedRunIds(ids: ReadonlySet<string>): Set<string> {
+  const runIds = new Set<string>();
+  for (const id of ids) {
+    const encodedRunId = id.split("::", 1)[0];
+    if (!encodedRunId) continue;
+    try {
+      const runId = decodeURIComponent(encodedRunId);
+      if (runId) runIds.add(runId);
+    } catch {
+      // Ignore malformed request ids; normal metadata remains bounded.
+    }
+  }
+  return runIds;
 }
 
 function readChildRootToWorkflow(
@@ -295,7 +318,7 @@ export function readAsyncStatusMetadata(
   ids: readonly string[],
 ): AsyncStatusMetadataProjection {
   const requested = new Set(ids.map((id) => id.trim()).filter(Boolean).slice(0, MAX_IDS));
-  const { statuses, statusesByRunId } = readSessionStatuses(sessionId);
+  const { statuses, statusesByRunId } = readSessionStatuses(sessionId, requestedRunIds(requested));
   const childRootToWorkflow = readChildRootToWorkflow(statuses, statusesByRunId);
   if (!sessionId.trim() || requested.size === 0) return { models: {}, childRootToWorkflow, sessions: {} };
 

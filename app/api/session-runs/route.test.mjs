@@ -60,6 +60,7 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
       allowedActions: intent.phase === "waiting" ? ["cancel"] : ["retry", "cancel"],
     }),
     pendingArchiveSessionIds, readSessionInfoReadOnly: async () => null,
+    createSessionIdentityRead: () => ({ verify: verifyCatalog => verifyCatalog() }),
     readSessionCatalogRows: async (archived, options) => {
       const version = listVersion;
       return { sessions: await list(archived, options), activity: new Map(), verify: async () => {
@@ -94,8 +95,9 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
     readSessionCategoryState: () => categories, readViewedState: () => ({}),
     sessionCategoryFromState, filterSessionsByCategory,
     restorePersistedQuestionAnalysisJobs: (items) => { restoredInputs.push(Array.from(items, (item) => item.id)); },
-    getSessionRunRecords: () => [], getRunningRpcSessionIds: () => running,
+    getRunningRpcSessionIds: () => running,
     getWaitingForUserRpcSessionIds: () => waiting, getWaitingForUserRequests: () => [],
+    readSubagentActivitySnapshot: () => [],
     getSubagentActivityForSessions: (items) => { subagentInputs.push(Array.from(items, (item) => item.id)); return new Map(); },
     getRpcSession: (id) => running.includes(id) || retrying.includes(id) ? {
       isStreaming: running.includes(id), isPromptRunning: running.includes(id),
@@ -103,8 +105,7 @@ function fixture({ initialFavorites = ["a"], finalFavorites = initialFavorites, 
       getUnattendedConfigured: () => false, getSchedulerState: () => retrying.includes(id) ? { active: true } : null,
       isRetryInFlight: () => false, isUserPromptActive: () => running.includes(id),
     } : undefined,
-    getPersistedUnattendedState: (id) => { unattendedReads += 1; return id === "b" ? { enabled: true } : null; },
-    listPersistedUnattendedStates: () => { unattendedReads += 1; return [{ sessionId: "b", state: { enabled: true } }]; },
+    readSessionActivitySnapshot: () => { unattendedReads += 1; return { records: [], unattendedSessionIds: new Set(["b"]) }; },
     projectSessionRuns: (records, sessionId, active) => ({
       runs: records.filter((record) => record.sessionId === sessionId).sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 8),
       currentActivity: { active, runId: active ? records.find((record) => record.sessionId === sessionId && record.status === "running")?.runId ?? null : null },

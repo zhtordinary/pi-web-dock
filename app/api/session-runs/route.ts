@@ -2,7 +2,7 @@ import { readCatalogMetadata } from "@/lib/catalog-metadata";
 import { projectSessionRuns } from "@/lib/session-run-projection";
 import { readActivityConfig, localDeviceIdentity, configuredPeerList, peerUrlForChannel } from "@/lib/activity-peers";
 import { NextResponse } from "next/server";
-import { attachSessionProjectInfo, mergeSessionLists, readSessionCatalogRows, readSessionIdentityLookup, readSessionInfoReadOnly, resolveParentSessionIdReadOnly, SessionInventoryError, SessionPathConflictError } from "@/lib/session-reader";
+import { attachSessionProjectInfo, createSessionIdentityRead, mergeSessionLists, readSessionCatalogRows, readSessionInfoReadOnly, resolveParentSessionIdReadOnly, SessionInventoryError, SessionPathConflictError } from "@/lib/session-reader";
 import { listSessionMoveIntents, projectSessionMoveIntent } from "@/lib/session-archive-intent";
 import { pendingArchiveSessionIds } from "@/lib/session-archive-visibility";
 import { isSessionArchiveIntentView, type SessionArchiveStatusUnavailableReason } from "@/lib/session-activity-types";
@@ -15,11 +15,11 @@ import { getRpcSession, getRpcSessionInfos, getWaitingForUserRpcSessionIds, getW
 import { getProjectIdentity, projectIdentityKey } from "@/lib/project-identity";
 import { peekProject } from "@/lib/worktree";
 import { listKnownProjects } from "@/lib/known-projects";
-import { getSessionRunRecords, listPersistedUnattendedStates } from "@/lib/session-activity";
+import { readSessionActivitySnapshot } from "@/lib/session-activity";
 import { shouldShowRetryingStatus } from "@/lib/session-activity-status";
 import { readSiblingExecution } from "@/lib/session-channel-control";
 import type { SessionExecutionState } from "@/lib/session-execution";
-import { getSubagentActivityForSessions, type SubagentSessionActivity } from "@/lib/subagent-activity";
+import { getSubagentActivityForSessions, readSubagentActivitySnapshot, type SubagentActivitySnapshot, type SubagentSessionActivity } from "@/lib/subagent-activity";
 import { isHiddenInState, readHiddenState, type HiddenState } from "@/lib/hidden-state";
 import { readFavoriteState } from "@/lib/favorite-state";
 import { filterSessionsByCategory, readSessionCategoryState, sessionCategoryFromState, type SessionStorageCategory } from "@/lib/session-category-state";
@@ -158,11 +158,12 @@ function sessionActivity(
   metadata: Awaited<ReturnType<typeof sessionMetadata>>,
   siblingExecution: SessionExecutionState | undefined,
   unattendedSessionIds: ReadonlySet<string>,
+  subagentSnapshot?: SubagentActivitySnapshot,
 ): SessionActivityItem {
   const projectRoot = session.projectRoot || session.cwd;
   const project = getProjectIdentity(projectRoot);
   const rpc = getRpcSession(session.id);
-  const execution = rpc?.getExecutionState() ?? siblingExecution;
+  const execution = rpc?.getExecutionState(subagentSnapshot) ?? siblingExecution;
   const persistedSubagentStatus = session.relation?.kind === "subagent" ? session.relation.status : undefined;
   // A terminal runtime observation is newer evidence than a stale relation status
   // inferred from a child transcript that may have been interrupted or oversized.
@@ -258,6 +259,7 @@ type LocalActivityScope = "local" | "hidden" | "favorites" | "to_discuss" | "to_
 
 async function buildLocalResponse(includeArchived: boolean, scope: LocalActivityScope, force = false, observeOnly = false, completionView = false, peersSettled?: Promise<unknown>): Promise<SessionActivityResponse> {
   const generatedAt = new Date().toISOString();
+  const identityRead = createSessionIdentityRead();
   const config = readConfig();
   const device = localDevice(config, generatedAt);
   const projectPathIdentityKeys = (value: string): string[] => {
@@ -273,8 +275,8 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   }
   const listOptions = { force, ...(observeOnly ? { readOnly: true } : {}), ...(preliminaryFavorites ? { projectSessionIds: preliminaryFavorites } : {}) };
   const [catalog, runtimeSessions] = await Promise.all([
-    readSessionCatalogRows(includeArchived, listOptions),
-    includeArchived ? Promise.resolve([]) : attachSessionProjectInfo(getRpcSessionInfos(), preliminaryFavorites ?? undefined),
+    readSessionCatalogRows(includeArchived, listOptions, identityRead),
+    includeArchived ? Promise.resolve([]) : attachSessionProjectInfo(getRpcSessionInfos(), preliminaryFavorites ?? undefined, identityRead),
   ]);
   const sessions = applySubprojectAssignments(mergeSessionLists(catalog.sessions, runtimeSessions, { includeArchived }));
   // Context-source lineage is not a native fork parent and must not become one.
@@ -285,10 +287,10 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   // direct parent was archived or removed, preserving session hierarchy.
   const activeIds = new Set(sessions.map((session) => session.id));
   const nearestAncestorByMissingId = new Map<string, string | undefined>();
-  let storedParents: ReturnType<typeof readSessionIdentityLookup> | undefined;
+  let storedParents: ReturnType<typeof identityRead.readArchived> | undefined;
   const parentPaths = new Map<string, string | null>();
   const storedParent = async (id: string) => {
-    const lookup = await (storedParents ??= readSessionIdentityLookup(true));
+    const lookup = await (storedParents ??= identityRead.readArchived());
     const parent = lookup.find(id);
     return parent?.contextSourceSessionId || (parent?.parentSessionPath
       ? resolveParentSessionIdReadOnly(parent.parentSessionPath, undefined, parentPaths) : undefined);
@@ -323,7 +325,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   if (preliminaryFavorites) {
     const newlyFavorited = sessions.filter((session) => favoriteSessionIds.has(session.id) && !metadataById.has(session.id));
     if (newlyFavorited.length) {
-      const enriched = applySubprojectAssignments(await attachSessionProjectInfo(newlyFavorited));
+      const enriched = applySubprojectAssignments(await attachSessionProjectInfo(newlyFavorited, undefined, identityRead));
       const enrichedById = new Map(enriched.map((session) => [session.id, session]));
       for (let index = 0; index < sessions.length; index += 1) {
         sessions[index] = enrichedById.get(sessions[index].id) ?? sessions[index];
@@ -332,11 +334,9 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
       siblingObservation = await readSiblingExecution();
     }
   }
-  // Check after all waits, including peer aggregation and new-favorite enrichment.
   await peersSettled;
   const archiveLookup = storedParents && await storedParents;
-  if (archiveLookup && !await archiveLookup.isCurrent()) throw new SessionInventoryError("changed");
-  await catalog.verify();
+  await identityRead.verify(catalog.verify);
   const intents = listSessionMoveIntents(device.id);
   const pendingIds = pendingArchiveSessionIds(intents, sessions);
   // Complete asynchronous enrichment before taking the runtime/queue/run-history cut.
@@ -372,12 +372,12 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   }
   if (!observeOnly && !includeArchived) void restorePersistedQuestionAnalysisJobs(scopedSessions.filter(session => !pendingIds.has(session.id)).map(session => ({ id: session.id, path: session.path })));
   const deviceHidden = hidden.devices.includes(device.id);
-  const records = getSessionRunRecords();
-  const unattendedSessionIds = new Set(listPersistedUnattendedStates().map(({ sessionId }) => sessionId));
+  const { records, unattendedSessionIds } = readSessionActivitySnapshot();
   const runningSessionIds = new Set(getRunningRpcSessionIds());
   const waitingForUserSessionIds = new Set(getWaitingForUserRpcSessionIds());
   const waitingRequestIdsBySession = new Map(getWaitingForUserRequests().map((entry) => [entry.sessionId, entry.requestIds]));
-  const subagentActivityBySession = getSubagentActivityForSessions(sessions);
+  const subagentSnapshot = sessions.length ? readSubagentActivitySnapshot() : undefined;
+  const subagentActivityBySession = getSubagentActivityForSessions(sessions, subagentSnapshot);
   const nowMs = Date.now();
   // 隐藏语义（联动）：设备被隐藏 → 全部活动会话隐藏；项目 key 被隐藏 → 该项目活动会话隐藏。
   // 归档会话独立于这些收纳状态，只在归档视图按生命周期展示。
@@ -385,7 +385,7 @@ async function buildLocalResponse(includeArchived: boolean, scope: LocalActivity
   // scope=to_discuss / to_revise / to_verify / completed 返回对应收纳分类会话。
   const activitySessions = preliminaryFavorites ? scopedSessions.filter((session) => favoriteSessionIds.has(session.id)) : scopedSessions;
   const activities = activitySessions.map((session) => {
-    const item = sessionActivity(session, device, records, runningSessionIds, waitingForUserSessionIds, waitingRequestIdsBySession, subagentActivityBySession.get(session.id), nowMs, favoriteSessionIds, categoryBySessionId, metadataById.get(session.id)!, siblingExecution[session.id], unattendedSessionIds);
+    const item = sessionActivity(session, device, records, runningSessionIds, waitingForUserSessionIds, waitingRequestIdsBySession, subagentActivityBySession.get(session.id), nowMs, favoriteSessionIds, categoryBySessionId, metadataById.get(session.id)!, siblingExecution[session.id], unattendedSessionIds, subagentSnapshot);
     const classification = sessionStorageScopeFor({
       archived: item.session.archived,
       category: item.category,

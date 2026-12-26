@@ -4990,8 +4990,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const position = branchRef.current.state;
   const branchConfirmationNeeded = Boolean(session && !session.archived && position.phase === "unknown");
-  const historyError = history.error?.code === "history_session_not_found" && session?.transient
-    && runtimeAvailable && !history.transcript.loaded && canWriteBranch(position) ? null : history.error;
+  const readError = history.error ?? history.indexError;
+  const historyError = readError?.code === "history_session_not_found" && session?.transient
+    && runtimeAvailable && !history.transcript.loaded && canWriteBranch(position) ? null : readError;
 
   const retrySessionRead = useCallback(async (confirmPosition = false) => {
     const sid = sessionIdRef.current;

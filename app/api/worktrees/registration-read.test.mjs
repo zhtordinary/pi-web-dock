@@ -9,9 +9,81 @@ import { createJiti } from "jiti";
 
 const require = createRequire(import.meta.url);
 const promises = require("node:fs/promises");
+const suiteRoot = fs.mkdtempSync(join(tmpdir(), "pi-worktree-registration-suite-"));
+let retainSuite = false;
+test.after(() => { if (!retainSuite) fs.rmSync(suiteRoot, { recursive: true, force: true }); });
+fs.writeFileSync(join(suiteRoot, "gitconfig"), "");
+
+function isolateFixtureEnvironment(root) {
+  const previous = process.env;
+  process.env = {
+    PATH: previous.PATH ?? "",
+    ...(process.platform === "win32" ? { SystemRoot: previous.SystemRoot ?? previous.SYSTEMROOT ?? "C:\\Windows" } : {}),
+    HOME: suiteRoot, USERPROFILE: suiteRoot, XDG_CONFIG_HOME: join(suiteRoot, "config"),
+    TMPDIR: root, TMP: root, TEMP: root, GIT_CONFIG_GLOBAL: join(suiteRoot, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0",
+    PI_CODING_AGENT_DIR: join(root, "agent"), PI_WEB_HIDDEN_FILE: join(suiteRoot, "hidden.json"),
+    PI_WEB_FAVORITES_FILE: join(suiteRoot, "favorites.json"), PI_WEB_SESSION_CATEGORIES_FILE: join(suiteRoot, "categories.json"),
+    PI_WEB_SUBPROJECTS_FILE: join(suiteRoot, "subprojects.json"), PI_WEB_SESSION_ACTIVITY_FILE: join(suiteRoot, "activity.json"),
+    PI_WEB_SESSION_ACTIVITY_CONFIG_FILE: join(suiteRoot, "activity-config.json"),
+    PI_WEB_SESSION_ACTIVITY_CONFIG: JSON.stringify({ device: { id: "worktree-fixture", name: "Fixture" }, peers: [] }),
+    PI_WEB_DEVICE_ID: "worktree-fixture", PI_WEB_LIVE_EVENT_STATE_ROOT: join(suiteRoot, "live-events"),
+    PI_WEB_CONTROL_RECEIPT_ROOT: join(suiteRoot, "control-receipts"), PI_WEB_SESSION_WAIT_STATE_ROOT: join(suiteRoot, "session-waits"),
+  };
+  return () => { process.env = previous; };
+}
+
+async function assertSuiteStatePaths(jiti) {
+  const { HIDDEN_FILE } = await jiti.import("@/lib/hidden-state");
+  const { FAVORITES_FILE, SESSION_CATEGORIES_FILE } = await jiti.import("@/lib/session-storage-files");
+  assert.equal(HIDDEN_FILE, join(suiteRoot, "hidden.json"));
+  assert.equal(FAVORITES_FILE, join(suiteRoot, "favorites.json"));
+  assert.equal(SESSION_CATEGORIES_FILE, join(suiteRoot, "categories.json"));
+}
+
+test("fixture Git environment excludes inherited repository and config overrides", (t) => {
+  const root = fs.mkdtempSync(join(suiteRoot, "git-env-"));
+  const previous = process.env;
+  let restoreEnvironment;
+  t.after(() => {
+    restoreEnvironment?.();
+    process.env = previous;
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch (error) { retainSuite = true; throw error; }
+  });
+  const hostileGitDir = join(root, "hostile.git"), hostileConfig = join(root, "hostile.gitconfig");
+  fs.writeFileSync(hostileConfig, "[user]\n\tname = hostile-fixture\n");
+  process.env = { PATH: previous.PATH ?? "", ...(process.platform === "win32" ? { SystemRoot: previous.SystemRoot ?? previous.SYSTEMROOT ?? "C:\\Windows" } : {}),
+    GIT_DIR: hostileGitDir, GIT_CONFIG_GLOBAL: hostileConfig, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.name", GIT_CONFIG_VALUE_0: "hostile-fixture" };
+  restoreEnvironment = isolateFixtureEnvironment(root);
+  assert.equal(process.env.GIT_DIR, undefined);
+  assert.equal(process.env.GIT_CONFIG_COUNT, undefined);
+  assert.equal(process.env.GIT_CONFIG_GLOBAL, join(suiteRoot, "gitconfig"));
+  const repo = join(root, "repo");
+  execFileSync("git", ["init", "--quiet", repo]);
+  assert.equal(fs.existsSync(join(repo, ".git")), true);
+  assert.equal(fs.existsSync(hostileGitDir), false);
+  assert.equal(execFileSync("git", ["config", "--global", "--list"], { encoding: "utf8" }).trim(), "");
+});
 
 test("worktree queries use registered paths and keep deletion checks live", async (t) => {
-  const root = fs.mkdtempSync(join(tmpdir(), "pi-worktree-registration-"));
+  const root = fs.mkdtempSync(join(suiteRoot, "registration-"));
+  const restoreEnvironment = isolateFixtureEnvironment(root);
+  let releaseGate, closeWorktreeAssociationRuntime, resetSessionScanIndexForTests, unsubscribeActivityEvents, subscribeActivityEvents;
+  t.after(async () => {
+    releaseGate?.();
+    try {
+      await closeWorktreeAssociationRuntime?.();
+      unsubscribeActivityEvents?.();
+      resetSessionScanIndexForTests?.();
+      fs.rmSync(root, { recursive: true, force: true });
+    } catch (error) {
+      retainSuite = true;
+      throw error;
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      restoreEnvironment();
+    }
+  });
   const repo = join(root, "repo");
   const other = join(root, "other");
   const agent = join(root, "agent");
@@ -27,10 +99,6 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   execFileSync("git", ["-C", repo, "add", "README.md"]);
   execFileSync("git", ["-C", repo, "commit", "-m", "fixture"]);
   const physicalRepo = fs.realpathSync.native(repo);
-  process.env.PI_CODING_AGENT_DIR = agent;
-  process.env.PI_WEB_FAVORITES_FILE = join(root, "favorites.json");
-  process.env.PI_WEB_SESSION_CATEGORIES_FILE = join(root, "categories.json");
-  process.env.PI_WEB_SUBPROJECTS_FILE = join(root, "subprojects.json");
   const entry = (value) => JSON.stringify(value) + "\n";
   const write = (dir, id, cwd) => {
     const path = join(dir, `${id}.jsonl`);
@@ -48,11 +116,11 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   let failedWatchers = 0;
   let failLinkedWatcher = false;
   let failedLinkedWatchers = 0;
+  let forwardWatchEvents = true;
   const watchListeners = [];
   let blockedPath;
   let gateEnabled = false;
   let notifyStarted;
-  let releaseGate;
   let gate;
   let trackedPath;
   let trackedReads = 0;
@@ -72,7 +140,10 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
       throw Object.assign(new Error("fixture transient linked watcher failure"), { code: "EIO" });
     }
     const listener = args.at(-1);
-    if (typeof listener === "function") watchListeners.push({ path, listener });
+    if (typeof listener === "function") {
+      watchListeners.push({ path, listener });
+      args[args.length - 1] = (...event) => { if (forwardWatchEvents) listener(...event); };
+    }
     return originalWatch(path, ...args);
   });
   t.mock.method(promises, "stat", async (path, ...args) => {
@@ -94,23 +165,12 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
     return originalStream(path, ...args);
   });
   syncBuiltinESMExports();
-  let closeWorktreeAssociationRuntime;
-  let resetSessionScanIndexForTests;
-  let unsubscribeActivityEvents;
-  let subscribeActivityEvents;
   const sessionEvents = [];
-  t.after(async () => {
-    releaseGate?.();
-    await closeWorktreeAssociationRuntime?.();
-    unsubscribeActivityEvents?.();
-    resetSessionScanIndexForTests?.();
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-    fs.rmSync(root, { recursive: true, force: true });
-  });
   const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
   const { GET } = await jiti.import("./route.ts");
-  ({ closeWorktreeAssociationRuntime } = await jiti.import("@/lib/worktree-association-runtime"));
+  await assertSuiteStatePaths(jiti);
+  const associationRuntime = await jiti.import("@/lib/worktree-association-runtime");
+  ({ closeWorktreeAssociationRuntime } = associationRuntime);
   ({ subscribeActivityEvents } = await jiti.import("@/lib/activity-events"));
   unsubscribeActivityEvents = subscribeActivityEvents((event) => {
     if (event.kind === "session" && event.sessionId) sessionEvents.push(event.sessionId);
@@ -147,31 +207,44 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   }
   assert.deepEqual((await read()).map((row) => row.id), ["target"]);
   assert.ok(unrelatedStats >= 80, "the probe must observe the initial catalogue scan");
+  const runtime = associationRuntime.initializeWorktreeAssociationRuntime();
+  const sessionsRoot = join(agent, "sessions");
+  const rootWatchPath = process.platform === "win32" ? fs.realpathSync.native(sessionsRoot) : sessionsRoot;
+  const rootWatcher = watchListeners.find((watcher) => watcher.path === rootWatchPath);
+  assert.ok(rootWatcher, "the sessions root is watched");
+
+  // Isolate known filenames from unrelated real OS notifications; integration resumes below.
+  forwardWatchEvents = false;
+  await runtime.pending;
   unrelatedStats = 0;
   assert.deepEqual((await read()).map((row) => row.id), ["target"]);
   assert.deepEqual((await read()).map((row) => row.id), ["target"]);
   assert.equal(unrelatedStats, 0, "opening the panel must not scan unrelated session files");
-
-  const newProject = join(agent, "sessions", "new-project");
-  fs.mkdirSync(newProject);
-  write(newProject, "new-project-session", physicalRepo);
-  let projectRows = [];
-  for (let attempt = 0; attempt < 100; attempt++) {
-    projectRows = await read();
-    if (projectRows.some((row) => row.id === "new-project-session")) break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
+  for (const [name, filename] of [["named-string", "named-string"], ["named-buffer", Buffer.from("named-buffer")]]) {
+    const project = join(sessionsRoot, name);
+    fs.mkdirSync(project);
+    write(project, `${name}-session`, physicalRepo);
+    rootWatcher.listener("rename", filename);
+    await runtime.pending;
+    assert.ok((await read()).some((row) => row.id === `${name}-session`), "a named project event registers its session");
   }
-  assert.ok(projectRows.some((row) => row.id === "new-project-session"), "a newly created project directory is registered");
-  assert.equal(unrelatedStats, 0, "creating a project must not rescan unrelated session files");
+  assert.equal(unrelatedStats, 0, "named project events must not rescan unrelated session files");
+
+  const identity = fs.statSync(repo, { bigint: true });
+  fs.appendFileSync(target, entry({ type: "custom", id: "unknown-change-binding", timestamp: "2026-01-01T00:00:02.000Z", customType: "pi-web:worktree-binding", data: {
+    version: 1, action: "bind", relation: "task-root", projectRoot: physicalRepo, worktreePath: physicalRepo,
+    worktreeIdentity: { dev: String(identity.dev), ino: String(identity.ino) },
+  } }));
+  rootWatcher.listener("rename", null);
+  await runtime.pending;
+  assert.ok(unrelatedStats >= 80, "an unnamed event requires a full safety reconciliation");
+  assert.ok((await read()).some((row) => row.id === "target" && row.relations.includes("task-root")), "the unnamed event recovers a missed binding update");
+  forwardWatchEvents = true;
 
   fs.mkdirSync(linkedTarget);
   write(linkedTarget, "linked-owner", physicalRepo);
   failLinkedWatcher = true;
   fs.symlinkSync(linkedTarget, linkedProject, process.platform === "win32" ? "junction" : "dir");
-  const sessionsRoot = join(agent, "sessions");
-  const rootWatchPath = process.platform === "win32" ? fs.realpathSync.native(sessionsRoot) : sessionsRoot;
-  const rootWatcher = watchListeners.find((watcher) => watcher.path === rootWatchPath);
-  assert.ok(rootWatcher, "the sessions root is watched");
   rootWatcher.listener("rename", null);
   for (let attempt = 0; attempt < 150 && failedLinkedWatchers < 2; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(failedLinkedWatchers >= 2, "a failed watcher for a new linked project is retried");
@@ -193,7 +266,6 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   for (let attempt = 0; attempt < 150 && !sessionEvents.includes("linked-child"); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(sessionEvents.includes("linked-child"), "a nested linked-project child is registered");
   sessionEvents.length = 0;
-  const identity = fs.statSync(repo, { bigint: true });
   fs.appendFileSync(child, entry({ type: "custom", id: "child-binding", timestamp: "2026-01-01T00:00:02.000Z", customType: "pi-web:worktree-binding", data: {
     version: 1, action: "bind", relation: "creator", projectRoot: physicalRepo, worktreePath: physicalRepo,
     worktreeIdentity: { dev: String(identity.dev), ino: String(identity.ino) },
@@ -320,4 +392,57 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   const failuresAtClose = failedTargetStats;
   await new Promise((resolve) => setTimeout(resolve, 350));
   assert.equal(failedTargetStats, failuresAtClose, "closing the runtime stops retry work");
+});
+
+test("a real watcher registers a new project in a fresh inventory", async (t) => {
+  const root = fs.mkdtempSync(join(suiteRoot, "watch-integration-"));
+  const restoreEnvironment = isolateFixtureEnvironment(root);
+  let closeRuntime, resetIndex;
+  t.after(async () => {
+    try {
+      await closeRuntime?.();
+      resetIndex?.();
+      fs.rmSync(root, { recursive: true, force: true });
+    } catch (error) {
+      retainSuite = true;
+      throw error;
+    } finally {
+      restoreEnvironment();
+    }
+  });
+  const repo = join(root, "repo"), agent = join(root, "agent"), sessionsRoot = join(agent, "sessions");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(sessionsRoot, { recursive: true });
+  execFileSync("git", ["init", "-b", "main", repo]);
+  execFileSync("git", ["-C", repo, "config", "user.name", "Fixture"]);
+  execFileSync("git", ["-C", repo, "config", "user.email", "fixture@example.invalid"]);
+  fs.writeFileSync(join(repo, "README.md"), "fixture\n");
+  execFileSync("git", ["-C", repo, "add", "README.md"]);
+  execFileSync("git", ["-C", repo, "commit", "-m", "fixture"]);
+  const physicalRepo = fs.realpathSync.native(repo);
+  const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
+  const { GET } = await jiti.import("./route.ts");
+  await assertSuiteStatePaths(jiti);
+  const runtimeModule = await jiti.import("@/lib/worktree-association-runtime");
+  ({ closeWorktreeAssociationRuntime: closeRuntime } = runtimeModule);
+  ({ resetSessionScanIndexForTests: resetIndex } = await jiti.import("@/lib/session-list-scanner"));
+  const response = () => GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1`));
+  assert.equal((await response()).status, 200);
+  await runtimeModule.initializeWorktreeAssociationRuntime().pending;
+
+  const project = join(sessionsRoot, "new-project");
+  fs.mkdirSync(project);
+  fs.writeFileSync(join(project, "real-watcher.jsonl"), `${JSON.stringify({ type: "session", version: 3, id: "real-watcher", cwd: physicalRepo, timestamp: "2026-01-01T00:00:00.000Z" })}\n${JSON.stringify({ type: "message", id: "message", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", message: { role: "user", content: "fixture" } })}\n`);
+  let found = false;
+  for (let attempt = 0; attempt < 150 && !found; attempt++) {
+    const result = await response();
+    assert.ok(result.status === 200 || result.status === 500);
+    if (result.status === 200) {
+      const worktrees = (await result.json()).graph.worktrees;
+      const worktree = worktrees.find((item) => relative(fs.realpathSync.native(item.path), physicalRepo) === "");
+      found = Boolean(worktree?.associatedSessions.some((row) => row.id === "real-watcher"));
+    }
+    if (!found) await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(found, "the real watcher registers a newly created project");
 });

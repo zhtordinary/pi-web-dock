@@ -58,6 +58,7 @@ process.env.PI_WEB_FAVORITES_FILE = join(home, "favorites.json");
 process.env.PI_WEB_SESSION_CATEGORIES_FILE = join(home, "categories.json");
 process.env.PI_WEB_VIEWED_FILE = join(home, "viewed.json");
 process.env.PI_WEB_PROJECTS_FILE = join(home, "projects.json");
+process.env.PI_WEB_SESSION_ACTIVITY_FILE = join(home, "activity.json");
 delete process.env.PI_WEB_BOUND_PORT;
 await writeFile(process.env.PI_WEB_FAVORITES_FILE, JSON.stringify({ sessions: ["selected"] }));
 await writeFile(process.env.PI_WEB_PROJECTS_FILE, JSON.stringify({ projects: [selectedProject, unrelatedProject].map((path) => ({ path, addedAt: "2026-01-01T00:00:00Z" })) }));
@@ -104,6 +105,39 @@ test("archived sessions are not returned as favorites", async () => {
   const body = await response.json();
   assert.deepEqual(body.sessions.map((item) => item.session.id), []);
   assert.equal((await readFile(gitCalls, "utf8")).trim().split("\n").includes(unrelatedProject), false);
+});
+
+test("each local activity response reads fresh run history and unattended preferences together", async (t) => {
+  const file = process.env.PI_WEB_SESSION_ACTIVITY_FILE;
+  const read = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, "readFileSync", (path, ...rest) => {
+    if (path === file) reads++;
+    return read(path, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(async () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(file, { force: true });
+  });
+  for (const enabled of [true, false]) {
+    const now = new Date().toISOString();
+    const records = Array.from({ length: 10 }, (_, i) => ({
+      sessionId: "selected", cwd: selectedProject, runId: String(i), status: i === 9 ? "running" : "completed",
+      startedAt: new Date(Date.now() - (10 - i) * 1000).toISOString(), updatedAt: now,
+    }));
+    await writeFile(file, JSON.stringify({ records, unattended: { selected: { enabled, schedulerState: null, updatedAt: now } } }));
+    reads = 0;
+    const response = await GET(new Request("http://localhost/api/session-runs?scope=local&view=completion"));
+    assert.equal(response.status, 200);
+    const selected = (await response.json()).sessions.find(item => item.session.id === "selected");
+    assert.equal(selected.unattended, enabled);
+    assert.equal(selected.latestRun.status, "unknown");
+    assert.deepEqual(selected.runs.map(run => run.runId), ["9", "8", "7", "6", "5", "4", "3", "2"]);
+    console.log("reader-repeat activity enabled=%s reads=%d", enabled, reads);
+    assert.equal(reads, 1);
+  }
 });
 
 test("archived activity rows bound the first-message payload", async (t) => {

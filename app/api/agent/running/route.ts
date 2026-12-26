@@ -13,7 +13,7 @@ export async function GET() {
   return NextResponse.json(
     {
       protocol: 1,
-      execution: getSessionExecutionSnapshots(),
+      execution: getSessionExecutionSnapshots({ reuseParsedSubagents: true }),
       sessionListVersion: getSessionListVersion(),
       runningSessionIds: getRunningRpcSessionIds(),
       completionNotificationSuppressedSessionIds: getCompletionNotificationSuppressedRpcSessionIds(),

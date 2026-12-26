@@ -247,6 +247,12 @@ export const ChatMinimap = memo(function ChatMinimap({
     if (!scrollEl || !minimapEl) return;
     const messageIndexByEntryId = new Map<string, number>();
     entryIds.forEach((entryId, index) => { if (entryId) messageIndexByEntryId.set(entryId, index); });
+    const rows = new Map<string, HTMLElement>();
+    for (const row of scrollEl.querySelectorAll<HTMLElement>("[data-chat-message-row][data-entry-id]")) {
+      const id = row.dataset.entryId;
+      if (id && !rows.has(id)) rows.set(id, row);
+    }
+    let containerTop: number | undefined;
     const nextNodes: NodeInfo[] = [];
     const streamingMessage = atLiveTail ? streamingStore.getState().streamingMessage : null;
     for (const node of historyNodes) {
@@ -255,10 +261,13 @@ export const ChatMinimap = memo(function ChatMinimap({
       const messageIndex = entryId ? messageIndexByEntryId.get(entryId) : undefined;
       const message = messageIndex === undefined ? null : messagesRef.current[messageIndex];
       if (message && isSubagentWakeMessage(message)) continue;
-      const element = elementForEntry(scrollEl, entryId);
-      const elementRect = element?.getBoundingClientRect();
-      const scrollTop = elementRect ? elementRect.top - scrollEl.getBoundingClientRect().top + scrollEl.scrollTop : null;
-      const scrollBottom = elementRect ? elementRect.bottom - scrollEl.getBoundingClientRect().top + scrollEl.scrollTop : null;
+      const elementRect = rows.get(entryId)?.getBoundingClientRect();
+      let scrollTop = null, scrollBottom = null;
+      if (elementRect) {
+        containerTop ??= scrollEl.getBoundingClientRect().top;
+        scrollTop = elementRect.top - containerTop + scrollEl.scrollTop;
+        scrollBottom = elementRect.bottom - containerTop + scrollEl.scrollTop;
+      }
       const kind = node?.kind === "compaction" || message && isCompactionMessage(message) ? "compaction" : "turn";
       const userMessage: UserMessage = message?.role === "user"
         ? message as UserMessage
@@ -273,7 +282,7 @@ export const ChatMinimap = memo(function ChatMinimap({
           if (next.role !== "assistant") continue;
           toolCount += countToolCalls(next);
           const markdown = getAssistantAnswerMarkdown(next);
-          if (markdown) assistantPreviews.push({ markdown, element: elementForEntry(scrollEl, entryIds[index] ?? "") });
+          if (markdown) assistantPreviews.push({ markdown, element: rows.get(entryIds[index] ?? "") ?? null });
         }
         if (kind === "turn" && lastTurn && streamingMessage?.role === "assistant") {
           const markdown = getAssistantAnswerMarkdown(streamingMessage);
@@ -298,7 +307,7 @@ export const ChatMinimap = memo(function ChatMinimap({
     const assistant = pending.assistantIndex === undefined ? null : pendingNode.targetTurn.assistantPreviews[pending.assistantIndex];
     const target = pending.target === "heading"
       ? assistant?.element?.querySelectorAll<HTMLElement>("h1, h2, h3").item(pending.headingIndex ?? 0)
-      : pending.target === "assistant" ? assistant?.element : elementForEntry(scrollEl, pendingNode.entryId);
+      : pending.target === "assistant" ? assistant?.element : rows.get(pendingNode.entryId);
     if (!target) return;
     pendingNavigationRef.current = null;
     lockActiveNode(pendingNode.index);

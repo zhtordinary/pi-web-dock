@@ -121,9 +121,10 @@ for (const { count, strict } of [{ count: 80, strict: false }, { count: 320, str
   const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", { url: "http://reader.test/" });
   const previous = new Map();
   const device = { id: "fixture-device", name: "fixture-device", online: true };
+  const scenario = `${count}-${strict ? "strict" : "normal"}`;
   const sessions = Array.from({ length: count }, (_, index) => ({
     device,
-    session: { id: `archived-${index}`, path: `/archive/${index}.jsonl`, cwd: "/fixture", projectRoot: "/fixture", created: "2026-01-01T00:00:00Z", modified: "2026-01-01T00:00:00Z", firstMessage: `消息 ${index}`, messageCount: 1, archived: true },
+    session: { id: `archived-${scenario}-${index}`, path: `/archive/${scenario}/${index}.jsonl`, cwd: "/fixture", projectRoot: "/fixture", created: "2026-01-01T00:00:00Z", modified: "2026-01-01T00:00:00Z", firstMessage: `消息 ${index}`, messageCount: 1, archived: true },
     projectKey: "/fixture", projectLabel: "fixture", status: "idle", lastActivityAt: "2026-01-01T00:00:00Z", latestRun: null,
     lastRecap: { title: `标题 ${index}`, recap: `摘要 ${index}`, tasks: [], completedAt: 1 },
   }));
@@ -180,13 +181,14 @@ for (const { count, strict } of [{ count: 80, strict: false }, { count: 320, str
   dom.window.HTMLElement.prototype.detachEvent = () => {};
   dom.window.EventSource = class { static CLOSED = 2; close() {} addEventListener() {} };
   const errors = [];
+  let openedSession;
   const root = createRoot(document.getElementById("root"), { onUncaughtError: (error) => errors.push(error) });
   function Screen() {
     const [selected, setSelected] = React.useState(null);
     const [refreshKey, setRefreshKey] = React.useState(0);
     return React.createElement(I18nProvider, null,
       React.createElement("input", { "data-workspace-draft": "", defaultValue: "unsaved draft" }),
-      React.createElement(SessionActivitySidebar, { onOpenSession: (item) => { setSelected(item.session); setRefreshKey((value) => value + 1); }, selectedSessionId: selected?.id, refreshKey, viewedAtBySession: {}, soundAlerts: false }),
+      React.createElement(SessionActivitySidebar, { onOpenSession: (item) => { openedSession = item.session; setSelected(item.session); setRefreshKey((value) => value + 1); }, selectedSessionId: selected?.id, refreshKey, viewedAtBySession: {}, soundAlerts: false }),
       selected ? React.createElement(ChatWindow, { key: selected.id, session: selected, sessionRunning: false, newSessionCwd: null, newSessionDraftKey: null }) : null,
     );
   }
@@ -208,7 +210,13 @@ for (const { count, strict } of [{ count: 80, strict: false }, { count: 320, str
       await React.act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     }
     assert.deepEqual(errors, []);
+    assert.ok(openedSession?.id.startsWith(`archived-${scenario}-`));
+    const selectedHistoryRequests = () => requests.map((url) => new URL(url, "http://reader.test"))
+      .filter((url) => url.pathname.endsWith(`/sessions/${encodeURIComponent(openedSession.id)}/history`));
+    const previousPageRequests = () => selectedHistoryRequests().filter((url) =>
+      url.searchParams.get("mode") === "window" && url.searchParams.has("before"));
     assert.equal(document.querySelector('[data-entry-id="answer"]')?.textContent.includes("synthetic answer"), true, "the selected archived chat actually renders the latest history");
+    assert.equal(document.querySelector('[data-entry-id="old-answer"]'), null, `the scenario starts with only the latest history page: ${openedSession.id}`);
     assert.strictEqual(document.querySelector("[data-workspace-draft]"), draft);
     assert.equal(draft.value, "unsaved edit");
     let sentinel, observer;
@@ -219,15 +227,25 @@ for (const { count, strict } of [{ count: 80, strict: false }, { count: 320, str
       if (observer && document.querySelectorAll("[data-minimap-node-index]").length === historyNodes.length) break;
       await React.act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
     }
-    assert.ok(observer && sentinel, "the previous-page sentinel is observed");
-    assert.ok(requests.some((url) => url.includes("mode=index")), "the history index is requested");
+    sentinel = document.querySelector('[data-history-sentinel="earlier"]');
+    observer = observers.find((value) => value.targets.has(sentinel));
+    assert.ok(observer && sentinel, `the previous-page sentinel is observed: ${JSON.stringify({
+      sessionId: openedSession.id, sentinel: Boolean(sentinel), connected: Boolean(sentinel?.isConnected),
+      indexRequests: requests.filter((url) => url.includes("mode=index")).length, previousRequests: previousPageRequests().length,
+      earlierAnswer: Boolean(document.querySelector('[data-entry-id="old-answer"]')),
+      minimapNodes: document.querySelectorAll("[data-minimap-node-index]").length,
+      historyBusy: document.querySelector(".chat-transcript")?.getAttribute("aria-busy"),
+    })}`);
+    assert.ok(selectedHistoryRequests().some((url) => url.searchParams.get("mode") === "index" && url.searchParams.get("sessionPath") === openedSession.path), "the selected session's history index is requested");
     assert.deepEqual([...document.querySelectorAll("[data-minimap-node-index]")].map((node) => Number(node.dataset.minimapNodeIndex)), historyNodes.map((node) => node.nodeIndex), "the minimap renders both index nodes");
+    assert.equal(document.querySelector('[data-entry-id="old-answer"]'), null, "the earlier page is absent before intersection");
+    assert.equal(previousPageRequests().length, 0, "the earlier page is not requested before intersection");
     await React.act(async () => { observer.callback([{ target: sentinel, isIntersecting: true }], observer); await new Promise((resolve) => setTimeout(resolve, 0)); });
     for (let attempt = 0; attempt < 50 && !document.querySelector('[data-entry-id="old-answer"]') && !errors.length; attempt += 1) {
       await React.act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     }
     assert.deepEqual(errors, []);
-    assert.ok(requests.some((url) => url.includes("mode=window") && url.includes("before=question")), "scrolling requests the previous history page");
+    assert.ok(previousPageRequests().some((url) => url.searchParams.get("before") === "question" && url.searchParams.get("sessionPath") === openedSession.path), "scrolling requests the selected session's previous history page");
     assert.equal(document.querySelector('[data-entry-id="old-answer"]')?.textContent.includes("earlier answer"), true);
     assert.equal(document.querySelector('[data-entry-id="answer"]')?.textContent.includes("synthetic answer"), true, "loading older history retains the latest answer");
     assert.equal(document.querySelectorAll('button[data-session-open="true"]').length, count);

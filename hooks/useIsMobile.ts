@@ -37,6 +37,11 @@ export function useIsMobile(): boolean {
   return useSyncExternalStore(subscribeMobile, getMobileSnapshot, getServerSnapshot);
 }
 
+/** Null until hydration resolves the actual viewport. */
+export function useMobileViewport(): boolean | null {
+  return useSyncExternalStore<boolean | null>(subscribeMobile, getMobileSnapshot, () => null);
+}
+
 /** Returns true when the compact mobile toolbar should collapse extra actions. */
 export function useIsNarrowMobile(): boolean {
   return useSyncExternalStore(subscribeNarrowMobile, getNarrowMobileSnapshot, getServerSnapshot);

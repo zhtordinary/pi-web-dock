@@ -154,10 +154,12 @@ export function getPersistedUnattendedState(sessionId: string): PersistedUnatten
   return state ? cloneUnattendedState(state) : null;
 }
 
+function enabledUnattended(state: RuntimeState) {
+  return [...state.unattended].filter(([, preference]) => preference.enabled);
+}
+
 export function listPersistedUnattendedStates(): Array<{ sessionId: string; state: PersistedUnattendedState }> {
-  return [...load().unattended.entries()]
-    .filter(([, state]) => state.enabled)
-    .map(([sessionId, state]) => ({ sessionId, state: cloneUnattendedState(state) }));
+  return enabledUnattended(load()).map(([sessionId, state]) => ({ sessionId, state: cloneUnattendedState(state) }));
 }
 
 export function setPersistedUnattendedState(
@@ -276,10 +278,19 @@ function updateActive(sessionId: string, status: SessionRunStatus, error?: strin
 }
 
 export function getSessionRunRecords(): SessionRunRecord[] {
+  return sessionRunRecords(load());
+}
+
+export function readSessionActivitySnapshot() {
   const state = load();
-  state.records = prune(state.records);
-  return state.records
-    .slice()
+  return {
+    records: sessionRunRecords(state),
+    unattendedSessionIds: new Set(enabledUnattended(state).map(([id]) => id)),
+  };
+}
+
+function sessionRunRecords(state: RuntimeState): SessionRunRecord[] {
+  return prune(state.records)
     .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
     .map((record) => ({ ...record, status: record.status === "running" && state.activeBySession.get(record.sessionId) !== record.runId ? "unknown" : record.status }));
 }

@@ -1788,7 +1788,6 @@ function FilterSelect({
 type ActivityProjectInfo = { key: string; projectKey: string; label: string; path: string; deviceId: string; deviceName: string; addedAt: string; saved: boolean; hasSessions: boolean; hidden?: boolean; isGit?: boolean };
 type ActivityProjectEntry = readonly [string, ActivityProjectInfo];
 type ActivityGroup = readonly [key: string, items: SessionActivityItem[], project?: ActivityProjectInfo];
-type ActivityProjectBucket = { items: SessionActivityItem[]; subprojects: NonNullable<SessionActivityResponse["subprojects"]> };
 
 function sortActivityGroups(groups: readonly ActivityGroup[]): ActivityGroup[] {
   return [...groups].sort((left, right) => Number(right[1].length > 0) - Number(left[1].length > 0));
@@ -2540,18 +2539,15 @@ function useSessionActivityData({
     if (next.length !== filters.project.length) onFilterChange({ project: next });
   }, [activityScope, data, filters.project, hasCurrentSnapshot, incompleteSnapshot, onFilterChange, projects]);
 
-  const projectBuckets = useMemo(() => {
-    const allItems = alignedSessions;
+  const projectTargets = useMemo(() => projects.map(([, project]) => project), [projects]);
+  const subprojectsByProject = useMemo(() => {
     const allSubprojects = data?.subprojects ?? [];
-    const buckets = new Map<string, ActivityProjectBucket>();
+    const buckets = new Map<string, typeof allSubprojects>();
     for (const [key, info] of projects) {
-      buckets.set(key, {
-        items: allItems.filter((item) => item.device.id === info.deviceId && projectKeysMatch(item.projectKey, info.projectKey)),
-        subprojects: allSubprojects.filter((subproject) => subproject.deviceId === info.deviceId && projectKeysMatch(subproject.projectKey, info.projectKey)),
-      });
+      buckets.set(key, allSubprojects.filter((subproject) => subproject.deviceId === info.deviceId && projectKeysMatch(subproject.projectKey, info.projectKey)));
     }
     return buckets;
-  }, [alignedSessions, data, projects]);
+  }, [data?.subprojects, projects]);
 
   const timeFiltered = useMemo(() => {
     return alignedSessions
@@ -2617,17 +2613,23 @@ function useSessionActivityData({
       ? (() => { const info = projects.find(([key, candidate]) => key === filters.project[0] || candidate.projectKey === filters.project[0])?.[1]; return info?.label ?? filters.project[0]; })()
       : t("sessionActivity.selectedProjects", { count: filters.project.length });
 
+  // Share formatters across rows of this render, not across locale or time zone changes.
+  const language = locale === "zh-CN" ? "zh-CN" : "en";
+  let nowText: string | undefined;
+  let relative: Intl.RelativeTimeFormat | undefined;
+  let calendar: Intl.DateTimeFormat | undefined;
   const formatTime = (value: string): string => {
     const timestamp = Date.parse(value);
     if (!Number.isFinite(timestamp)) return "-";
     const deltaSeconds = Math.round((nowMs - timestamp) / 1000);
     if (deltaSeconds < 0) {
       // Server refreshes can outrun the client's throttled clock; future is not an ETA.
-      return new Intl.RelativeTimeFormat(locale === "zh-CN" ? "zh-CN" : "en", { numeric: "auto" }).format(0, "second");
+      nowText ??= new Intl.RelativeTimeFormat(language, { numeric: "auto" }).format(0, "second");
+      return nowText;
     }
     const amount = Math.max(1, deltaSeconds);
     const direction = -1;
-    const relative = new Intl.RelativeTimeFormat(locale === "zh-CN" ? "zh-CN" : "en", { numeric: "always" });
+    relative ??= new Intl.RelativeTimeFormat(language, { numeric: "always" });
     if (amount < 60) return relative.format(direction * amount, "second");
     const minutes = Math.round(amount / 60);
     if (minutes < 60) return relative.format(direction * minutes, "minute");
@@ -2635,7 +2637,8 @@ function useSessionActivityData({
     if (hours < 24) return relative.format(direction * hours, "hour");
     const days = Math.round(hours / 24);
     if (days < 7) return relative.format(direction * days, "day");
-    return new Intl.DateTimeFormat(locale === "zh-CN" ? "zh-CN" : "en", { year: "numeric", month: "2-digit", day: "2-digit" }).format(timestamp);
+    calendar ??= new Intl.DateTimeFormat(language, { year: "numeric", month: "2-digit", day: "2-digit" });
+    return calendar.format(timestamp);
   };
 
   const formatDuration = (run: SessionRunRecord | null): string | null => duration(run, nowMs);
@@ -2813,7 +2816,7 @@ function useSessionActivityData({
     data, loading, error, hasCurrentSnapshot, incompleteSnapshot, unavailableDevices, metadataWarnings, refresh, devices, projects, timeFiltered, filtered, subagentParents, groups: hasCurrentSnapshot ? groups : [],
     showProjectDeviceGroups, projectFilterLabel, formatTime, formatDuration, statusLabel,
     handleDeleteKnownProject,
-    projectBuckets,
+    projectTargets, subprojectsByProject,
     openActivitySession, focusFirstProjectSession, handleProjectFilterChange,
     handleProjectFilterClose,
     changeProjectVisibility,
@@ -3134,7 +3137,7 @@ export function SessionActivityPanel({
     const key = itemKey(item);
     const expanded = state.expanded.includes(key);
     const isBranchCollapsed = collapsedBranchKeys.has(key);
-    return <SessionActivityRow key={key} item={item} highlighted={item.session.id === highlightedSessionId} forked={Boolean(item.session.parentSessionId || item.session.relation?.kind === "fork")} contextInjected={Boolean(item.session.contextSourceSessionId)} expanded={expanded} contextLabel={rowContextLabel(item, state.group, activityScope, state.device === "all")} t={t} formatTime={activity.formatTime} formatDuration={activity.formatDuration} statusLabel={activity.statusLabel} timeValue={itemTime(item, state.sort)} timeLabel={timeLabel} onToggle={() => toggleExpanded(key)} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleBranch(key) : undefined} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} onSessionMoved={onSessionMoved} projectTargets={activity.projects.map(([, project]) => project)} recapPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onRemoveFromCollection={collectionView ? () => removeSessionFromCollection(item.session.id, item.device.id) : undefined} onHide={activityScope !== "hidden" ? () => activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={activityScope === "hidden" ? () => activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.subagentParents, item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} />;
+    return <SessionActivityRow key={key} item={item} highlighted={item.session.id === highlightedSessionId} forked={Boolean(item.session.parentSessionId || item.session.relation?.kind === "fork")} contextInjected={Boolean(item.session.contextSourceSessionId)} expanded={expanded} contextLabel={rowContextLabel(item, state.group, activityScope, state.device === "all")} t={t} formatTime={activity.formatTime} formatDuration={activity.formatDuration} statusLabel={activity.statusLabel} timeValue={itemTime(item, state.sort)} timeLabel={timeLabel} onToggle={() => toggleExpanded(key)} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleBranch(key) : undefined} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} onSessionMoved={onSessionMoved} projectTargets={activity.projectTargets} recapPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onRemoveFromCollection={collectionView ? () => removeSessionFromCollection(item.session.id, item.device.id) : undefined} onHide={activityScope !== "hidden" ? () => activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={activityScope === "hidden" ? () => activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.subagentParents, item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} />;
   };
 
   return (
@@ -3397,9 +3400,8 @@ export function SessionActivityPanel({
           const groupPath = (state.group === "project" || state.group === "worktree") ? groupProject?.path : undefined;
           const groupDeviceId = groupProject?.deviceId ?? items[0]?.device.id;
           const groupDeviceInfo = groupDeviceId ? activity.devices.find((device) => device.id === groupDeviceId) : undefined;
-          const projectBucket = groupProject ? activity.projectBuckets.get(groupProject.key) : undefined;
           const groupSubprojects = groupDeviceId && groupProject
-            ? projectBucket?.subprojects ?? activity.subprojects.filter((subproject) => subproject.deviceId === groupDeviceId && projectKeysMatch(subproject.projectKey, groupProject.projectKey))
+            ? activity.subprojectsByProject.get(groupProject.key) ?? activity.subprojects.filter((subproject) => subproject.deviceId === groupDeviceId && projectKeysMatch(subproject.projectKey, groupProject.projectKey))
             : [];
           const groupSubprojectSort = groupDeviceId && groupProject
             ? activity.subprojectSortSettings.find((setting) => setting.deviceId === groupDeviceId && projectKeysMatch(setting.projectKey, groupProject.projectKey))
@@ -5282,7 +5284,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
     const item = node.item;
     const key = itemKey(item);
     const isBranchCollapsed = collapsedSidebarBranchKeys.has(key);
-    return <SessionActivitySidebarRow key={key} item={item} sort={filters.sort} forked={Boolean(item.session.parentSessionId || item.session.relation?.kind === "fork")} contextInjected={Boolean(item.session.contextSourceSessionId)} selected={selectedSessionKey ? key === selectedSessionKey : item.session.id === selectedSessionId} highlighted={item.session.id === highlightedSessionId} statusLabel={activity.statusLabel} formatTime={activity.formatTime} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} contextLabel={rowContextLabel(item, filters.group, activityScope, filters.device === "all")} costPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} onSessionMoved={onSessionMoved} projectTargets={activity.projects.map(([, project]) => project)} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onRemoveFromCollection={collectionView ? () => removeSessionFromCollection(item.session.id, item.device.id) : undefined} onHide={!hidden ? () => activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={hidden ? () => activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.subagentParents, item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} t={t} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleSidebarBranch(key) : undefined} />;
+    return <SessionActivitySidebarRow key={key} item={item} sort={filters.sort} forked={Boolean(item.session.parentSessionId || item.session.relation?.kind === "fork")} contextInjected={Boolean(item.session.contextSourceSessionId)} selected={selectedSessionKey ? key === selectedSessionKey : item.session.id === selectedSessionId} highlighted={item.session.id === highlightedSessionId} statusLabel={activity.statusLabel} formatTime={activity.formatTime} canMutate={item.device.id === localDeviceId} onRemoteMutate={onRemoteMutate} onOpen={() => activity.openActivitySession(item)} onOpenTalkMapForSession={onOpenTalkMapForSession} onInjectContext={onInjectContext} onCopySessionInfo={onCopySessionInfo} contextLabel={rowContextLabel(item, filters.group, activityScope, filters.device === "all")} costPeer={item.device.id === localDeviceId ? undefined : item.device.id} costRootRef={scrollRef} onChanged={() => void activity.refresh(item.device.id, true)} onSessionDeleted={onSessionDeleted} onSessionMoved={onSessionMoved} projectTargets={activity.projectTargets} onRemoved={(sessionId) => activity.markSessionRemoved(sessionId)} onRestoreRemoved={(sessionId) => activity.unmarkSessionRemoved(sessionId)} onRemoveFromCollection={collectionView ? () => removeSessionFromCollection(item.session.id, item.device.id) : undefined} onHide={!hidden ? () => activity.setHidden("session", item.session.id, true, item.device.id) : undefined} onUnhide={hidden ? () => activity.setHidden("session", item.session.id, false, item.device.id) : undefined} onFavorite={() => activity.setFavorite(item.session.id, true, item.device.id)} onUnfavorite={() => activity.setFavorite(item.session.id, false, item.device.id)} onSetCategory={(sessionId, category, deviceId) => activity.setCategory(sessionId, category, deviceId)} subprojects={activity.subprojects} onMoveToSubproject={activity.moveSessionToSubproject} hasSubagents={hasSubagentChildren(activity.subagentParents, item)} subagentsVisible={visibleSubagentParentIds.has(item.session.id)} onToggleSubagents={() => setSubagentVisibility(item.session.id, !visibleSubagentParentIds.has(item.session.id))} t={t} depth={depth} hasChildren={hasChildren} branchCollapsed={isBranchCollapsed} onToggleBranch={hasChildren ? () => toggleSidebarBranch(key) : undefined} />;
   };
 
   return (
@@ -5514,7 +5516,7 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
                 localDevice={activity.data?.device}
                 onSessionDeleted={onSessionDeleted}
                 onSessionMoved={onSessionMoved}
-                projectTargets={activity.projects.map(([, project]) => project)}
+                projectTargets={activity.projectTargets}
                 onRemoteMutate={onRemoteMutate}
                 statusLabel={activity.statusLabel}
                 formatTime={activity.formatTime}
@@ -5555,9 +5557,8 @@ export function SessionActivitySidebar({ selectedSessionId, selectedSessionKey, 
           const groupPath = (filters.group === "project" || filters.group === "worktree") ? groupProject?.path : undefined;
           const groupDeviceId = groupProject?.deviceId ?? items[0]?.device.id;
           const groupDeviceInfo = groupDeviceId ? activity.devices.find((device) => device.id === groupDeviceId) : undefined;
-          const projectBucket = groupProject ? activity.projectBuckets.get(groupProject.key) : undefined;
           const groupSubprojects = groupDeviceId && groupProject
-            ? projectBucket?.subprojects ?? activity.subprojects.filter((subproject) => subproject.deviceId === groupDeviceId && projectKeysMatch(subproject.projectKey, groupProject.projectKey))
+            ? activity.subprojectsByProject.get(groupProject.key) ?? activity.subprojects.filter((subproject) => subproject.deviceId === groupDeviceId && projectKeysMatch(subproject.projectKey, groupProject.projectKey))
             : [];
           const groupSubprojectSort = groupDeviceId && groupProject
             ? activity.subprojectSortSettings.find((setting) => setting.deviceId === groupDeviceId && projectKeysMatch(setting.projectKey, groupProject.projectKey))

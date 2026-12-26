@@ -50,7 +50,7 @@ import { shouldShowContinueForActivityStatus } from "@/lib/session-activity-stat
 import type { SessionExecutionState } from "@/lib/session-execution";
 import { markSessionDialogInteracted, statusSoundRequestId, tryPlaySoundRequest, useAudio, type SoundKey, waitSoundRequestId, wasSessionDialogRecentlyInteracted } from "@/hooks/useAudio";
 import { useDragDrop } from "@/hooks/useDragDrop";
-import { useIsMobile } from "@/hooks/useIsMobile";
+import { useMobileViewport } from "@/hooks/useIsMobile";
 import { useChatAppearance } from "@/hooks/useChatAppearance";
 import { useScrollbarVisibility } from "@/hooks/useScrollbarVisibility";
 import type { SessionStatsInfo } from "@/lib/pi-types";
@@ -598,7 +598,8 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   // Reader: wait/error sounds stay local to the ChatWindow instance (deduped
   // by request id); completion sound ownership moved up to AppShell (upstream #417).
   const { playErrorSound, playWaitSound, canPlaySound: canPlayLocalSound } = useAudio();
-  const isMobile = useIsMobile();
+  const mobileViewport = useMobileViewport();
+  const isMobile = mobileViewport === true;
   const ownsStatusSounds = statusSoundOwner === "chat" && !suppressStatusSounds;
   const ownsCompletionSound = ownsStatusSounds && !background;
 
@@ -746,21 +747,6 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   const entryIds = visibleHistory.entryIds;
   const hasEarlierMessages = transcript.before !== null;
   const historyLoading = history.phase === "loading";
-  const historyNodes = useMemo(() => {
-    const nodes = new Map<number, HistoryNode>();
-    for (const page of history.index.pages) for (const node of page.nodes) nodes.set(node.nodeIndex, node);
-    return [...nodes.values()].sort((left, right) => left.nodeIndex - right.nodeIndex);
-  }, [history.index.pages]);
-  const historyNodeCount = Math.max(transcript.nodeCount, history.index.current?.total ?? 0);
-  useEffect(() => {
-    if (!transcript.loaded || !history.physicalScope) return;
-    const last = historyNodes.at(-1);
-    const hasNewQuestion = messages.some((message, index) => {
-      const key = transcript.items.get(entryIds[index])?.orderKey;
-      return message.role === "user" && key && (!last || compareOrderKeys(key, last.orderKey) > 0);
-    });
-    if (historyNodes.length < transcript.nodeCount || hasNewQuestion) void reader.loadFullIndex();
-  }, [reader, history.physicalScope, transcript.loaded, transcript.nodeCount, transcript.items, historyNodes, messages, entryIds]);
   useEffect(() => () => { historyEditAbortRef.current?.abort(); }, [reader, remotePeer, session?.id, history.requestedScope?.leafId]);
   const beginHistoryReading = useCallback(() => { setFollow(false); }, [setFollow]);
   const revealLatestHistory = useCallback(async () => {
@@ -1738,6 +1724,28 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
   }, [messages, entryIds, messageCosts, sessionBusy, systemTools, transcript.items]);
 
   const isEmptyNew = isNew && messages.length === 0 && !isStreaming && !sessionBusy;
+  const showMinimap = mobileViewport === false && !isEmptyNew && !background;
+  useLayoutEffect(() => {
+    if (!showMinimap) return;
+    reader.setIndexDemand(true);
+    return () => reader.setIndexDemand(false);
+  }, [reader, showMinimap]);
+  const historyNodes = useMemo(() => {
+    if (!showMinimap) return [];
+    const nodes = new Map<number, HistoryNode>();
+    for (const page of history.index.pages) for (const node of page.nodes) nodes.set(node.nodeIndex, node);
+    return [...nodes.values()].sort((left, right) => left.nodeIndex - right.nodeIndex);
+  }, [showMinimap, history.index.pages]);
+  const historyNodeCount = Math.max(transcript.nodeCount, history.index.current?.total ?? 0);
+  useEffect(() => {
+    if (!showMinimap || !transcript.loaded || !history.physicalScope) return;
+    const last = historyNodes.at(-1);
+    const hasNewQuestion = messages.some((message, index) => {
+      const key = transcript.items.get(entryIds[index])?.orderKey;
+      return message.role === "user" && key && (!last || compareOrderKeys(key, last.orderKey) > 0);
+    });
+    if (historyNodes.length < transcript.nodeCount || hasNewQuestion) void reader.loadFullIndex();
+  }, [reader, showMinimap, history.physicalScope, transcript.loaded, transcript.nodeCount, transcript.items, historyNodes, messages, entryIds]);
   useScrollbarVisibility(scrollContainerRef, Boolean(session?.id) || !isEmptyNew);
   const chatRootRef = useRef<HTMLDivElement | null>(null);
   const transcriptShown = !loading && !error && !isEmptyNew;
@@ -3089,7 +3097,7 @@ export function ChatWindow({ session, sessionRunning, newSessionCwd, newSessionS
             )}
           </div>
         </div>
-        {isMobile ? null : (
+        {showMinimap && (
           <ChatMinimap
             messages={messages}
             entryIds={entryIds}

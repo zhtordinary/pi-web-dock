@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -93,6 +94,51 @@ export function resolveMcpIdleMs(rawValue: string | undefined = process.env.PI_W
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// Protocol validation portions: @earendil-works/pi-mcp 1.11.0, Copyright (c) 2026 Earendil Inc., MIT; see LICENSE.
+function normalizeOwnRequestId(id: string | number): string | number {
+  return typeof id === "string" && /^(0|[1-9]\d*)$/.test(id) ? Number(id) : id;
+}
+
+/** Match pi-mcp's isJsonRpcResponse() and normalizeOwnRequestId(). */
+function responseId(message: Record<string, unknown>): string | number | undefined {
+  const id = message.id;
+  if (message.jsonrpc !== "2.0" || !(typeof id === "string" || (typeof id === "number" && Number.isFinite(id)))) return undefined;
+  if ("result" in message) {
+    if ("error" in message) return undefined;
+  } else if (!("error" in message) || !isRecord(message.error)
+    || typeof message.error.code !== "number" || typeof message.error.message !== "string") return undefined;
+  return normalizeOwnRequestId(id);
+}
+
+/** Match pi-mcp's validateInitializeResult(): invalid results become an McpError rejection. */
+function isInitializeResult(value: unknown): value is { protocolVersion: string; capabilities: Record<string, unknown>; serverInfo: { name: string; version: string }; instructions?: string } {
+  return isRecord(value) && typeof value.protocolVersion === "string" && isRecord(value.capabilities)
+    && isRecord(value.serverInfo) && typeof value.serverInfo.name === "string" && typeof value.serverInfo.version === "string"
+    && (value.instructions === undefined || typeof value.instructions === "string");
+}
+
+/** Match pi-mcp's validateDiscoverResult(). */
+function isDiscoverResult(value: unknown): value is { supportedVersions: string[]; capabilities: Record<string, unknown>; instructions?: string } {
+  return isRecord(value) && Array.isArray(value.supportedVersions) && value.supportedVersions.every((version) => typeof version === "string")
+    && isRecord(value.capabilities) && (value.instructions === undefined || typeof value.instructions === "string");
+}
+
+/** The list-page failures that prevent the SDK from registering tools. */
+function toolsListError(value: unknown, stateless: boolean): string | undefined {
+  if (!isRecord(value)) return "Invalid MCP tools/list result";
+  if (stateless && value.resultType !== undefined && value.resultType !== "complete") return "Unsupported MCP tools/list result type";
+  if (!Array.isArray(value.tools)) return "Invalid MCP tools/list result";
+  if (!value.tools.every((tool) => isRecord(tool) && typeof tool.name === "string" && isRecord(tool.inputSchema))) {
+    return "Invalid entry in MCP tools/list result";
+  }
+  if (value.nextCursor !== undefined && value.nextCursor !== null && typeof value.nextCursor !== "string") return "Invalid MCP tools/list cursor";
+  return undefined;
+}
+
+function sendSignal(options: unknown): AbortSignal | undefined {
+  return isRecord(options) && options.signal instanceof AbortSignal ? options.signal : undefined;
 }
 
 function errorMessage(error: unknown): string {
@@ -201,7 +247,7 @@ export function withReachableExposure(config: McpServerConfig, codemodeAvailable
 
 /** The part of pi-mcp's `McpTransport` the host observes. */
 interface ObservedTransport {
-  send(message: unknown): Promise<void>;
+  send(message: unknown, ...args: unknown[]): Promise<void>;
   start?(): Promise<void>;
   close?(): Promise<void>;
   onMessage(listener: (message: unknown) => void): () => void;
@@ -217,18 +263,29 @@ interface ObservedTransport {
  * handshake, the answer to `server/discover` takes their place. Then it lists
  * tools when the server's capabilities offer them, a page at a time
  * (resources only when a resource tool asks, since pi 1.2); the extension
- * registers the tools in the same microtask chain that settles the last list.
- * So once every list request is answered and a macrotask passed without
- * another one, the tools are registered. Listening adds a listener and an own
- * `send` on the instance; the transport keeps its class, which the SDK checks.
+ * registers the tools in the same microtask chain that settles the last page.
+ * The SDK starts notification-triggered refreshes inside its message listener;
+ * their async pages carry a transport-local scope and do not decide readiness.
+ * Listening adds instance methods, so the transport keeps its SDK class.
  */
-export function watchConnection(transport: ObservedTransport, done: (outcome: "ready" | "closed") => void): void {
+export function watchConnection(
+  transport: ObservedTransport,
+  done: (outcome: "ready" | "closed") => void,
+  onListFailure?: (error: unknown) => void,
+  refreshContext = new AsyncLocalStorage<boolean>(),
+): void {
   let finished = false;
   let initialized = false;
+  let stateless = false;
   let expectsLists: boolean | undefined;
   let listsSent = 0;
-  const pending = new Set<unknown>();
-  const discoverIds = new Set<unknown>();
+  let listFailed = false;
+  let initializeId: unknown;
+  let initializeSignal: AbortSignal | undefined;
+  let initializeAnswered = false;
+  const pending = new Map<unknown, AbortSignal | undefined>();
+  const nextPages = new Map<string, number>();
+  const discoverIds = new Map<unknown, AbortSignal | undefined>();
   const finish = (outcome: "ready" | "closed") => {
     if (finished) return;
     finished = true;
@@ -236,39 +293,108 @@ export function watchConnection(transport: ObservedTransport, done: (outcome: "r
   };
   const check = () => {
     setImmediate(() => {
-      if (finished || !initialized || expectsLists === undefined || pending.size > 0) return;
+      if (finished || !initialized || expectsLists === undefined || pending.size > 0 || nextPages.size > 0 || listFailed) return;
       if (expectsLists && listsSent === 0) return;
       finish("ready");
     });
   };
-  const send = transport.send.bind(transport);
-  transport.send = (message: unknown) => {
-    if (isRecord(message) && typeof message.method === "string") {
-      if (message.id !== undefined && LIST_METHODS.has(message.method)) {
-        pending.add(message.id);
+  const send = transport.send;
+  transport.send = (message: unknown, ...args: unknown[]) => {
+    if (!finished && isRecord(message) && typeof message.method === "string") {
+      if (message.id !== undefined && LIST_METHODS.has(message.method) && !refreshContext.getStore()) {
+        pending.set(message.id, sendSignal(args[0]));
         listsSent += 1;
+        const cursor = isRecord(message.params) ? message.params.cursor : undefined;
+        if (typeof cursor === "string") {
+          const count = nextPages.get(cursor) ?? 0;
+          if (count > 1) nextPages.set(cursor, count - 1);
+          else if (count === 1) nextPages.delete(cursor);
+        }
       } else if (message.id !== undefined && message.method === "server/discover") {
-        discoverIds.add(message.id);
+        discoverIds.set(message.id, sendSignal(args[0]));
+      } else if (message.id !== undefined && message.method === "initialize") {
+        initializeId = message.id;
+        initializeSignal = sendSignal(args[0]);
       } else if (message.id === undefined && message.method === "notifications/initialized") {
         initialized = true;
         check();
+      } else if (message.id === undefined && message.method === "notifications/cancelled" && isRecord(message.params)) {
+        discoverIds.delete(message.params.requestId);
+        if (pending.has(message.params.requestId)) {
+          listFailed = true;
+          if (typeof message.params.reason === "string") onListFailure?.(message.params.reason);
+        }
       }
     }
-    return send(message);
+    return send.call(transport, message, ...args);
   };
   transport.onMessage((message) => {
-    if (!isRecord(message) || message.method !== undefined || message.id === undefined) return;
-    if (discoverIds.delete(message.id) && isRecord(message.result)) initialized = true;
-    if (expectsLists === undefined && isRecord(message.result) && isRecord(message.result.capabilities)) {
-      const { capabilities } = message.result;
-      // As the SDK decides: tools when the capability is set.
-      expectsLists = Boolean(capabilities.tools);
-      check();
+    if (finished || !isRecord(message)) return;
+    const id = responseId(message);
+    if (id === undefined) return;
+    if (id === initializeId) {
+      if (!initializeAnswered && !initializeSignal?.aborted) {
+        initializeAnswered = true;
+        if (isInitializeResult(message.result) && message.result.protocolVersion !== STATELESS_PROTOCOL_VERSION) {
+          expectsLists = Boolean(message.result.capabilities.tools);
+          check();
+        }
+      }
       return;
     }
-    if (pending.delete(message.id)) check();
+    if (discoverIds.has(id)) {
+      if (!discoverIds.get(id)?.aborted) {
+        discoverIds.delete(id);
+        if (isDiscoverResult(message.result) && message.result.supportedVersions.includes(STATELESS_PROTOCOL_VERSION)) {
+          initialized = true;
+          stateless = true;
+          expectsLists = Boolean(message.result.capabilities.tools);
+          check();
+        }
+      }
+      return;
+    }
+    if (pending.has(id) && !pending.get(id)?.aborted) {
+      pending.delete(id);
+      const error = isRecord(message.error) ? message.error.message : toolsListError(message.result, stateless);
+      if (error !== undefined) {
+        listFailed = true;
+        onListFailure?.(error);
+      } else if (isRecord(message.result) && typeof message.result.nextCursor === "string" && message.result.nextCursor !== "") {
+        const cursor = message.result.nextCursor;
+        nextPages.set(cursor, (nextPages.get(cursor) ?? 0) + 1);
+      }
+      check();
+    }
   });
-  transport.onClose(() => finish("closed"));
+  let closed = false;
+  const onMessage = transport.onMessage;
+  const ownOnMessage = Object.getOwnPropertyDescriptor(transport, "onMessage");
+  const restoreOnMessage = () => {
+    if (transport.onMessage !== registerClientListener) return;
+    if (ownOnMessage) Object.defineProperty(transport, "onMessage", ownOnMessage);
+    else Reflect.deleteProperty(transport, "onMessage");
+  };
+  function registerClientListener(this: ObservedTransport, listener: (message: unknown) => void): () => void {
+    if (this !== transport) return onMessage.call(this, listener);
+    restoreOnMessage();
+    return onMessage.call(this, function (this: unknown, message: unknown) {
+      if (!closed && isRecord(message) && message.jsonrpc === "2.0" && !("id" in message)
+        && message.method === "notifications/tools/list_changed") {
+        // The SDK starts refreshTools synchronously here; its async pages inherit this scope.
+        return refreshContext.run(true, () => listener.call(this, message));
+      }
+      return listener.call(this, message);
+    });
+  }
+  // The factory returns directly to McpClient.connect(), which installs this listener first.
+  transport.onMessage = registerClientListener;
+  transport.onClose(() => {
+    closed = true;
+    restoreOnMessage();
+    refreshContext.disable();
+    finish("closed");
+  });
 }
 
 /** What one transport of a server did, as `watchTransport()` reports it. */
@@ -312,41 +438,55 @@ function asksForSignIn(error: unknown, usesOAuth: boolean): boolean {
  * instance, never a wrapper object. What it notes along the way:
  * - the first error `start` or a request's `send` rejected with (a spawn
  *   failure, an HTTP error), or the server's error answer to `initialize` or
- *   to `server/discover` (MCP 2026-07-28, which has no `initialize`); a
- *   request on a transport already closed says nothing and is skipped;
+ *   to `server/discover` (MCP 2026-07-28, which has no `initialize`); SDK
+ *   background refresh failures and requests on a closed transport are skipped;
  * - whether one of those asked for a sign-in;
  * - whether anything called `close()`: a transport closing on its own is a
  *   drop, one the client closed is not news;
  * - a stdio server's stderr, read when it closes.
  *
  * `mayRestart` is set for a stdio server without `protocol`. The SDK (pi 1.8)
- * asks a server that answers `initialize` with an error for `server/discover`,
- * and when that fails too, without timing out, starts the server once more
- * with 2026-07-28, since some servers of that revision exit after rejecting
+ * asks a server that rejects `initialize` (including an invalid result) for
+ * `server/discover`, and starts it once more with 2026-07-28 when that failure
+ * is restartable and did not time out. Some servers exit after rejecting
  * `initialize`. Such a failure `restarts`: the next transport speaks for the
- * server. A `server/discover` the client gave up on (it closed the transport
- * with the request unanswered) timed out, and the SDK reports the failure.
+ * server. A matching cancellation means discovery was given up on; an
+ * unanswered discovery closed by the client is otherwise a restart only
+ * when its send failed with a connection-lost error the SDK recognizes.
  */
 export function watchTransport(
   transport: ObservedTransport,
   usesOAuth: boolean,
   report: (event: McpTransportEvent) => void,
   mayRestart = false,
+  ConnectionClosedError?: PiSdkInternals["McpConnectionClosedError"],
 ): void {
   let ready = false;
   let authRequired = false;
   let failure: unknown;
+  let initializeFailure: unknown;
   let closeCalled = false;
   let initializeId: unknown;
+  let initializeSignal: AbortSignal | undefined;
+  let initializeAnswered = false;
   let initializeRejected = false;
+  let statelessRejection = false;
   let discoverId: unknown;
+  let discoverSignal: AbortSignal | undefined;
   /** Undefined until `server/discover` is answered, then whether the answer was a result. */
   let discovered: boolean | undefined;
-  const restarts = () => mayRestart && initializeRejected && discovered !== true
-    && !(closeCalled && discoverId !== undefined && discovered === undefined);
-  const note = (error: unknown) => {
+  let discoverLost = false;
+  let discoverCancelled = false;
+  const refreshContext = new AsyncLocalStorage<boolean>();
+  const onMessage = transport.onMessage;
+  const restarts = () => mayRestart && initializeRejected && discovered !== true && !discoverCancelled
+    && !(closeCalled && discoverId !== undefined && discovered === undefined && !discoverLost);
+  const note = (error: unknown, initialize = false) => {
     if (asksForSignIn(error, usesOAuth)) authRequired = true;
-    else if (failure === undefined && errorName(error) !== "McpConnectionClosedError") failure = error;
+    else if (errorName(error) !== "McpConnectionClosedError") {
+      if (initialize && initializeFailure === undefined) initializeFailure = error;
+      else if (!initialize && failure === undefined) failure = error;
+    }
   };
   const stderr = () => {
     const text = typeof transport.stderr === "string" ? transport.stderr.trim() : "";
@@ -357,15 +497,16 @@ export function watchTransport(
       ready = true;
       report({ type: "ready" });
     } else {
+      const reportedFailure = initializeFailure ?? failure;
       report({
         type: "failed",
         authRequired,
-        ...(failure === undefined ? {} : { error: failure }),
+        ...(reportedFailure === undefined ? {} : { error: reportedFailure }),
         ...stderr(),
         ...(restarts() ? { restarts: true } : {}),
       });
     }
-  });
+  }, note, refreshContext);
   if (typeof transport.start === "function") {
     const start = transport.start;
     transport.start = () => start.call(transport).catch((error: unknown) => {
@@ -375,13 +516,31 @@ export function watchTransport(
   }
   // watchConnection's own `send`, which this one calls in turn.
   const send = transport.send;
-  transport.send = (message: unknown) => {
+  transport.send = (message: unknown, ...args: unknown[]) => {
+    const background = refreshContext.getStore() === true;
+    const discovery = isRecord(message) && message.id !== undefined && message.method === "server/discover";
     if (isRecord(message) && message.id !== undefined) {
-      if (message.method === "initialize") initializeId = message.id;
-      else if (message.method === "server/discover" && discoverId === undefined) discoverId = message.id;
+      if (message.method === "initialize") {
+        initializeId = message.id;
+        initializeSignal = sendSignal(args[0]);
+      } else if (discovery && discoverId === undefined) {
+        discoverId = message.id;
+        discoverSignal = sendSignal(args[0]);
+      }
+    } else if (isRecord(message) && message.method === "notifications/cancelled" && discoverId !== undefined
+      && isRecord(message.params) && message.params.requestId === discoverId) {
+      discoverCancelled = true;
     }
-    return send.call(transport, message).catch((error: unknown) => {
-      note(error);
+    return send.call(transport, message, ...args).catch((error: unknown) => {
+      if (discovery && isRecord(message) && message.id === discoverId && error instanceof Error
+        && (("code" in error && error.code === "EPIPE") || (ConnectionClosedError !== undefined && error instanceof ConnectionClosedError))) {
+        discoverLost = true;
+      }
+      if (!background) {
+        if (isRecord(message) && message.method === "initialize") {
+          if (!initializeAnswered && !initializeSignal?.aborted) note(error, true);
+        } else note(error);
+      }
       throw error;
     });
   };
@@ -392,15 +551,39 @@ export function watchTransport(
       return close.call(transport);
     };
   }
-  transport.onMessage((message) => {
-    if (!isRecord(message) || message.method !== undefined || message.id === undefined) return;
-    const handshake = message.id === initializeId || message.id === discoverId;
-    if (!handshake) return;
-    // A result on the stateless revision is a rejection too: that revision has no handshake.
-    if (message.id === initializeId && (message.error !== undefined
-      || (isRecord(message.result) && message.result.protocolVersion === STATELESS_PROTOCOL_VERSION))) initializeRejected = true;
-    if (message.id === discoverId) discovered = message.error === undefined;
-    if (failure === undefined && isRecord(message.error) && typeof message.error.message === "string") failure = message.error.message;
+  onMessage.call(transport, (message) => {
+    if (!isRecord(message)) return;
+    const id = responseId(message);
+    if (id === undefined) return;
+    if (id === initializeId && !initializeAnswered && !initializeSignal?.aborted) {
+      initializeAnswered = true;
+      if (isRecord(message.error)) {
+        initializeRejected = true;
+        const code = message.error.code;
+        statelessRejection = typeof code === "number" && [-32020, -32021, -32022].includes(code);
+        initializeFailure = message.error.message;
+      } else if (!isInitializeResult(message.result)) {
+        initializeRejected = true;
+        initializeFailure = "Invalid MCP initialize result";
+      } else if (message.result.protocolVersion === STATELESS_PROTOCOL_VERSION) {
+        initializeRejected = true;
+        statelessRejection = true;
+      }
+    } else if (id === discoverId && discovered === undefined && !discoverCancelled && !discoverSignal?.aborted) {
+      if (isRecord(message.error)) {
+        discovered = false;
+        note(message.error.message);
+      } else if (!isDiscoverResult(message.result)) {
+        discovered = false;
+        note("Invalid MCP server/discover result");
+      } else if (message.result.supportedVersions.includes(STATELESS_PROTOCOL_VERSION)) {
+        discovered = true;
+        initializeFailure = undefined;
+      } else {
+        // The SDK wraps this plain Error only for an unknown initialize rejection.
+        discovered = statelessRejection;
+      }
+    }
   });
   // After watchConnection's listener, which reports a close before ready itself.
   transport.onClose(() => {
@@ -751,7 +934,7 @@ class HostInstance {
         this.update(attempt, "disconnected", stderr(event.stderr));
       }
       // Closed by the client otherwise: a reconnect opens the next transport, and a session that ends lets go first.
-    }, mayRestart);
+    }, mayRestart, this.options.internals.McpConnectionClosedError);
   }
 
   sync(): Promise<void> {
@@ -1206,7 +1389,7 @@ export interface McpHostOptions {
    * (else a leading `!`, as the SDK decides); and its validator, which keys an
    * untrusted project's entries as Settings does (else as written).
    */
-  internals: Pick<PiSdkInternals, "loadMcpConfig"> & Partial<Pick<PiSdkInternals, "isCommandConfigValue" | "validateMcpServerConfig">>;
+  internals: Pick<PiSdkInternals, "loadMcpConfig"> & Partial<Pick<PiSdkInternals, "isCommandConfigValue" | "validateMcpServerConfig" | "McpConnectionClosedError">>;
   /** Whether codemode can run scripts; servers it cannot reach become `deferred`. */
   codemodeAvailable: () => boolean;
   /**
