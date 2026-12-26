@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
 
@@ -17,6 +17,8 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   const agent = join(root, "agent");
   const relevant = join(agent, "sessions", "relevant");
   const unrelated = join(agent, "sessions", "unrelated");
+  const linkedProject = join(agent, "sessions", "linked-project");
+  const linkedTarget = join(root, "linked-target");
   for (const dir of [repo, other, relevant, unrelated]) fs.mkdirSync(dir, { recursive: true });
   execFileSync("git", ["init", "-b", "main", repo]);
   execFileSync("git", ["-C", repo, "config", "user.name", "Fixture"]);
@@ -44,6 +46,8 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   let failedTargetStats = 0;
   let failWatcher = true;
   let failedWatchers = 0;
+  let failLinkedWatcher = false;
+  let failedLinkedWatchers = 0;
   const watchListeners = [];
   let blockedPath;
   let gateEnabled = false;
@@ -55,17 +59,24 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   const originalStat = promises.stat;
   const originalStream = fs.createReadStream;
   const originalWatch = fs.watch;
+  const watchPaths = [];
   t.mock.method(fs, "watch", (path, ...args) => {
-    if (path === agent && failWatcher) {
+    watchPaths.push(path);
+    if (path === (process.platform === "win32" ? fs.realpathSync.native(agent) : agent) && failWatcher) {
       failedWatchers++;
       throw Object.assign(new Error("fixture transient watcher failure"), { code: "EIO" });
     }
+    if (failLinkedWatcher && args[0]?.recursive === true
+      && path === (process.platform === "win32" ? fs.realpathSync.native(linkedTarget) : linkedProject)) {
+      failedLinkedWatchers++;
+      throw Object.assign(new Error("fixture transient linked watcher failure"), { code: "EIO" });
+    }
     const listener = args.at(-1);
-    if (typeof listener === "function") watchListeners.push(listener);
+    if (typeof listener === "function") watchListeners.push({ path, listener });
     return originalWatch(path, ...args);
   });
   t.mock.method(promises, "stat", async (path, ...args) => {
-    if (typeof path === "string" && path.startsWith(`${unrelated}/`)) unrelatedStats++;
+    if (typeof path === "string" && path.startsWith(`${unrelated}${sep}`)) unrelatedStats++;
     if (path === target && failTargetStat) {
       failedTargetStats++;
       throw Object.assign(new Error("fixture transient stat failure"), { code: "EIO" });
@@ -127,6 +138,10 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
     if (status !== 200) await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.equal(status, 200, "watcher installation recovers without a new filesystem event");
+  if (process.platform === "win32") {
+    assert.ok(watchPaths.length > 0);
+    assert.ok(watchPaths.every((path) => path === fs.realpathSync.native(path)), "Windows watchers use physical long paths");
+  }
   assert.deepEqual((await read()).map((row) => row.id), ["target"]);
   assert.ok(unrelatedStats >= 80, "the probe must observe the initial catalogue scan");
   unrelatedStats = 0;
@@ -146,10 +161,45 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   assert.ok(projectRows.some((row) => row.id === "new-project-session"), "a newly created project directory is registered");
   assert.equal(unrelatedStats, 0, "creating a project must not rescan unrelated session files");
 
-  const identity = fs.statSync(repo);
+  fs.mkdirSync(linkedTarget);
+  write(linkedTarget, "linked-owner", physicalRepo);
+  failLinkedWatcher = true;
+  fs.symlinkSync(linkedTarget, linkedProject, process.platform === "win32" ? "junction" : "dir");
+  const sessionsRoot = join(agent, "sessions");
+  const rootWatchPath = process.platform === "win32" ? fs.realpathSync.native(sessionsRoot) : sessionsRoot;
+  const rootWatcher = watchListeners.find((watcher) => watcher.path === rootWatchPath);
+  assert.ok(rootWatcher, "the sessions root is watched");
+  rootWatcher.listener("rename", null);
+  for (let attempt = 0; attempt < 150 && failedLinkedWatchers < 2; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(failedLinkedWatchers >= 2, "a failed watcher for a new linked project is retried");
+  assert.equal((await response()).status, 500, "a missing linked-project watcher fails closed");
+  failLinkedWatcher = false;
+  status = 500;
+  for (let attempt = 0; attempt < 150 && status !== 200; attempt++) {
+    status = (await response()).status;
+    if (status !== 200) await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(status, 200, "a linked-project watcher recovers without another filesystem event");
+  assert.ok((await read()).some((row) => row.id === "linked-owner"));
+
+  const childDir = join(linkedProject, "linked-owner", "run-123", "run-0");
+  fs.mkdirSync(childDir, { recursive: true });
+  const child = join(childDir, "session.jsonl");
+  fs.writeFileSync(child, entry({ type: "session", version: 3, id: "linked-child", cwd: physicalRepo,
+    parentSession: join(linkedProject, "linked-owner.jsonl"), timestamp: "2026-01-01T00:00:00.000Z" }));
+  for (let attempt = 0; attempt < 150 && !sessionEvents.includes("linked-child"); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(sessionEvents.includes("linked-child"), "a nested linked-project child is registered");
+  sessionEvents.length = 0;
+  const identity = fs.statSync(repo, { bigint: true });
+  fs.appendFileSync(child, entry({ type: "custom", id: "child-binding", timestamp: "2026-01-01T00:00:02.000Z", customType: "pi-web:worktree-binding", data: {
+    version: 1, action: "bind", relation: "creator", projectRoot: physicalRepo, worktreePath: physicalRepo,
+    worktreeIdentity: { dev: String(identity.dev), ino: String(identity.ino) },
+  } }));
+  for (let attempt = 0; attempt < 150 && !sessionEvents.includes("linked-child"); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(sessionEvents.includes("linked-child"), "a nested linked-project append updates the association");
   fs.appendFileSync(target, entry({ type: "custom", id: "binding", timestamp: "2026-01-01T00:00:02.000Z", customType: "pi-web:worktree-binding", data: {
     version: 1, action: "bind", relation: "creator", projectRoot: physicalRepo, worktreePath: physicalRepo,
-    worktreeIdentity: { dev: identity.dev, ino: identity.ino },
+    worktreeIdentity: { dev: String(identity.dev), ino: String(identity.ino) },
   } }));
   let rows = [];
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -259,7 +309,7 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   fs.renameSync(beforeClosePath, target);
   fs.appendFileSync(target, entry({ type: "custom", id: "before-close", timestamp: "2026-01-01T00:00:04.000Z" }));
   // Exercise the same watcher callback directly; VM inotify delivery is not deterministic under the full suite.
-  for (const listener of watchListeners) listener("change", target);
+  for (const { listener } of watchListeners) listener("change", target);
   // shortcut: allow the exponential retry backoff to complete on slow VM filesystems; keep the close assertion bounded.
   for (let attempt = 0; attempt < 600 && failedTargetStats === previousFailures; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(failedTargetStats > previousFailures);

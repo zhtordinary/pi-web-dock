@@ -21,7 +21,7 @@ import { localDeviceId } from "@/lib/activity-peers";
 import { getRpcSession } from "@/lib/rpc-manager";
 import { assertWorktreeRemovalSafe } from "@/lib/worktree-removal-safety";
 import { getWorktreeAssociationRegistry, isCurrentAssociationSession } from "@/lib/worktree-association-runtime";
-import type { WorktreeSessionAssociation } from "@/lib/worktree-associations";
+import type { UnverifiedWorktreeBinding, WorktreeSessionAssociation } from "@/lib/worktree-associations";
 
 function parseOptionalNonNegativeInteger(value: string | null): number | undefined {
   if (value === null || value.trim() === "") return undefined;
@@ -130,6 +130,7 @@ export async function GET(req: Request) {
     const wantsAssociations = searchParams.get("associations") === "1";
     const mainSessionId = searchParams.get("mainSessionId");
     let associatedSessions: Record<string, WorktreeSessionAssociation[]> = {};
+    const unverifiedWorktreeBindings: UnverifiedWorktreeBinding[] = [];
     if (isGit && (wantsGraph || wantsAssociations)) {
       const registry = await getWorktreeAssociationRegistry();
       const favorites = wantsGraph ? (() => {
@@ -146,9 +147,11 @@ export async function GET(req: Request) {
       associatedSessions = registry.lookup({
         projectRoot: project.projectRoot,
         worktrees: wantsGraph ? worktrees : worktrees.filter((worktree) => !worktree.isMain),
+        unverifiedWorktrees: worktrees,
         favoriteSessionIds: favorites,
         categoryBySessionId,
         isCurrent: isCurrentAssociationSession,
+        onUnverifiedBinding: (binding) => unverifiedWorktreeBindings.push(binding),
         runtime: wantsGraph ? (id) => {
           const rpc = getRpcSession(id);
           const execution = rpc?.getExecutionState?.();
@@ -212,6 +215,7 @@ export async function GET(req: Request) {
           (associatedSessions[worktree.path] ?? []).map(({ id, relations }) => ({ id, relations })),
         ])),
       } : {}),
+      ...(unverifiedWorktreeBindings.length ? { unverifiedWorktreeBindings } : {}),
       ...(projectedGraph ? { graph: { ...projectedGraph, projectKey } } : {}),
       ...(graph?.githubRepository ? { githubRepository: graph.githubRepository } : {}),
       ...(graph?.githubUrl ? { githubUrl: graph.githubUrl } : {}),

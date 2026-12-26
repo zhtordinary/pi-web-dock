@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { NextResponse } from "next/server";
-import { appendWorktreeBinding, type WorktreeBindingRelation } from "@/lib/worktree-bindings";
+import { appendWorktreeBinding, type WorktreeBindingRelation, type WorktreeFileIdentity } from "@/lib/worktree-bindings";
 import { acquireSessionRuntimeOwnership } from "@/lib/session-runtime-ownership";
 import { emitActivityEvent } from "@/lib/activity-events";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
@@ -44,7 +44,7 @@ export async function POST(req: Request) {
     const project = await resolveProject(cwd);
     const worktrees = await listWorktrees(cwd);
     let registeredPath: string;
-    let worktreeIdentity: { dev: number; ino: number };
+    let worktreeIdentity: WorktreeFileIdentity;
     try {
       const verified = verifyRegisteredWorktreeIdentity(worktreePath, worktrees.map((item) => item.path));
       registeredPath = verified.path;

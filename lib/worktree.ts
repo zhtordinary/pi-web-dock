@@ -8,6 +8,7 @@ import { isPathWithinRoots } from "./path-security";
 import { getGitRemoteUrls } from "./git-changes";
 import { projectGitEnvironment } from "./git-environment.ts";
 import { selectGitHubRepository } from "./git-github";
+import { sameWorktreeFileIdentity, type WorktreeFileIdentity } from "./worktree-bindings";
 import {
   attachDirtySummaryProjection,
   computeWorktreeGraphFromDag,
@@ -931,17 +932,14 @@ export async function unregisterTrashedWorktree(target: { cwd: string; path: str
   invalidateProjectCache();
 }
 
-export interface WorktreeDirectoryIdentity {
+export interface WorktreeDirectoryIdentity extends WorktreeFileIdentity {
   path: string;
-  dev: number;
-  ino: number;
 }
 
 export function assertWorktreeDirectoryIdentity(path: string, expected: WorktreeDirectoryIdentity): void {
   try {
-    const stat = lstatSync(path);
-    if (Number.isSafeInteger(expected.dev) && Number.isSafeInteger(expected.ino) && expected.ino > 0
-      && stat.isDirectory() && !stat.isSymbolicLink() && stat.dev === expected.dev && stat.ino === expected.ino
+    const stat = lstatSync(path, { bigint: true });
+    if (stat.isDirectory() && !stat.isSymbolicLink() && sameWorktreeFileIdentity(stat, expected)
       && samePath(realpathSync(path), expected.path)) return;
   } catch { /* The captured directory is no longer accessible. */ }
   throw new Error("Worktree safety unknown: directory identity changed");

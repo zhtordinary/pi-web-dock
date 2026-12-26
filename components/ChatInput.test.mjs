@@ -38,6 +38,47 @@ test("keeps the server-provided model order in the main picker", () => {
   assert.doesNotMatch(chatInputSource, /sort\(compareModelOptions\)/);
 });
 
+for (const mobile of [false, true]) {
+  test(`main model filter ${mobile ? "waits for input on mobile" : "autofocuses on desktop"}`, async () => {
+    const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://reader.test/" });
+    dom.window.matchMedia = query => ({ matches: mobile && query === "(max-width: 640px)", addEventListener() {}, removeEventListener() {} });
+    dom.window.HTMLElement.prototype.attachEvent = function (name, handler) { this.addEventListener(name.slice(2), handler); };
+    dom.window.HTMLElement.prototype.detachEvent = function (name, handler) { this.removeEventListener(name.slice(2), handler); };
+    const globals = { window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
+      Node: dom.window.Node, Element: dom.window.Element, HTMLElement: dom.window.HTMLElement,
+      CustomEvent: dom.window.CustomEvent, requestAnimationFrame: cb => setTimeout(cb, 0),
+      cancelAnimationFrame: id => clearTimeout(id), IS_REACT_ACT_ENVIRONMENT: true };
+    const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+    for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, value });
+    const container = document.getElementById("root");
+    const root = createRoot(container);
+    const modelList = Array.from({ length: 9 }, (_, index) => ({ id: `model-${index}`, name: `Model ${index}`, provider: "fixture" }));
+    try {
+      await React.act(async () => root.render(React.createElement(I18nProvider, { initialLocale: "en" }, React.createElement(ChatInput, {
+        onSend() {}, onAbort() {}, onModelChange() {}, isStreaming: false,
+        model: { provider: "fixture", modelId: "model-0" }, modelList,
+      }))));
+      const button = container.querySelector(`button[aria-label="${en("chat.changeModel")}"]`);
+      assert.ok(button);
+      await React.act(async () => { button.focus(); button.click(); });
+      const filter = container.querySelector(`input[aria-label="${en("chat.filterModels")}"]`);
+      assert.ok(filter, "nine visible models must show the filter");
+      assert.equal(document.activeElement === filter, !mobile);
+      if (mobile) {
+        await React.act(async () => filter.focus());
+        assert.equal(document.activeElement, filter, "the filter remains focusable on request");
+      }
+    } finally {
+      await React.act(async () => root.unmount());
+      dom.window.close();
+      for (const [key, descriptor] of Object.entries(previous)) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else delete globalThis[key];
+      }
+    }
+  });
+}
+
 test("inserts newline at the current selection without losing surrounding draft", () => {
   assert.deepEqual(insertAtSelection("alpha beta", 5, 5, "\n"), {
     value: "alpha\n beta",

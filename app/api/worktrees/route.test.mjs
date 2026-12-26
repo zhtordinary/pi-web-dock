@@ -19,7 +19,9 @@ process.env.PI_WEB_SUBPROJECTS_FILE = path.join(suiteRoot, "subprojects.json");
 process.env.PI_WEB_SESSION_ACTIVITY_CONFIG = JSON.stringify({ device: { id: "worktree-fixture", name: "Fixture" }, peers: [] });
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
 const { GET, POST, PATCH, DELETE } = await jiti.import("./route.ts");
+const { POST: bindWorktree } = await jiti.import("./bind/route.ts");
 const { WorktreeAssociationRegistry } = await jiti.import("@/lib/worktree-associations");
+const { projectIdentityKey } = await jiti.import("@/lib/project-identity");
 const { closeWorktreeAssociationRuntime } = await jiti.import("@/lib/worktree-association-runtime");
 const { emitActivityEvent, subscribeActivityEvents } = await jiti.import("@/lib/activity-events");
 test.after(async () => {
@@ -290,7 +292,7 @@ test("GET associates hidden, categorized and archived sessions until their files
   await mkdir(path.dirname(linked), { recursive: true });
   await git(repo, ["worktree", "add", "-b", "task", linked]);
 
-  const identity = await stat(linked);
+  const identity = await stat(linked, { bigint: true });
   const roots = getPiSessionRoots();
   const makeSession = async (id, root, cwd = linked, bind = false) => {
     const directory = path.join(root, "project");
@@ -300,14 +302,18 @@ test("GET associates hidden, categorized and archived sessions until their files
       { type: "session", version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd },
       { type: "message", id: `${id}-user`, parentId: null, timestamp: "2026-01-01T00:00:01.000Z", message: { role: "user", content: id } },
       ...(bind ? [{ type: "custom", id: `${id}-binding`, parentId: `${id}-user`, timestamp: "2026-01-01T00:00:02.000Z", customType: "pi-web:worktree-binding", data: {
-        version: 1, action: "bind", relation: "creator", projectRoot: repo, worktreePath: linked,
-        worktreeIdentity: { dev: identity.dev, ino: identity.ino },
+        version: 1, action: "bind", relation: "creator", projectRoot: repo, worktreePath: bind === "legacy-main" ? repo : linked,
+        worktreeIdentity: bind === "legacy" || bind === "legacy-main"
+          ? { dev: String(identity.dev), ino: 0, birthtimeMs: 123 }
+          : { dev: String(identity.dev), ino: String(identity.ino) },
       } }] : []),
     ];
     await writeFile(file, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
     return file;
   };
   const projectHiddenFile = await makeSession("project-hidden", roots.sessionsDir, repo, true);
+  await makeSession("legacy-binding", roots.sessionsDir, repo, "legacy");
+  await makeSession("legacy-main", roots.sessionsDir, repo, "legacy-main");
   await makeSession("session-hidden", roots.sessionsDir, repo, true);
   await makeSession("favorite", roots.sessionsDir);
   await makeSession("completed", roots.sessionsDir);
@@ -381,12 +387,25 @@ test("GET associates hidden, categorized and archived sessions until their files
   assert.equal(before.get("archived-hidden").archived, true);
   assert.equal(before.get("archived-hidden").hidden, undefined);
   assert.equal(before.has("deleted"), false);
+  const legacyGraphResponse = await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1`));
+  assert.equal(legacyGraphResponse.status, 200);
+  const legacyGraph = await legacyGraphResponse.json();
+  const mainLegacyRows = legacyGraph.graph.worktrees.find((worktree) => worktree.path === repo).associatedSessions;
+  assert.ok(mainLegacyRows.some((row) => row.id === "legacy-binding"));
+  assert.deepEqual(mainLegacyRows.find((row) => row.id === "legacy-main").relations, ["cwd"]);
+  assert.equal(legacyGraph.graph.worktrees.find((worktree) => worktree.path === linked).associatedSessions.some((row) => row.id === "legacy-binding"), false);
+  const expectedWarnings = [
+    { worktreePath: linked, sessionId: "legacy-binding", relation: "creator", reason: "identity_unavailable" },
+    { worktreePath: repo, sessionId: "legacy-main", relation: "creator", reason: "identity_unavailable" },
+  ].sort((left, right) => left.sessionId.localeCompare(right.sessionId));
+  assert.deepEqual(legacyGraph.unverifiedWorktreeBindings.sort((left, right) => left.sessionId.localeCompare(right.sessionId)), expectedWarnings);
 
   const compactResponse = await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&associations=1`));
   assert.equal(compactResponse.status, 200);
   const compact = await compactResponse.json();
   assert.equal(compact.graph, undefined);
   assert.equal(compact.associationsAvailable, true);
+  assert.deepEqual(compact.unverifiedWorktreeBindings.sort((left, right) => left.sessionId.localeCompare(right.sessionId)), expectedWarnings);
   assert.equal(compact.worktreeAssociations[repo], undefined, "the list needs only linked worktree memberships");
   const memberships = compact.worktreeAssociations[linked];
   assert.deepEqual(memberships.map((row) => row.id).sort(), expectedIds);
@@ -400,6 +419,43 @@ test("GET associates hidden, categorized and archived sessions until their files
   assert.deepEqual(focused.graph.worktrees.find((worktree) => worktree.path === linked).associatedSessions.map((row) => row.id).sort(), expectedIds);
   const noMain = await (await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1&mainSessionId=`))).json();
   assert.deepEqual(noMain.graph.worktrees.find((worktree) => worktree.path === repo).associatedSessions, []);
+
+  const foreign = path.join(suiteRoot, "foreign-binding-repo");
+  await execFileAsync("git", ["init", "-b", "main", foreign]);
+  await git(foreign, ["config", "user.name", "Route Test"]);
+  await git(foreign, ["config", "user.email", "route-test@example.invalid"]);
+  await git(foreign, ["commit", "--allow-empty", "-m", "initial"]);
+  const denied = await bindWorktree(jsonRequest("POST", { cwd: foreign, worktreePath: foreign, sessionId: "legacy-binding", relation: "creator" }));
+  assert.equal(denied.status, 409, "a session cannot be rebound across projects");
+  const rebindingEvents = [];
+  const stopRebindingEvents = subscribeActivityEvents((event) => rebindingEvents.push(event));
+  try {
+    const rebound = await bindWorktree(jsonRequest("POST", { cwd: repo, worktreePath: linked, sessionId: "legacy-binding", relation: "creator" }));
+    assert.equal(rebound.status, 200, await rebound.clone().text());
+    assert.equal((await rebound.json()).appended, true);
+    const recovered = await waitForRows((rows) => rows.get("legacy-binding")?.relations.includes("creator"));
+    assert.ok(recovered.get("legacy-binding")?.relations.includes("creator"));
+    assert.ok(rebindingEvents.some((event) => event.sessionId === "legacy-binding" && event.worktreeAssociationChanged === true
+      && event.worktreeProjectKey === projectIdentityKey(repo)), "rebind broadcasts the changed project association");
+    const partial = await (await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1`))).json();
+    assert.deepEqual(partial.unverifiedWorktreeBindings, expectedWarnings.filter((warning) => warning.sessionId === "legacy-main"));
+    const reboundMain = await bindWorktree(jsonRequest("POST", { cwd: repo, worktreePath: repo, sessionId: "legacy-main", relation: "creator" }));
+    assert.equal(reboundMain.status, 200, await reboundMain.clone().text());
+    let recoveredMain;
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const response = await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1`));
+      assert.equal(response.status, 200);
+      recoveredMain = await response.json();
+      if (!recoveredMain.unverifiedWorktreeBindings) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(recoveredMain?.unverifiedWorktreeBindings, undefined, "a verified rebind clears the main worktree warning");
+    assert.ok(recoveredMain.graph.worktrees.find((worktree) => worktree.path === repo).associatedSessions
+      .find((row) => row.id === "legacy-main").relations.includes("creator"));
+    assert.ok(rebindingEvents.some((event) => event.sessionId === "legacy-main" && event.worktreeAssociationChanged === true
+      && event.worktreeProjectKey === projectIdentityKey(repo)), "main rebind broadcasts the changed project association");
+  } finally { stopRebindingEvents(); }
 
   const archivedMoved = path.join(roots.archivedSessionsDir, "project", "moved.jsonl");
   await rename(moved, archivedMoved);
@@ -423,7 +479,7 @@ test("GET associates hidden, categorized and archived sessions until their files
     await appendFile(projectHiddenFile, `${JSON.stringify({ type: "custom", id: "release", timestamp: "2026-01-01T00:00:03.000Z", customType: "pi-web:worktree-binding", data: { version: 1, action: "release", relation: "creator", projectRoot: repo, worktreePath: linked } })}\n`);
     const released = await waitForRows((rows) => !rows.has("project-hidden"));
     assert.equal(released.has("project-hidden"), false);
-    assert.ok(events.some((event) => event.sessionId === "project-hidden" && event.worktreeAssociationChanged === true && event.worktreeProjectKey === repo));
+    assert.ok(events.some((event) => event.sessionId === "project-hidden" && event.worktreeAssociationChanged === true && event.worktreeProjectKey === projectIdentityKey(repo)));
   } finally { unsubscribe(); }
 
   const lookup = async (id, includeHidden = true) => (await (await getSessions(new Request(
@@ -435,12 +491,62 @@ test("GET associates hidden, categorized and archived sessions until their files
   assert.deepEqual(await lookup("live-vanished"), []);
 });
 
+test("compact associations report an unverified main binding without linked worktrees", async (t) => {
+  const repo = path.join(suiteRoot, "legacy-main-only-repo");
+  await execFileAsync("git", ["init", "-b", "main", repo]);
+  await git(repo, ["config", "user.name", "Route Test"]);
+  await git(repo, ["config", "user.email", "route-test@example.invalid"]);
+  await git(repo, ["commit", "--allow-empty", "-m", "initial"]);
+  const identity = await stat(repo, { bigint: true });
+  const directory = path.join(getPiSessionRoots().sessionsDir, "legacy-main-only");
+  await mkdir(directory, { recursive: true });
+  const file = path.join(directory, "main-only.jsonl");
+  t.after(() => rm(file, { force: true }));
+  await writeFile(file, [
+    { type: "session", version: 3, id: "main-only", timestamp: "2026-01-01T00:00:00.000Z", cwd: repo },
+    { type: "custom", id: "binding", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", customType: "pi-web:worktree-binding", data: {
+      version: 1, action: "bind", relation: "creator", projectRoot: repo, worktreePath: repo,
+      worktreeIdentity: { dev: String(identity.dev), ino: 0, birthtimeMs: 123 },
+    } },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  const read = async (query) => {
+    const response = await GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&${query}=1`));
+    const data = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(data));
+    return data;
+  };
+  const waitForWarning = async (query) => {
+    let lastError;
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      try {
+        const data = await read(query);
+        if (data.unverifiedWorktreeBindings?.length) {
+          if (lastError) t.diagnostic(`registration recovered: ${lastError.message}`);
+          return data;
+        }
+      } catch (error) { lastError = error; }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    if (lastError) throw lastError;
+    assert.fail(`${query} did not report the legacy binding`);
+  };
+  const expected = [{ worktreePath: repo, sessionId: "main-only", relation: "creator", reason: "identity_unavailable" }];
+  const compact = await waitForWarning("associations");
+  assert.equal(compact.associationsAvailable, true);
+  assert.deepEqual(compact.worktreeAssociations, {});
+  assert.deepEqual(compact.unverifiedWorktreeBindings, expected);
+  const graph = await waitForWarning("graph");
+  assert.deepEqual(graph.unverifiedWorktreeBindings, expected);
+  assert.deepEqual(graph.graph.worktrees[0].associatedSessions.find((row) => row.id === "main-only").relations, ["cwd"]);
+});
+
 test("association projection covers nested cwd, storage labels, archive, children and deleted-session exclusion", async () => {
   const project = path.join(suiteRoot, "projection-repo");
   const main = project;
   const task = path.join(project, ".worktrees", "task");
   await mkdir(task, { recursive: true });
-  const { dev, ino } = await stat(task);
+  const { dev, ino } = await stat(task, { bigint: true });
   const session = (id, cwd, extra = {}) => ({
     id,
     path: `/sessions/${id}.jsonl`,
@@ -481,7 +587,7 @@ test("association projection covers nested cwd, storage labels, archive, childre
   const state = {
     version: 1,
     bindings: [{
-      data: { version: 1, action: "bind", relation: "creator", projectRoot: project, worktreePath: task, worktreeIdentity: { dev, ino } },
+      data: { version: 1, action: "bind", relation: "creator", projectRoot: project, worktreePath: task, worktreeIdentity: { dev: String(dev), ino: String(ino) } },
       createdAt: "2026-01-01T00:00:00.000Z",
     }],
     creations: [],
@@ -521,12 +627,40 @@ test("association projection covers nested cwd, storage labels, archive, childre
   assert.equal(taskRows.has("cycle-b"), false);
 
   const remounted = new WorktreeAssociationRegistry();
-  remounted.upsert(owner, { ...state, bindings: [{ ...state.bindings[0], data: { ...state.bindings[0].data, worktreeIdentity: { dev: dev + 1, ino } } }] });
+  remounted.upsert(owner, { ...state, bindings: [{ ...state.bindings[0], data: { ...state.bindings[0].data, worktreeIdentity: { dev: String(dev + 1n), ino: String(ino) } } }] });
   const remountedAssociations = remounted.lookup({ projectRoot: project, worktrees: [{ path: main }, { path: task }] });
   assert.ok(remountedAssociations[task].some((row) => row.id === "owner"), "a remount may change st_dev without replacing the worktree");
 
   const replaced = new WorktreeAssociationRegistry();
-  replaced.upsert(owner, { ...state, bindings: [{ ...state.bindings[0], data: { ...state.bindings[0].data, worktreeIdentity: { dev, ino: ino + 1 } } }] });
+  replaced.upsert(owner, { ...state, bindings: [{ ...state.bindings[0], data: { ...state.bindings[0].data, worktreeIdentity: { dev: String(dev), ino: String(ino + 1n) } } }] });
   const unverified = replaced.lookup({ projectRoot: project, worktrees: [{ path: main }, { path: task }] });
   assert.deepEqual(unverified[task], [], "a replacement directory cannot inherit an old binding");
+
+  const legacy = new WorktreeAssociationRegistry();
+  legacy.upsert(owner, { ...state, bindings: [{ ...state.bindings[0], data: { ...state.bindings[0].data,
+    worktreeIdentity: { dev: String(dev), ino: 0, birthtimeMs: 123 } } }] });
+  legacy.upsert(session("other", task));
+  const warnings = [];
+  const partial = legacy.lookup({ projectRoot: project, worktrees: [{ path: main }, { path: task }],
+    onUnverifiedBinding: (warning) => warnings.push(warning) });
+  assert.deepEqual(partial[main].map((row) => row.id), ["owner"], "the independent cwd association remains available");
+  assert.deepEqual(partial[task].map((row) => row.id), ["other"], "the legacy binding does not hide verified associations");
+  assert.deepEqual(warnings, [{ worktreePath: task, sessionId: "owner", relation: "creator", reason: "identity_unavailable" }]);
+
+  const indexed = new WorktreeAssociationRegistry();
+  const legacyState = (worktreePath) => ({ ...state, bindings: [{ ...state.bindings[0], data: { ...state.bindings[0].data,
+    worktreePath, worktreeIdentity: { dev: String(dev), ino: 0, birthtimeMs: 123 } } }] });
+  const secondOwner = session("second-owner", main);
+  indexed.upsert(owner, legacyState(task));
+  indexed.upsert(secondOwner, legacyState(task));
+  assert.equal(indexed.unverifiedPaths.size, 1);
+  assert.deepEqual([...indexed.unverifiedPaths.values()][0], new Set(["owner", "second-owner"]));
+  indexed.upsert(owner, legacyState(main));
+  assert.equal(indexed.unverifiedPaths.size, 2);
+  assert.ok([...indexed.unverifiedPaths.values()].some((ids) => ids.size === 1 && ids.has("second-owner")));
+  assert.ok([...indexed.unverifiedPaths.values()].some((ids) => ids.size === 1 && ids.has("owner")));
+  indexed.remove(secondOwner.id);
+  assert.equal(indexed.unverifiedPaths.size, 1, "removing the last old-path member clears its bucket");
+  indexed.remove(owner.id);
+  assert.equal(indexed.unverifiedPaths.size, 0, "removing the final member clears the index");
 });

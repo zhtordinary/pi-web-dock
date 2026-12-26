@@ -32,11 +32,11 @@ try {
   git("init", "-b", "main", "--template=");
   git("commit", "--allow-empty", "-m", "Fixture");
   const lines = entries => entries.map(entry => JSON.stringify(entry) + "\n").join("");
-  const { dev, ino } = statSync(project);
+  const { dev, ino } = statSync(project, { bigint: true });
   writeFileSync(join(sessions, `${id}.jsonl`), lines([
     { type: "session", version: 3, id, timestamp, cwd: project },
     { type: "custom", id: "bind", timestamp, customType: "pi-web:worktree-binding",
-      data: { version: 1, action: "bind", relation: "task-root", projectRoot: project, worktreePath: project, worktreeIdentity: { dev, ino } } },
+      data: { version: 1, action: "bind", relation: "task-root", projectRoot: project, worktreePath: project, worktreeIdentity: { dev: String(dev), ino: String(ino) } } },
   ]));
   const key = createHash("sha256").update(`${deviceId}\0${id}`).digest("hex").slice(0, 32);
   writeFileSync(join(ledger, `${key}.jsonl`), lines([

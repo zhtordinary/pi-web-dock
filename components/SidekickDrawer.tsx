@@ -1047,6 +1047,7 @@ function SidekickComposer({
   focusRequest?: string | null;
 }) {
   const { t } = useI18n();
+  const isMobile = useIsMobile();
   const hiddenProviders = useHiddenModelProviders();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -1179,7 +1180,7 @@ function SidekickComposer({
 
   const modelPortal = modelOpen && modelMenuPos && typeof document !== "undefined" ? createPortal(
     <div ref={modelPanelRef} data-sidekick-interaction="true" style={{ position: "fixed", bottom: modelMenuPos.bottom, left: Math.min(modelMenuPos.left, window.innerWidth - 270), width: "max-content", minWidth: 240, maxWidth: 320, maxHeight: Math.min(360, window.innerHeight * 0.6), overflow: "hidden", display: "flex", flexDirection: "column", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, boxShadow: "0 -4px 16px rgba(0,0,0,0.15)", zIndex: 10000 }}>
-      {visibleModels.length > 8 && <div style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)" }}><input value={modelFilter} onChange={(event) => setModelFilter(event.target.value)} placeholder={t("chat.filterModels")} aria-label={t("chat.filterModels")} autoFocus style={{ width: "100%", boxSizing: "border-box", padding: "5px 8px", border: "1px solid var(--border)", borderRadius: 5, background: "var(--bg)", color: "var(--text)", fontSize: 11 }} /></div>}
+      {visibleModels.length > 8 && <div style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)" }}><input value={modelFilter} onChange={(event) => setModelFilter(event.target.value)} placeholder={t("chat.filterModels")} aria-label={t("chat.filterModels")} autoFocus={!isMobile} style={{ width: "100%", boxSizing: "border-box", padding: "5px 8px", border: "1px solid var(--border)", borderRadius: 5, background: "var(--bg)", color: "var(--text)", fontSize: 11 }} /></div>}
       <div role="listbox" aria-label={t("sidekick.selectModel")} style={{ minHeight: 0, overflowY: "auto" }}>
         {modelGroups.map((group, index) => <div key={group.provider} role="group" aria-label={group.provider}>
           {modelGroups.length > 1 && <div style={{ padding: "6px 12px 4px", fontSize: 10, color: "var(--text-dim)", textTransform: "uppercase", borderTop: index ? "1px solid var(--border)" : "none" }}>{group.provider}</div>}

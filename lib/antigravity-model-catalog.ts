@@ -111,7 +111,9 @@ function runtimeModelsSignature(models: readonly {
 async function spawnAgyModels(binary: string, signal?: AbortSignal): Promise<string> {
   try {
     return await new Promise<string>((resolve) => {
-      const child = spawn(binary, ["models"], {
+      const command = /\.m?js$/iu.test(binary) ? process.execPath : binary;
+      const args = command === process.execPath ? [binary, "models"] : ["models"];
+      const child = spawn(command, args, {
         stdio: ["ignore", "pipe", "ignore"],
         shell: false,
         windowsHide: true,

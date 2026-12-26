@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, statSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, realpathSync, readdirSync, statSync, watch, type FSWatcher } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { emitActivityEvent, subscribeActivityEvents } from "./activity-events";
 import { getPiSessionRoots } from "./session-archive";
@@ -7,10 +7,10 @@ import { inferPiSubagentParentPathFromPath } from "./session-child-tree";
 import { readSessionProjectFiles, refreshScannedSession } from "./session-list-scanner";
 import { getRpcSession, getRpcSessionInfos, subscribeRpcSessionLifecycle } from "./rpc-manager";
 import { WorktreeAssociationRegistry } from "./worktree-associations";
-import type { WorktreeAssociationState } from "./worktree-bindings";
+import { sameWorktreeFileIdentity, worktreeFileIdentity, type WorktreeAssociationState, type WorktreeFileIdentity } from "./worktree-bindings";
 import type { SessionInfo } from "./types";
 
-type Entry = { session: SessionInfo; state?: WorktreeAssociationState; identity?: { dev: number; ino: number } };
+type Entry = { session: SessionInfo; state?: WorktreeAssociationState; identity?: WorktreeFileIdentity };
 
 function inside(root: string, path: string): boolean {
   const rel = relative(resolve(root), resolve(path));
@@ -78,8 +78,7 @@ class AssociationRuntime {
   private setFile(entry: Entry): void {
     const path = entry.session.path;
     try {
-      const { dev, ino } = statSync(path);
-      entry.identity = { dev, ino };
+      entry.identity = worktreeFileIdentity(statSync(path, { bigint: true }));
     } catch { /* A moved or removed file must not be projected. */ }
     const old = this.files.get(path);
     if (old && old.session.id !== entry.session.id) this.deleteFile(path);
@@ -172,7 +171,7 @@ class AssociationRuntime {
   private changed(root: string, filename: string | Buffer | null): void {
     if (this.updateErrors.has("inventory")) this.enqueue(() => this.reconcile());
     if (!filename) {
-      this.enqueue(() => this.reconcile());
+      this.enqueue(() => this.recoverWatchers(), "watch");
       return;
     }
     const path = resolve(root, filename.toString());
@@ -195,20 +194,29 @@ class AssociationRuntime {
     try { directory = statSync(path).isDirectory(); } catch { directory = [...this.files.keys()].some((file) => inside(path, file)); }
     if (directory && parts[0]) {
       const projectDir = join(storageRoot, parts[0]);
-      this.enqueue(async () => { this.installWatchers(); await this.refreshProject(projectDir, archived); }, `project:${projectDir}`);
+      this.enqueue(async () => {
+        this.installWatchers();
+        if (this.watchError) throw this.watchError;
+        await this.refreshProject(projectDir, archived);
+      }, `project:${projectDir}`);
     }
   }
 
   private installWatchers(): void {
     const { agentDir, sessionsDir, archivedSessionsDir } = getPiSessionRoots();
     this.watchError = undefined;
+    const desired = new Set<string>();
     const add = (path: string, recursive: boolean, listener: (filename: string | Buffer | null) => void) => {
+      desired.add(path);
       try {
-        const { dev, ino } = statSync(path);
-        const identity = `${dev}:${ino}`;
+        const fileIdentity = worktreeFileIdentity(statSync(path, { bigint: true }));
+        if (!fileIdentity) throw new Error(`Session watcher identity is unavailable: ${path}`);
+        const identity = `${fileIdentity.dev}:${fileIdentity.ino}`;
         if (this.watchers.has(path) && this.watcherIdentities.get(path) === identity) return;
         this.watchers.get(path)?.close();
-        const watcher = watch(path, { recursive, persistent: false }, (_event, filename) => listener(filename));
+        // libuv on Windows requires the long spelling for recursive watches of 8.3 paths.
+        const watchPath = process.platform === "win32" ? realpathSync.native(path) : path;
+        const watcher = watch(watchPath, { recursive, persistent: false }, (_event, filename) => listener(filename));
         watcher.on("error", (error) => {
           this.watchError = error;
           if (this.watchers.get(path) === watcher) this.watchers.delete(path);
@@ -223,11 +231,11 @@ class AssociationRuntime {
     const parent = existsSync(agentDir) ? agentDir : dirname(agentDir);
     if (!existsSync(parent)) this.watchError = new Error(`Session storage parent is unavailable: ${parent}`);
     if (existsSync(parent)) add(parent, false, (filename) => {
-      if (!filename) { this.enqueue(async () => { this.installWatchers(); await this.reconcile(); }); return; }
+      if (!filename) { this.enqueue(() => this.recoverWatchers(), "watch"); return; }
       const name = filename.toString();
       if ((parent === agentDir && (name === basename(sessionsDir) || name === basename(archivedSessionsDir)))
         || (parent !== agentDir && name === basename(agentDir))) {
-        this.enqueue(async () => { this.installWatchers(); await this.reconcile(); });
+        this.enqueue(() => this.recoverWatchers(), "watch");
       }
     });
     for (const root of [sessionsDir, archivedSessionsDir]) {
@@ -240,6 +248,12 @@ class AssociationRuntime {
           add(path, true, (filename) => this.changed(path, filename));
         }
       } catch (error) { this.watchError = error; }
+    }
+    if (!this.watchError) for (const [path, watcher] of this.watchers) {
+      if (desired.has(path)) continue;
+      this.watchers.delete(path);
+      this.watcherIdentities.delete(path);
+      watcher.close();
     }
   }
 
@@ -254,8 +268,8 @@ class AssociationRuntime {
     if (entry?.session.id === session.id) {
       if (!entry.identity) return false;
       try {
-        const stat = statSync(session.path);
-        return stat.isFile() && stat.dev === entry.identity.dev && stat.ino === entry.identity.ino;
+        const stat = statSync(session.path, { bigint: true });
+        return stat.isFile() && sameWorktreeFileIdentity(stat, entry.identity);
       } catch { return false; }
     }
     const rpc = getRpcSession(session.id);

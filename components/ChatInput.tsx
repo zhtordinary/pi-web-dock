@@ -5504,7 +5504,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                             }}
                             placeholder={t("chat.filterModels")}
                             aria-label={t("chat.filterModels")}
-                            autoFocus
+                            autoFocus={!isMobile}
                             autoComplete="off"
                             spellCheck={false}
                             style={{

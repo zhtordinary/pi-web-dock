@@ -879,6 +879,33 @@ test("Sidekick enters pending before reserve and preserves a switched draft thro
   }
 });
 
+for (const mobile of [false, true]) {
+  test(`Sidekick model filter ${mobile ? "waits for input on mobile" : "autofocuses on desktop"}`, async () => {
+    const modelList = Array.from({ length: 9 }, (_, index) => ({ id: `model-${index}`, name: `Model ${index}`, provider: "fixture" }));
+    const mounted = await mountDrawer({
+      mobile,
+      modelList,
+      defaultModel: { provider: "fixture", modelId: "model-0" },
+      fetchImpl: async () => jsonResponse({ sessions: [] }),
+    });
+    try {
+      await waitForDom(() => mounted.container.querySelector("textarea"), "the Sidekick composer did not mount");
+      const button = mounted.container.querySelector('button[aria-label="Select model"]');
+      assert.ok(button);
+      await React.act(async () => { button.focus(); button.click(); });
+      const filter = document.querySelector('input[aria-label="Filter models…"]');
+      assert.ok(filter, "nine visible models must show the filter");
+      assert.equal(document.activeElement === filter, !mobile);
+      if (mobile) {
+        await React.act(async () => filter.focus());
+        assert.equal(document.activeElement, filter, "the filter remains focusable on request");
+      }
+    } finally {
+      await mounted.unmount();
+    }
+  });
+}
+
 test("Sidekick keeps the mobile topic header inside the drawer", async () => {
   const mounted = await mountDrawer({
     mobile: true,

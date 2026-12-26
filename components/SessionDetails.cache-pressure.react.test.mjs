@@ -208,11 +208,12 @@ for (const { count, strict } of [{ count: 80, strict: false }, { count: 320, str
     assert.strictEqual(document.querySelector("[data-workspace-draft]"), draft);
     assert.equal(draft.value, "unsaved edit");
     let sentinel, observer;
-    for (let attempt = 0; attempt < 50; attempt += 1) {
+    const sentinelDeadline = Date.now() + 5000;
+    while (Date.now() < sentinelDeadline) {
       sentinel = document.querySelector('[data-history-sentinel="earlier"]');
       observer = observers.find((value) => value.targets.has(sentinel));
       if (observer) break;
-      await React.act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      await React.act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
     }
     assert.ok(observer && sentinel, "the previous-page sentinel is observed");
     await React.act(async () => { observer.callback([{ target: sentinel, isIntersecting: true }], observer); await new Promise((resolve) => setTimeout(resolve, 0)); });

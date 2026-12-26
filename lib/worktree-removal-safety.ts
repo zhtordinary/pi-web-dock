@@ -11,6 +11,7 @@ import {
 } from "./rpc-manager";
 import { readSiblingExecution } from "./session-channel-control";
 import { listAllSessions, listArchivedSessions } from "./session-reader";
+import { worktreeFileIdentity } from "./worktree-bindings";
 import { assertWorktreeDirectoryIdentity, collectWorktreeDirtySummaries, listWorktrees, type WorktreeDirectoryIdentity } from "./worktree";
 
 const execFileAsync = promisify(execFile);
@@ -68,11 +69,12 @@ export async function assertWorktreeRemovalSafe(
 ): Promise<WorktreeDirectoryIdentity> {
   const worktrees = await listWorktrees(cwd);
   const physicalPath = realpathSync(path);
-  const stat = lstatSync(physicalPath);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || !Number.isSafeInteger(stat.dev) || !Number.isSafeInteger(stat.ino) || stat.ino <= 0) {
+  const stat = lstatSync(physicalPath, { bigint: true });
+  const fileIdentity = worktreeFileIdentity(stat);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !fileIdentity) {
     throw new Error("Worktree safety unknown: directory identity is invalid");
   }
-  const identity = { path: physicalPath, dev: stat.dev, ino: stat.ino };
+  const identity = { path: physicalPath, ...fileIdentity };
   const target = worktrees.find((worktree) => samePath(realpathSync(worktree.path), physicalPath));
   const projectRoot = worktrees.find((worktree) => worktree.isMain)?.path;
   if (!target || target.isMain || !projectRoot) throw new Error("Worktree removal refused: not a linked worktree of this repository");

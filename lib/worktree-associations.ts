@@ -2,7 +2,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { projectIdentityKey } from "./project-identity";
 import { getPiSessionRoots } from "./session-archive";
 import { isHiddenRelation } from "./session-family";
-import { bindingMatchesWorktreeIdentity, type WorktreeAssociationState, type WorktreeBindingData } from "./worktree-bindings";
+import { bindingMatchesWorktreeIdentity, isLegacyWorktreeIdentity, type WorktreeAssociationState, type WorktreeBindingData } from "./worktree-bindings";
 import type { SessionStorageCategory } from "./session-category-state";
 import type { SessionInfo } from "./types";
 
@@ -23,6 +23,13 @@ export interface WorktreeSessionAssociation {
   favorite?: boolean;
   category?: SessionStorageCategory;
   execution?: unknown;
+}
+
+export interface UnverifiedWorktreeBinding {
+  worktreePath: string;
+  sessionId: string;
+  relation: "creator" | "task-root";
+  reason: "identity_unavailable";
 }
 
 export interface WorktreeAssociationRuntime {
@@ -47,10 +54,7 @@ function isPathInside(root: string, candidate: string): boolean {
 }
 
 function isDeletedSessionPath(path: string): boolean {
-  if (!path) return false;
-  const relativePath = relative(resolve(getPiSessionRoots().deletedSessionsDir), resolve(path));
-  return relativePath === ""
-    || (!relativePath.startsWith(`..${sep}`) && relativePath !== ".." && !relativePath.split(/[\\/]/).includes(".."));
+  return isPathInside(getPiSessionRoots().deletedSessionsDir, path);
 }
 
 function worktreeForCwd(worktrees: readonly WorktreeAssociationWorktree[], cwd: string | undefined): WorktreeAssociationWorktree | undefined {
@@ -74,6 +78,8 @@ function bindingRecordsFor(
   state: WorktreeAssociationState | undefined,
   projectKey: string,
   registered: ReadonlyMap<string, string>,
+  sessionId: string,
+  onUnverifiedBinding?: (binding: UnverifiedWorktreeBinding) => void,
 ): Array<{ path: string; relation: "creator" | "task-root" }> {
   if (!state) return [];
   const records: Array<{ path: string; relation: "creator" | "task-root" }> = [];
@@ -81,6 +87,10 @@ function bindingRecordsFor(
     const binding: WorktreeBindingData = item.data;
     if (projectIdentityKey(binding.projectRoot) !== projectKey) continue;
     const path = registered.get(pathKey(binding.worktreePath));
+    if (path && isLegacyWorktreeIdentity(binding.worktreeIdentity)) {
+      onUnverifiedBinding?.({ worktreePath: path, sessionId, relation: binding.relation, reason: "identity_unavailable" });
+      continue;
+    }
     // Git registration plus inode identity survives macOS volume remounts that reassign st_dev.
     if (!path || !bindingMatchesWorktreeIdentity(binding, path, { allowRemountedDevice: true })) continue;
     records.push({ path, relation: binding.relation });
@@ -126,6 +136,7 @@ type RegisteredSession = { session: SessionInfo; projectKey: string; state?: Wor
 export class WorktreeAssociationRegistry {
   private readonly sessions = new Map<string, RegisteredSession>();
   private readonly paths = new Map<string, Set<string>>();
+  private readonly unverifiedPaths = new Map<string, Set<string>>();
 
   upsert(session: SessionInfo, state?: WorktreeAssociationState): void {
     this.remove(session.id);
@@ -140,7 +151,15 @@ export class WorktreeAssociationRegistry {
         path = parent;
       }
     }
-    for (const binding of state?.bindings ?? []) keys.add(pathKey(binding.data.worktreePath));
+    for (const binding of state?.bindings ?? []) {
+      const key = pathKey(binding.data.worktreePath);
+      keys.add(key);
+      if (isLegacyWorktreeIdentity(binding.data.worktreeIdentity)) {
+        let ids = this.unverifiedPaths.get(key);
+        if (!ids) this.unverifiedPaths.set(key, ids = new Set());
+        ids.add(session.id);
+      }
+    }
     for (const key of keys) {
       let ids = this.paths.get(key);
       if (!ids) this.paths.set(key, ids = new Set());
@@ -156,6 +175,9 @@ export class WorktreeAssociationRegistry {
       const ids = this.paths.get(key);
       ids?.delete(id);
       if (!ids?.size) this.paths.delete(key);
+      const unverified = this.unverifiedPaths.get(key);
+      unverified?.delete(id);
+      if (!unverified?.size) this.unverifiedPaths.delete(key);
     }
     this.sessions.delete(id);
   }
@@ -163,17 +185,20 @@ export class WorktreeAssociationRegistry {
   lookup(input: {
     projectRoot: string;
     worktrees: readonly WorktreeAssociationWorktree[];
+    unverifiedWorktrees?: readonly WorktreeAssociationWorktree[];
     favoriteSessionIds?: ReadonlySet<string>;
     categoryBySessionId?: ReadonlyMap<string, SessionStorageCategory>;
     runtime?: (id: string) => WorktreeAssociationRuntime | undefined;
     isCurrent?: (session: SessionInfo) => boolean;
+    onUnverifiedBinding?: (binding: UnverifiedWorktreeBinding) => void;
   }): Record<string, WorktreeSessionAssociation[]> {
     const favoriteSessionIds = input.favoriteSessionIds ?? new Set<string>();
     const categoryBySessionId = input.categoryBySessionId ?? new Map<string, SessionStorageCategory>();
     const projectKey = projectIdentityKey(input.projectRoot);
-    const registered = new Map(input.worktrees.map((worktree) => [pathKey(worktree.path), worktree.path]));
+    const registered = new Map([...input.worktrees, ...(input.unverifiedWorktrees ?? [])].map((worktree) => [pathKey(worktree.path), worktree.path]));
     const candidates = new Set<string>();
     for (const worktree of input.worktrees) for (const id of this.paths.get(pathKey(worktree.path)) ?? []) candidates.add(id);
+    for (const worktree of input.unverifiedWorktrees ?? []) for (const id of this.unverifiedPaths.get(pathKey(worktree.path)) ?? []) candidates.add(id);
     const result = new Map(input.worktrees.map((worktree) => [worktree.path, new Map<string, WorktreeSessionAssociation>()]));
     const current = (item: RegisteredSession) => item.projectKey === projectKey
       && (input.isCurrent?.(item.session) ?? true);
@@ -197,7 +222,7 @@ export class WorktreeAssociationRegistry {
       };
       const worktree = worktreeForCwd(input.worktrees, session.cwd);
       if (worktree) add(worktree.path, owner.id === session.id ? "cwd" : "child-cwd", "cwd");
-      for (const binding of bindingRecordsFor(item.state, projectKey, registered)) {
+      for (const binding of bindingRecordsFor(item.state, projectKey, registered, session.id, input.onUnverifiedBinding)) {
         add(binding.path, owner.id === session.id ? binding.relation : `child-${binding.relation}`, "structured");
       }
     }

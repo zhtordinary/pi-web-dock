@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, type BigIntStats } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
 import type { SessionInfo } from "./types";
 
@@ -8,11 +8,17 @@ export const WORKTREE_CREATION_CUSTOM_TYPE = "pi-web:worktree-creation";
 export type WorktreeBindingAction = "bind" | "release";
 export type WorktreeBindingRelation = "creator" | "task-root";
 
+export interface WorktreeFileIdentity {
+  dev: number | string;
+  ino: number | string;
+  birthtimeMs?: number;
+}
+
 export interface WorktreeBindingDraft {
   projectRoot: string;
   worktreePath: string;
   relation: WorktreeBindingRelation;
-  worktreeIdentity?: { dev: number; ino: number };
+  worktreeIdentity?: WorktreeFileIdentity;
 }
 
 export interface WorktreeBindingData {
@@ -21,7 +27,7 @@ export interface WorktreeBindingData {
   relation: WorktreeBindingRelation;
   projectRoot: string;
   worktreePath: string;
-  worktreeIdentity?: { dev: number; ino: number };
+  worktreeIdentity?: WorktreeFileIdentity;
 }
 
 export interface WorktreeBindingRecord {
@@ -63,10 +69,36 @@ function normalizeAbsolutePath(value: unknown): string | undefined {
   try { return normalize(realpathSync.native(value)); } catch { return normalize(value); }
 }
 
-function validIdentity(value: unknown): value is { dev: number; ino: number } {
-  return isRecord(value)
-    && Number.isSafeInteger(value.dev) && Number.isSafeInteger(value.ino)
-    && (value.dev as number) >= 0 && (value.ino as number) > 0;
+const ZERO = BigInt(0);
+const ONE = BigInt(1);
+const MAX_FILE_ID = BigInt("18446744073709551615");
+const MAX_SAFE_FILE_ID = BigInt(Number.MAX_SAFE_INTEGER);
+
+function validFileId(value: unknown, minimum: bigint): value is number | string {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= Number(minimum);
+  return typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value)
+    && BigInt(value) >= minimum && BigInt(value) <= MAX_FILE_ID;
+}
+
+function validIdentity(value: unknown): value is WorktreeFileIdentity {
+  return isRecord(value) && validFileId(value.dev, ZERO) && validFileId(value.ino, ONE);
+}
+
+export function isLegacyWorktreeIdentity(value: unknown): value is WorktreeFileIdentity {
+  return isRecord(value) && validFileId(value.dev, ZERO) && (value.ino === 0 || value.ino === "0")
+    && typeof value.birthtimeMs === "number" && Number.isFinite(value.birthtimeMs) && value.birthtimeMs > 0;
+}
+
+export function worktreeFileIdentity(stat: Pick<BigIntStats, "dev" | "ino">): WorktreeFileIdentity | undefined {
+  if (stat.dev < ZERO || stat.dev > MAX_FILE_ID || stat.ino <= ZERO || stat.ino > MAX_FILE_ID) return undefined;
+  const serialize = (value: bigint) => value <= MAX_SAFE_FILE_ID ? Number(value) : value.toString();
+  return { dev: serialize(stat.dev), ino: serialize(stat.ino) };
+}
+
+export function sameWorktreeFileIdentity(stat: Pick<BigIntStats, "dev" | "ino">, identity: WorktreeFileIdentity, options: { allowRemountedDevice?: boolean } = {}): boolean {
+  return validIdentity(identity) && worktreeFileIdentity(stat) !== undefined
+    && (options.allowRemountedDevice === true || stat.dev === BigInt(identity.dev))
+    && stat.ino === BigInt(identity.ino);
 }
 
 export function parseWorktreeBindingData(value: unknown): WorktreeBindingData | undefined {
@@ -78,8 +110,12 @@ export function parseWorktreeBindingData(value: unknown): WorktreeBindingData | 
   if (!projectRoot || !worktreePath) return undefined;
   let worktreeIdentity: WorktreeBindingData["worktreeIdentity"];
   if (value.worktreeIdentity !== undefined) {
-    if (!validIdentity(value.worktreeIdentity)) return undefined;
-    worktreeIdentity = { dev: value.worktreeIdentity.dev, ino: value.worktreeIdentity.ino };
+    if (!validIdentity(value.worktreeIdentity) && !isLegacyWorktreeIdentity(value.worktreeIdentity)) return undefined;
+    worktreeIdentity = {
+      dev: value.worktreeIdentity.dev,
+      ino: value.worktreeIdentity.ino,
+      ...(isLegacyWorktreeIdentity(value.worktreeIdentity) ? { birthtimeMs: value.worktreeIdentity.birthtimeMs } : {}),
+    };
   }
   return {
     version: 1,
@@ -143,9 +179,10 @@ export function createWorktreeAssociationCollector(
     for (const { data, createdAt } of active.values()) {
       if (selected && !selected.has(data.worktreePath)) continue;
       if (!data.worktreeIdentity) continue;
+      if (isLegacyWorktreeIdentity(data.worktreeIdentity)) { identityUnknown = true; continue; }
       try {
-        const stat = lstatSync(data.worktreePath);
-        if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== data.worktreeIdentity.dev || stat.ino !== data.worktreeIdentity.ino) continue;
+        const stat = lstatSync(data.worktreePath, { bigint: true });
+        if (!stat.isDirectory() || stat.isSymbolicLink() || !sameWorktreeFileIdentity(stat, data.worktreeIdentity)) continue;
       } catch { identityUnknown = true; continue; }
       records.push({ worktreePath: data.worktreePath, sessionId: session.id, relation: data.relation, createdAt,
         ...(session.name ? { sessionName: session.name } : {}) });
@@ -228,7 +265,7 @@ export function appendWorktreeBinding(
     ...(input.worktreeIdentity ? { worktreeIdentity: input.worktreeIdentity } : {}),
   };
   if (!isAbsolute(data.projectRoot) || !isAbsolute(data.worktreePath)) throw new Error("Worktree binding paths must be absolute");
-  if (!data.worktreeIdentity || !parseWorktreeBindingData(data)) throw new Error("Invalid worktree binding identity");
+  if (!validIdentity(data.worktreeIdentity) || !parseWorktreeBindingData(data)) throw new Error("Invalid worktree binding identity");
   if (data.action === "bind" && isActiveBinding(manager.getEntries(), data)) return false;
   manager.appendCustomEntry(WORKTREE_BINDING_CUSTOM_TYPE, data);
   return true;
@@ -241,9 +278,8 @@ export function bindingMatchesWorktreeIdentity(
 ): boolean {
   if (!data.worktreeIdentity) return false;
   try {
-    const stat = lstatSync(worktreePath);
+    const stat = lstatSync(worktreePath, { bigint: true });
     return stat.isDirectory() && !stat.isSymbolicLink()
-      && (stat.dev === data.worktreeIdentity.dev || options.allowRemountedDevice === true)
-      && stat.ino === data.worktreeIdentity.ino;
+      && sameWorktreeFileIdentity(stat, data.worktreeIdentity, options);
   } catch { return false; }
 }

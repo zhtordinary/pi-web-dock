@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, realpathSync, statSync } from "node:fs";
 import { normalize } from "node:path";
+import { sameWorktreeFileIdentity, worktreeFileIdentity, type WorktreeFileIdentity } from "./worktree-bindings";
 
 export interface WorktreePhysicalIdentity {
   path: string;
-  identity: { dev: number; ino: number };
+  identity: WorktreeFileIdentity;
 }
 
 function comparablePath(value: string): string {
@@ -19,22 +20,21 @@ export function verifyRegisteredWorktreeIdentity(
 ): WorktreePhysicalIdentity {
   const registered = registeredPaths.find((candidate) => comparablePath(candidate) === comparablePath(worktreePath));
   if (!registered) throw new Error("worktreePath is not a registered worktree of this project");
-  const requested = lstatSync(worktreePath);
-  const listed = lstatSync(registered);
+  const requested = lstatSync(worktreePath, { bigint: true });
+  const listed = lstatSync(registered, { bigint: true });
   if (!requested.isDirectory() || requested.isSymbolicLink() || !listed.isDirectory() || listed.isSymbolicLink()) {
     throw new Error("worktreePath must be a real worktree directory");
   }
-  if (!Number.isSafeInteger(requested.dev) || requested.dev < 0 || !Number.isSafeInteger(requested.ino) || requested.ino <= 0
-    || !Number.isSafeInteger(listed.dev) || listed.dev < 0 || !Number.isSafeInteger(listed.ino) || listed.ino <= 0) {
-    throw new Error("worktreePath identity is unavailable");
-  }
+  const requestedIdentity = worktreeFileIdentity(requested);
+  const listedIdentity = worktreeFileIdentity(listed);
+  if (!requestedIdentity || !listedIdentity) throw new Error("worktreePath identity is unavailable");
   if (comparablePath(realpathSync.native(worktreePath)) !== comparablePath(realpathSync.native(registered))) {
     throw new Error("worktreePath is not the registered physical directory");
   }
-  if (requested.dev !== listed.dev || requested.ino !== listed.ino) {
+  if (!sameWorktreeFileIdentity(listed, requestedIdentity) || !sameWorktreeFileIdentity(requested, listedIdentity)) {
     throw new Error("worktreePath identity changed while validating");
   }
-  return { path: normalize(realpathSync.native(registered)), identity: { dev: requested.dev, ino: requested.ino } };
+  return { path: normalize(realpathSync.native(registered)), identity: requestedIdentity };
 }
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { addWorktree, isWorktreeRegistered, listWorktrees } from "./worktree";
@@ -44,13 +44,14 @@ import { appendWorktreeBinding, WORKTREE_CREATION_CUSTOM_TYPE } from "./worktree
 function appendDurably(manager: SessionManager, append: () => boolean): void {
   const path = manager.getSessionFile();
   if (!path) throw new Error("A persisted session is required to create an associated worktree");
-  const before = statSync(path);
-  if (!before.isFile()) throw new Error("Session file is unavailable");
+  const before = statSync(path, { bigint: true });
+  const beforeIdentity = worktreeFileIdentity(before);
+  if (!before.isFile() || !beforeIdentity) throw new Error("Session file is unavailable");
   if (!append()) return;
   const fd = openSync(path, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0));
   try {
-    const after = fstatSync(fd);
-    if (!after.isFile() || after.dev !== before.dev || after.ino !== before.ino || after.size <= before.size) {
+    const after = fstatSync(fd, { bigint: true });
+    if (!after.isFile() || !sameWorktreeFileIdentity(after, beforeIdentity) || after.size <= before.size) {
       throw new Error("Session file changed while recording worktree creation");
     }
     fsyncSync(fd);
@@ -90,15 +91,17 @@ export async function createManagedWorktree(
     if (!intent || signal?.aborted || !current()) throw new Error("Worktree creation outcome requires verification");
     const worktrees = await listWorktrees(cwd);
     const verified = verifyRegisteredWorktreeIdentity(intent.worktreePath, worktrees.map((worktree) => worktree.path));
-    const directory = lstatSync(verified.path);
+    const directory = lstatSync(verified.path, { bigint: true });
+    const directoryIdentity = worktreeFileIdentity(directory);
+    if (!directoryIdentity) throw new Error("Created worktree identity is unavailable");
     appendDurably(manager, () => appendWorktreeBinding(manager, {
       projectRoot: intent!.projectRoot,
       worktreePath: verified.path,
       relation: "creator",
       worktreeIdentity: verified.identity,
     }));
-    const after = lstatSync(verified.path);
-    if (!after.isDirectory() || after.isSymbolicLink() || after.dev !== directory.dev || after.ino !== directory.ino) {
+    const after = lstatSync(verified.path, { bigint: true });
+    if (!after.isDirectory() || after.isSymbolicLink() || !sameWorktreeFileIdentity(after, directoryIdentity)) {
       throw new Error("Created worktree identity changed while recording");
     }
     appendEvent("settled");
