@@ -8,9 +8,11 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const build = resolve(".next/server/app/api");
-const home = realpathSync(mkdtempSync(join(tmpdir(), "pi-web-build-workers-")));
-console.log(JSON.stringify({ resource: home, purpose: "compiled worker fixture", cleanup: "finally" }));
+const fixture = mkdtempSync(join(tmpdir(), "pi-web-build-workers-"));
 try {
+  // Git can report the long spelling even when Windows supplies an 8.3 temp path.
+  const home = realpathSync.native(fixture);
+  console.log(JSON.stringify({ resource: home, purpose: "compiled worker fixture", cleanup: "finally" }));
   for (const name of Object.keys(process.env)) {
     if (name.startsWith("PI_") || /(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL)/i.test(name)) delete process.env[name];
   }
@@ -77,11 +79,13 @@ try {
   assert.equal(live.durableLedger.lastPersistedCursor, 1);
   assert.deepEqual(live.events.map(event => event.cursor), [1]);
   const worktreeGraph = await get("worktrees", `/api/worktrees?graph=1&cwd=${encodeURIComponent(project)}`);
-  const associations = worktreeGraph.graph.worktrees.find(worktree => worktree.path === project).associatedSessions;
+  const worktree = worktreeGraph.graph.worktrees.find(row => relative(project, realpathSync.native(row.path)) === "");
+  assert.ok(worktree, "compiled Git graph must list the physical fixture worktree");
+  const associations = worktree.associatedSessions;
   assert.deepEqual(associations.map(session => session.id), [id]);
   assert.ok(associations[0].relations.includes("task-root"));
   assert.equal(new Set(loaded).size, 1);
   console.log(JSON.stringify({ compiledReaderWorkers: "ledger-replay-and-git-association-passed", entries: loaded }));
 } finally {
-  rmSync(home, { recursive: true, force: true });
+  rmSync(fixture, { recursive: true, force: true });
 }
