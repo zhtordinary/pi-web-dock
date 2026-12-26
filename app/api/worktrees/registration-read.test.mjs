@@ -67,6 +67,7 @@ test("fixture Git environment excludes inherited repository and config overrides
 test("worktree queries use registered paths and keep deletion checks live", async (t) => {
   const root = fs.mkdtempSync(join(suiteRoot, "registration-"));
   const restoreEnvironment = isolateFixtureEnvironment(root);
+  let watchFixtureOpen = true;
   let releaseGate, closeWorktreeAssociationRuntime, resetSessionScanIndexForTests, unsubscribeActivityEvents, subscribeActivityEvents;
   t.after(async () => {
     releaseGate?.();
@@ -79,6 +80,7 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
       retainSuite = true;
       throw error;
     } finally {
+      watchFixtureOpen = false;
       t.mock.restoreAll();
       syncBuiltinESMExports();
       restoreEnvironment();
@@ -129,6 +131,8 @@ test("worktree queries use registered paths and keep deletion checks live", asyn
   const originalWatch = fs.watch;
   const watchPaths = [];
   t.mock.method(fs, "watch", (path, ...args) => {
+    // Jiti can retain this callback after mock restoration; don't touch the removed fixture.
+    if (!watchFixtureOpen) return originalWatch(path, ...args);
     watchPaths.push(path);
     if (path === (process.platform === "win32" ? fs.realpathSync.native(agent) : agent) && failWatcher) {
       failedWatchers++;
@@ -427,7 +431,8 @@ test("a real watcher registers a new project in a fresh inventory", async (t) =>
   ({ closeWorktreeAssociationRuntime: closeRuntime } = runtimeModule);
   ({ resetSessionScanIndexForTests: resetIndex } = await jiti.import("@/lib/session-list-scanner"));
   const response = () => GET(new Request(`http://localhost/api/worktrees?cwd=${encodeURIComponent(repo)}&graph=1`));
-  assert.equal((await response()).status, 200);
+  const initial = await response();
+  assert.equal(initial.status, 200, initial.ok ? undefined : `watcher startup: ${await initial.text()}`);
   await runtimeModule.initializeWorktreeAssociationRuntime().pending;
 
   const project = join(sessionsRoot, "new-project");

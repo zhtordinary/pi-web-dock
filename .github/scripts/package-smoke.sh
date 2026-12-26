@@ -4,6 +4,7 @@
 set -euo pipefail
 
 work="${RUNNER_TEMP:-$(mktemp -d)}/pi-web-dock-package"
+source_license="$PWD/LICENSE"
 server=""
 server_pgid=""
 stop_server() {
@@ -71,11 +72,14 @@ console.log(`package tarball bytes: ${statSync(tarball).size}`);
 console.log(`package tarball sha256: ${createHash("sha256").update(bytes).digest("hex")}`);
 console.log(`package tarball npm integrity: ${pack.integrity}`);
 console.log(`package tarball file count: ${pack.files.length}`);
+console.log(`package source license sha256: ${createHash("sha256").update(readFileSync("LICENSE")).digest("hex")}`);
 NODE
 
 cd "$work/app"
 npm init -y >/dev/null
 npm install --no-audit --no-fund "$tarball"
+cmp -- "$source_license" node_modules/@zhtordinary/pi-web-dock/LICENSE
+echo "installed package LICENSE matches the source"
 npx --no-install pi-web-dock --help | grep -q "Usage: pi-web-dock"
 
 port=30151
