@@ -5,7 +5,8 @@ import { fileURLToPath } from "url";
 import { execFileSync } from "child_process";
 
 const configDir = dirname(fileURLToPath(import.meta.url));
-const { version } = JSON.parse(readFileSync(join(configDir, "package.json"), "utf8")) as { version: string };
+const packageMetadata = JSON.parse(readFileSync(join(configDir, "package.json"), "utf8")) as { version: string; piWebReaderVersion?: string };
+const version = packageMetadata.piWebReaderVersion ?? packageMetadata.version;
 let piVersion = "unknown";
 try {
   const piPkgPath = join(configDir, "node_modules/@earendil-works/pi-coding-agent/package.json");

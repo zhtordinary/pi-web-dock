@@ -18,9 +18,17 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p "$work/pack" "$work/app" "$work/home"
 pack_json="$work/pack.json"
-npm pack --json --pack-destination "$work/pack" > "$pack_json"
+if [ "$#" -eq 0 ]; then
+  npm pack --json --pack-destination "$work/pack" > "$pack_json"
+elif [ "$#" -eq 1 ] && [ -f "$1" ] && [ ! -L "$1" ]; then
+  tarball="$(node -p 'require("node:path").resolve(process.argv[1])' "$1")"
+  npm pack --dry-run --json "$tarball" > "$pack_json"
+else
+  echo "Expected no argument or one physical npm tarball" >&2
+  exit 1
+fi
 # npm names a scoped package tarball <scope>-<name>-<version>.tgz.
-tarball="$(node - "$pack_json" <<'NODE'
+filename="$(node - "$pack_json" <<'NODE'
 const { readFileSync } = require("node:fs");
 const [packJson] = process.argv.slice(2);
 const output = readFileSync(packJson, "utf8");
@@ -42,7 +50,7 @@ for (const path of [".next/BUILD_ID", ".next/required-server-files.json", ".next
 process.stdout.write(pack.filename);
 NODE
 )"
-tarball="$work/pack/$tarball"
+if [ "$#" -eq 0 ]; then tarball="$work/pack/$filename"; fi
 node - "$pack_json" "$tarball" <<'NODE'
 const { createHash } = require("node:crypto");
 const { readFileSync, statSync } = require("node:fs");
@@ -66,7 +74,7 @@ npx --no-install pi-web-dock --help | grep -q "Usage: pi-web-dock"
 
 node - "$work" 30151 <<'NODE'
 const { spawn, spawnSync } = require("node:child_process");
-const { writeFileSync, unlinkSync } = require("node:fs");
+const { readFileSync, writeFileSync, unlinkSync } = require("node:fs");
 const { connect } = require("node:net");
 const { join, resolve } = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
@@ -119,6 +127,14 @@ async function smoke() {
       await wait(1000);
     }
     if (!ready) throw new Error("installed package did not serve the loopback homepage");
+    const installed = JSON.parse(readFileSync(resolve("node_modules/@zhtordinary/pi-web-dock/package.json"), "utf8"));
+    const versionResponse = await fetch(new URL("api/app-update", url), { signal: AbortSignal.timeout(5000) });
+    if (!versionResponse.ok) throw new Error("installed package version endpoint failed");
+    const version = await versionResponse.json();
+    if (version.currentVersion !== (installed.piWebReaderVersion ?? installed.version)) {
+      throw new Error("installed Reader version does not match its source identity");
+    }
+    console.log(`installed Reader ${version.currentVersion}; npm package ${installed.version}`);
   } catch (error) {
     console.error(output);
     throw error;
