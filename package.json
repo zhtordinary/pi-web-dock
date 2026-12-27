@@ -1,6 +1,7 @@
 {
   "name": "@zhtordinary/pi-web-dock",
-  "version": "0.25.0",
+  "version": "0.25.1",
+  "piWebReaderVersion": "0.25.0",
   "description": "Web workbench for the pi coding agent: sessions, files, worktrees and multi-device activity in one browser UI",
   "homepage": "https://github.com/zhtordinary/pi-web-dock#readme",
   "repository": {

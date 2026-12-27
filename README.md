@@ -115,7 +115,7 @@ Browser tests use Playwright: `npx playwright install chromium`, then `npm run t
 
 ## Relationship to Pi Web
 
-Pi Web Dock started from Pi Web by agegr and selectively adopts upstream releases; its version number tracks the Pi Web release it is based on. Report issues with this distribution here rather than upstream.
+Pi Web Dock started from Pi Web by agegr and selectively adopts upstream releases. The private development version tracks the Pi Web release it is based on. Public releases use a separate version: they align with the upstream version at a new upstream release and may advance with public patch releases. GitHub tags, GitHub Releases and npm package versions use the same public version. Report issues with this distribution here rather than upstream.
 
 ## License
 

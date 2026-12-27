@@ -113,7 +113,7 @@ npm run build    # 生产构建到 .next/
 
 ## 与 Pi Web 的关系
 
-Pi Web Dock 源自 agegr 的 Pi Web，并有选择地吸收上游版本；版本号跟随所基于的 Pi Web 版本。本发行版的问题请在本仓库反馈，不要提到上游。
+Pi Web Dock 源自 agegr 的 Pi Web，并有选择地吸收上游版本。私有开发版本跟随所基于的 Pi Web 版本。公开版本独立编号：新的上游版本到来时与上游版本对齐，之后可以随公开补丁版本递增。GitHub 标签、GitHub Release 和 npm 包版本使用同一个公开版本号。本发行版的问题请在本仓库反馈，不要提到上游。
 
 ## 许可
 
