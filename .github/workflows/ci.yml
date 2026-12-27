@@ -23,6 +23,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26.4.0
+      - run: npm install --global npm@11.5.1
+      - name: Verify CI lock and toolchain
+        shell: bash
+        run: |
+          test "$(node -p 'process.versions.node')" = "26.4.0"
+          test "$(npm --version)" = "11.5.1"
+          test "$(git hash-object --no-filters -- package-lock.json)" = "$(git rev-parse "$GITHUB_SHA:package-lock.json")"
       - run: npm ci
       - run: npm run lint
       - run: npx tsc --noEmit
@@ -40,6 +47,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26.4.0
+      - run: npm install --global npm@11.5.1
+      - name: Verify CI lock and toolchain
+        shell: bash
+        run: |
+          test "$(node -p 'process.versions.node')" = "26.4.0"
+          test "$(npm --version)" = "11.5.1"
+          test "$(git hash-object --no-filters -- package-lock.json)" = "$(git rev-parse "$GITHUB_SHA:package-lock.json")"
       - run: npm ci
       - run: npm run test:all
         env:
@@ -55,6 +69,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26.4.0
+      - run: npm install --global npm@11.5.1
+      - name: Verify CI lock and toolchain
+        shell: bash
+        run: |
+          test "$(node -p 'process.versions.node')" = "26.4.0"
+          test "$(npm --version)" = "11.5.1"
+          test "$(git hash-object --no-filters -- package-lock.json)" = "$(git rev-parse "$GITHUB_SHA:package-lock.json")"
       - run: npm ci
       - run: npm run build
       - run: bash .github/scripts/package-smoke.sh
@@ -70,6 +91,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26.4.0
+      - run: npm install --global npm@11.5.1
+      - name: Verify CI lock and toolchain
+        shell: bash
+        run: |
+          test "$(node -p 'process.versions.node')" = "26.4.0"
+          test "$(npm --version)" = "11.5.1"
+          test "$(git hash-object --no-filters -- package-lock.json)" = "$(git rev-parse "$GITHUB_SHA:package-lock.json")"
       - run: npm ci
       - run: npm run build
       - run: bash .github/scripts/package-smoke.sh
@@ -85,6 +113,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26.4.0
+      - run: npm install --global npm@11.5.1
+      - name: Verify CI lock and toolchain
+        shell: bash
+        run: |
+          test "$(node -p 'process.versions.node')" = "26.4.0"
+          test "$(npm --version)" = "11.5.1"
+          test "$(git hash-object --no-filters -- package-lock.json)" = "$(git rev-parse "$GITHUB_SHA:package-lock.json")"
       - run: npm ci
       - run: npm run test:all -- --test-reporter=tap
         env:
@@ -103,6 +138,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26.4.0
+      - run: npm install --global npm@11.5.1
+      - name: Verify CI lock and toolchain
+        shell: bash
+        run: |
+          test "$(node -p 'process.versions.node')" = "26.4.0"
+          test "$(npm --version)" = "11.5.1"
+          test "$(git hash-object --no-filters -- package-lock.json)" = "$(git rev-parse "$GITHUB_SHA:package-lock.json")"
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run build

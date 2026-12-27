@@ -143,7 +143,7 @@ test("rejects requests that do not name exactly one valid change, with a reason 
   assert.deepEqual([foreign.status, await foreign.json()], [403, { error: "Untrusted API request", reason: "request-denied" }]);
 });
 
-test("keeps the PowerShell switch Windows-only", { skip: isWindows }, async () => {
+test("keeps the PowerShell switch Windows-only", { skip: isWindows && "asserts the non-Windows rejection path" }, async () => {
   const response = await put({ enabled: true });
   assert.equal(response.status, 404);
   assert.equal((await response.json()).reason, "invalid-request");

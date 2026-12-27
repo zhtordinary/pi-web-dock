@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -8,6 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { load } from "js-yaml";
+import { workflowSha256 } from "../../.github/scripts/verify-main-ci.mjs";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const workflows = fileURLToPath(new URL("../../.github/workflows/", import.meta.url));
@@ -76,11 +78,17 @@ test("every PR workflow uses hosted runners without persistent credentials or sh
 
 test("npm releases verify one candidate on all platforms before provenance publishing", () => {
   const workflow = load(readFileSync(join(workflows, "publish.yml"), "utf8"));
-  assert.deepEqual(workflow.on.push.tags, ["npm-v*"]);
+  assert.deepEqual(workflow.on.push.tags, ["v*"]);
   assert.deepEqual(workflow.permissions, { contents: "read" });
-  const { build, smoke, publish } = workflow.jobs;
-  assert.deepEqual(publish.permissions, { contents: "read", "id-token": "write" });
+  const { build, smoke, publish, release } = workflow.jobs;
+  assert.deepEqual(build.permissions, { contents: "read", actions: "read" });
+  assert.deepEqual(publish.permissions, { contents: "read", actions: "read", "id-token": "write" });
+  assert.equal(workflow.concurrency.group, "npm-publish");
+  assert.equal(workflow.concurrency["cancel-in-progress"], false);
   assert.deepEqual(publish.needs, ["build", "smoke"]);
+  assert.deepEqual(release.needs, ["publish"]);
+  assert.deepEqual(release.permissions, { contents: "write" });
+  assert.match(release.steps.find((step) => step.run?.includes("gh release create"))?.run ?? "", /GITHUB_REF_NAME/);
   assert.equal(smoke.needs, "build");
   assert.equal(smoke.strategy["fail-fast"], false);
   assert.deepEqual(smoke.strategy.matrix.os, ["ubuntu-latest", "macos-latest", "windows-latest"]);
@@ -97,6 +105,11 @@ test("npm releases verify one candidate on all platforms before provenance publi
     const sourceGuard = job.steps.find((step) => step.run?.includes("git ls-remote"))?.run ?? "";
     assert.match(sourceGuard, /refs\/heads\/main/);
     assert.match(sourceGuard, /GITHUB_SHA/);
+    const gate = job.steps.findIndex((step) => step.run === "node .github/scripts/verify-main-ci.mjs");
+    assert.ok(gate > job.steps.findIndex((step) => step.run === "npm install --global npm@11.5.1"));
+    assert.equal(job.steps[gate].env.GITHUB_TOKEN, "${{ github.token }}");
+    const protectedStep = job === build ? job.steps.findIndex((step) => step.run === "npm ci") : job.steps.findIndex((step) => step.run?.includes("npm publish "));
+    assert.ok(gate < protectedStep, "main CI must be rechecked before build and publish");
   }
   for (const job of [smoke, publish]) {
     const check = job.steps.find((step) => step.run?.includes("release candidate digest mismatch"));
@@ -105,6 +118,23 @@ test("npm releases verify one candidate on all platforms before provenance publi
   }
   assert.ok(smoke.steps.some((step) => step.run?.includes("bash .github/scripts/package-smoke.sh")));
   assert.ok(publish.steps.some((step) => /npm publish .*--provenance --access public/.test(step.run ?? "")));
+});
+
+test("the reviewed CI workflow pins and verifies the lockfile and toolchain in every required job", () => {
+  const bytes = readFileSync(join(workflows, "ci.yml"));
+  assert.equal(createHash("sha256").update(bytes).digest("hex"), workflowSha256);
+  const ci = load(bytes.toString("utf8"));
+  for (const job of Object.values(ci.jobs)) {
+    const install = job.steps.findIndex((step) => step.run === "npm install --global npm@11.5.1");
+    const verify = job.steps.findIndex((step) => step.name === "Verify CI lock and toolchain");
+    const dependencies = job.steps.findIndex((step) => step.run === "npm ci");
+    assert.ok(install >= 0 && install < verify && verify < dependencies);
+    assert.equal(job.steps[verify].shell, "bash");
+    assert.match(job.steps[verify].run, /26\.4\.0/);
+    assert.match(job.steps[verify].run, /11\.5\.1/);
+    assert.match(job.steps[verify].run, /git hash-object --no-filters -- package-lock\.json/);
+    assert.match(job.steps[verify].run, /git rev-parse "\$GITHUB_SHA:package-lock\.json"/);
+  }
 });
 
 test("package smoke reaps the installed launcher and its server before fixture cleanup", async (t) => {

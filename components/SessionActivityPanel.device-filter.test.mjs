@@ -35,7 +35,8 @@ test("hide-empty-project toggle shares the search row and search expands on focu
   assert.match(source, /fontSize: 11/);
   assert.equal((source.match(/toggleOption=\{\{/g) ?? []).length, 0);
   assert.match(globalsCss, /\.session-activity-sidebar,\s*\.session-activity-panel \{\s*container-type: inline-size;/);
-  assert.match(globalsCss, /@container \(max-width: 299px\)/);
+  assert.match(globalsCss, /\.session-hide-empty-toggle \{\s*container-type: inline-size;\s*container-name: session-hide-empty-toggle;/);
+  assert.match(globalsCss, /@container session-hide-empty-toggle \(max-width: 99px\)/);
   assert.match(globalsCss, /@container \(max-width: 259px\)[\s\S]*?grid-template-columns: minmax\(0, 1fr\) !important/);
   assert.equal((source.match(/data-session-search-layout/g) ?? []).length, 2);
   assert.equal((source.match(/data-session-search-expanded=\{searchExpanded \? "true" : "false"\}/g) ?? []).length, 2);

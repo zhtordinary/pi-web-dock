@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 
-const test = ["darwin", "linux"].includes(process.platform) ? nodeTest : nodeTest.skip;
+const test = ["darwin", "linux"].includes(process.platform) ? nodeTest : (name, fn) => nodeTest(name, { skip: "repo-ops close fixture requires POSIX /usr/bin/git and process semantics" }, fn);
 const source = fileURLToPath(new URL("../../.repo-ops", import.meta.url));
 const gitExecutable = "/usr/bin/git";
 

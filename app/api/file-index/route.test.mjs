@@ -41,7 +41,7 @@ function request(cwd, params = {}) {
   return GET(new NextRequest(`http://localhost/api/file-index?${query}`));
 }
 
-test("disables repository fsmonitor while enumerating the full Git listing", { skip: process.platform === "win32" }, async () => {
+test("disables repository fsmonitor while enumerating the full Git listing", { skip: process.platform === "win32" && "POSIX shell fsmonitor hook fixture is not verified on Windows" }, async () => {
   const repo = path.join(root, "fsmonitor-repo");
   write(path.join(repo, "src", "main.ts"));
   git(repo, "init", "-q");

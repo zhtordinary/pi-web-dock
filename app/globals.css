@@ -3166,6 +3166,8 @@ body.session-subproject-pointer-dragging {
   outline: none;
 }
 .session-hide-empty-toggle {
+  container-type: inline-size;
+  container-name: session-hide-empty-toggle;
   box-shadow: 0 1px 0 rgba(30, 42, 58, 0.02);
   transition: border-color 0.12s, background 0.12s, color 0.12s;
 }
@@ -3203,7 +3205,7 @@ body.session-subproject-pointer-dragging {
 .session-hide-empty-projects-label-short {
   display: none;
 }
-@container (max-width: 299px) {
+@container session-hide-empty-toggle (max-width: 99px) {
   .session-hide-empty-projects-label-full {
     display: none;
   }
