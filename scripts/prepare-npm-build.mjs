@@ -61,6 +61,8 @@ function visit(directory, atRoot = false) {
       continue;
     }
     if (!entry.isFile()) throw new Error("Production build contains a non-regular entry");
+    // Next dependency traces are deployment metadata excluded by package.json.
+    if (entry.name.endsWith(".nft.json")) continue;
     const bytes = readFileSync(path);
     if (![...replacements.map(([source]) => source), ...homeForms].some((form) => bytes.includes(Buffer.from(form)))) continue;
     let text;

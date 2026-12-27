@@ -54,6 +54,7 @@ for (const path of [".next/diagnostics", ".next/trace", ".next/trace-build"]) {
 }
 if ([...files].some((path) => path.startsWith(".next/diagnostics/") || path.startsWith(".next/types/"))) throw new Error("diagnostic or generated Next files must not be packed");
 if ([...files].some((path) => path.startsWith(".next/") && path.endsWith(".js.map"))) throw new Error("browser source maps must not be packed");
+if ([...files].some((path) => path.startsWith(".next/") && path.endsWith(".nft.json"))) throw new Error("build dependency traces must not be packed");
 for (const path of [".next/BUILD_ID", ".next/required-server-files.json", ".next/server/app/page.js"]) {
   if (!files.has(path)) throw new Error(`runtime build file missing from package: ${path}`);
 }

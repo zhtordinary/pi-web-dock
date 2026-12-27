@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const repo = fileURLToPath(new URL("../..", import.meta.url));
 const packageConfig = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
 const helper = "scripts/prepare-npm-build.mjs";
+const dependencyTraces = [".next/next-server.js.nft.json", ".next/server/app/page.js.nft.json"];
 
 function fixture(t, extra = "") {
   const temporary = mkdtempSync(join(tmpdir(), "reader-npm-privacy-"));
@@ -34,6 +35,7 @@ function fixture(t, extra = "") {
   put(".next/trace", `trace: ${resource}\n`);
   put(".next/trace-build", "diagnostic trace\n");
   put(".next/types/app/page.ts", `// ${resource}\n`);
+  for (const path of dependencyTraces) put(path, JSON.stringify({ version: 1, files: [join(home, "build-only-file")] }));
   put(".next/required-server-files.json", JSON.stringify({ appDir: root, config: { outputFileTracingRoot: root } }));
   const originalPage = JSON.stringify({ resource, url: pathToFileURL(resource).href, extra: extra === "home" ? join(home, "private-file") : extra });
   put(".next/server/app/page.js", originalPage);
@@ -64,10 +66,10 @@ function archiveText(archive, path) {
   return result.stdout;
 }
 
-test("npm package excludes build diagnostics and generated types while retaining runtime files", (t) => {
+test("npm package excludes build diagnostics, dependency traces and generated types while retaining runtime files", (t) => {
   const f = fixture(t);
   const { files } = packed(f);
-  for (const path of [".next/diagnostics/build-diagnostics.json", ".next/trace", ".next/trace-build", ".next/types/app/page.ts"]) assert.equal(files.has(path), false, `${path} is not runtime payload`);
+  for (const path of [".next/diagnostics/build-diagnostics.json", ".next/trace", ".next/trace-build", ".next/types/app/page.ts", ...dependencyTraces]) assert.equal(files.has(path), false, `${path} is not runtime payload`);
   for (const path of [".next/BUILD_ID", ".next/required-server-files.json", ".next/server/app/page.js", ".next/server/app/page_client-reference-manifest.js"]) assert.ok(files.has(path), `${path} is runtime payload`);
 });
 
