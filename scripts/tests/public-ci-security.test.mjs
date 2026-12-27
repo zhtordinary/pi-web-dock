@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -68,6 +72,35 @@ test("every PR workflow uses hosted runners without persistent credentials or sh
   assert.ok(packageJson.files.includes("!.next/trace"));
   assert.ok(packageJson.files.includes("!.next/trace-build"));
   assert.ok(packageJson.files.includes("!.next/types"));
+});
+
+test("package smoke reaps the installed launcher and its server before fixture cleanup", async (t) => {
+  const source = readFileSync(join(workflows, "../scripts/package-smoke.sh"), "utf8");
+  const runner = /node - "\$work" 30151 <<'NODE'\n([\s\S]+?)\nNODE/.exec(source)?.[1];
+  assert.ok(runner, "the real smoke supervisor must run against the fixture");
+  const root = mkdtempSync(join(tmpdir(), "reader-package-smoke-process-"));
+  const marker = join(root, "server.active");
+  t.after(() => { if (!existsSync(marker)) rmSync(root, { recursive: true, force: true }); });
+  const bin = join(root, "node_modules/@zhtordinary/pi-web-dock/bin");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(join(root, "home"));
+  const reserved = createServer().listen(0, "127.0.0.1");
+  await once(reserved, "listening");
+  const { port } = reserved.address();
+  const released = once(reserved, "close");
+  reserved.close();
+  await released;
+  const server = "require('node:http').createServer((_, response) => response.end('installed smoke fixture')).listen(Number(process.argv[1]), '127.0.0.1');";
+  writeFileSync(join(bin, "pi-web.js"), `
+    const { spawn } = require('node:child_process');
+    const server = spawn(process.execPath, ['-e', ${JSON.stringify(server)}, process.argv[3]], { cwd: __dirname, stdio: 'inherit' });
+    server.on('exit', () => process.exit(0));
+  `);
+  const result = spawnSync(process.execPath, ["-", root, String(port)], { cwd: root, input: runner, encoding: "utf8", timeout: 30_000 });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /stopped; loopback port released/);
+  assert.equal(existsSync(marker), false);
 });
 
 test("the guard rejects privileged triggers, persistent credentials and shared caches", () => {

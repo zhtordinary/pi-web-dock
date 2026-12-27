@@ -3,38 +3,19 @@
 # that the installed CLI starts and serves the app on loopback.
 set -euo pipefail
 
-work="${RUNNER_TEMP:-$(mktemp -d)}/pi-web-dock-package"
+work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/pi-web-dock-package.XXXXXXXX")"
 source_license="$PWD/LICENSE"
-server=""
-server_pgid=""
-stop_server() {
-  [ -n "$server" ] || return 0
-  if [ -n "$server_pgid" ]; then
-    kill -TERM -- "-$server_pgid" 2>/dev/null || true
-    for _ in $(seq 1 10); do
-      kill -0 -- "-$server_pgid" 2>/dev/null || break
-      sleep 1
-    done
-    kill -KILL -- "-$server_pgid" 2>/dev/null || true
-    server=""
-    server_pgid=""
-    return 0
-  fi
-  children=""
-  if command -v pgrep >/dev/null 2>&1; then children="$(pgrep -P "$server" || true)"; fi
-  kill "$server" 2>/dev/null || true
-  for child in $children; do kill "$child" 2>/dev/null || true; done
-  server=""
-}
 cleanup() {
   status=$?
   trap - EXIT
-  stop_server
+  if [ -e "$work/server.active" ]; then
+    echo "Package smoke shutdown unverified; preserved $work" >&2
+    exit 1
+  fi
   rm -rf -- "$work"
   exit "$status"
 }
 trap cleanup EXIT
-rm -rf -- "$work"
 mkdir -p "$work/pack" "$work/app" "$work/home"
 pack_json="$work/pack.json"
 npm pack --json --pack-destination "$work/pack" > "$pack_json"
@@ -83,25 +64,81 @@ cmp -- "$source_license" node_modules/@zhtordinary/pi-web-dock/LICENSE
 echo "installed package LICENSE matches the source"
 npx --no-install pi-web-dock --help | grep -q "Usage: pi-web-dock"
 
-port=30151
-if command -v setsid >/dev/null 2>&1; then
-  HOME="$work/home" USERPROFILE="$work/home" PI_WEB_NO_OPEN=1 PI_WEB_SKIP_VERSION_CHECK=1 \
-    setsid npx --no-install pi-web-dock --port "$port" > "$work/server.log" 2>&1 &
-  server=$!
-  server_pgid="$server"
-else
-  HOME="$work/home" USERPROFILE="$work/home" PI_WEB_NO_OPEN=1 PI_WEB_SKIP_VERSION_CHECK=1 \
-    npx --no-install pi-web-dock --port "$port" > "$work/server.log" 2>&1 &
-  server=$!
-fi
-ready=""
-for _ in $(seq 1 90); do
-  if curl -fsS -o /dev/null "http://127.0.0.1:$port/"; then ready=1; break; fi
-  sleep 2
-done
-stop_server
-if [ -z "$ready" ]; then
-  cat "$work/server.log"
-  exit 1
-fi
-echo "pi-web-dock served http://127.0.0.1:$port/"
+node - "$work" 30151 <<'NODE'
+const { spawn, spawnSync } = require("node:child_process");
+const { writeFileSync, unlinkSync } = require("node:fs");
+const { connect } = require("node:net");
+const { join, resolve } = require("node:path");
+const { setTimeout: wait } = require("node:timers/promises");
+const [work, portArg] = process.argv.slice(2);
+const home = join(work, "home");
+const marker = join(work, "server.active");
+const port = Number(portArg);
+if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid package smoke port");
+const hostname = "127.0.0.1";
+const url = `http://${hostname}:${port}/`;
+const windows = process.platform === "win32";
+
+function assertPortIdle() {
+  return new Promise((resolve, reject) => {
+    const socket = connect({ host: hostname, port });
+    socket.once("connect", () => { socket.destroy(); reject(new Error("package smoke port is already listening")); });
+    socket.once("error", error => error.code === "ECONNREFUSED" ? resolve() : reject(error));
+    socket.setTimeout(2000, () => { socket.destroy(); reject(new Error("package smoke port state is unknown")); });
+  });
+}
+
+async function smoke() {
+  await assertPortIdle();
+  writeFileSync(marker, "", { flag: "wx" });
+  // Start the actual installed launcher without a shell or npx PID in between.
+  const child = spawn(process.execPath, [resolve("node_modules/@zhtordinary/pi-web-dock/bin/pi-web.js"), "--port", String(port), "--hostname", hostname], {
+    detached: !windows,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, HOME: home, USERPROFILE: home, PI_WEB_NO_OPEN: "1", PI_WEB_SKIP_VERSION_CHECK: "1" },
+  });
+  let closed = false, spawnError, interrupted, output = "";
+  const done = new Promise(resolve => child.once("close", () => { closed = true; resolve(true); }));
+  child.once("error", error => { spawnError = error; });
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { output = (output + data).slice(-8192); });
+  for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => { interrupted = signal; });
+  const reaped = ms => Promise.race([done, wait(ms, false, { ref: false })]);
+  const signalGroup = signal => {
+    try { process.kill(-child.pid, signal); } catch (error) { if (error.code !== "ESRCH") throw error; }
+  };
+  try {
+    const deadline = performance.now() + 180_000;
+    let ready = false;
+    while (performance.now() < deadline) {
+      if (interrupted) throw new Error(`package smoke interrupted by ${interrupted}`);
+      if (spawnError) throw spawnError;
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error("installed launcher exited before HTTP readiness");
+      const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(2500) }).catch(() => null);
+      if (response) await response.body?.cancel();
+      if (response?.ok) { ready = true; break; }
+      await wait(1000);
+    }
+    if (!ready) throw new Error("installed package did not serve the loopback homepage");
+  } catch (error) {
+    console.error(output);
+    throw error;
+  } finally {
+    if (!closed && child.pid) {
+      if (!windows) signalGroup("SIGTERM");
+      else if (child.exitCode === null && child.signalCode === null) {
+        const result = spawnSync(join(process.env.SystemRoot, "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], { timeout: 10_000, windowsHide: true });
+        if (result.status !== 0) throw new Error("cannot stop the owned Windows package smoke process tree");
+      }
+    }
+    if (!await reaped(10_000)) {
+      if (!windows && child.pid) signalGroup("SIGKILL");
+      if (!await reaped(5000)) throw new Error("package smoke launcher or its descendant pipes did not close");
+    }
+    await assertPortIdle();
+    unlinkSync(marker);
+  }
+  if (interrupted) throw new Error(`package smoke interrupted by ${interrupted}`);
+  console.log(`pi-web-dock served ${url} and stopped; loopback port released`);
+}
+smoke().catch(error => { console.error(error.message); process.exit(1); });
+NODE
